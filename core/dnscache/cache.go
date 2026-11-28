@@ -76,6 +76,7 @@ type Cache struct {
 	resolver Resolver
 	identity string
 	revision uint64
+	changed  chan struct{} // closed when revision changes
 	source   ResolverSource
 	// lastGood holds the last successful answer per host, used only when a
 	// later query in the same revision fails or is slow.
@@ -131,7 +132,7 @@ type staleAnswer struct {
 // in-flight lookup from before the change is rejected.
 func (c *Cache) NetworkChanged() {
 	c.mu.Lock()
-	c.revision++
+	c.newRevisionLocked()
 	if c.source != nil {
 		c.resolver = nil
 	}
@@ -150,9 +151,28 @@ func (c *Cache) cancelRefreshesLocked() {
 	}
 }
 
+// newRevisionLocked starts a new revision and wakes callers waiting in the old.
+func (c *Cache) newRevisionLocked() {
+	c.revision++
+	close(c.changed)
+	c.changed = make(chan struct{})
+}
+
+// revisionChanged returns a channel closed once revision is no longer current.
+func (c *Cache) revisionChanged(revision uint64) <-chan struct{} {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.revision != revision {
+		closed := make(chan struct{})
+		close(closed)
+		return closed
+	}
+	return c.changed
+}
+
 func New() *Cache {
 	life, end := context.WithCancel(context.Background())
-	return &Cache{revision: 1, life: life, end: end}
+	return &Cache{revision: 1, changed: make(chan struct{}), life: life, end: end}
 }
 
 // Close cancels background queries when the network session that owns the
@@ -238,7 +258,7 @@ func (c *Cache) SetResolverSource(source ResolverSource) {
 	c.mu.Lock()
 	c.source = source
 	c.resolver = nil
-	c.revision++
+	c.newRevisionLocked()
 	c.cancelRefreshesLocked()
 	c.mu.Unlock()
 }
@@ -254,7 +274,7 @@ func (c *Cache) setResolverLocked(identity string, resolver Resolver) {
 		return
 	}
 	c.identity, c.resolver = identity, resolver
-	c.revision++
+	c.newRevisionLocked()
 	c.cancelRefreshesLocked()
 	log.Infof(Category, "underlying resolver changed network=%s revision=%d", identity, c.revision)
 }
@@ -442,10 +462,10 @@ type staleWait struct {
 
 // awaitRefresh waits until the query r returns, or finishes the caller early:
 // with the remembered answer when the timer fires, or with an error when the
-// caller's context ends, the network changes or the cache closes. The query's
-// own deadline does not end the caller.
+// caller's context ends, the network changes or the cache closes, also after
+// the query's own deadline, which does not end the caller.
 func (c *Cache) awaitRefresh(parent context.Context, source ResolverSource, r *refresh, host string, revision uint64, wait *staleWait) ([]net.IPAddr, bool, error) {
-	queryEnded := r.ctx.Done()
+	changed := c.revisionChanged(revision)
 	for {
 		select {
 		case <-r.done:
@@ -461,11 +481,10 @@ func (c *Cache) awaitRefresh(parent context.Context, source ResolverSource, r *r
 				}
 			}
 			// The network changed: only the query's own result may be used.
-		case <-queryEnded:
-			queryEnded = nil
-			if err := c.endedFor(revision); err != nil {
-				return nil, true, fmt.Errorf("resolve endpoint %s: %w", host, errors.Join(r.ctx.Err(), err))
-			}
+		case <-changed:
+			return nil, true, fmt.Errorf("resolve endpoint %s: %w", host, errors.Join(r.ctx.Err(), errNetworkChanged))
+		case <-c.life.Done():
+			return nil, true, fmt.Errorf("resolve endpoint %s: %w", host, errors.Join(r.ctx.Err(), c.life.Err()))
 		case <-parent.Done():
 			return nil, true, fmt.Errorf("resolve endpoint %s: %w", host, parent.Err())
 		}

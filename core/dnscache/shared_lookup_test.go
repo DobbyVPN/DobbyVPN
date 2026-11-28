@@ -254,3 +254,48 @@ func TestCloseWakesCallerWaitingForStuckCapture(t *testing.T) {
 		t.Fatalf("Wait after the capture returned: %v", err)
 	}
 }
+
+// A caller that waits past the shared query's deadline for a resolver that
+// ignores cancellation still leaves at once when the cache closes or the
+// network changes.
+func TestCallerPastQueryDeadlineLeavesOnCloseOrNetworkChange(t *testing.T) {
+	for _, event := range []string{"close", "network change"} {
+		t.Run(event, func(t *testing.T) {
+			t.Parallel()
+			release := make(chan struct{})
+			defer close(release)
+			started := make(chan struct{}, 1)
+			cache := dnscache.New()
+			defer cache.Close()
+			cache.SetResolver("home-wifi", func(context.Context, string) ([]net.IPAddr, error) {
+				started <- struct{}{}
+				<-release // ignores its context
+				return nil, context.DeadlineExceeded
+			})
+			first, leave := context.WithCancel(context.Background())
+			go func() { _, _ = cache.ResolveServerAddresses(first, "outline.example") }()
+			<-started
+			leave()
+			time.Sleep(dnscache.ServerResolveTimeout - 400*time.Millisecond)
+			result := make(chan error, 1)
+			go func() {
+				_, err := cache.ResolveServerAddresses(context.Background(), "outline.example")
+				result <- err
+			}()
+			time.Sleep(700 * time.Millisecond) // past the shared query's deadline
+			if event == "close" {
+				cache.Close()
+			} else {
+				cache.NetworkChanged()
+			}
+			select {
+			case err := <-result:
+				if err == nil {
+					t.Fatal("want an error")
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("after %s the caller still waits for the stuck query", event)
+			}
+		})
+	}
+}
