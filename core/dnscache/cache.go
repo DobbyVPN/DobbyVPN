@@ -227,6 +227,9 @@ func (c *Cache) captureSource(ctx context.Context, source ResolverSource, revisi
 			// deadline ended: read the network again.
 		case <-ctx.Done():
 			return "", nil, ctx.Err()
+		case <-c.life.Done():
+			// The session stopped; the capture stays registered until it returns.
+			return "", nil, c.life.Err()
 		}
 	}
 }

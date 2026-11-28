@@ -215,3 +215,42 @@ func TestStuckLookupsAcrossNetworkChangesAreBoundedAndAwaited(t *testing.T) {
 		t.Fatalf("Wait after the queries returned: %v", err)
 	}
 }
+
+// Close wakes a server caller that waits for a capture which ignores its
+// context, even though the caller still has time left.
+func TestCloseWakesCallerWaitingForStuckCapture(t *testing.T) {
+	release := make(chan struct{})
+	var captures atomic.Int32
+	cache := dnscache.New()
+	cache.SetResolverSource(func(context.Context) (string, dnscache.Resolver, error) {
+		captures.Add(1)
+		<-release
+		return "", nil, context.DeadlineExceeded
+	})
+	result := make(chan error, 1)
+	go func() {
+		_, err := cache.ResolveServerAddresses(context.Background(), "outline.example")
+		result <- err
+	}()
+	for captures.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	cache.Close()
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Fatal("a caller woken by Close must get an error")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close did not wake the caller waiting for a stuck capture")
+	}
+	short, stop := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer stop()
+	if err := cache.Wait(short); err == nil {
+		t.Fatal("the stuck capture must stay tracked until it returns")
+	}
+	close(release)
+	if err := cache.Wait(context.Background()); err != nil {
+		t.Fatalf("Wait after the capture returned: %v", err)
+	}
+}
