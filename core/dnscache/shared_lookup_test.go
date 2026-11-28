@@ -139,3 +139,79 @@ func TestStuckSourceCaptureIsSharedAndAwaited(t *testing.T) {
 		t.Fatalf("Wait after the capture returned: %v", err)
 	}
 }
+
+// An ordinary lookup reads the network on its own, as before: it does not
+// wait for a server lookup's capture that is stuck.
+func TestOrdinaryLookupDoesNotWaitForStuckServerCapture(t *testing.T) {
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	var captures atomic.Int32
+	cache := dnscache.New()
+	t.Cleanup(cache.Close)
+	cache.SetResolverSource(func(context.Context) (string, dnscache.Resolver, error) {
+		if captures.Add(1) == 1 {
+			<-release // the server lookup's capture is stuck
+		}
+		return "home-wifi", func(context.Context, string) ([]net.IPAddr, error) {
+			return []net.IPAddr{{IP: net.ParseIP("192.0.2.8")}}, nil
+		}, nil
+	})
+	server, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _, _ = cache.ResolveServerAddresses(server, "outline.example") }()
+	for captures.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	ctx, stop := context.WithTimeout(context.Background(), time.Second)
+	defer stop()
+	addresses, err := cache.ResolveAddresses(ctx, "site.example")
+	if err != nil || len(addresses) != 1 {
+		t.Fatalf("ordinary lookup got %v, %v while a server capture was stuck", addresses, err)
+	}
+}
+
+// After several network changes, a resolver that ignores cancellation runs at
+// most once per host and network; the old ones may still run, and Wait waits
+// for all of them.
+func TestStuckLookupsAcrossNetworkChangesAreBoundedAndAwaited(t *testing.T) {
+	release := make(chan struct{})
+	var queries atomic.Int32
+	cache := dnscache.New()
+	cache.SetResolver("home-wifi", func(context.Context, string) ([]net.IPAddr, error) {
+		queries.Add(1)
+		<-release // ignores its context
+		return nil, context.DeadlineExceeded
+	})
+	const networks = 3
+	for n := 1; n <= networks; n++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		var callers sync.WaitGroup
+		for range 2 {
+			callers.Add(1)
+			go func() {
+				defer callers.Done()
+				_, _ = cache.ResolveServerAddresses(ctx, "outline.example")
+			}()
+		}
+		for queries.Load() < int32(n) {
+			time.Sleep(time.Millisecond)
+		}
+		time.Sleep(50 * time.Millisecond)
+		if got := queries.Load(); got != int32(n) {
+			t.Fatalf("network %d: %d queries started, want one per network", n, got)
+		}
+		cancel()
+		callers.Wait()
+		cache.NetworkChanged()
+	}
+	cache.Close()
+	short, stop := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer stop()
+	if err := cache.Wait(short); err == nil {
+		t.Fatal("Wait must report stuck queries of older networks")
+	}
+	close(release)
+	if err := cache.Wait(context.Background()); err != nil {
+		t.Fatalf("Wait after the queries returned: %v", err)
+	}
+}

@@ -87,6 +87,8 @@ type Cache struct {
 	capturing *capture
 	// running counts background queries and captures; Wait waits for them.
 	running sync.WaitGroup
+	idle    chan struct{} // closed once running reaches zero after Close
+	idleSet sync.Once
 	// life bounds background queries to the network session that owns the
 	// cache; Close ends it.
 	life context.Context
@@ -162,17 +164,20 @@ func (c *Cache) Close() {
 	c.cancelRefreshesLocked()
 }
 
-// Wait returns once the background queries and captures have returned, or
-// when ctx ends. Call it after Close: the network session's protection must
-// outlive the DNS work it authorized.
+// Wait returns once the background server queries and captures have
+// returned, or when ctx ends. Call it after Close, which stops new ones: the
+// network session's protection must outlive this DNS work. Repeated calls
+// share one signal.
 func (c *Cache) Wait(ctx context.Context) error {
-	done := make(chan struct{})
-	go func() {
-		c.running.Wait()
-		close(done)
-	}()
+	c.idleSet.Do(func() {
+		c.idle = make(chan struct{})
+		go func() {
+			c.running.Wait()
+			close(c.idle)
+		}()
+	})
 	select {
-	case <-done:
+	case <-c.idle:
 		return nil
 	case <-ctx.Done():
 		return fmt.Errorf("DNS lookups still running: %w", ctx.Err())
@@ -309,7 +314,15 @@ func (c *Cache) resolveOnNetwork(ctx context.Context, source ResolverSource, rev
 	var identity string
 	var resolve Resolver
 	if source != nil {
-		captured, resolver, err := c.captureSource(ctx, source, revision)
+		read := source
+		if server {
+			// Server lookups share one capture; other names capture on
+			// their own, as before.
+			read = func(ctx context.Context) (string, Resolver, error) {
+				return c.captureSource(ctx, source, revision)
+			}
+		}
+		captured, resolver, err := read(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("capture underlying resolver: %w", err)
 		}
@@ -494,9 +507,10 @@ func (c *Cache) endedFor(revision uint64) error {
 }
 
 // startRefresh joins the running background query for host in revision or
-// starts one. At most one query per host and revision runs, even when a
-// resolver ignores cancellation, and none starts after Close. A query of an
-// older network is cancelled and does not hold the new network's lookups.
+// starts one. At most one query per host and network revision runs, even when
+// a resolver ignores cancellation, and none starts after Close. A query of an
+// older network is cancelled but may still run; it does not hold the new
+// network's lookups, and Wait waits for it too.
 func (c *Cache) startRefresh(resolve Resolver, identity, host string, revision uint64) (*refresh, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
