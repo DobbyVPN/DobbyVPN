@@ -84,6 +84,7 @@ public sealed partial class MainWindow : Window
             if (ErrorShown) KeepFocusInError();
             else ClearFocus();
         };
+        Root.LayoutUpdated += (_, _) => SizeTray();
         SourceEditor.KeyDown += (_, args) =>
         {
             if (args.Key == global::Windows.System.VirtualKey.Enter) ClearFocus();
@@ -663,6 +664,24 @@ public sealed partial class MainWindow : Window
                 [ProtocolName(profile.Protocol), status], IsOn(status), title, CanAct(index) && title != "Connected",
                 token => PerformActionAsync(index, false, token)));
         }
+    }
+
+    /// <summary>
+    /// The tray is as tall as on macOS (trayHeight in DobbyRootView.swift, whose points are these units): room for four
+    /// rows, less in a short window so that the log keeps a quarter of its height. It also gives way when the other
+    /// parts would leave the log less than its minimum. Runs after every layout pass and writes only a changed height.
+    /// </summary>
+    private void SizeTray()
+    {
+        var height = Root.ActualHeight;
+        if (height <= 0) return;
+        var rowHeight = ProfileList.Children.OfType<FrameworkElement>().Select(row => row.ActualHeight).DefaultIfEmpty(0).Max();
+        var fourRows = 4 * Math.Max(rowHeight, 42) + 5 * 6;
+        var tray = Math.Max(Math.Min(height - 135 - height / 4, fourRows), 54);
+        var margins = ConnectionsTray.Margin.Top + ConnectionsTray.Margin.Bottom;
+        var room = height - ControlsRow.ActualHeight - SeparatorRow.ActualHeight - UploadRow.ActualHeight - LogRow.MinHeight;
+        var wanted = Math.Max(Math.Min(tray + margins, room), ConnectionsTray.MinHeight + margins);
+        if (Math.Abs(TrayRow.Height.Value - wanted) > 0.5) TrayRow.Height = new GridLength(wanted);
     }
 
     private Button CreateRow(string id, string name, string?[] details, bool on, string action, bool enabled, Func<CancellationToken, Task> click)
