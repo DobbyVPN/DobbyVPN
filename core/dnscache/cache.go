@@ -80,13 +80,28 @@ type Cache struct {
 	// lastGood holds the last successful answer per host, used only when a
 	// later query in the same revision fails or is slow.
 	lastGood map[string]staleAnswer
-	// refreshing holds at most one background query per host for the current
-	// revision; a revision change and Close cancel them.
+	// refreshing holds the running background query per host of the newest
+	// revision that started one; it stays until it returns, even if cancelled.
 	refreshing map[string]*refresh
+	// capturing is the one running resolver source capture.
+	capturing *capture
+	// running counts background queries and captures; Wait waits for them.
+	running sync.WaitGroup
 	// life bounds background queries to the network session that owns the
 	// cache; Close ends it.
 	life context.Context
 	end  context.CancelFunc
+}
+
+// capture is one resolver source capture shared by concurrent callers. Its
+// fields are written before done is closed.
+type capture struct {
+	revision uint64
+	done     chan struct{}
+	identity string
+	resolver Resolver
+	err      error
+	expired  bool // the starter's deadline ended it
 }
 
 // refresh is one query that may outlive its caller. Its fields are written
@@ -124,12 +139,13 @@ func (c *Cache) NetworkChanged() {
 }
 
 // cancelRefreshesLocked stops background queries of an old revision; their
-// answers could not be remembered anyway.
+// answers could not be remembered anyway. Each stays registered until it
+// returns, so a resolver that ignores cancellation never runs twice for a host
+// on one network.
 func (c *Cache) cancelRefreshesLocked() {
 	for _, r := range c.refreshing {
 		r.cancel()
 	}
-	c.refreshing = nil
 }
 
 func New() *Cache {
@@ -138,12 +154,76 @@ func New() *Cache {
 }
 
 // Close cancels background queries when the network session that owns the
-// cache stops. Lookups still work; new background queries end at once.
+// cache stops; no new background query or capture starts after it.
 func (c *Cache) Close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.end()
 	c.cancelRefreshesLocked()
+}
+
+// Wait returns once the background queries and captures have returned, or
+// when ctx ends. Call it after Close: the network session's protection must
+// outlive the DNS work it authorized.
+func (c *Cache) Wait(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		c.running.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("DNS lookups still running: %w", ctx.Err())
+	}
+}
+
+// captureSource reads the physical network through one capture shared by
+// concurrent callers; a caller leaves when its context ends. A platform
+// capture may not notice cancellation, so it runs bounded by the cache's life
+// and the starting caller's deadline; a caller with time left after that
+// deadline ended the capture reads the network again.
+func (c *Cache) captureSource(ctx context.Context, source ResolverSource, revision uint64) (string, Resolver, error) {
+	for {
+		c.mu.Lock()
+		k := c.capturing
+		if k == nil {
+			if err := c.life.Err(); err != nil {
+				c.mu.Unlock()
+				return "", nil, err
+			}
+			k = &capture{revision: revision, done: make(chan struct{})}
+			c.capturing = k
+			c.running.Add(1)
+			deadline, ok := ctx.Deadline()
+			if !ok {
+				deadline = time.Now().Add(ServerResolveTimeout)
+			}
+			go func() {
+				defer c.running.Done()
+				captureCtx, cancel := context.WithDeadline(c.life, deadline)
+				k.identity, k.resolver, k.err = source(captureCtx)
+				k.expired = errors.Is(captureCtx.Err(), context.DeadlineExceeded)
+				cancel()
+				c.mu.Lock()
+				c.capturing = nil
+				c.mu.Unlock()
+				close(k.done)
+			}()
+		}
+		c.mu.Unlock()
+		select {
+		case <-k.done:
+			if k.revision == revision && (k.err == nil || !k.expired) {
+				return k.identity, k.resolver, k.err
+			}
+			// A capture of an older revision, or one that another caller's
+			// deadline ended: read the network again.
+		case <-ctx.Done():
+			return "", nil, ctx.Err()
+		}
+	}
 }
 
 func (c *Cache) SetResolverSource(source ResolverSource) {
@@ -229,7 +309,7 @@ func (c *Cache) resolveOnNetwork(ctx context.Context, source ResolverSource, rev
 	var identity string
 	var resolve Resolver
 	if source != nil {
-		captured, resolver, err := source(ctx)
+		captured, resolver, err := c.captureSource(ctx, source, revision)
 		if err != nil {
 			return nil, fmt.Errorf("capture underlying resolver: %w", err)
 		}
@@ -315,81 +395,119 @@ func (c *Cache) hasStaleAnswer(host string, revision uint64) bool {
 }
 
 // resolveWithStaleAnswer resolves a server name through a query shared by
-// concurrent callers for the host. The query keeps running in the background,
-// bounded by ServerResolveTimeout and the cache's life; a caller leaves when
-// its context ends. With a remembered answer at hand the caller waits at most
-// staleAnswerWait before using it, and a later answer replaces the remembered
-// one; without one it waits for the query.
+// concurrent callers for the host. The query runs in the background, bounded
+// by ServerResolveTimeout and the cache's life; a caller keeps its own budget
+// and leaves when its context ends, the network changes or the cache closes.
+// With a remembered answer at hand the caller waits at most staleAnswerWait
+// before using it, and a later answer replaces the remembered one.
 func (c *Cache) resolveWithStaleAnswer(parent context.Context, source ResolverSource, resolve Resolver, identity, host string, revision uint64) ([]net.IPAddr, error) {
-	r := c.startRefresh(resolve, identity, host, revision)
-	if r == nil {
-		return nil, fmt.Errorf("resolve endpoint %s: %w", host, errNetworkChanged)
-	}
-	waitEnd := time.Now().Add(staleAnswerWait)
 	timer, stop := staleTimer()
 	defer stop()
+	wait := &staleWait{timer: timer, end: time.Now().Add(staleAnswerWait)}
 	for {
-		select {
-		case <-r.done:
-			if r.err == nil {
-				if addresses, ok := c.ofRevision(r.addresses, revision); ok {
-					return addresses, nil
-				}
-				return nil, fmt.Errorf("resolve endpoint %s: %w", host, errNetworkChanged)
-			}
-			if r.failed && c.life.Err() == nil && c.hasStaleAnswer(host, revision) {
-				// The failure may come from a replaced network; read it again.
-				current := c.confirmNetwork(parent, source, revision, waitEnd)
-				if parent.Err() == nil {
-					if stale, ok := c.staleAnswer(host, current, r.err); ok {
-						return stale, nil
-					}
-				}
-			}
-			return nil, fmt.Errorf("resolve endpoint %s: %w", host, r.err)
-		case <-timer:
-			timer = nil
-			slow := fmt.Errorf("underlying DNS has not answered within %s", staleAnswerWait)
-			if parent.Err() == nil && c.life.Err() == nil && c.hasStaleAnswer(host, revision) {
-				// The network may have changed while waiting; confirm it.
-				current := c.confirmNetwork(parent, source, revision, waitEnd)
-				if stale, ok := c.staleAnswer(host, current, slow); ok {
-					return stale, nil
-				}
-			}
-			// The network changed: only the query's own result may be used.
-		case <-r.ctx.Done():
-			// A resolver that ignores its context must not hold the caller.
-			select {
-			case <-r.done:
-				continue
-			default:
-			}
-			err := r.ctx.Err()
-			c.mu.RLock()
-			if c.revision != revision {
-				err = errors.Join(err, errNetworkChanged)
-			}
-			c.mu.RUnlock()
+		r, err := c.startRefresh(resolve, identity, host, revision)
+		if err != nil {
 			return nil, fmt.Errorf("resolve endpoint %s: %w", host, err)
-		case <-parent.Done():
-			return nil, fmt.Errorf("resolve endpoint %s: %w", host, parent.Err())
+		}
+		if addresses, finished, err := c.awaitRefresh(parent, source, r, host, revision, wait); finished {
+			return addresses, err
+		}
+		if addresses, retry, err := c.refreshResult(parent, source, r, host, revision, wait.end); !retry {
+			return addresses, err
 		}
 	}
 }
 
-// startRefresh registers the background query for host in revision, or joins
-// the running one. It returns nil if the revision is no longer current. A
-// query past its deadline is replaced, so a stuck resolver blocks nothing.
-func (c *Cache) startRefresh(resolve Resolver, identity, host string, revision uint64) *refresh {
-	c.mu.Lock()
-	if c.revision != revision {
-		c.mu.Unlock()
-		return nil
+// staleWait is a caller's client response timer and the end of its wait.
+type staleWait struct {
+	timer <-chan time.Time
+	end   time.Time
+}
+
+// awaitRefresh waits until the query r returns, or finishes the caller early:
+// with the remembered answer when the timer fires, or with an error when the
+// caller's context ends, the network changes or the cache closes. The query's
+// own deadline does not end the caller.
+func (c *Cache) awaitRefresh(parent context.Context, source ResolverSource, r *refresh, host string, revision uint64, wait *staleWait) ([]net.IPAddr, bool, error) {
+	queryEnded := r.ctx.Done()
+	for {
+		select {
+		case <-r.done:
+			return nil, false, nil
+		case <-wait.timer:
+			wait.timer = nil
+			slow := fmt.Errorf("underlying DNS has not answered within %s", staleAnswerWait)
+			if parent.Err() == nil && c.life.Err() == nil && c.hasStaleAnswer(host, revision) {
+				// The network may have changed while waiting; confirm it.
+				current := c.confirmNetwork(parent, source, revision, wait.end)
+				if stale, ok := c.staleAnswer(host, current, slow); ok {
+					return stale, true, nil
+				}
+			}
+			// The network changed: only the query's own result may be used.
+		case <-queryEnded:
+			queryEnded = nil
+			if err := c.endedFor(revision); err != nil {
+				return nil, true, fmt.Errorf("resolve endpoint %s: %w", host, errors.Join(r.ctx.Err(), err))
+			}
+		case <-parent.Done():
+			return nil, true, fmt.Errorf("resolve endpoint %s: %w", host, parent.Err())
+		}
 	}
-	if r := c.refreshing[host]; r != nil && r.revision == revision && r.ctx.Err() == nil {
-		c.mu.Unlock()
-		return r
+}
+
+// refreshResult turns a returned query into the caller's answer, or asks for
+// another query when this one ran out of time and the caller has not.
+func (c *Cache) refreshResult(parent context.Context, source ResolverSource, r *refresh, host string, revision uint64, waitEnd time.Time) ([]net.IPAddr, bool, error) {
+	if r.err == nil {
+		if addresses, ok := c.ofRevision(r.addresses, revision); ok {
+			return addresses, false, nil
+		}
+		return nil, false, fmt.Errorf("resolve endpoint %s: %w", host, errNetworkChanged)
+	}
+	if r.failed && c.life.Err() == nil && c.hasStaleAnswer(host, revision) {
+		// The failure may come from a replaced network; read it again.
+		current := c.confirmNetwork(parent, source, revision, waitEnd)
+		if parent.Err() == nil {
+			if stale, ok := c.staleAnswer(host, current, r.err); ok {
+				return stale, false, nil
+			}
+		}
+	}
+	if errors.Is(r.ctx.Err(), context.DeadlineExceeded) && parent.Err() == nil && c.endedFor(revision) == nil {
+		return nil, true, nil
+	}
+	return nil, false, fmt.Errorf("resolve endpoint %s: %w", host, r.err)
+}
+
+// endedFor reports why a caller of revision must stop waiting, if it must.
+func (c *Cache) endedFor(revision uint64) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if err := c.life.Err(); err != nil {
+		return err
+	}
+	if c.revision != revision {
+		return errNetworkChanged
+	}
+	return nil
+}
+
+// startRefresh joins the running background query for host in revision or
+// starts one. At most one query per host and revision runs, even when a
+// resolver ignores cancellation, and none starts after Close. A query of an
+// older network is cancelled and does not hold the new network's lookups.
+func (c *Cache) startRefresh(resolve Resolver, identity, host string, revision uint64) (*refresh, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if r := c.refreshing[host]; r != nil && r.revision == revision {
+		return r, nil
+	}
+	if c.revision != revision {
+		return nil, errNetworkChanged
+	}
+	if err := c.life.Err(); err != nil {
+		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(c.life, ServerResolveTimeout)
 	r := &refresh{revision: revision, ctx: ctx, cancel: cancel, done: make(chan struct{})}
@@ -397,8 +515,9 @@ func (c *Cache) startRefresh(resolve Resolver, identity, host string, revision u
 		c.refreshing = make(map[string]*refresh)
 	}
 	c.refreshing[host] = r
-	c.mu.Unlock()
+	c.running.Add(1)
 	go func() {
+		defer c.running.Done()
 		defer cancel()
 		r.addresses, r.failed, r.err = c.lookup(ctx, resolve, identity, host, revision, true)
 		c.mu.Lock()
@@ -408,7 +527,7 @@ func (c *Cache) startRefresh(resolve Resolver, identity, host string, revision u
 		c.mu.Unlock()
 		close(r.done)
 	}()
-	return r
+	return r, nil
 }
 
 // ofRevision copies a background answer if its revision is still current.
@@ -483,7 +602,7 @@ func (c *Cache) recapture(ctx context.Context, source ResolverSource, revision u
 	if source == nil {
 		return revision
 	}
-	identity, resolver, err := source(ctx)
+	identity, resolver, err := c.captureSource(ctx, source, revision)
 	if err != nil {
 		return 0 // no current network: nothing may be served
 	}
