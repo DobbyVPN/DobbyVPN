@@ -246,7 +246,10 @@ func (c *Cache) resolveOnNetwork(ctx context.Context, source ResolverSource, rev
 	if resolve == nil {
 		return nil, errors.New("underlying network resolver is unavailable")
 	}
-	if server && c.hasStaleAnswer(host, revision) {
+	if server {
+		// Server lookups share one query per host, so a burst of new flows
+		// does not start a query each, and a cancelled caller (Stop) does not
+		// wait for a resolver that ignores its context.
 		return c.resolveWithStaleAnswer(ctx, source, resolve, identity, host, revision)
 	}
 	addresses, _, err := c.lookup(ctx, resolve, identity, host, revision, server)
@@ -311,10 +314,12 @@ func (c *Cache) hasStaleAnswer(host string, revision uint64) bool {
 	return ok && answer.revision == revision && c.revision == revision && now().Sub(answer.at) <= StaleAnswerLimit
 }
 
-// resolveWithStaleAnswer waits at most staleAnswerWait for the resolver while a
-// remembered answer is at hand. The query keeps running in the background,
-// bounded by ServerResolveTimeout and the cache's life, and a later answer
-// replaces the remembered one. Concurrent callers for one host share a query.
+// resolveWithStaleAnswer resolves a server name through a query shared by
+// concurrent callers for the host. The query keeps running in the background,
+// bounded by ServerResolveTimeout and the cache's life; a caller leaves when
+// its context ends. With a remembered answer at hand the caller waits at most
+// staleAnswerWait before using it, and a later answer replaces the remembered
+// one; without one it waits for the query.
 func (c *Cache) resolveWithStaleAnswer(parent context.Context, source ResolverSource, resolve Resolver, identity, host string, revision uint64) ([]net.IPAddr, error) {
 	r := c.startRefresh(resolve, identity, host, revision)
 	if r == nil {
@@ -332,7 +337,7 @@ func (c *Cache) resolveWithStaleAnswer(parent context.Context, source ResolverSo
 				}
 				return nil, fmt.Errorf("resolve endpoint %s: %w", host, errNetworkChanged)
 			}
-			if r.failed && c.life.Err() == nil {
+			if r.failed && c.life.Err() == nil && c.hasStaleAnswer(host, revision) {
 				// The failure may come from a replaced network; read it again.
 				current := c.confirmNetwork(parent, source, revision, waitEnd)
 				if parent.Err() == nil {
@@ -345,7 +350,7 @@ func (c *Cache) resolveWithStaleAnswer(parent context.Context, source ResolverSo
 		case <-timer:
 			timer = nil
 			slow := fmt.Errorf("underlying DNS has not answered within %s", staleAnswerWait)
-			if parent.Err() == nil && c.life.Err() == nil {
+			if parent.Err() == nil && c.life.Err() == nil && c.hasStaleAnswer(host, revision) {
 				// The network may have changed while waiting; confirm it.
 				current := c.confirmNetwork(parent, source, revision, waitEnd)
 				if stale, ok := c.staleAnswer(host, current, slow); ok {
