@@ -55,7 +55,7 @@ type readServiceLogsParams struct {
 
 // serveReadServiceLogs answers one streaming request: the JSON response line
 // announces the segments and the byte count, then the raw tail follows.
-func (h Handler) serveReadServiceLogs(conn net.Conn, ctx context.Context, request Request) error {
+func (h Handler) serveReadServiceLogs(ctx context.Context, conn net.Conn, request Request) error {
 	fields := requestFields(requestIdentity(request.RequestID), request.Method, request.Params)
 	var params readServiceLogsParams
 	if len(request.Params) != 0 {

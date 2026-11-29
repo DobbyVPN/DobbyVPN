@@ -132,7 +132,7 @@ func runLogs(args []string) int {
 
 // serviceLogPaths names the service-owned log files a permission denial may
 // concern, keyed by the path form the capture errors carry.
-func serviceLogPaths(backend string) (map[string]bool, string) {
+func serviceLogPaths(backend string) (paths map[string]bool, absolute string) {
 	absolute, err := filepath.Abs(backend)
 	if err != nil {
 		return nil, ""
