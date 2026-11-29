@@ -483,7 +483,7 @@ jobs:
             run_timed desktop-package-install python3 .github/scripts/desktop/desktop_package.py "${install_arguments[@]}"
             installed_values=()
             while IFS= read -r installed_value; do
-              installed_values+=("$installed_value")
+              installed_values+=("${installed_value%$'\r'}")
             done < <(python3 - "$INSTALLED_DESCRIPTOR" <<'PY'
           import json
           import sys
@@ -1118,7 +1118,15 @@ jobs:
             Write-Output "Windows qualification process identity changed; original instance already stopped: pid=$servicePid"
             exit 0
           }
-          $ownedProcess = Get-Process -Id $servicePid -ErrorAction Stop
+          try {
+            $ownedProcess = Get-Process -Id $servicePid -ErrorAction Stop
+          } catch {
+            if ($_.FullyQualifiedErrorId -eq "NoProcessFoundForGivenId,Microsoft.PowerShell.Commands.GetProcessCommand") {
+              Write-Output "Windows qualification process was already stopped: pid=$servicePid"
+              exit 0
+            }
+            throw
+          }
           try {
             $nativeHandle = $ownedProcess.Handle
             $process = Get-CimInstance -ClassName Win32_Process -Filter ("ProcessId = {0}" -f $servicePid) -ErrorAction Stop
@@ -1174,9 +1182,14 @@ jobs:
 
           run_dir = Path(os.environ["RUN_DIR"])
           if any(run_dir.glob("dobbyvpn-installer-migration-*")):
-              # Share the existing command runner's standalone cleanup allowance
-              # across recovery operations instead of restarting it per command.
-              os.environ.setdefault("DOBBYVPN_COMMAND_DEADLINE_MONOTONIC", str(time.monotonic() + 300))
+              # Leave one minute of the 50-minute job for removal and upload.
+              # RUN_DEADLINE_EPOCH is the shared 45-minute execution deadline.
+              remaining = min(300, float(os.environ["RUN_DEADLINE_EPOCH"]) + 240 - time.time())
+              recovery_deadline = time.monotonic() + max(0, remaining)
+              inherited = os.environ.get("DOBBYVPN_COMMAND_DEADLINE_MONOTONIC")
+              if inherited is not None:
+                  recovery_deadline = min(recovery_deadline, float(inherited))
+              os.environ["DOBBYVPN_COMMAND_DEADLINE_MONOTONIC"] = str(recovery_deadline)
               from torturer_runner.installer_migration import cleanup_interrupted_linux
               cleanup_interrupted_linux(run_dir, log_dir=run_dir / "installer-migration-recovery")
           else:
