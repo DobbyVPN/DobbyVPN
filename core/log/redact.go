@@ -47,7 +47,7 @@ func redactValue(value any) any {
 		return redactText(string(typed))
 	case *url.URL:
 		if typed == nil {
-			return typed
+			return nil
 		}
 		// A URL value's struct JSON form would keep its path and query in clear;
 		// its string form is the meaningful one and redacts as a whole URL.
