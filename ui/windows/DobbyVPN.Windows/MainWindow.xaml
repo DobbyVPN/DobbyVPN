@@ -186,7 +186,7 @@
       <Border x:Name="UploadStatusPanel" Grid.Row="3" Background="{StaticResource Surface}" Padding="9,6" Visibility="Collapsed">
         <!-- One line above the logs: the text wraps, Copy and Close stay beside it as underlined words. -->
         <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
-          <TextBlock x:Name="UploadStatusText" TextWrapping="Wrap" IsTextSelectionEnabled="True" VerticalAlignment="Center"
+          <TextBlock x:Name="UploadStatusText" TextWrapping="Wrap" VerticalAlignment="Center"
                      Foreground="{StaticResource Ink}" AutomationProperties.AutomationId="logs.upload.status" />
           <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
             <Button x:Name="UploadCopyButton" Style="{StaticResource PlainButton}" HorizontalAlignment="Left" Click="CopyUpload_Click" Visibility="Collapsed"

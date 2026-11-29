@@ -709,7 +709,6 @@ private struct DobbyLogActionLine: View {
         Text(text)
             .dobbyFont(13)
             .foregroundColor(.ink)
-            .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityIdentifier(textID)
