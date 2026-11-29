@@ -399,7 +399,7 @@ object NativeVpnBridge {
                 .put("event", event)
                 .put("message", DiagnosticRedaction.redact(message))
                 .apply {
-                    if (failure != null) put("error_detail", DiagnosticRedaction.redact(stackTrace(failure)))
+                    if (failure != null) put("error_detail", DiagnosticRedaction.redactFailure(failure))
                 }
                 .toString()
             if (serviceRecord) {
@@ -449,8 +449,6 @@ object NativeVpnBridge {
             emit("Native diagnostic fallback id=$id kind=$kind part=${index + 1}/$parts utf8_base64=$encoded")
         }
     }
-
-    private fun stackTrace(failure: Throwable): String = failure.stackTraceToString()
 
     private fun isoTimestamp(): String =
         SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", Locale.US).apply {

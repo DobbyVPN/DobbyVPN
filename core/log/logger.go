@@ -270,12 +270,11 @@ func (w *policyWriter) flush() error {
 // SetPolicy replaces the accepted policy. A caller retaining a network can carry
 // its resolved detail into the new context. Other attempt details expire.
 func SetPolicy(digest string, policy any, keepDetails ...string) error {
-	encoded, err := json.Marshal(policy)
+	encoded, err := scrubJSON(policy)
 	if err != nil {
 		return err
 	}
 	encodedDigest, _ := json.Marshal(digest)
-	encoded = []byte(redactText(string(encoded)))
 	fields := map[string]json.RawMessage{"digest": encodedDigest, "policy": encoded}
 	initMu.Lock()
 	defer initMu.Unlock()
@@ -293,11 +292,10 @@ func SetPolicy(digest string, policy any, keepDetails ...string) error {
 // Identical resolution is referenced by configuration digest without repeating
 // the large context. Rotation always emits the latest complete context again.
 func SetPolicyDetail(key string, value any) error {
-	detail, err := json.Marshal(value)
+	detail, err := scrubJSON(value)
 	if err != nil {
 		return err
 	}
-	detail = []byte(redactText(string(detail)))
 	initMu.Lock()
 	defer initMu.Unlock()
 	if bytes.Equal(policyContext[key], detail) {
