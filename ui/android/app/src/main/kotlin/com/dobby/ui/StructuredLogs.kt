@@ -1,5 +1,6 @@
 package com.dobby.ui
 
+import com.dobby.presentation.orderLogStreams
 import android.system.Os
 import android.util.AtomicFile
 import org.json.JSONObject
@@ -44,7 +45,7 @@ internal class StructuredLogs(private val paths: List<String>, private val bound
         retainedEntries: List<LogEntry>? = null,
         retainedClearBoundary: Map<String, Long>? = null,
     ): LogReadResult {
-        val entries = mutableListOf<LogEntry>()
+        val streams = mutableListOf<List<LogEntry>>()
         val errors = mutableListOf<String>()
         val offsets = try { if (boundary.exists()) JSONObject(AtomicFile(boundary).openRead().bufferedReader().use { it.readText() }) else JSONObject() }
             catch (failure: Exception) { return LogReadResult(emptyList(), "Viewing boundary: ${failure.stackTraceToString()}", null, false) }
@@ -79,19 +80,18 @@ internal class StructuredLogs(private val paths: List<String>, private val bound
                     decoder.decode(java.nio.ByteBuffer.wrap(bytes), characters, false)
                     characters.flip()
                     val lines = characters.toString().split('\n')
+                    val entries = mutableListOf<LogEntry>()
                     lines.forEachIndexed { index, raw ->
                         val entryId = "$id:$position"
                         position += raw.toByteArray(Charsets.UTF_8).size + 1
                         if (raw.isNotEmpty() && !(index == lines.lastIndex && raw.startsWith("{"))) entries.add(parse(raw, entryId, stream))
                     }
+                    streams.add(entries)
                 }
             } catch (failure: java.io.FileNotFoundException) { if (File(path).exists()) errors.add("$path: ${failure.stackTraceToString()}") }
             catch (failure: Exception) { errors.add("$path: ${failure.stackTraceToString()}") }
         }
-        val datedPositions = entries.indices.filter { entries[it].time != null }
-        val datedEntries = datedPositions.map { entries[it] }.sortedWith(compareBy<LogEntry> { it.time })
-        val ordered = entries.toMutableList()
-        datedPositions.zip(datedEntries).forEach { (position, entry) -> ordered[position] = entry }
+        val ordered = orderLogStreams(streams) { it.time }
         return LogReadResult(ordered, errors.joinToString("\n"), clearBoundary, retainedEntriesVisible)
     }
 

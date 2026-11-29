@@ -58,9 +58,5 @@ runs:
         if [ "$fixture_status" -ne 0 ]; then exit "$fixture_status"; fi
         if [ "$stdout_status" -ne 0 ]; then exit "$stdout_status"; fi
         if [ "$stderr_status" -ne 0 ]; then exit "$stderr_status"; fi
-        for test_name in TestWebSocketProtocolFixtures TestTrustTunnelProtocolFixture; do
-          if ! grep -Eq "^--- PASS: ${test_name}([[:space:]]|$)" "$fixture_stdout"; then
-            printf 'Selected protocol fixture test %s did not execute and pass\n' "$test_name" | tee -a "$fixture_stderr" >&2
-            exit 1
-          fi
-        done
+        python3 "$DOBBY_PRODUCT_ROOT/.github/scripts/fixture_protocol_check.py" "$fixture_stdout" \
+          2>&1 | tee -a "$fixture_stderr" >&2
