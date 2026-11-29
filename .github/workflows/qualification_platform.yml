@@ -984,17 +984,35 @@ jobs:
         run: |
           set -euo pipefail
           run_with_functional_capture() {
-            local command_status=0 forward_status=0 cat_status=0
-            "$@" > "$RUN_DIR/functional.stdout.log" 2> "$RUN_DIR/functional.stderr.log" || command_status=$?
-            cat "$RUN_DIR/functional.stdout.log" || {
-              cat_status=$?
-              printf 'Functional stdout forwarding failed: status=%s\n' "$cat_status" >&2
-              forward_status=$cat_status
+            local command_status=0 forward_status=0 stream_status=0
+            local command_pid stdout_pid stderr_pid
+            # Follow regular retained files, so progress is visible while the
+            # command runs and inherited descendant output pipes cannot hold
+            # forwarding open after the owned command exits.
+            : > "$RUN_DIR/functional.stdout.log"
+            : > "$RUN_DIR/functional.stderr.log"
+            if [ "$PLATFORM" = linux ]; then
+              # Keep the original execution deadline and existing 30-second
+              # recovery allowance even if Python stops checking its clock.
+              timeout --signal=TERM --kill-after=5s "$((lane_timeout + 30))s" "$@" > "$RUN_DIR/functional.stdout.log" 2> "$RUN_DIR/functional.stderr.log" &
+            else
+              "$@" > "$RUN_DIR/functional.stdout.log" 2> "$RUN_DIR/functional.stderr.log" &
+            fi
+            command_pid=$!
+            tail -c +1 --follow=descriptor --pid="$command_pid" "$RUN_DIR/functional.stdout.log" &
+            stdout_pid=$!
+            tail -c +1 --follow=descriptor --pid="$command_pid" "$RUN_DIR/functional.stderr.log" >&2 &
+            stderr_pid=$!
+            wait "$command_pid" || command_status=$?
+            wait "$stdout_pid" || {
+              stream_status=$?
+              printf 'Functional stdout forwarding failed: status=%s\n' "$stream_status" >&2
+              forward_status=$stream_status
             }
-            cat "$RUN_DIR/functional.stderr.log" >&2 || {
-              cat_status=$?
-              printf 'Functional stderr forwarding failed: status=%s\n' "$cat_status" >&2
-              if [ "$forward_status" -eq 0 ]; then forward_status=$cat_status; fi
+            wait "$stderr_pid" || {
+              stream_status=$?
+              printf 'Functional stderr forwarding failed: status=%s\n' "$stream_status" >&2
+              if [ "$forward_status" -eq 0 ]; then forward_status=$stream_status; fi
             }
             if [ "$command_status" -ne 0 ]; then return "$command_status"; fi
             return "$forward_status"

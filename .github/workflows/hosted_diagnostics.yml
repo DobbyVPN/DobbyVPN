@@ -14,7 +14,7 @@ on:
       platform:
         required: true
         type: choice
-        options: [windows, android, ios]
+        options: [linux, windows, android, ios]
       android_native_case:
         description: Single Android native case; empty exercises the ordinary hosted mini lane.
         type: string
@@ -49,7 +49,7 @@ jobs:
           set -euo pipefail
           test "$GITHUB_REF" = refs/heads/main
           [[ "$TORTURER_SHA" =~ ^[0-9a-f]{40}$ ]]
-          case "$PLATFORM" in windows|ios) test -z "$ANDROID_NATIVE_CASE" ;; android) ;; *) exit 1 ;; esac
+          case "$PLATFORM" in linux|windows|ios) test -z "$ANDROID_NATIVE_CASE" ;; android) ;; *) exit 1 ;; esac
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
