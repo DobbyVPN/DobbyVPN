@@ -475,7 +475,6 @@ func newJSONLineHandler(writer io.Writer) slog.Handler {
 	})
 }
 
-// StageBegin emits one lifecycle stage begin record
 // StageBegin emits one lifecycle stage begin record to the structured log and
 // mirrors it into the diagnostics timeline. The returned end writer closes the
 // stage with its result and monotonic elapsed milliseconds.

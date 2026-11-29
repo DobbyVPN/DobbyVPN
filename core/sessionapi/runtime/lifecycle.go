@@ -96,8 +96,8 @@ type Options struct {
 	ConnectedHealth         ConnectedHealthFunc
 	HealthInterval          time.Duration
 	HealthFailureThreshold  int
-	// AttemptID correlates timeline stages with the session attempt that owns
-	// them. The manager sets it before each attempt; empty means uncorrelated.
+	// AttemptID returns the attempt that owns these stages. It defaults to the
+	// process-wide attempt identity the session manager installs.
 	AttemptID func() string
 }
 
