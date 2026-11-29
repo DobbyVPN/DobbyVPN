@@ -413,30 +413,36 @@ private fun Logs(controller: SessionController, modifier: Modifier) {
     val uploadAction = remember { intArrayOf(-1) }
     Column(modifier.fillMaxWidth().background(Surface)) {
         Box(Modifier.fillMaxWidth().height(1.5.dp).background(Ink))
-        UploadLine(controller)
-        Box(Modifier.fillMaxWidth().weight(1f)) {
-            AndroidView(
-                factory = { context ->
-                    controller.createLogView(context).apply {
-                        with(density) { setPadding(12.dp.roundToPx(), 6.dp.roundToPx(), 12.dp.roundToPx(), 0) }
-                        onDoubleTap = { x, y -> menuAt = IntOffset(x, y) }
-                        ViewCompat.addAccessibilityAction(this, "Send logs") { _, _ -> controller.exportLogs(); true }
-                        ViewCompat.addAccessibilityAction(this, "Clear") { _, _ -> controller.clearLogs(); true }
+        // The upload line may take at most half of this area, so the logs always keep room.
+        BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
+            val lineMaxHeight = maxHeight / 2
+            Column(Modifier.fillMaxSize()) {
+                UploadLine(controller, Modifier.heightIn(max = lineMaxHeight))
+                Box(Modifier.fillMaxWidth().weight(1f)) {
+                    AndroidView(
+                        factory = { context ->
+                            controller.createLogView(context).apply {
+                                with(density) { setPadding(12.dp.roundToPx(), 6.dp.roundToPx(), 12.dp.roundToPx(), 0) }
+                                onDoubleTap = { x, y -> menuAt = IntOffset(x, y) }
+                                ViewCompat.addAccessibilityAction(this, "Send logs") { _, _ -> controller.exportLogs(); true }
+                                ViewCompat.addAccessibilityAction(this, "Clear") { _, _ -> controller.clearLogs(); true }
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize().clipToBounds(),
+                        update = {
+                            if (uploadAction[0] != -1) ViewCompat.removeAccessibilityAction(it, uploadAction[0])
+                            uploadAction[0] = -1
+                            if (state.session.logsUploadAvailable && !state.uploadingLogs) {
+                                uploadAction[0] = ViewCompat.addAccessibilityAction(it, "Upload logs") { _, _ -> controller.uploadLogs(); true }
+                            }
+                            it.update(state.logs, state.clearRevision)
+                            controller.restoreRetainedLogView(it)
+                        },
+                    )
+                    menuAt?.let { position ->
+                        LogsMenu(controller, position, close = { menuAt = null })
                     }
-                },
-                modifier = Modifier.fillMaxSize().clipToBounds(),
-                update = {
-                    if (uploadAction[0] != -1) ViewCompat.removeAccessibilityAction(it, uploadAction[0])
-                    uploadAction[0] = -1
-                    if (state.session.logsUploadAvailable && !state.uploadingLogs) {
-                        uploadAction[0] = ViewCompat.addAccessibilityAction(it, "Upload logs") { _, _ -> controller.uploadLogs(); true }
-                    }
-                    it.update(state.logs, state.clearRevision)
-                    controller.restoreRetainedLogView(it)
-                },
-            )
-            menuAt?.let { position ->
-                LogsMenu(controller, position, close = { menuAt = null })
+                }
             }
         }
         Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
@@ -446,7 +452,7 @@ private fun Logs(controller: SessionController, modifier: Modifier) {
 // "Uploading logs…", then "Uploaded: <number>" with Copy and Close: one line above the logs
 // in the app's text style. Nothing covers the screen; the logs and the main button stay usable.
 @Composable
-private fun UploadLine(controller: SessionController) {
+private fun UploadLine(controller: SessionController, bounds: Modifier) {
     val state = controller.state
     val reference = state.uploadedReference
     val view = LocalView.current
@@ -454,14 +460,30 @@ private fun UploadLine(controller: SessionController) {
         @Suppress("DEPRECATION") // TalkBack hears the number once when the line appears.
         if (reference.isNotEmpty()) view.announceForAccessibility("Logs uploaded $reference")
     }
-    val line = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
+    val line = bounds.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
     if (state.uploadingLogs) {
-        Text("Uploading logs…", line.testTag("logs.upload.progress"), color = Ink, fontSize = 13.sp)
+        Text("Uploading logs…", line.verticalScroll(rememberScrollState()).testTag("logs.upload.progress"), color = Ink, fontSize = 13.sp)
     } else if (reference.isNotEmpty()) {
-        FlowRow(line, horizontalArrangement = Arrangement.spacedBy(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("Uploaded: $reference", Modifier.testTag("logs.upload.success"), color = Ink, fontSize = 13.sp)
+        val number = @Composable { modifier: Modifier ->
+            Text("Uploaded: $reference", modifier.testTag("logs.upload.success"), color = Ink, fontSize = 13.sp)
+        }
+        val actions = @Composable {
             UploadAction("Copy", "Copy upload number", "logs.upload.success.copy") { controller.copyUploadReference() }
             UploadAction("Close", "Close upload result", "logs.upload.success.close") { controller.dismissUploadSuccess() }
+        }
+        if (LocalDensity.current.fontScale >= 1.3f) {
+            // Large text: Copy and Close stay in one row beside the number, which scrolls
+            // when it needs more lines than the line may take.
+            Row(line, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                number(Modifier.weight(1f).verticalScroll(rememberScrollState()))
+                actions()
+            }
+        } else {
+            FlowRow(line.verticalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                number(Modifier)
+                actions()
+            }
         }
     }
 }

@@ -142,7 +142,7 @@ public struct DobbyRootView: View {
         .onChange(of: model.uploadResult?.reference) { reference in
             // The line appears without taking focus; VoiceOver hears the number, and
             // after Close focus returns to the logs.
-            if let reference { announce("Logs uploaded \(reference)") } else { logsFocused = true }
+            if reference != nil { announceUpload() } else { logsFocused = true }
         }
         .preferredColorScheme(.light)
 #if os(macOS)
@@ -156,10 +156,13 @@ public struct DobbyRootView: View {
         .onChange(of: scenePhase) { phase in
             model.setLogsVisible(phase == .active)
             refreshClipboard()
+            announceUpload()
         }
 #if os(macOS)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshClipboard()
+            // The window becomes main right after the app turns active.
+            DispatchQueue.main.async { announceUpload() }
         }
 #endif
         .onOpenURL { model.importLink($0) }
@@ -599,10 +602,25 @@ extension DobbyRootView {
         }
     }
 
-    private func announceStatus(_ status: String) { announce(status) }
+    private func announceStatus(_ status: String) {
+        if canAnnounce { announce(status) }
+    }
+
+    /// The upload number is announced once, as soon as it can be heard.
+    private func announceUpload() {
+        guard canAnnounce, let text = model.takeUploadAnnouncement() else { return }
+        announce(text)
+    }
+
+    private var canAnnounce: Bool {
+#if os(macOS)
+        scenePhase == .active && NSApp.mainWindow != nil
+#else
+        scenePhase == .active
+#endif
+    }
 
     private func announce(_ text: String) {
-        guard scenePhase == .active else { return }
 #if os(iOS)
         UIAccessibility.post(notification: .announcement, argument: text)
 #elseif os(macOS)

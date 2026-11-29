@@ -65,6 +65,7 @@ public final class DobbySessionViewModel: ObservableObject {
     @Published var uploadStatus = ""
     @Published var uploadError = ""
     @Published var uploadResult: DobbyUploadReference?
+    var announcedUploadReference = ""
     private var uploadTask: Task<Void, Never>?
     private static var cleanedUploadDirectories = false
 

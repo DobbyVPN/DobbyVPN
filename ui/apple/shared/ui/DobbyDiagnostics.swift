@@ -102,6 +102,15 @@ extension DobbySessionViewModel {
     }
 
     func closeUploadResult() { uploadResult = nil }
+
+    /// "Logs uploaded <number>" once per upload, while its line is shown. The view asks
+    /// only when a screen reader can hear it, so an upload that finished in the background
+    /// is announced when the app is active again.
+    func takeUploadAnnouncement() -> String? {
+        guard let reference = uploadResult?.reference, reference != announcedUploadReference else { return nil }
+        announcedUploadReference = reference
+        return "Logs uploaded \(reference)"
+    }
     func dismissUploadError() { uploadError = "" }
 }
 
