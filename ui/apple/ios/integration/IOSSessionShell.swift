@@ -6,6 +6,7 @@ public final class IOSSessionShell: NSObject {
     private let manager: VpnManagerImpl
     private let logs = IOSAppCompositionRoot.logsRepository
     private let configurationLock = NSLock()
+    private let diagnosticSampler = IOSCommandLogSampler()
 
     init(manager: VpnManagerImpl) {
         self.manager = manager
@@ -15,7 +16,9 @@ public final class IOSSessionShell: NSObject {
     /// Sends the frontend's method and parameters through the provider as JSON.
     /// Source bytes stay in a request-scoped Keychain mailbox because the
     /// NetworkExtension message is a control transport, not a secret channel.
-    public func call(method: String, parameters: [String: Any]) -> String {
+    /// `setUpVPN` is set only for the Snapshot a user setup action sends; it
+    /// may create the VPN profile and so show the iOS permission prompt.
+    public func call(method: String, parameters: [String: Any], setUpVPN: Bool = false) -> String {
         let hasStartSource = method == "Start" && parameters["source"] is String
         let usesMailbox = method == "Configure" || hasStartSource
         let providerMethod = hasStartSource ? "StartWithSource" : method
@@ -61,7 +64,7 @@ public final class IOSSessionShell: NSObject {
             return failure("INVALID_ARGUMENT", message: "command parameters are invalid")
         }
 
-        let result = executeResult(method: providerMethod, requestID: requestID, params: params)
+        let result = executeResult(method: providerMethod, requestID: requestID, params: params, setUpVPN: setUpVPN)
         if hasConfigurationMailbox,
            result.isGoResult,
            let response = result.response.data(using: .utf8),
@@ -76,36 +79,16 @@ public final class IOSSessionShell: NSObject {
     private func executeResult(
         method: String,
         requestID: String,
-        params: Data
+        params: Data,
+        setUpVPN: Bool
     ) -> (response: String, isGoResult: Bool) {
-        do {
-            let command = try IOSProviderCommand(method: method, requestID: requestID, params: params)
-            let providerResponse = try IOSProviderResponse.decode(
-                manager.sendProviderMessage(command.encoded()),
-                expectedRequestID: requestID
-            )
-            // The provider envelope preserves exact bytes, but Go's C bridge
-            // accepts UTF-8 text. Never feed replacement characters to Go:
-            // malformed protocol data is a transport failure, and the full
-            // byte sequence is retained reversibly in the native diagnostic.
-            let response: String
-            do {
-                response = try IOSProviderPayload.decode(providerResponse.payload)
-            } catch let error as IOSProviderPayloadError {
-                logs.writeLog(level: "ERROR",
-                    log: "iOS session provider payload decoding failed; " +
-                        "reversible_payload=\(reversibleDiagnosticText(providerResponse.payload))\n" +
-                        diagnosticErrorDescription(error)
-                )
-                return (failure("INTERNAL", message: "iOS session provider response was not valid UTF-8"), false)
-            }
-            return (response, providerResponse.kind == .go)
-        } catch {
-            logs.writeLog(level: "ERROR",
-                log: "iOS session bridge failed method=\(method):\n\(diagnosticErrorDescription(error))"
-            )
-            return (failure("INTERNAL", message: "iOS session provider request failed"), false)
-        }
+        IOSSessionExchange.execute(
+            method: method, requestID: requestID, params: params,
+            trace: diagnosticSampler.shouldTrace(method: method),
+            send: { manager.sendProviderMessage($0, setUpVPN: setUpVPN) },
+            failure: { self.failure($0, message: $1) },
+            log: { level, message in _ = self.logs.writeLog(level: level, log: message) }
+        )
     }
 
     private func requestID(for method: String) -> String {

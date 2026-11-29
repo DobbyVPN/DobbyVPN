@@ -2,7 +2,14 @@ name: iOS Simulator app contract
 
 on:
   workflow_call:
+    secrets:
+      TORTURER_READ_KEY:
+        required: true
     inputs:
+      shard:
+        description: Optional single diagnostic shard; Test leaves empty for all three.
+        type: string
+        default: ''
       source_sha:
         description: Exact public product revision selected by Test.
         type: string
@@ -22,8 +29,8 @@ permissions:
 jobs:
   ios_simulator_build:
     name: Build reusable iOS Simulator test products
-    runs-on: macos-15
     environment: release-tests
+    runs-on: macos-15
     timeout-minutes: 45
     env:
       DOBBY_PRODUCT_ROOT: ${{ github.workspace }}
@@ -36,6 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          repository: DobbyVPN/DobbyVPN
           ref: ${{ inputs.source_sha }}
           persist-credentials: false
       - name: Check out exact private tests
@@ -52,8 +60,11 @@ jobs:
           SOURCE_SHA: ${{ inputs.source_sha }}
           TORTURER_SHA: ${{ inputs.torturer_sha }}
           TORTURER_TREE_SHA256: ${{ inputs.torturer_tree_sha256 }}
+          IOS_DIAGNOSTIC_SHARD: ${{ inputs.shard }}
         run: |
           set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          case "$IOS_DIAGNOSTIC_SHARD" in ''|logs|interaction|subscription) ;; *) echo 'Unsupported iOS diagnostic shard' >&2; exit 1 ;; esac
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(git -C torturer rev-parse HEAD)" = "$TORTURER_SHA"
           python3 - <<'PY'
@@ -74,13 +85,12 @@ jobs:
       - name: Build TrustTunnel-enabled Go runtime for iOS Simulator
         working-directory: core
         shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
           set -euo pipefail
-          mobile_version='v0.0.0-20260520154334-0e4426e1883d'
-          python3 ../.github/scripts/dependency_fetch.py retry -- go mod download
-          python3 ../.github/scripts/dependency_fetch.py retry -- go install golang.org/x/mobile/cmd/gomobile@"$mobile_version"
-          python3 ../.github/scripts/dependency_fetch.py retry -- go install golang.org/x/mobile/cmd/gobind@"$mobile_version"
-          ./scripts/build_ios_xcframework.sh --simulator-architecture arm64
+          python3 ../.github/scripts/ios/ios_production_check.py --simulator-architecture arm64 \
+            --source-sha "$SOURCE_SHA" --output-dir "$RUNNER_TEMP/ios-simulator-runtime"
           runtime_binary="$(find DobbyVPNRuntime.xcframework -type f -path '*/DobbyVPNRuntime.framework/DobbyVPNRuntime' -print -quit)"
           test -n "$runtime_binary"
           runtime_arches="$(xcrun lipo -archs "$runtime_binary" | tee /dev/stderr)"
@@ -120,12 +130,12 @@ jobs:
   ios_simulator:
     name: iOS Simulator app contract (${{ matrix.shard }})
     needs: ios_simulator_build
+    environment: release-tests
     runs-on: macos-15
     strategy:
       fail-fast: false
       matrix:
-        shard: [subscription, interaction]
-    environment: release-tests
+        shard: ${{ fromJSON(inputs.shard == 'logs' && '["logs"]' || inputs.shard == 'interaction' && '["interaction"]' || inputs.shard == 'subscription' && '["subscription"]' || '["subscription","interaction","logs"]') }}
     timeout-minutes: 45
     env:
       DOBBY_PRODUCT_ROOT: ${{ github.workspace }}
@@ -150,6 +160,7 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          repository: DobbyVPN/DobbyVPN
           ref: ${{ inputs.source_sha }}
           persist-credentials: false
 

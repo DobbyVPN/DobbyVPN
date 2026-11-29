@@ -2,10 +2,17 @@ name: Hosted mini platform qualification
 
 on:
   workflow_call:
+    secrets:
+      TORTURER_READ_KEY:
+        required: true
     outputs:
       android_pairing:
         value: ${{ jobs.qualification.outputs.android_pairing }}
     inputs:
+      android_native_case:
+        description: Single native case for focused diagnostics; Test leaves empty.
+        type: string
+        default: ''
       diagnostic_scenario:
         description: Optional Android scenario or isolated N11 diagnosis; Test leaves empty.
         type: string
@@ -19,7 +26,7 @@ on:
         type: string
         default: ''
       build_packages:
-        description: Exact readiness-selected Build artifacts, when overlapping Build.
+        description: Exact artifact selections from the referenced Build.
         type: string
         required: false
         default: ''
@@ -53,8 +60,7 @@ on:
         type: string
       source_sha:
         description: Product revision selected by the Build run.
-        required: false
-        default: ''
+        required: true
         type: string
       retention_days:
         default: 1
@@ -66,9 +72,9 @@ env:
 jobs:
   qualification:
     name: Hosted mini / ${{ inputs.platform }} / ${{ inputs.architecture || 'default' }}
-    runs-on: ${{ inputs.platform == 'windows' && 'windows-2022' || inputs.platform == 'macos' && inputs.architecture == 'amd64' && 'macos-15-intel' || inputs.platform == 'macos' && 'macos-15' || 'ubuntu-24.04' }}
-    timeout-minutes: 45
     environment: release-tests
+    runs-on: ${{ inputs.platform == 'windows' && 'windows-2022' || inputs.platform == 'macos' && inputs.architecture == 'amd64' && 'macos-15-intel' || inputs.platform == 'macos' && 'macos-15' || 'ubuntu-24.04' }}
+    timeout-minutes: 50
     permissions:
       contents: read
       actions: read
@@ -82,9 +88,10 @@ jobs:
       PYTHONPATH: ${{ github.workspace }}/torturer
       PLATFORM: ${{ inputs.platform }}
       ARCHITECTURE: ${{ inputs.architecture }}
-      DOBBYVPN_COMMIT_SHA: ${{ inputs.source_sha || github.sha }}
-      SELECTED_BUILD_RUN_ID: ${{ inputs.build_run_id || github.run_id }}
+      DOBBYVPN_COMMIT_SHA: ${{ inputs.source_sha }}
+      SELECTED_BUILD_RUN_ID: ${{ inputs.build_run_id }}
       ANDROID_DIAGNOSTIC_SCENARIO: ${{ inputs.diagnostic_scenario }}
+      ANDROID_NATIVE_CASE: ${{ inputs.android_native_case }}
     steps:
       - name: Initialize runner-local qualification paths
         shell: bash
@@ -109,11 +116,13 @@ jobs:
         run: |
           test "$GITHUB_REF" = refs/heads/main
           test "$GITHUB_RUN_ATTEMPT" -ge 1
+          case "$PLATFORM" in linux|windows|android) ;; *) echo "Hosted live macOS qualification is unsupported" >&2; exit 1 ;; esac
 
       - name: Check out selected source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.source_sha || github.sha }}
+          repository: DobbyVPN/DobbyVPN
+          ref: ${{ inputs.source_sha }}
           persist-credentials: false
 
       - name: Check out exact private tests
@@ -159,15 +168,15 @@ jobs:
             android) artifacts=(dobbyvpn-android-unsign.apk) ;;
             macos)
               case "$ARCHITECTURE" in
-                arm64) artifacts=(dobbyVPN-macos-aarch64.pkg) ;;
-                amd64) artifacts=(dobbyVPN-macos-amd64.pkg) ;;
+                arm64) artifacts=(dobbyVPN-macos-universal.pkg) ;;
+                amd64) artifacts=(dobbyVPN-macos-universal.pkg) ;;
                 *) echo "unsupported macOS package architecture: $ARCHITECTURE" >&2; exit 1 ;;
               esac
               ;;
             *) echo "unsupported qualification platform: $PLATFORM" >&2; exit 1 ;;
           esac
           for artifact in "${artifacts[@]}"; do
-            python3 .github/scripts/release/download_artifact.py \
+            python3 .github/scripts/release/download_artifact.py --repository DobbyVPN/DobbyVPN \
               "$SELECTED_BUILD_RUN_ID" "$artifact" release-packages
           done
 
@@ -189,9 +198,12 @@ jobs:
           path: ${{ runner.temp }}/private-android-companion
 
       - name: Check package and prepare qualification directories
+        id: qualification_setup
         shell: bash
         run: |
           set -euo pipefail
+          # Collection is required once setup starts, including partial failure.
+          echo 'QUALIFICATION_SETUP_STARTED=true' >> "$GITHUB_ENV"
           mkdir -p "$RESULT_DIR" "$RUN_DIR"
           if [ "$PLATFORM" = linux ]; then
             mkdir -p "$CONTROL_DIR"
@@ -207,8 +219,8 @@ jobs:
             windows) test -f "$GITHUB_WORKSPACE/release-packages/dobbyVPN-windows-amd64.msi" ;;
             macos)
               case "$ARCHITECTURE" in
-                arm64) package=dobbyVPN-macos-aarch64.pkg ;;
-                amd64) package=dobbyVPN-macos-amd64.pkg ;;
+                arm64) package=dobbyVPN-macos-universal.pkg ;;
+                amd64) package=dobbyVPN-macos-universal.pkg ;;
                 *) echo "unsupported macOS package architecture: $ARCHITECTURE" >&2; exit 1 ;;
               esac
               test -f "$GITHUB_WORKSPACE/release-packages/$package"
@@ -220,6 +232,24 @@ jobs:
             *) exit 1 ;;
           esac
           [[ "$RUN_DEADLINE_EPOCH" =~ ^[0-9]+$ ]]
+
+      - name: Install selected protocol-check Go toolchain
+        if: inputs.platform == 'linux'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: .go-version
+          cache: false
+
+      - name: Install pinned Android screenshot decoder
+        if: inputs.platform == 'android'
+        shell: bash
+        run: |
+          set -euo pipefail
+          package_dir="$RUNNER_TEMP/dobbyvpn-test-python"
+          python3 -m pip install --disable-pip-version-check --only-binary=:all: \
+            --no-deps --target "$package_dir" \
+            --requirement .github/scripts/requirements-native-ui.txt
+          printf 'PYTHONPATH=%s:%s/torturer\n' "$package_dir" "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
 
       - name: Verify fixture protocols against selected source
         if: inputs.platform == 'linux'
@@ -237,7 +267,7 @@ jobs:
 
       - name: Install pinned JDK for temporary Android test signing
         if: inputs.platform == 'android'
-        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: ${{ steps.android_java.outputs.java_major }}
@@ -346,7 +376,7 @@ jobs:
           analyzer = subprocess.check_output([sys.executable,
               str(product / ".github/scripts/android/android_tool_selection.py"), "--tool", "apkanalyzer"], text=True).strip()
           subprocess.run([sys.executable, str(product / ".github/scripts/android/verify_android_apk_source.py"),
-              "--apk", str(apk), "--source-sha", source_sha, "--repository", os.environ["GITHUB_REPOSITORY"],
+              "--apk", str(apk), "--source-sha", source_sha, "--repository", "DobbyVPN/DobbyVPN",
               "--version-name", version, "--version-code", version_code, "--apkanalyzer", analyzer], check=True)
           manifest_sha, compatibility = bind_reusable_test_companion(
               root, expected_manifest_sha256=manifest_sha, source_sha=source_sha,
@@ -429,11 +459,11 @@ jobs:
                 case "$architecture" in
                   arm64)
                     test "$(uname -m)" = arm64
-                    package="$GITHUB_WORKSPACE/release-packages/dobbyVPN-macos-aarch64.pkg"
+                    package="$GITHUB_WORKSPACE/release-packages/dobbyVPN-macos-universal.pkg"
                     ;;
                   amd64)
                     test "$(uname -m)" = x86_64
-                    package="$GITHUB_WORKSPACE/release-packages/dobbyVPN-macos-amd64.pkg"
+                    package="$GITHUB_WORKSPACE/release-packages/dobbyVPN-macos-universal.pkg"
                     ;;
                   *) exit 1 ;;
                 esac
@@ -461,7 +491,7 @@ jobs:
             run_timed desktop-package-install python3 .github/scripts/desktop/desktop_package.py "${install_arguments[@]}"
             installed_values=()
             while IFS= read -r installed_value; do
-              installed_values+=("$installed_value")
+              installed_values+=("${installed_value%$'\r'}")
             done < <(python3 - "$INSTALLED_DESCRIPTOR" <<'PY'
           import json
           import sys
@@ -730,13 +760,14 @@ jobs:
               cert_digest_re='^([0-9A-Fa-f]{64}|[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){31})$'
               [[ "$signed_cert" =~ $cert_digest_re ]]
               test "$signed_cert" = "$companion_cert"
-              run_timed android-signed-apk-install adb install -r "$signed"
-              run_timed android-companion-apk-install adb install -r -t "$companion"
+              run_timed android-signed-apk-install adb install -r -t -g "$signed"
+              run_timed android-companion-apk-install adb install -r -t -g "$companion"
               printf 'ADB=%s\n' "$(command -v adb)" >> "$GITHUB_ENV"
               ;;
           esac
 
       - name: Start Android live ADB diagnostics
+        id: android_live_diagnostics
         if: inputs.platform == 'android'
         continue-on-error: true
         shell: bash
@@ -778,191 +809,7 @@ jobs:
       - name: Exercise the native Android UI
         if: inputs.platform == 'android' && inputs.diagnostic_scenario != 'android.n11-consent-grant-selection'
         shell: bash
-        run: |
-          set -euo pipefail
-          # Convert the inherited qualification end before setup diagnostics
-          # and method selection so all UI work shares the remaining time.
-          ui_deadline_monotonic="$(python3 - <<'PYTHON'
-          import os
-          import time
-
-          monotonic_now = time.monotonic()
-          wall_now = time.time()
-          inherited_remaining = max(0.0, float(os.environ["RUN_DEADLINE_EPOCH"]) - wall_now)
-          print(f"{monotonic_now + inherited_remaining:.9f}")
-          PYTHON
-          )"
-          export ANDROID_UI_SUPERVISION_DEADLINE_MONOTONIC="$ui_deadline_monotonic"
-          # This is the same release APK installed for the functional lane,
-          # not the renderer-only helper. UI Automator launches the production
-          # Compose activity, enters synthetic invalid input through the native
-          # touch/input path, and verifies the visible failure/reopen flow.
-          # The functional lane below owns the real profile, VPN consent,
-          # traffic, Connect, and Disconnect checks.
-          ui_stdout="$RUN_DIR/android-native-ui.stdout.log"
-          ui_stderr="$RUN_DIR/android-native-ui.stderr.log"
-          # Torturer owns serial lookup and the one bounded IME capture.
-          capture_android_ime_diagnostics() {
-            local phase="$1"
-            python3 - "$phase" <<'PYTHON'
-          import os
-          import sys
-          import time
-          from pathlib import Path
-
-          from torturer_runner.local_vm_android import capture_android_ime_diagnostics
-
-          phase = sys.argv[1]
-          run_dir = Path(os.environ["RUN_DIR"])
-          logs = run_dir / f"android-native-ui-ime-{phase}"
-          if phase == "failure":
-              # Failure evidence may use bounded time left in the qualification
-              # recovery window; it never extends execution or starts tests.
-              global_remaining = max(0.0, float(os.environ["RUN_DEADLINE_EPOCH"]) - time.time())
-              owner_deadline = time.monotonic() + global_remaining
-          else:
-              owner_deadline = float(os.environ["ANDROID_UI_SUPERVISION_DEADLINE_MONOTONIC"])
-          for error in capture_android_ime_diagnostics(
-              os.environ["ADB"],
-              run_dir=run_dir,
-              logs=logs,
-              phase=phase,
-              owner_deadline=owner_deadline,
-              environment=os.environ.copy(),
-          ):
-              print(error, file=sys.stderr)
-          PYTHON
-          }
-          capture_android_ime_diagnostics setup || true
-          ui_status=0
-          ui_timed_out=false
-          ui_methods="$(PYTHONPATH="$GITHUB_WORKSPACE/torturer${PYTHONPATH:+:$PYTHONPATH}" \
-            python3 -c 'from torturer_runner.native_cases import ANDROID_DEFAULT_UI_METHODS; print(",".join(ANDROID_DEFAULT_UI_METHODS))')"
-          # The lifecycle suite uses the remaining platform time for both the
-          # outer ADB process and the native watcher; neither timer restarts.
-          ui_timeout="$(python3 - <<'PYTHON'
-          import os
-          import time
-
-          remaining = max(0.0, float(os.environ["ANDROID_UI_SUPERVISION_DEADLINE_MONOTONIC"]) - time.monotonic())
-          print(repr(remaining) if remaining > 0 else "0")
-          PYTHON
-          )"
-          if [ "$ui_timeout" = 0 ]; then
-            ui_timed_out=true
-            ui_status=124
-            printf 'Android UI supervision expired before instrumentation started; no further test work was launched.\n' >&2
-          else
-            printf 'Android UI remaining supervision seconds: %s\n' "$ui_timeout" >&2
-            timeout --foreground "${ui_timeout}s" "$ADB" shell am instrument -w -r \
-              -e class "$ui_methods" \
-              -e dobbyvpn_native_timeout_seconds "$ui_timeout" \
-              com.dobby.vpn.test/androidx.test.runner.AndroidJUnitRunner \
-              >"$ui_stdout" 2>"$ui_stderr" || ui_status=$?
-          fi
-          if [ "$ui_status" -eq 124 ]; then
-            ui_timed_out=true
-          fi
-          parser_args=(
-            --stdout "$ui_stdout" --stderr "$ui_stderr"
-            --returncode "$ui_status"
-          )
-          IFS=, read -r -a selected_methods <<< "$ui_methods"
-          for method in "${selected_methods[@]}"; do
-            parser_args+=(--expected-method "$method")
-          done
-          if [ "$ui_timed_out" = true ]; then
-            parser_args+=(--timed-out)
-          fi
-          parser_status=0
-          PYTHONPATH="$GITHUB_WORKSPACE/torturer${PYTHONPATH:+:$PYTHONPATH}" \
-            python3 -m torturer_runner.android_instrumentation \
-            "${parser_args[@]}" || parser_status=$?
-          if [ "$parser_status" -ne 0 ]; then
-            capture_android_ime_diagnostics failure || true
-          fi
-          printf '%s\n' '[android-native-ui stdout]' >&2
-          if [ -f "$ui_stdout" ]; then
-            cat "$ui_stdout" >&2
-          else
-            printf 'Android native UI stdout was not created because instrumentation did not start.\n' >&2
-          fi
-          printf '%s\n' '[android-native-ui stderr]' >&2
-          if [ -f "$ui_stderr" ]; then
-            cat "$ui_stderr" >&2
-          else
-            printf 'Android native UI stderr was not created because instrumentation did not start.\n' >&2
-          fi
-          printf 'ANDROID_UI_TEST_PARSER_STATUS=%s\n' "$parser_status" >> "$GITHUB_ENV"
-          if [ "$parser_status" -ne 0 ]; then
-            exit 1
-          fi
-
-      - name: Retain Android native UI screenshots
-        if: always() && inputs.platform == 'android' && inputs.diagnostic_scenario != 'android.n11-consent-grant-selection'
-        shell: bash
-        run: |
-          set -euo pipefail
-          ui_stdout="$RUN_DIR/android-native-ui.stdout.log"
-          if [ ! -s "$ui_stdout" ]; then
-            printf 'Android UI screenshot collection failed: complete instrumentation stdout is unavailable: %s\n' "$ui_stdout" >&2
-            exit 1
-          fi
-          destination="$RUN_DIR/screenshots/android-native-ui"
-          mkdir -p "$destination"
-          screenshot_count=0
-          collection_status=0
-          while IFS= read -r line; do
-            if [[ ! "$line" =~ ^INSTRUMENTATION_STATUS:\ stream=DOBBY_UI_SCREENSHOT\ label=([A-Za-z0-9_-]+)\ path=(/data/user/0/com\.dobby\.vpn/files/dobbyvpn-rendered-screenshots/[A-Za-z0-9_-]+\.png)\ bytes=([0-9]+)\ sha256=([0-9a-f]{64})\ width=([1-9][0-9]*)\ height=([1-9][0-9]*)$ ]]; then
-              printf 'Android UI screenshot marker is malformed; the complete original marker remains in %s: %s\n' "$ui_stdout" "$line" >&2
-              collection_status=1
-              continue
-            fi
-            label="${BASH_REMATCH[1]}"
-            remote="${BASH_REMATCH[2]}"
-            expected_bytes="${BASH_REMATCH[3]}"
-            expected_sha="${BASH_REMATCH[4]}"
-            target="$destination/$label.png"
-            partial="$target.partial"
-            screenshot_count=$((screenshot_count + 1))
-            if [ -e "$target" ] || [ -e "$partial" ]; then
-              printf 'Android UI screenshot label was emitted more than once: %s\n' "$label" >&2
-              collection_status=1
-              continue
-            fi
-            if ! "$ADB" pull "$remote" "$partial"; then
-              collection_status=1
-              continue
-            fi
-            actual_bytes="$(wc -c < "$partial" | tr -d '[:space:]')"
-            actual_sha="$(sha256sum "$partial")"
-            actual_sha="${actual_sha%% *}"
-            if [ "$actual_bytes" != "$expected_bytes" ] || [ "$actual_sha" != "$expected_sha" ]; then
-              printf 'Android UI screenshot transfer mismatch: label=%s expected_bytes=%s actual_bytes=%s expected_sha256=%s actual_sha256=%s; downloaded bytes remain at %s\n' \
-                "$label" "$expected_bytes" "$actual_bytes" "$expected_sha" "$actual_sha" "$partial" >&2
-              collection_status=1
-              continue
-            fi
-            mv "$partial" "$target"
-            printf 'Android UI screenshot retained and matched its complete instrumentation marker: label=%s bytes=%s sha256=%s path=%s\n' \
-              "$label" "$actual_bytes" "$actual_sha" "$target"
-          done < <(grep -a '^INSTRUMENTATION_STATUS: stream=DOBBY_UI_SCREENSHOT ' "$ui_stdout")
-          if [ "$screenshot_count" -eq 0 ]; then
-            printf 'Android UI screenshot collection failed: instrumentation emitted no screenshot markers; complete output remains in %s\n' "$ui_stdout" >&2
-            collection_status=1
-          fi
-          if [ "${ANDROID_UI_TEST_PARSER_STATUS:-}" = 0 ]; then
-            for label in startup failure-state reopened; do
-              if [ ! -f "$destination/$label.png" ]; then
-                printf 'Android UI screenshot collection failed: successful UI run is missing required screenshot label=%s\n' "$label" >&2
-                collection_status=1
-              fi
-            done
-          elif [ ! -f "$destination/failure.png" ]; then
-            printf 'Android UI screenshot collection failed: failed UI run is missing its failure screenshot\n' >&2
-            collection_status=1
-          fi
-          exit "$collection_status"
+        run: python3 -m torturer_runner.hosted_android_ui
 
       - name: Start installed service
         if: inputs.platform != 'android'
@@ -1128,6 +975,7 @@ jobs:
           sleep 2
 
       - name: Run canonical test set against exact selected package
+        if: inputs.android_native_case == ''
         id: functional
         env:
           DIAGNOSTIC_SCENARIO: ${{ inputs.diagnostic_scenario }}
@@ -1136,22 +984,40 @@ jobs:
         run: |
           set -euo pipefail
           run_with_functional_capture() {
-            local command_status=0 forward_status=0 cat_status=0
-            "$@" > "$RUN_DIR/functional.stdout.log" 2> "$RUN_DIR/functional.stderr.log" || command_status=$?
-            cat "$RUN_DIR/functional.stdout.log" || {
-              cat_status=$?
-              printf 'Functional stdout forwarding failed: status=%s\n' "$cat_status" >&2
-              forward_status=$cat_status
+            local command_status=0 forward_status=0 stream_status=0
+            local command_pid stdout_pid stderr_pid
+            # Follow regular retained files, so progress is visible while the
+            # command runs and inherited descendant output pipes cannot hold
+            # forwarding open after the owned command exits.
+            : > "$RUN_DIR/functional.stdout.log"
+            : > "$RUN_DIR/functional.stderr.log"
+            if [ "$PLATFORM" = linux ]; then
+              # Keep the original execution deadline and existing 30-second
+              # recovery allowance even if Python stops checking its clock.
+              timeout --signal=TERM --kill-after=5s "$((lane_timeout + 30))s" "$@" > "$RUN_DIR/functional.stdout.log" 2> "$RUN_DIR/functional.stderr.log" &
+            else
+              "$@" > "$RUN_DIR/functional.stdout.log" 2> "$RUN_DIR/functional.stderr.log" &
+            fi
+            command_pid=$!
+            tail -c +1 --follow=descriptor --pid="$command_pid" "$RUN_DIR/functional.stdout.log" &
+            stdout_pid=$!
+            tail -c +1 --follow=descriptor --pid="$command_pid" "$RUN_DIR/functional.stderr.log" >&2 &
+            stderr_pid=$!
+            wait "$command_pid" || command_status=$?
+            wait "$stdout_pid" || {
+              stream_status=$?
+              printf 'Functional stdout forwarding failed: status=%s\n' "$stream_status" >&2
+              forward_status=$stream_status
             }
-            cat "$RUN_DIR/functional.stderr.log" >&2 || {
-              cat_status=$?
-              printf 'Functional stderr forwarding failed: status=%s\n' "$cat_status" >&2
-              if [ "$forward_status" -eq 0 ]; then forward_status=$cat_status; fi
+            wait "$stderr_pid" || {
+              stream_status=$?
+              printf 'Functional stderr forwarding failed: status=%s\n' "$stream_status" >&2
+              if [ "$forward_status" -eq 0 ]; then forward_status=$stream_status; fi
             }
             if [ "$command_status" -ne 0 ]; then return "$command_status"; fi
             return "$forward_status"
           }
-          lane_timeout=$((RUN_DEADLINE_EPOCH - $(date +%s) - 300))
+          lane_timeout=$((RUN_DEADLINE_EPOCH - $(date +%s)))
           if [ "$lane_timeout" -le 0 ]; then
             printf 'functional lane has no provider-bound execution budget\n' >&2
             exit 1
@@ -1163,7 +1029,7 @@ jobs:
             elif [ -n "$DIAGNOSTIC_SCENARIO" ]; then
               scenario_args=(--scenario "$DIAGNOSTIC_SCENARIO")
             fi
-            run_with_functional_capture env PYTHONPATH="$GITHUB_WORKSPACE/torturer" python3 -m torturer_runner.hosted \
+            run_with_functional_capture env python3 -m torturer_runner.hosted \
               --platform android --suite mini --adb "$ADB" --profile "$GITHUB_WORKSPACE/fixtures/profile.toml" --source-sha "$DOBBYVPN_COMMIT_SHA" \
               --app-apk "$ANDROID_SIGNED_APP" --test-companion-apk "$ANDROID_SIGNED_COMPANION" \
               --platform-version "$PLATFORM_VERSION" --lane-timeout-seconds "$lane_timeout" --output "$RESULT_PATH" \
@@ -1190,11 +1056,26 @@ jobs:
             if [ "$PLATFORM" = linux ]; then
               export DOBBYVPN_CONTROL_SOCKET="$SERVICE_SOCKET"
             fi
-            run_with_functional_capture env PYTHONPATH="$GITHUB_WORKSPACE/torturer" python3 -m torturer_runner.desktop_platform "${release_args[@]}"
+            run_with_functional_capture env python3 -m torturer_runner.desktop_platform "${release_args[@]}"
           fi
+      - name: Exercise Android sustained load with native log interaction
+        if: inputs.platform == 'android' && inputs.diagnostic_scenario == '' && inputs.android_native_case == ''
+        working-directory: torturer
+        shell: bash
+        run: |
+          set -euo pipefail
+          remaining=$((RUN_DEADLINE_EPOCH - $(date +%s)))
+          test "$remaining" -gt 0
+          python3 -m torturer_runner.functional \
+            --platform android --architecture x86_64 --suite mini --adb "$ADB" \
+            --profile "$GITHUB_WORKSPACE/fixtures/profile.toml" \
+            --source-sha "$DOBBYVPN_COMMIT_SHA" --platform-version "$PLATFORM_VERSION" \
+            --lane-timeout-seconds "$remaining" --final-load-prior-result "$RESULT_PATH" \
+            --output "$RESULT_DIR/sustained-load.json" --raw-log-dir "$RUN_DIR/android-sustained-load"
+
 
       - name: Stop Android live ADB diagnostics
-        if: always() && inputs.platform == 'android' && env.RUN_DIR != ''
+        if: always() && (steps.android_live_diagnostics.outcome == 'success' || steps.android_live_diagnostics.outcome == 'failure' || steps.android_live_diagnostics.outcome == 'cancelled')
         continue-on-error: true
         shell: bash
         run: |
@@ -1265,7 +1146,15 @@ jobs:
             Write-Output "Windows qualification process identity changed; original instance already stopped: pid=$servicePid"
             exit 0
           }
-          $ownedProcess = Get-Process -Id $servicePid -ErrorAction Stop
+          try {
+            $ownedProcess = Get-Process -Id $servicePid -ErrorAction Stop
+          } catch {
+            if ($_.FullyQualifiedErrorId -eq "NoProcessFoundForGivenId,Microsoft.PowerShell.Commands.GetProcessCommand") {
+              Write-Output "Windows qualification process was already stopped: pid=$servicePid"
+              exit 0
+            }
+            throw
+          }
           try {
             $nativeHandle = $ownedProcess.Handle
             $process = Get-CimInstance -ClassName Win32_Process -Filter ("ProcessId = {0}" -f $servicePid) -ErrorAction Stop
@@ -1321,9 +1210,14 @@ jobs:
 
           run_dir = Path(os.environ["RUN_DIR"])
           if any(run_dir.glob("dobbyvpn-installer-migration-*")):
-              # Share the existing command runner's standalone cleanup allowance
-              # across recovery operations instead of restarting it per command.
-              os.environ.setdefault("DOBBYVPN_COMMAND_DEADLINE_MONOTONIC", str(time.monotonic() + 300))
+              # Leave one minute of the 50-minute job for removal and upload.
+              # RUN_DEADLINE_EPOCH is the shared 45-minute execution deadline.
+              remaining = min(300, float(os.environ["RUN_DEADLINE_EPOCH"]) + 240 - time.time())
+              recovery_deadline = time.monotonic() + max(0, remaining)
+              inherited = os.environ.get("DOBBYVPN_COMMAND_DEADLINE_MONOTONIC")
+              if inherited is not None:
+                  recovery_deadline = min(recovery_deadline, float(inherited))
+              os.environ["DOBBYVPN_COMMAND_DEADLINE_MONOTONIC"] = str(recovery_deadline)
               from torturer_runner.installer_migration import cleanup_interrupted_linux
               cleanup_interrupted_linux(run_dir, log_dir=run_dir / "installer-migration-recovery")
           else:
@@ -1369,7 +1263,7 @@ jobs:
           PY
 
       - name: Remove Android standalone probe staging
-        if: always() && inputs.platform == 'android'
+        if: always() && inputs.platform == 'android' && env.ANDROID_EMULATOR_PID != ''
         shell: bash
         run: |
           set -euo pipefail
@@ -1385,7 +1279,7 @@ jobs:
              done'
 
       - name: Remove Android qualification routing rules
-        if: always() && inputs.platform == 'android'
+        if: always() && inputs.platform == 'android' && env.ANDROID_EMULATOR_PID != ''
         shell: bash
         run: |
           set -euo pipefail
@@ -1414,11 +1308,11 @@ jobs:
              esac'
 
       - name: Collect final Android application diagnostics
-        if: always() && inputs.platform == 'android' && env.RUN_DIR != ''
+        if: always() && inputs.platform == 'android' && env.ANDROID_EMULATOR_PID != ''
         shell: bash
         run: |
           set -euo pipefail
-          PYTHONPATH=torturer python3 - <<'PY'
+          python3 - <<'PY'
           import os
           from pathlib import Path
           from torturer_runner.local_vm import _run_logged
@@ -1454,7 +1348,7 @@ jobs:
             --adb "${ADB:-adb}" --run-dir "$RUN_DIR" --deadline-epoch "$collection_deadline"
 
       - name: Make qualification files readable for diagnostics
-        if: always() && env.RUN_DIR != ''
+        if: always() && env.QUALIFICATION_SETUP_STARTED == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -1471,11 +1365,17 @@ jobs:
           sudo chown -Rh "$(id -u):$(id -g)" "$RUN_DIR"
 
       - name: Collect complete qualification diagnostics
-        if: always() && env.RUN_DIR != ''
+        if: always() && env.QUALIFICATION_SETUP_STARTED == 'true'
+        env:
+          QUALIFICATION_SETUP_OUTCOME: ${{ steps.qualification_setup.outcome }}
         shell: bash
         run: |
           set -euo pipefail
-          python3 .github/scripts/collect_diagnostics.py \
+          setup_args=()
+          if [ "$QUALIFICATION_SETUP_OUTCOME" != success ]; then
+            setup_args+=(--partial-setup)
+          fi
+          python3 .github/scripts/collect_diagnostics.py "${setup_args[@]}" \
             --source "$RESULT_DIR" \
             --source "$RUN_DIR" \
             --output "$ARTIFACT_DIR"
@@ -1489,7 +1389,7 @@ jobs:
             "$GITHUB_WORKSPACE/fixtures/trusttunnel-profile.toml"
 
       - name: Inventory complete qualification diagnostics
-        if: always()
+        if: always() && env.QUALIFICATION_SETUP_STARTED == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -1497,7 +1397,7 @@ jobs:
           find "$ARTIFACT_DIR" -type f -print
 
       - name: Retain complete qualification diagnostics
-        if: always()
+        if: always() && env.QUALIFICATION_SETUP_STARTED == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dobbyvpn-qualification-${{ inputs.platform }}-${{ inputs.architecture || 'default' }}-attempt-${{ github.run_attempt }}
@@ -1513,4 +1413,4 @@ jobs:
           rm -rf "$RUN_DIR"
           rm -rf "$RESULT_DIR"
           rm -rf "$ARTIFACT_DIR"
-          rm -rf "$ANDROID_SIGNED_DIR" "$RUNNER_TEMP/private-android-companion"
+          rm -rf "$ANDROID_SIGNED_DIR" "$RUNNER_TEMP/private-android-companion" "$RUNNER_TEMP/dobbyvpn-test-python"

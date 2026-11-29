@@ -7,6 +7,7 @@ import NetworkExtension
 
 extension PacketTunnelProvider {
     func handleGoPublishedState(sessionID: String?, generation: Int64, state: String?, failureCode: String?) {
+        logResources("state-\(state ?? "unknown")")
         // State is a wake hint only. ReleaseTunnel is the sole settings cleanup path.
         logs.writeLog(log: "Go state session=\(sessionID ?? "") generation=\(generation) state=\(state ?? "") failure=\(failureCode ?? "")")
     }
@@ -52,6 +53,7 @@ extension PacketTunnelProvider {
             guard descriptor >= 0 else {
                 return tunnelResult(error: NSError(domain: NSPOSIXErrorDomain, code: Int(errno)), pending: true)
             }
+            recordProtection(true, sessionID: sessionID, generation: generation)
             return tunnelResult(fd: descriptor, pending: true)
         }
     }
@@ -64,6 +66,7 @@ extension PacketTunnelProvider {
             if error == nil && networkSession == sessionID && networkGeneration == generation {
                 networkSession = nil
                 networkGeneration = -1
+                recordProtection(false)
             }
             return tunnelResult(error: error, pending: error != nil)
         }
@@ -96,13 +99,16 @@ extension PacketTunnelProvider {
         return ["revision": "\(physicalRevision):\(interface.index)", "interface_index": interface.index]
     }
 
-    private func updatePhysicalPath(_ path: Network.NWPath) {
+    @discardableResult
+    private func updatePhysicalPath(_ path: Network.NWPath) -> UInt64 {
         physicalPathLock.lock()
         if physicalPath != path {
             physicalPath = path
             physicalRevision += 1
         }
+        let revision = physicalRevision
         physicalPathLock.unlock()
+        return revision
     }
 
     private func fixedTunnelSettings(dnsServers: [String]) -> NEPacketTunnelNetworkSettings {
@@ -152,7 +158,7 @@ extension PacketTunnelProvider {
 
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
-            self.updatePhysicalPath(path)
+            let revision = self.updatePhysicalPath(path)
             let status = path.status
             let ifaces = path.availableInterfaces.map { "\($0.name)[\(self.interfaceTypeKey($0.type))]" }.joined(separator: ",")
             let expensive = path.isExpensive
@@ -160,6 +166,14 @@ extension PacketTunnelProvider {
             let signature = "status=\(status) ifaces=[\(ifaces)] expensive=\(expensive) " +
                 "constrained=\(constrained) supportsIPv4=\(path.supportsIPv4) " +
                 "supportsIPv6=\(path.supportsIPv6)"
+            let uplink = path.availableInterfaces.first {
+                $0.type != .loopback && !$0.name.hasPrefix("utun") && path.usesInterfaceType($0.type)
+            }
+            let flowPath = "\(status):\(uplink?.index ?? 0):\(path.supportsIPv4):\(path.supportsIPv6)"
+            if let previous = self.lastFlowPath, previous != flowPath {
+                self.retirePhysicalPathFlows(revision: revision)
+            }
+            self.lastFlowPath = flowPath
             if self.lastPathSignature != signature {
                 let previous = self.lastPathSignature ?? "(none)"
                 self.lastPathSignature = signature
@@ -242,24 +256,36 @@ extension PacketTunnelProvider {
         }
     }
 
-    func teardownForStop(reason: String, completionHandler: @escaping () -> Void) async {
-        logs.writeLog(log: "[tunnel:\(tunnelId)] [teardown] begin (\(reason))")
+    func teardownForStop(reason: String, operationID: String = "ios-stop-\(UUID().uuidString)", completionHandler: @escaping () -> Void) async {
+        let started = ProcessInfo.processInfo.systemUptime
+        logs.writeLog(log: "[tunnel:\(tunnelId)] [teardown] begin operation_id=\(operationID) reason=\(reason)")
         IOSProviderStopBoundary.perform(
-            stopGoSessionAndWait: { DobbyvpnStopSessionAndWait() },
-            releasePlatformCallbacks: { callbackBridge = nil },
+            stopGoSessionAndWait: {
+                logs.writeLog(log: "[tunnel:\(tunnelId)] [teardown] Go stop begin operation_id=\(operationID)")
+                let failure = DobbyvpnStopSessionAndWait(operationID)
+                logs.writeLog(level: failure.isEmpty ? "INFO" : "ERROR", log: "[tunnel:\(tunnelId)] [teardown] Go stop end operation_id=\(operationID) elapsed=\(ProcessInfo.processInfo.systemUptime - started) error=\(failure)")
+                return failure
+            },
+            releasePlatformCallbacks: {
+                logs.writeLog(log: "[tunnel:\(tunnelId)] [teardown] callback release begin operation_id=\(operationID)")
+                callbackBridge = nil
+                logs.writeLog(log: "[tunnel:\(tunnelId)] [teardown] callback release end operation_id=\(operationID)")
+            },
             stopPathMonitoring: {
+                logs.writeLog(log: "[tunnel:\(tunnelId)] [teardown] path stop begin operation_id=\(operationID)")
                 pathMonitor?.cancel()
                 pathMonitor = nil
                 lastPathSignature = nil
+                logs.writeLog(log: "[tunnel:\(tunnelId)] [teardown] path stop end operation_id=\(operationID)")
             },
             completeOSStop: { failure in
                 if !failure.isEmpty {
-                    logs.writeLog(level: "ERROR", log: "[tunnel:\(tunnelId)] Go shutdown retains resources: \(failure)")
+                    logs.writeLog(level: "ERROR", log: "[tunnel:\(tunnelId)] Go shutdown retains resources operation_id=\(operationID): \(failure)")
                 }
-                logs.writeLog(log: "[tunnel:\(tunnelId)] [teardown] end (\(reason)) cleanup_complete=\(failure.isEmpty)")
-                logs.writeLog(log: "[tunnel:\(tunnelId)] stopTunnel cleanup wait ended; calling OS completionHandler")
+                logs.writeLog(log: "[tunnel:\(tunnelId)] [teardown] end operation_id=\(operationID) reason=\(reason) cleanup_complete=\(failure.isEmpty) elapsed=\(ProcessInfo.processInfo.systemUptime - started)")
+                logs.writeLog(log: "[tunnel:\(tunnelId)] stopTunnel completion begin operation_id=\(operationID)")
                 completionHandler()
-                logs.writeLog(log: "[tunnel:\(tunnelId)] stopTunnel completionHandler returned")
+                logs.writeLog(log: "[tunnel:\(tunnelId)] stopTunnel completion end operation_id=\(operationID)")
             }
         )
     }

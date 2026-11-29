@@ -24,7 +24,7 @@ private let sizeScale: CGFloat = 1
 #endif
 
 /// A mockup length in points, scaled for the platform.
-private func pt(_ value: CGFloat) -> CGFloat { value * sizeScale }
+func pt(_ value: CGFloat) -> CGFloat { value * sizeScale }
 
 /// Mockup font sizes that still follow the system text size on iOS.
 private struct ScaledFont: ViewModifier {
@@ -55,15 +55,8 @@ private struct DobbyErrorDetailView: UIViewRepresentable {
     @ScaledMetric(relativeTo: .caption) private var fontSize: CGFloat = 11.5
 
     func makeUIView(context: Context) -> UITextView {
-        let view = UITextView()
-        view.isEditable = false
-        view.isSelectable = false
-        view.isScrollEnabled = true
-        view.backgroundColor = .clear
-        view.textContainerInset = .zero
-        view.textContainer.lineFragmentPadding = 0
-        view.accessibilityIdentifier = "error.detail"
-        view.isAccessibilityElement = true
+        let view = DobbyErrorTextView()
+        configureErrorDetailTextView(view)
         return view
     }
 
@@ -80,12 +73,17 @@ private struct DobbyErrorDetailView: UIViewRepresentable {
 }
 #endif
 
-private let buttonShape = RoundedRectangle(cornerRadius: pt(10))
+let buttonShape = RoundedRectangle(cornerRadius: pt(10))
 
 public struct DobbyRootView: View {
     @ObservedObject private var model: DobbySessionViewModel
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.sizeCategory) private var sizeCategory
+#if os(macOS)
+    @Environment(\.controlActiveState) private var controlActiveState
+#endif
+    @AccessibilityFocusState private var uploadTitleFocused: Bool
+    @AccessibilityFocusState private var logsFocused: Bool
     @FocusState private var sourceFocused: Bool
     @State private var canPaste = false
     @State private var followingLogs = true
@@ -95,6 +93,9 @@ public struct DobbyRootView: View {
     @State private var showingReferenceShare = false
     @State private var rowHeight: CGFloat = 0
     @State private var errorDetailHeight: CGFloat = 240
+#if os(iOS)
+    @State private var logActionsHeight: CGFloat = 0
+#endif
 
     public init(model: DobbySessionViewModel) {
         self.model = model
@@ -105,13 +106,14 @@ public struct DobbyRootView: View {
             VStack(spacing: 0) {
                 VStack(spacing: pt(8)) {
                     subscriptionField
-                    mainButton
-                    if model.supportsOnDemand {
-                        Toggle("Connect on demand", isOn: onDemandBinding)
-                            .dobbyFont(14, .medium)
-                            .accessibilityIdentifier("connection.on-demand")
-                            .disabled(model.onDemandBusy || model.busy)
+                    if !model.snapshot.offlineAcceptedAt.isEmpty {
+                        Text("Using saved profiles from \(model.snapshot.offlineAcceptedAt)")
+                            .font(.caption)
+                            .accessibilityIdentifier("configuration.offline")
                     }
+                    if model.vpnPermissionNeeded { vpnPermission }
+                    mainButton
+                    reconnectLine(identifier: "connection.reconnect")
                     connections
                         .frame(minHeight: pt(72), maxHeight: trayHeight(geometry.size.height))
                         .padding(.top, pt(8))
@@ -133,23 +135,31 @@ public struct DobbyRootView: View {
             .frame(maxWidth: .infinity)
 #endif
         }
-        .disabled(showingError)
-        .accessibilityHidden(showingError)
+        .disabled(showingError || model.vpnSetupExplanationVisible || showingUploadResult)
+        .accessibilityHidden(showingError || model.vpnSetupExplanationVisible || showingUploadResult)
         .background(Color.paper.ignoresSafeArea().onTapGesture { sourceFocused = false })
         .ignoresSafeArea(.keyboard)
         .overlay { errorPopup }
+        .overlay { vpnSetupExplanation }
+        .overlay { uploadResultDialog }
+        .onChange(of: showingUploadResult) { shown in
+            // VoiceOver moves to the result when it appears, after the overlay is in the hierarchy.
+            if shown { DispatchQueue.main.async { uploadTitleFocused = true } }
+        }
+        .onChange(of: model.uploadResult == nil) { closed in
+            if closed { logsFocused = true }
+        }
         .preferredColorScheme(.light)
 #if os(macOS)
         .frame(minWidth: 320, minHeight: 460)
         .navigationTitle("doBBYVPN")
 #endif
-        .onAppear { model.setLogsVisible(true); model.refreshOnDemandPreference(); refreshClipboard() }
+        .onAppear { model.setLogsVisible(true); refreshClipboard() }
         .onDisappear { model.setLogsVisible(false) }
         .onChange(of: model.status) { announceStatus($0) }
         .onChange(of: showingError) { if $0 { sourceFocused = false } }
         .onChange(of: scenePhase) { phase in
             model.setLogsVisible(phase == .active)
-            if phase == .active { model.refreshOnDemandPreference() }
             refreshClipboard()
         }
 #if os(macOS)
@@ -158,6 +168,7 @@ public struct DobbyRootView: View {
         }
 #endif
         .onOpenURL { model.importLink($0) }
+        .importConfirmation(model)
 #if os(iOS)
         .sheet(isPresented: $showingReferenceShare, onDismiss: {
             model.recordLogsShare(kind: "reference", phase: "dismissed")
@@ -264,25 +275,47 @@ public struct DobbyRootView: View {
         Binding(get: { model.sourceText }, set: { model.sourceChanged($0) })
     }
 
-    private var onDemandBinding: Binding<Bool> {
-        Binding(get: { model.onDemandEnabled }, set: { model.setOnDemandEnabled($0) })
+    @ViewBuilder
+    private var mainButton: some View {
+        if model.snapshot.vpnActive && model.snapshot.state == "FAILED" && model.snapshot.canRetry {
+            // Retry and Stop share one row, 2:1 as Android's weights 1 and 0.5. A hidden
+            // copy of the Retry title sets the row height, so larger text grows the row;
+            // both titles stay on one line, so the copy's width does not change the height.
+            Text(model.mainActionTitle)
+                .dobbyFont(20, .semibold)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, minHeight: pt(60))
+                .hidden()
+                .overlay(GeometryReader { row in
+                    HStack(spacing: pt(8)) {
+                        primaryButton(fillHeight: true).frame(width: max(0, row.size.width - pt(8)) * 2 / 3)
+                        stopButton
+                    }
+                })
+        } else {
+            primaryButton()
+        }
     }
 
-    private var mainButton: some View {
+    /// `fillHeight` lets the button match a taller neighbour in the Retry and Stop row.
+    private func primaryButton(fillHeight: Bool = false) -> some View {
         let title = model.mainActionTitle
         let enabled = model.mainActionEnabled
-        let idle = title == "Auto connect"
+        // After a refused VPN setup the main button is the filled "Allow VPN".
+        let idle = title == "Auto connect" || title == "Allow VPN"
         let filled = enabled && idle
         let outlined = enabled || !idle
-        return VStack(spacing: pt(8)) {
-        Button {
+        return Button {
             sourceFocused = false
             model.mainAction()
         } label: {
             Text(title)
                 .dobbyFont(20, .semibold)
+                // In the row the title keeps one line and shrinks rather than wrapping past its height.
+                .lineLimit(fillHeight ? 1 : nil)
+                .minimumScaleFactor(fillHeight ? 0.5 : 1)
                 .foregroundColor(filled ? .surface : outlined ? .ink : .muted)
-                .frame(maxWidth: .infinity, minHeight: pt(60))
+                .frame(maxWidth: .infinity, minHeight: pt(60), maxHeight: fillHeight ? .infinity : nil)
                 .background(filled ? Color.ink : .clear, in: buttonShape)
                 .overlay(buttonShape.stroke(outlined ? Color.ink : .rule, lineWidth: filled ? 0 : outlined ? 2 : 1.5))
                 .contentShape(buttonShape)
@@ -292,87 +325,80 @@ public struct DobbyRootView: View {
         .accessibilityIdentifier("VPN connection action")
         .accessibilityValue(model.status)
         .keyboardShortcut(.return, modifiers: .command)
-        if model.snapshot.vpnActive && model.snapshot.state == "FAILED" && model.snapshot.canRetry {
-            Button("Stop", action: model.stop)
-                .disabled(!model.canStop)
-                .accessibilityIdentifier("connection.stop")
+    }
+
+    private var stopButton: some View {
+        let enabled = model.canStop
+        return Button(action: model.stop) {
+            Text("Stop")
+                .dobbyFont(18, .semibold)
+                // The third of the row stays narrow; large text shrinks instead of clipping.
+                .lineLimit(1)
+                .minimumScaleFactor(0.5)
+                .foregroundColor(enabled ? .ink : .muted)
+                .padding(.horizontal, pt(4))
+                .frame(maxWidth: .infinity, minHeight: pt(60), maxHeight: .infinity)
+                .overlay(buttonShape.stroke(enabled ? Color.ink : .rule, lineWidth: enabled ? 2 : 1.5))
+                .contentShape(buttonShape)
         }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .accessibilityIdentifier("connection.stop")
+    }
+
+    /// A refused or timed-out VPN setup: one sentence above the main button, which
+    /// reads "Allow VPN" and retries the save; the technical detail only behind Copy.
+    private var vpnPermission: some View {
+        VStack(alignment: .leading, spacing: pt(6)) {
+            Text("DobbyVPN needs VPN permission to connect.")
+                .dobbyFont(15)
+                .foregroundColor(.ink)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("vpn.permission.message")
+            Button { copyError(model.vpnSetupFailureDetail, onObservation: model.recordErrorCopy) } label: {
+                Text("Copy").underline().dobbyFont(12, .semibold).foregroundColor(.ink)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Copy VPN setup details")
+            .accessibilityIdentifier("vpn.permission.copy")
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("vpn.permission")
+    }
+
+    /// Shown before the first save, which makes iOS ask for VPN permission.
+    @ViewBuilder
+    private var vpnSetupExplanation: some View {
+        if model.vpnSetupExplanationVisible {
+            ZStack {
+                Color.black.opacity(0.32).ignoresSafeArea()
+                VStack(alignment: .leading, spacing: pt(14)) {
+                    HStack(alignment: .top, spacing: pt(10)) {
+                        SockIcon(holey: false).frame(width: pt(26), height: pt(32.5))
+                        Text("iOS will ask to add a VPN configuration. Tap Allow so DobbyVPN can connect.")
+                            .dobbyFont(16)
+                            .foregroundColor(.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("vpn.setup.explanation.message")
+                    }
+                    DialogButton(title: "Continue", filled: true, action: model.continueVPNSetup)
+                        .accessibilityIdentifier("vpn.setup.continue")
+                }
+                .padding(EdgeInsets(top: pt(16), leading: pt(16), bottom: pt(12), trailing: pt(16)))
+                .background(Color.surface, in: buttonShape)
+                .overlay(buttonShape.stroke(Color.ink, lineWidth: 1.5))
+                .frame(maxWidth: 420)
+                .padding(.horizontal, pt(24))
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("vpn.setup.explanation")
+                .accessibilityAddTraits(.isModal)
+            }
         }
     }
 
     private var connections: some View {
-        let snapshot = model.snapshot
-        let orphan = model.orphanProfile
-        return ZStack {
-            Color.tray.onTapGesture { sourceFocused = false }
-            if snapshot.profiles.isEmpty && orphan == nil && !model.loadError.isEmpty {
-                VStack(spacing: pt(10)) {
-                    SockIcon(holey: true).frame(width: pt(40), height: pt(50))
-                    Text("Couldn't load the subscription")
-                        .dobbyFont(15, .medium)
-                        .foregroundColor(.ink)
-                    Button { model.retryLoad() } label: {
-                        Text("Retry")
-                            .dobbyFont(15, .semibold)
-                            .foregroundColor(.surface)
-                            .padding(.horizontal, pt(22))
-                            .frame(minHeight: pt(40))
-                            .background(Color.ink, in: RoundedRectangle(cornerRadius: pt(8)))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("tray.retry")
-                }
-            } else if snapshot.profiles.isEmpty && orphan == nil {
-                SockIcon(holey: false)
-                    .frame(width: pt(40), height: pt(50))
-                    .accessibilityElement()
-                    .accessibilityLabel("No subscription yet")
-            } else {
-                ScrollView(showsIndicators: false) {
-                    LazyVStack(spacing: pt(8)) {
-                        if let orphan {
-                            ConnectionButton(
-                                name: orphan.name,
-                                details: [protocolName(orphan.protocolName), model.sessionStatus?.rawValue, "not in subscription"],
-                                on: isOn(model.sessionStatus),
-                                action: model.mainActionTitle
-                            ) { sourceFocused = false; model.mainAction() }
-                            .disabled(!model.mainActionEnabled)
-                            .accessibilityIdentifier("profile.active")
-                        }
-                        ForEach(snapshot.profiles) { profile in
-                            let status = model.profileStatus(profile.index)
-                            ConnectionButton(
-                                name: profile.name,
-                                details: [protocolName(profile.protocolName), status?.rawValue],
-                                on: isOn(status),
-                                action: model.profileActionTitle(profile.index)
-                            ) { sourceFocused = false; model.performPrimaryAction(profile.index) }
-                            .disabled(!model.canAct(profile.index))
-                            .accessibilityIdentifier("profile.\(snapshot.digest).\(profile.index).action")
-                        }
-                    }
-                    .padding(pt(8))
-                }
-                .accessibilityIdentifier("Profile list viewport")
-                .onPreferenceChange(RowHeight.self) { rowHeight = $0 }
-            }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: pt(14)))
-    }
-
-    private func isOn(_ status: DobbyProfileStatus?) -> Bool {
-        status == .connected || status == .reconnecting
-    }
-
-    private func protocolName(_ value: String) -> String? {
-        switch value {
-        case "": return nil
-        case "OUTLINE": return "Outline"
-        case "XRAY": return "Xray"
-        case "TRUST_TUNNEL": return "TrustTunnel"
-        default: return value
-        }
+        DobbyProfileList(model: model, rowHeight: $rowHeight) { sourceFocused = false }
     }
 
     private var logs: some View {
@@ -388,6 +414,12 @@ public struct DobbyRootView: View {
                             .accessibilityIdentifier("logs.upload")
                             .disabled(!model.uploadStatus.isEmpty)
                     }
+                    if let latest = model.latestUpload {
+                        Button { showingLogMenu = false; copyUploadReference(latest.reference) } label: {
+                            Text(latest.menuTitle()).frame(maxWidth: .infinity).contentShape(Rectangle())
+                        }
+                            .accessibilityIdentifier("logs.upload.copy-last")
+                    }
                     HStack {
                         Button("Clear") { showingLogMenu = false; model.clearLogs() }.accessibilityIdentifier("logs.clear")
                         Spacer()
@@ -395,41 +427,66 @@ public struct DobbyRootView: View {
                     }
                 }.padding().background(Color.surface)
             }
-#endif
-            if !model.uploadError.isEmpty {
-                Text(model.uploadError).accessibilityIdentifier("logs.upload.error").padding()
-            }
-            if !model.uploadStatus.isEmpty {
-                HStack {
-                    ProgressView(); Text(model.uploadStatus)
-                    Spacer(); Button("Cancel") { model.cancelLogsUpload() }.accessibilityIdentifier("logs.upload.cancel")
-                }.padding()
-            }
-            if let latest = model.latestUpload {
-                VStack(alignment: .leading) {
-                    Text(latest.reference).textSelection(.enabled).accessibilityIdentifier("logs.upload.reference")
-                    Text("\(latest.completed.formatted()) · \(latest.provider)").font(.caption)
-                    HStack {
-                        Button("Copy reference") { copyUploadReference(latest.reference) }.accessibilityIdentifier("logs.upload.copy")
-                        Button("Share reference") { shareUploadReference(latest.shareText) }.accessibilityIdentifier("logs.upload.share")
+            GeometryReader { geometry in
+                VStack(spacing: 0) {
+                    // Upload progress and errors can grow with Dynamic Type.
+                    // Scroll it within the space left after reserving real log
+                    // content, rather than pushing the connection controls off screen.
+                    ScrollView {
+                        DobbyUploadLines(model: model).background(GeometryReader { content in
+                            Color.clear.preference(key: LogActionsHeight.self, value: content.size.height)
+                        })
                     }
-                }.frame(maxWidth: .infinity, alignment: .leading).padding()
+                    .frame(height: min(logActionsHeight, max(0, geometry.size.height - pt(60))))
+                    .accessibilityIdentifier("logs.actions.viewport")
+                    .onPreferenceChange(LogActionsHeight.self) { logActionsHeight = $0 }
+                    DobbyLogView(entries: model.logEntries, clear: model.clearRevision, onSendLogs: sendLogs,
+                                 onShowMenu: { showingLogMenu.toggle() },
+                                 onMenuGestureObservation: model.recordLogMenuGesture, onClear: model.clearLogs)
+                        .accessibilityIdentifier("Connection logs")
+                        .accessibilityFocused($logsFocused)
+                        .frame(minHeight: pt(60), maxHeight: .infinity)
+                }
             }
-#if os(iOS)
-            DobbyLogView(entries: model.logEntries, clear: model.clearRevision, onSendLogs: sendLogs, onShowMenu: { showingLogMenu.toggle() }, onClear: model.clearLogs)
-                .accessibilityIdentifier("Connection logs")
-                .frame(minHeight: pt(60), maxHeight: .infinity)
+            .frame(minHeight: pt(60))
 #else
+            DobbyUploadLines(model: model)
             DobbyLogView(
                 entries: model.logEntries, following: $followingLogs, clear: model.clearRevision,
-                interactive: !showingError, onSendLogs: sendLogs, onUploadLogs: model.snapshot.logsUploadAvailable ? { model.startLogsUpload() } : nil, onClear: { followingLogs = true; model.clearLogs() },
+                interactive: !showingError && !showingUploadResult, onSendLogs: sendLogs,
+                onUploadLogs: model.snapshot.logsUploadAvailable ? { model.startLogsUpload() } : nil,
+                lastUpload: model.latestUpload, onCopyLastReference: copyUploadReference,
+                onClear: { followingLogs = true; model.clearLogs() },
                 onReadingPositionRestored: model.recordMacLogRestore,
-                onReadingPositionCaptured: model.recordMacLogCapture
+                onReadingPositionCaptured: model.recordMacLogCapture,
+                onAccessibilityObservation: model.recordMacLogAccessibility
             )
             .accessibilityIdentifier("Connection logs")
+            .accessibilityFocused($logsFocused)
 #endif
         }
         .background(Color.surface.ignoresSafeArea(edges: .bottom))
+    }
+
+    /// Waits behind the other dialogs and while the app is in the background or the window is not focused.
+    private var showingUploadResult: Bool {
+#if os(iOS)
+        let foreground = scenePhase == .active
+#else
+        let foreground = controlActiveState != .inactive
+#endif
+        return model.uploadResultVisible(foreground: foreground)
+    }
+
+    @ViewBuilder
+    private var uploadResultDialog: some View {
+        if showingUploadResult, let result = model.uploadResult {
+            DobbyUploadResultDialog(
+                result: result, stacked: sizeCategory.isAccessibilityCategory, titleFocus: $uploadTitleFocused,
+                copy: { copyUploadReference(result.reference) }, share: { shareUploadReference(result.shareText) },
+                close: model.closeUploadResult
+            )
+        }
     }
 
     private func copyUploadReference(_ text: String) {
@@ -469,7 +526,9 @@ public struct DobbyRootView: View {
         do { try FileManager.default.removeItem(at: url) } catch { model.reportLogsError(error.localizedDescription) }
         exportedLogsURL = nil
     }
+}
 
+extension DobbyRootView {
     private var showingError: Bool { !model.visibleFailure.isEmpty }
 
     @ViewBuilder
@@ -526,6 +585,7 @@ public struct DobbyRootView: View {
                     .padding(.vertical, pt(8))
                     .overlay(RoundedRectangle(cornerRadius: pt(6)).stroke(Color.rule, lineWidth: 1))
                     .padding(.top, pt(10))
+                    reconnectLine(identifier: "failure.reconnect", top: pt(10))
                     Group {
                         if sizeCategory.isAccessibilityCategory {
                             VStack(spacing: pt(8)) { failureActions(loadFailed: loadFailed) }
@@ -553,6 +613,22 @@ public struct DobbyRootView: View {
                 .accessibilityIdentifier("error.dialog.scroll")
               }
             }
+        }
+    }
+
+    /// "Reconnecting in 15 s…" counting down, or "Reconnecting…", next to Retry
+    /// and Stop while the service reconnects a FAILED connection.
+    @ViewBuilder
+    private func reconnectLine(identifier: String, top: CGFloat = 0) -> some View {
+        if model.reconnectText(now: Date()) != nil {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                Text(model.reconnectText(now: context.date) ?? "")
+                    .dobbyFont(13)
+                    .foregroundColor(.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier(identifier)
+            }
+            .padding(.top, top)
         }
     }
 
@@ -604,52 +680,132 @@ private struct PlainPasteButton: View {
     }
 }
 
-private struct ConnectionButton: View {
-    let name: String
-    let details: [String?]
-    let on: Bool
-    let action: String
-    let perform: () -> Void
-
-    var body: some View {
-        Button(action: perform) {
-            HStack(spacing: pt(12)) {
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(name)
-                        .dobbyFont(17, .medium)
-                        .foregroundColor(.ink)
-                    Text(details.compactMap { $0 }.joined(separator: " · "))
-                        .dobbyFont(13, on ? .semibold : .regular)
-                        .foregroundColor(on ? .ink : .muted)
-                }
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                Text(action)
-                    .dobbyFont(15, .semibold)
-                    .foregroundColor(.ink)
-            }
-            .padding(.horizontal, pt(14))
-            .padding(.vertical, pt(8))
-            .frame(minHeight: pt(56))
-            .background(Color.surface, in: buttonShape)
-            .overlay(buttonShape.stroke(Color.ink, lineWidth: on ? 3 : 1.5))
-            .contentShape(buttonShape)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(action)
-        .accessibilityValue(([name] + details.compactMap { $0 }).joined(separator: " · "))
-        .background(GeometryReader { Color.clear.preference(key: RowHeight.self, value: $0.size.height) })
-    }
-}
-
-private struct RowHeight: PreferenceKey {
+#if os(iOS)
+private struct LogActionsHeight: PreferenceKey {
     static var defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
+#endif
 
 private struct ErrorDetailHeight: PreferenceKey {
     static var defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+/// Upload progress or failure: one line above the logs in the app's text style.
+/// A finished upload opens the result dialog instead, so nothing stays here.
+private struct DobbyUploadLines: View {
+    @ObservedObject var model: DobbySessionViewModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if !model.uploadError.isEmpty {
+                DobbyLogActionLine(text: model.uploadError, textID: "logs.upload.error", action: "Close",
+                                   actionID: "logs.upload.error.close", perform: model.dismissUploadError)
+            }
+            if !model.uploadStatus.isEmpty {
+                DobbyLogActionLine(text: model.uploadStatus, textID: nil, action: "Cancel",
+                                   actionID: "logs.upload.cancel", perform: model.cancelLogsUpload)
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
+/// Upload progress or failure above the logs, in the app's text style.
+private struct DobbyLogActionLine: View {
+    let text: String
+    let textID: String?
+    let action: String
+    let actionID: String
+    let perform: () -> Void
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: pt(10)) {
+            Text(text)
+                .dobbyFont(13)
+                .foregroundColor(.ink)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier(textID ?? "")
+            Button(action: perform) {
+                Text(action).underline().dobbyFont(12, .semibold).foregroundColor(.ink)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier(actionID)
+        }
+        .padding(.horizontal, pt(12))
+        .padding(.vertical, pt(8))
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// Opens by itself when an upload finishes. The upload address is not shown;
+/// it is in the logs (`ui.logs_upload`).
+private struct DobbyUploadResultDialog: View {
+    let result: DobbyUploadReference
+    let stacked: Bool
+    let titleFocus: AccessibilityFocusState<Bool>.Binding
+    let copy: () -> Void
+    let share: () -> Void
+    let close: () -> Void
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.32).ignoresSafeArea()
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: pt(10)) {
+                        SockIcon(holey: false).frame(width: pt(26), height: pt(32.5))
+                        Text("Logs uploaded").dobbyFont(18, .semibold).foregroundColor(.ink)
+                            .accessibilityAddTraits(.isHeader)
+                            .accessibilityIdentifier("logs.upload.title")
+                            .accessibilityFocused(titleFocus)
+                    }
+                    Text("Send this number to support")
+                        .dobbyFont(14)
+                        .foregroundColor(.muted)
+                        .padding(.top, pt(8))
+                    Text(result.reference)
+                        .dobbyFont(14, design: .monospaced)
+                        .foregroundColor(.ink)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, pt(10))
+                        .padding(.vertical, pt(8))
+                        .overlay(RoundedRectangle(cornerRadius: pt(6)).stroke(Color.rule, lineWidth: 1))
+                        .padding(.top, pt(10))
+                        .accessibilityIdentifier("logs.upload.reference")
+                    Group {
+                        if stacked {
+                            VStack(spacing: pt(8)) { actions }
+                        } else {
+                            HStack(spacing: pt(8)) { actions }
+                        }
+                    }
+                    .padding(.top, pt(14))
+                }
+                .padding(EdgeInsets(top: pt(16), leading: pt(16), bottom: pt(12), trailing: pt(16)))
+                .background(Color.surface, in: buttonShape)
+                .overlay(buttonShape.stroke(Color.ink, lineWidth: 1.5))
+                .frame(maxWidth: 420)
+                .padding(.horizontal, pt(24))
+                .padding(.vertical, pt(12))
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("logs.upload.dialog")
+                .accessibilityAddTraits(.isModal)
+            }
+            .accessibilityIdentifier("logs.upload.dialog.scroll")
+        }
+    }
+
+    @ViewBuilder
+    private var actions: some View {
+        DialogButton(title: "Copy", filled: true, action: copy).accessibilityIdentifier("logs.upload.copy")
+        DialogButton(title: "Share", filled: false, action: share).accessibilityIdentifier("logs.upload.share")
+        DialogButton(title: "Close", filled: false, action: close).accessibilityIdentifier("logs.upload.close")
+    }
 }
 
 private struct DialogButton: View {
@@ -673,7 +829,7 @@ private struct DialogButton: View {
 }
 
 /// The doBBYVPN sock, drawn in a 40×50 box: plain when there is no subscription, holey on errors.
-private struct SockIcon: View {
+struct SockIcon: View {
     let holey: Bool
 
     var body: some View {
@@ -772,3 +928,19 @@ func copyError(_ text: String, onObservation: (ErrorCopyObservation) -> Void = {
                                        changeCount: pasteboard.changeCount, accepted: nil))
 }
 #endif
+
+private extension View {
+    func importConfirmation(_ model: DobbySessionViewModel) -> some View {
+        alert("Replace subscription?", isPresented: Binding(
+            get: { model.pendingImport != nil },
+            // Both buttons act on their own, and the binding may be reset before the tapped action runs.
+            set: { _ in }
+        )) {
+            Button("Replace") { model.confirmImport() }
+            Button("Cancel", role: .cancel) { model.cancelImport() }
+        } message: {
+            let source = model.pendingImport ?? ""
+            Text("\(URLComponents(string: source)?.host ?? "")\n\n\(source)\n\nThe saved subscription and the log upload address will be replaced.")
+        }
+    }
+}

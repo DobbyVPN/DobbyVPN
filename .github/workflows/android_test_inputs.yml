@@ -2,6 +2,9 @@ name: Compile Android test inputs
 
 on:
   workflow_call:
+    secrets:
+      TORTURER_READ_KEY:
+        required: true
     outputs:
       manifest_sha256:
         value: ${{ jobs.android_companion.outputs.manifest_sha256 }}
@@ -27,9 +30,9 @@ on:
 jobs:
   android_companion:
     name: Compile reusable Android test companion
+    environment: release-tests
     runs-on: ubuntu-24.04
     timeout-minutes: 35
-    environment: release-tests
     permissions:
       contents: read
       actions: read
@@ -41,13 +44,14 @@ jobs:
       DOBBY_TESTS_ROOT: ${{ github.workspace }}/torturer
       DOBBY_TEST_SHA: ${{ inputs.torturer_sha }}
       DOBBY_TEST_TREE_SHA256: ${{ inputs.torturer_tree_sha256 }}
-      DOBBYVPN_COMMIT_SHA: ${{ inputs.source_sha || github.sha }}
-      SELECTED_BUILD_RUN_ID: ${{ inputs.build_run_id || github.run_id }}
+      DOBBYVPN_COMMIT_SHA: ${{ inputs.source_sha }}
+      SELECTED_BUILD_RUN_ID: ${{ inputs.build_run_id }}
       PYTHONPATH: ${{ github.workspace }}/torturer
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.source_sha || github.sha }}
+          repository: DobbyVPN/DobbyVPN
+          ref: ${{ inputs.source_sha }}
           persist-credentials: false
       - name: Check out exact private tests
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -60,7 +64,7 @@ jobs:
       - name: Verify selected source and test identities
         shell: bash
         env:
-          SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
           TEST_SHA: ${{ inputs.torturer_sha }}
           TEST_TREE: ${{ inputs.torturer_tree_sha256 }}
         run: |
@@ -88,7 +92,7 @@ jobs:
             value="$(python3 .github/scripts/android/android_dependency_provenance.py --print-pin "$pin")"
             echo "$pin=$value" >> "$GITHUB_OUTPUT"
           done
-      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: ${{ steps.android_java.outputs.java_major }}
@@ -167,4 +171,3 @@ jobs:
           path: ${{ runner.temp }}/private-android-companion
           if-no-files-found: error
           retention-days: ${{ inputs.retention_days }}
-

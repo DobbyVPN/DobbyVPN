@@ -4,8 +4,12 @@ on:
   workflow_call:
     secrets:
       TORTURER_READ_KEY:
-        required: false
+        required: true
     inputs:
+      source_sha:
+        description: Exact reviewed Product main commit.
+        required: true
+        type: string
       torturer_sha:
         required: true
         type: string
@@ -30,9 +34,9 @@ on:
 jobs:
   serve:
     name: Serve fixtures / ${{ inputs.fixture_key }}
+    environment: release-tests
     runs-on: ubuntu-24.04
     timeout-minutes: 65
-    environment: release-tests
     permissions:
       contents: read
       actions: read
@@ -49,7 +53,8 @@ jobs:
           echo "FIXTURE_TOOLS=$RUNNER_TEMP/dobbyvpn-fixture-tools" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          repository: DobbyVPN/DobbyVPN
+          ref: ${{ inputs.source_sha }}
           persist-credentials: false
       - name: Check out exact private tests
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,6 +66,7 @@ jobs:
           persist-credentials: false
       - name: Verify source and private tests identity
         env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
           TORTURER_SHA: ${{ inputs.torturer_sha }}
           TORTURER_TREE_SHA256: ${{ inputs.torturer_tree_sha256 }}
         run: |
@@ -72,7 +78,7 @@ jobs:
           product = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
           tests = subprocess.check_output(["git", "-C", "torturer", "rev-parse", "HEAD"], text=True).strip()
           tree = release_guard.tests_tree_sha256(Path("torturer"))
-          if product != os.environ["GITHUB_SHA"] or tests != os.environ["TORTURER_SHA"] or tree != os.environ["TORTURER_TREE_SHA256"]:
+          if product != os.environ["SOURCE_SHA"] or tests != os.environ["TORTURER_SHA"] or tree != os.environ["TORTURER_TREE_SHA256"]:
               raise SystemExit("fixture source or private test identity differs from selected revision")
           print(f"Product={product}\nTorturer={tests}\nTorturer tree SHA-256={tree}")
           PYTHON
