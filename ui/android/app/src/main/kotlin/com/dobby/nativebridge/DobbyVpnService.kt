@@ -496,7 +496,7 @@ class DobbyVpnService : VpnService() {
             else -> getString(R.string.vpn_notification_connecting)
         }
         val builder = Notification.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.stat_sys_warning)
+            .setSmallIcon(R.drawable.ic_notification_sock)
             .setContentTitle(title)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
