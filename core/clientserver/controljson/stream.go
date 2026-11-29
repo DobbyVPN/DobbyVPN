@@ -7,9 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
-	"time"
 
-	"core/log"
 	"core/sessionapi/wire"
 )
 
@@ -71,8 +69,9 @@ func (h Handler) serveReadServiceLogs(ctx context.Context, conn net.Conn, reques
 		controlFailure(fields, "binding", err)
 		return writeFailure(conn, invalidArgumentCode, "unknown command")
 	}
-	started := time.Now()
-	log.Info(controlCategory, "desktop command accepted", fields)
+	// A follow reads this method on every poll, so a successful read writes no
+	// record: any record here would be new bytes in the log the caller reads on
+	// its next poll. Failures below stay diagnosable through controlFailure.
 	export, err := h.StreamLogs(ctx, params.Since, params.MetadataOnly)
 	if err != nil {
 		controlFailure(fields, "capture", err)
@@ -94,9 +93,5 @@ func (h Handler) serveReadServiceLogs(ctx context.Context, conn net.Conn, reques
 			return err
 		}
 	}
-	fields["elapsed_ms"] = time.Since(started).Milliseconds()
-	fields["segments"] = len(export.Result.Segments)
-	fields["stream_bytes"] = export.Result.Bytes
-	log.Info(controlCategory, "desktop command completed", fields)
 	return nil
 }
