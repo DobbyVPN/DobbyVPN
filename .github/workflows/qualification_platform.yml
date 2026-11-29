@@ -1377,7 +1377,13 @@ jobs:
           if [ "$remaining" -gt 30 ]; then
             remaining=30
           fi
-          timeout "${remaining}s" python3 -m torturer_runner.synthetic_retention --run-dir "$RUN_DIR"
+          retirement_status=0
+          timeout "${remaining}s" python3 -m torturer_runner.synthetic_retention --run-dir "$RUN_DIR" || retirement_status=$?
+          if [ "$retirement_status" -eq 124 ]; then
+            printf 'Optional padding retirement exhausted its budget; collecting retained diagnostics.\n' >&2
+            exit 0
+          fi
+          exit "$retirement_status"
 
       - name: Collect complete qualification diagnostics
         if: always() && env.QUALIFICATION_SETUP_STARTED == 'true'
