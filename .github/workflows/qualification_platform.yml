@@ -9,6 +9,10 @@ on:
       android_pairing:
         value: ${{ jobs.qualification.outputs.android_pairing }}
     inputs:
+      android_native_case:
+        description: Single native case for focused diagnostics; Test leaves empty.
+        type: string
+        default: ''
       diagnostic_scenario:
         description: Optional Android scenario or isolated N11 diagnosis; Test leaves empty.
         type: string
@@ -87,6 +91,7 @@ jobs:
       DOBBYVPN_COMMIT_SHA: ${{ inputs.source_sha }}
       SELECTED_BUILD_RUN_ID: ${{ inputs.build_run_id }}
       ANDROID_DIAGNOSTIC_SCENARIO: ${{ inputs.diagnostic_scenario }}
+      ANDROID_NATIVE_CASE: ${{ inputs.android_native_case }}
     steps:
       - name: Initialize runner-local qualification paths
         shell: bash
@@ -193,9 +198,12 @@ jobs:
           path: ${{ runner.temp }}/private-android-companion
 
       - name: Check package and prepare qualification directories
+        id: qualification_setup
         shell: bash
         run: |
           set -euo pipefail
+          # Collection is required once setup starts, including partial failure.
+          echo 'QUALIFICATION_SETUP_STARTED=true' >> "$GITHUB_ENV"
           mkdir -p "$RESULT_DIR" "$RUN_DIR"
           if [ "$PLATFORM" = linux ]; then
             mkdir -p "$CONTROL_DIR"
@@ -759,6 +767,7 @@ jobs:
           esac
 
       - name: Start Android live ADB diagnostics
+        id: android_live_diagnostics
         if: inputs.platform == 'android'
         continue-on-error: true
         shell: bash
@@ -966,6 +975,7 @@ jobs:
           sleep 2
 
       - name: Run canonical test set against exact selected package
+        if: inputs.android_native_case == ''
         id: functional
         env:
           DIAGNOSTIC_SCENARIO: ${{ inputs.diagnostic_scenario }}
@@ -1031,7 +1041,7 @@ jobs:
             run_with_functional_capture env python3 -m torturer_runner.desktop_platform "${release_args[@]}"
           fi
       - name: Exercise Android sustained load with native log interaction
-        if: inputs.platform == 'android' && inputs.diagnostic_scenario == ''
+        if: inputs.platform == 'android' && inputs.diagnostic_scenario == '' && inputs.android_native_case == ''
         working-directory: torturer
         shell: bash
         run: |
@@ -1047,7 +1057,7 @@ jobs:
 
 
       - name: Stop Android live ADB diagnostics
-        if: always() && inputs.platform == 'android' && env.RUN_DIR != ''
+        if: always() && (steps.android_live_diagnostics.outcome == 'success' || steps.android_live_diagnostics.outcome == 'failure' || steps.android_live_diagnostics.outcome == 'cancelled')
         continue-on-error: true
         shell: bash
         run: |
@@ -1235,7 +1245,7 @@ jobs:
           PY
 
       - name: Remove Android standalone probe staging
-        if: always() && inputs.platform == 'android'
+        if: always() && inputs.platform == 'android' && env.ANDROID_EMULATOR_PID != ''
         shell: bash
         run: |
           set -euo pipefail
@@ -1251,7 +1261,7 @@ jobs:
              done'
 
       - name: Remove Android qualification routing rules
-        if: always() && inputs.platform == 'android'
+        if: always() && inputs.platform == 'android' && env.ANDROID_EMULATOR_PID != ''
         shell: bash
         run: |
           set -euo pipefail
@@ -1280,7 +1290,7 @@ jobs:
              esac'
 
       - name: Collect final Android application diagnostics
-        if: always() && inputs.platform == 'android' && env.RUN_DIR != ''
+        if: always() && inputs.platform == 'android' && env.ANDROID_EMULATOR_PID != ''
         shell: bash
         run: |
           set -euo pipefail
@@ -1320,7 +1330,7 @@ jobs:
             --adb "${ADB:-adb}" --run-dir "$RUN_DIR" --deadline-epoch "$collection_deadline"
 
       - name: Make qualification files readable for diagnostics
-        if: always() && env.RUN_DIR != ''
+        if: always() && env.QUALIFICATION_SETUP_STARTED == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -1337,11 +1347,17 @@ jobs:
           sudo chown -Rh "$(id -u):$(id -g)" "$RUN_DIR"
 
       - name: Collect complete qualification diagnostics
-        if: always() && env.RUN_DIR != ''
+        if: always() && env.QUALIFICATION_SETUP_STARTED == 'true'
+        env:
+          QUALIFICATION_SETUP_OUTCOME: ${{ steps.qualification_setup.outcome }}
         shell: bash
         run: |
           set -euo pipefail
-          python3 .github/scripts/collect_diagnostics.py \
+          setup_args=()
+          if [ "$QUALIFICATION_SETUP_OUTCOME" != success ]; then
+            setup_args+=(--partial-setup)
+          fi
+          python3 .github/scripts/collect_diagnostics.py "${setup_args[@]}" \
             --source "$RESULT_DIR" \
             --source "$RUN_DIR" \
             --output "$ARTIFACT_DIR"
@@ -1355,7 +1371,7 @@ jobs:
             "$GITHUB_WORKSPACE/fixtures/trusttunnel-profile.toml"
 
       - name: Inventory complete qualification diagnostics
-        if: always()
+        if: always() && env.QUALIFICATION_SETUP_STARTED == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -1363,7 +1379,7 @@ jobs:
           find "$ARTIFACT_DIR" -type f -print
 
       - name: Retain complete qualification diagnostics
-        if: always()
+        if: always() && env.QUALIFICATION_SETUP_STARTED == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dobbyvpn-qualification-${{ inputs.platform }}-${{ inputs.architecture || 'default' }}-attempt-${{ github.run_attempt }}

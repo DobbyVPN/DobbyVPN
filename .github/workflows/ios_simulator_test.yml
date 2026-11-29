@@ -6,6 +6,10 @@ on:
       TORTURER_READ_KEY:
         required: true
     inputs:
+      shard:
+        description: Optional single diagnostic shard; Test leaves empty for all three.
+        type: string
+        default: ''
       source_sha:
         description: Exact public product revision selected by Test.
         type: string
@@ -56,8 +60,11 @@ jobs:
           SOURCE_SHA: ${{ inputs.source_sha }}
           TORTURER_SHA: ${{ inputs.torturer_sha }}
           TORTURER_TREE_SHA256: ${{ inputs.torturer_tree_sha256 }}
+          IOS_DIAGNOSTIC_SHARD: ${{ inputs.shard }}
         run: |
           set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          case "$IOS_DIAGNOSTIC_SHARD" in ''|logs|interaction|subscription) ;; *) echo 'Unsupported iOS diagnostic shard' >&2; exit 1 ;; esac
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(git -C torturer rev-parse HEAD)" = "$TORTURER_SHA"
           python3 - <<'PY'
@@ -128,7 +135,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [subscription, interaction, logs]
+        shard: ${{ fromJSON(inputs.shard == 'logs' && '["logs"]' || inputs.shard == 'interaction' && '["interaction"]' || inputs.shard == 'subscription' && '["subscription"]' || '["subscription","interaction","logs"]') }}
     timeout-minutes: 45
     env:
       DOBBY_PRODUCT_ROOT: ${{ github.workspace }}
