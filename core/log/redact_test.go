@@ -68,6 +68,16 @@ func TestRedactText(t *testing.T) {
 			want:  "server=[redacted]:443",
 		},
 		{
+			name:  "idn suffix keeps port",
+			input: "server=tunnel.example.xn--p1ai:443",
+			want:  "server=[redacted]:443",
+		},
+		{
+			name:  "uppercase idn suffix keeps port",
+			input: "server=tunnel.example.XN--P1AI:443",
+			want:  "server=[redacted]:443",
+		},
+		{
 			name:  "mac address",
 			input: "mac=aa:bb:cc:dd:ee:ff",
 			want:  "mac=[redacted]",
@@ -81,6 +91,16 @@ func TestRedactText(t *testing.T) {
 			name:  "qualified java type stays readable",
 			input: "java.net.UnknownHostException",
 			want:  "java.net.UnknownHostException",
+		},
+		{
+			name:  "acronym-prefixed io type stays readable",
+			input: "java.io.IOException",
+			want:  "java.io.IOException",
+		},
+		{
+			name:  "acronym-prefixed ssl type stays readable",
+			input: "javax.net.ssl.SSLHandshakeException",
+			want:  "javax.net.ssl.SSLHandshakeException",
 		},
 		{
 			name:  "time is not an address",

@@ -1,6 +1,8 @@
 package com.dobby.presentation
 
+import java.io.IOException
 import java.net.UnknownHostException
+import javax.net.ssl.SSLHandshakeException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -25,9 +27,13 @@ class DiagnosticRedactionTest {
             "[fe80::1%eth0]:443" to "[redacted]:443",
             "tcp:10.20.30.40:443" to "tcp:[redacted]:443",
             "server=tunnel.example.net:443" to "server=[redacted]:443",
+            "server=tunnel.example.xn--p1ai:443" to "server=[redacted]:443",
+            "server=tunnel.example.XN--P1AI:443" to "server=[redacted]:443",
             "mac=aa:bb:cc:dd:ee:ff" to "mac=[redacted]",
             "net.OpError: dial tcp: connection refused" to "net.OpError: dial tcp: connection refused",
             "java.net.UnknownHostException" to "java.net.UnknownHostException",
+            "java.io.IOException" to "java.io.IOException",
+            "javax.net.ssl.SSLHandshakeException" to "javax.net.ssl.SSLHandshakeException",
             "12:30:45" to "12:30:45",
             "ratio 1:2:3" to "ratio 1:2:3",
             "version 1.26.10" to "version 1.26.10",
@@ -55,6 +61,34 @@ class DiagnosticRedactionTest {
         assertFalse(detail, detail.contains("SYNTHETIC_SECRET"))
         assertFalse(detail, detail.contains("example.test"))
         assertFalse(detail, detail.contains("fe80::1"))
+        assertTrue("original message must stay intact", failure.message.orEmpty().contains("SYNTHETIC_SECRET"))
+    }
+
+    @Test
+    fun `superseded subscription failure keeps its types and frames readable`() {
+        val handshake = SSLHandshakeException("handshake with tunnel.example.xn--p1ai failed")
+        handshake.stackTrace = arrayOf(
+            StackTraceElement("com.dobby.ui.MainActivity\$load\$1", "invokeSuspend", "MainActivity.kt", 869),
+        )
+        val failure = IOException(
+            "subscription https://example.test/sub?token=SYNTHETIC_SECRET&id=7 failed",
+            handshake,
+        )
+        failure.stackTrace = arrayOf(
+            StackTraceElement("com.dobby.ui.MainActivity\$load\$1", "invokeSuspend", "MainActivity.kt", 870),
+        )
+
+        val detail = DiagnosticRedaction.redactFailure(failure)
+
+        assertTrue(detail, detail.contains("java.io.IOException: subscription [redacted] failed"))
+        assertTrue(detail, detail.contains("com.dobby.ui.MainActivity\$load\$1.invokeSuspend(MainActivity.kt:870)"))
+        assertTrue(
+            detail,
+            detail.contains("Caused by: javax.net.ssl.SSLHandshakeException: handshake with [redacted] failed"),
+        )
+        assertFalse(detail, detail.contains("SYNTHETIC_SECRET"))
+        assertFalse(detail, detail.contains("example.test"))
+        assertFalse(detail, detail.contains("xn--p1ai"))
         assertTrue("original message must stay intact", failure.message.orEmpty().contains("SYNTHETIC_SECRET"))
     }
 

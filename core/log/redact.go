@@ -20,10 +20,11 @@ const redacted = "[redacted]"
 // MAC addresses, dotted IPv4, then dotted names.
 //
 // A dotted token is kept when its last label follows the qualified-type
-// convention (an uppercase letter and then a lowercase one, as in net.OpError
-// or java.net.UnknownHostException), so error kinds stay readable. A hostname
-// can be spelled identically to such a type name; free text cannot tell them
-// apart, and the readable-error direction is chosen deliberately there.
+// convention (an uppercase run and then a lowercase one, as in net.OpError,
+// java.io.IOException or javax.net.ssl.SSLHandshakeException), so error kinds
+// stay readable. A hostname can be spelled identically to such a type name;
+// free text cannot tell them apart, and the readable-error direction is
+// chosen deliberately there.
 var (
 	urlPattern     = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.\-]*://[^\s"\\]+`)
 	bracketIPv6    = regexp.MustCompile(`\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?\]`)
@@ -31,8 +32,8 @@ var (
 	macAddress     = regexp.MustCompile(`\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b`)
 	dottedIPv4     = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}\b`)
 	dottedName     = regexp.MustCompile(`[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+`)
-	typeConvention = regexp.MustCompile(`^[A-Z][a-z][A-Za-z]*$`)
-	lettersOnly    = regexp.MustCompile(`^[A-Za-z]{2,}$`)
+	typeConvention = regexp.MustCompile(`^[A-Z]+[a-z][A-Za-z]*$`)
+	lettersOnly    = regexp.MustCompile(`^(?:[A-Za-z]{2,}|[Xx][Nn]--[A-Za-z0-9-]+)$`)
 )
 
 func redactText(text string) string {
@@ -93,7 +94,8 @@ func redactIPv6Token(token string) (string, bool) {
 
 // redactDottedName redacts hostname-shaped dotted tokens while keeping the
 // last label of qualified type names. Numeric trailing labels (versions) and
-// non-letter labels are not hostnames and stay unchanged.
+// non-letter labels are not hostnames and stay unchanged, except ASCII
+// internationalized suffixes (xn--…), which are hostname-shaped.
 func redactDottedName(token string) string {
 	label := token[strings.LastIndex(token, ".")+1:]
 	if !lettersOnly.MatchString(label) || typeConvention.MatchString(label) {
