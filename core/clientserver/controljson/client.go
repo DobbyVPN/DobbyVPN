@@ -66,9 +66,9 @@ func (c Client) Call(ctx context.Context, method string, params, result any) (ca
 	if _, writeErr := conn.Write(append(request, '\n')); writeErr != nil {
 		return fmt.Errorf("send desktop control request: %w", writeErr)
 	}
-	line, err := readLineBounded(bufio.NewReaderSize(conn, 4096), maxRequestBytes)
+	line, err := readResponseLine(bufio.NewReaderSize(conn, 4096))
 	if err != nil {
-		return fmt.Errorf("read desktop control response: %w", err)
+		return err
 	}
 	var response wire.Response[json.RawMessage]
 	if err := json.Unmarshal(line, &response); err != nil {
@@ -141,9 +141,9 @@ func (c Client) CallStream(ctx context.Context, method string, params any) (resu
 	// The tail follows the response line on the same stream: read it through
 	// the same reader so bytes the line read already buffered are not lost.
 	reader := bufio.NewReaderSize(conn, 4096)
-	line, err := readLineBounded(reader, maxRequestBytes)
+	line, err := readResponseLine(reader)
 	if err != nil {
-		return result, nil, fmt.Errorf("read desktop control response: %w", err)
+		return result, nil, err
 	}
 	var response wire.Response[StreamResult]
 	if err := json.Unmarshal(line, &response); err != nil {
@@ -157,6 +157,15 @@ func (c Client) CallStream(ctx context.Context, method string, params any) (resu
 	}
 	handedOff = true
 	return response.Result, &streamTail{reader: io.LimitReader(reader, response.Result.Bytes), stop: stopClose, close: closeConn}, nil
+}
+
+// readResponseLine reads one response line with the protocol line bound.
+func readResponseLine(reader *bufio.Reader) ([]byte, error) {
+	line, err := readLineBounded(reader, maxRequestBytes)
+	if err != nil {
+		return nil, fmt.Errorf("read desktop control response: %w", err)
+	}
+	return line, nil
 }
 
 // streamTail reads the declared response tail and owns its connection.
