@@ -1364,6 +1364,21 @@ jobs:
           # -h preserves symlink targets; the collector rejects links itself.
           sudo chown -Rh "$(id -u):$(id -g)" "$RUN_DIR"
 
+      - name: Retire verified Android rotation padding copies
+        if: always() && inputs.platform == 'android' && env.QUALIFICATION_SETUP_STARTED == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Optional retirement shares the existing recovery end and cannot test.
+          remaining=$((RUN_DEADLINE_EPOCH + 240 - $(date +%s)))
+          if [ "$remaining" -le 0 ]; then
+            exit 0
+          fi
+          if [ "$remaining" -gt 30 ]; then
+            remaining=30
+          fi
+          timeout "${remaining}s" python3 -m torturer_runner.synthetic_retention --run-dir "$RUN_DIR"
+
       - name: Collect complete qualification diagnostics
         if: always() && env.QUALIFICATION_SETUP_STARTED == 'true'
         env:
