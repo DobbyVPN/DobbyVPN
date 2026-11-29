@@ -659,6 +659,7 @@ extension DobbySessionViewModel {
         let digest = snapshot.digest
         let writeError = diagnosticWriteError
         uploadError = ""
+        uploadResult = nil
         uploadStatus = "Uploading logs…"
         uploadTask = Task { [weak self] in
             guard let self else { return }

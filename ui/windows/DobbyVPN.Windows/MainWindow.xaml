@@ -177,20 +177,28 @@
               </Style>
             </MenuFlyout.MenuFlyoutPresenterStyle>
             <MenuFlyoutItem x:Name="UploadLogsItem" Text="Upload logs" Visibility="Collapsed" Click="UploadLogs_Click" AutomationProperties.AutomationId="logs.upload" />
-            <MenuFlyoutItem x:Name="SendLogsItem" Text="Send logs" HorizontalContentAlignment="Center" Click="SendLogs_Click" AutomationProperties.AutomationId="logs.export" />
-            <MenuFlyoutItem Text="Clear" HorizontalContentAlignment="Center" Click="ClearLogs_Click" AutomationProperties.AutomationId="logs.clear" />
+            <MenuFlyoutItem x:Name="SendLogsItem" Text="Send logs" Click="SendLogs_Click" AutomationProperties.AutomationId="logs.export" />
+            <MenuFlyoutItem Text="Clear" Click="ClearLogs_Click" AutomationProperties.AutomationId="logs.clear" />
           </MenuFlyout>
         </ScrollViewer.ContextFlyout>
         <StackPanel x:Name="LogEntries" />
       </ScrollViewer>
       <Border x:Name="UploadStatusPanel" Grid.Row="3" Background="{StaticResource Surface}" Padding="9,6" Visibility="Collapsed">
-        <StackPanel Spacing="4">
-          <TextBlock x:Name="UploadStatusText" TextWrapping="Wrap" AutomationProperties.AutomationId="logs.upload.status" />
-          <StackPanel Orientation="Horizontal" Spacing="8">
-            <Button x:Name="UploadCopyButton" Content="Copy" Click="CopyUpload_Click" Visibility="Collapsed" AutomationProperties.AutomationId="logs.upload.result.copy" />
-            <Button x:Name="UploadDismissButton" Content="Close" Click="DismissUpload_Click" Visibility="Collapsed" AutomationProperties.AutomationId="logs.upload.result.close" />
+        <!-- One line above the logs: the text wraps, Copy and Close stay beside it as underlined words. -->
+        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
+          <TextBlock x:Name="UploadStatusText" TextWrapping="Wrap" IsTextSelectionEnabled="True" VerticalAlignment="Center"
+                     Foreground="{StaticResource Ink}" AutomationProperties.AutomationId="logs.upload.status" />
+          <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+            <Button x:Name="UploadCopyButton" Style="{StaticResource PlainButton}" HorizontalAlignment="Left" Click="CopyUpload_Click" Visibility="Collapsed"
+                    AutomationProperties.Name="Copy upload number" AutomationProperties.AutomationId="logs.upload.result.copy">
+              <TextBlock Text="Copy" FontSize="10.2" FontWeight="SemiBold" TextDecorations="Underline" Foreground="{StaticResource Ink}" />
+            </Button>
+            <Button x:Name="UploadDismissButton" Style="{StaticResource PlainButton}" HorizontalAlignment="Left" Click="DismissUpload_Click" Visibility="Collapsed"
+                    AutomationProperties.Name="Close upload result" AutomationProperties.AutomationId="logs.upload.result.close">
+              <TextBlock Text="Close" FontSize="10.2" FontWeight="SemiBold" TextDecorations="Underline" Foreground="{StaticResource Ink}" />
+            </Button>
           </StackPanel>
-        </StackPanel>
+        </Grid>
       </Border>
       </Grid>
       </UserControl>

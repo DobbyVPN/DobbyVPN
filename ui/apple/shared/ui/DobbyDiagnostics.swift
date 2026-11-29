@@ -92,7 +92,7 @@ extension DobbySessionViewModel {
                          event: "ui.logs_share", level: "INFO")
     }
 
-    /// A confirmed upload: shown once in the result dialog (never again after a
+    /// A confirmed upload: shown once in the line above the logs (never again after a
     /// restart) and logged with its upload address.
     func finishUpload(_ result: DobbyUploadReference) {
         uploadResult = result
@@ -103,12 +103,6 @@ extension DobbySessionViewModel {
 
     func closeUploadResult() { uploadResult = nil }
     func dismissUploadError() { uploadError = "" }
-
-    /// The result waits behind the error dialog, the import confirmation and the iOS VPN
-    /// setup explanation, and while the app is in the background or its window is not focused.
-    func uploadResultVisible(foreground: Bool) -> Bool {
-        uploadResult != nil && foreground && visibleFailure.isEmpty && pendingImport == nil && !vpnSetupExplanationVisible
-    }
 }
 
 /// The "latest upload" result shared with dobby-cli on macOS: `<ui log>.upload`, JSON

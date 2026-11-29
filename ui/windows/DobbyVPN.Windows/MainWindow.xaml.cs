@@ -1491,6 +1491,9 @@ public sealed partial class MainWindow : Window
             UploadStatusText.Text = "Uploaded: " + prepared.Reference;
             UploadCopyButton.Visibility = Visibility.Visible;
             UploadDismissButton.Visibility = Visibility.Visible;
+            FrameworkElementAutomationPeer.CreatePeerForElement(UploadStatusText)?.RaiseNotificationEvent(
+                AutomationNotificationKind.ActionCompleted, AutomationNotificationProcessing.MostRecent,
+                "Logs uploaded " + prepared.Reference, "logs.upload.result");
             // dobby-cli shows the latest upload from this file; the window does not read it back.
             var latest = new LastLogUpload(prepared.Reference, prepared.Provider, DateTimeOffset.UtcNow);
             var metadata = LatestUploadPath;

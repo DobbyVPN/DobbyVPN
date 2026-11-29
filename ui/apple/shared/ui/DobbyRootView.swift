@@ -82,7 +82,6 @@ public struct DobbyRootView: View {
 #if os(macOS)
     @Environment(\.controlActiveState) private var controlActiveState
 #endif
-    @AccessibilityFocusState private var uploadTitleFocused: Bool
     @AccessibilityFocusState private var logsFocused: Bool
     @FocusState private var sourceFocused: Bool
     @State private var canPaste = false
@@ -134,19 +133,16 @@ public struct DobbyRootView: View {
             .frame(maxWidth: .infinity)
 #endif
         }
-        .disabled(showingError || model.vpnSetupExplanationVisible || showingUploadResult)
-        .accessibilityHidden(showingError || model.vpnSetupExplanationVisible || showingUploadResult)
+        .disabled(showingError || model.vpnSetupExplanationVisible)
+        .accessibilityHidden(showingError || model.vpnSetupExplanationVisible)
         .background(Color.paper.ignoresSafeArea().onTapGesture { sourceFocused = false })
         .ignoresSafeArea(.keyboard)
         .overlay { errorPopup }
         .overlay { vpnSetupExplanation }
-        .overlay { uploadResultDialog }
-        .onChange(of: showingUploadResult) { shown in
-            // VoiceOver moves to the result when it appears, after the overlay is in the hierarchy.
-            if shown { DispatchQueue.main.async { uploadTitleFocused = true } }
-        }
-        .onChange(of: model.uploadResult == nil) { closed in
-            if closed { logsFocused = true }
+        .onChange(of: model.uploadResult?.reference) { reference in
+            // The line appears without taking focus; VoiceOver hears the number, and
+            // after Close focus returns to the logs.
+            if let reference { announce("Logs uploaded \(reference)") } else { logsFocused = true }
         }
         .preferredColorScheme(.light)
 #if os(macOS)
@@ -417,7 +413,7 @@ public struct DobbyRootView: View {
                     // Scroll it within the space left after reserving real log
                     // content, rather than pushing the connection controls off screen.
                     ScrollView {
-                        DobbyUploadLines(model: model).background(GeometryReader { content in
+                        DobbyUploadLines(model: model, copy: copyUploadReference).background(GeometryReader { content in
                             Color.clear.preference(key: LogActionsHeight.self, value: content.size.height)
                         })
                     }
@@ -434,10 +430,10 @@ public struct DobbyRootView: View {
             }
             .frame(minHeight: pt(60))
 #else
-            DobbyUploadLines(model: model)
+            DobbyUploadLines(model: model, copy: copyUploadReference)
             DobbyLogView(
                 entries: model.logEntries, following: $followingLogs, clear: model.clearRevision,
-                interactive: !showingError && !showingUploadResult, onSendLogs: sendLogs,
+                interactive: !showingError, onSendLogs: sendLogs,
                 onUploadLogs: model.snapshot.logsUploadAvailable ? { model.startLogsUpload() } : nil,
                 onClear: { followingLogs = true; model.clearLogs() },
                 onReadingPositionRestored: model.recordMacLogRestore,
@@ -449,26 +445,6 @@ public struct DobbyRootView: View {
 #endif
         }
         .background(Color.surface.ignoresSafeArea(edges: .bottom))
-    }
-
-    /// Waits behind the other dialogs and while the app is in the background or the window is not focused.
-    private var showingUploadResult: Bool {
-#if os(iOS)
-        let foreground = scenePhase == .active
-#else
-        let foreground = controlActiveState != .inactive
-#endif
-        return model.uploadResultVisible(foreground: foreground)
-    }
-
-    @ViewBuilder
-    private var uploadResultDialog: some View {
-        if showingUploadResult, let result = model.uploadResult {
-            DobbyUploadResultDialog(
-                result: result, stacked: sizeCategory.isAccessibilityCategory, titleFocus: $uploadTitleFocused,
-                copy: { copyUploadReference(result.reference) }, close: model.closeUploadResult
-            )
-        }
     }
 
     private func copyUploadReference(_ text: String) {
@@ -623,14 +599,16 @@ extension DobbyRootView {
         }
     }
 
-    private func announceStatus(_ status: String) {
+    private func announceStatus(_ status: String) { announce(status) }
+
+    private func announce(_ text: String) {
         guard scenePhase == .active else { return }
 #if os(iOS)
-        UIAccessibility.post(notification: .announcement, argument: status)
+        UIAccessibility.post(notification: .announcement, argument: text)
 #elseif os(macOS)
         if let window = NSApp.mainWindow {
             NSAccessibility.post(element: window, notification: .announcementRequested, userInfo: [
-                .announcement: status, .priority: NSAccessibilityPriorityLevel.medium.rawValue,
+                .announcement: text, .priority: NSAccessibilityPriorityLevel.medium.rawValue,
             ])
         }
 #endif
@@ -665,16 +643,25 @@ private struct ErrorDetailHeight: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
-/// "Uploading logs…" or the upload failure: one line above the logs in the app's
-/// text style. A finished upload opens the result dialog instead, so nothing stays here.
+/// "Uploading logs…", "Uploaded: <number>" with Copy and Close, or the upload
+/// failure with Close: one line above the logs in the app's text style. Nothing
+/// covers the screen; the logs and the main buttons stay usable.
 private struct DobbyUploadLines: View {
     @ObservedObject var model: DobbySessionViewModel
+    let copy: (String) -> Void
 
     var body: some View {
         VStack(spacing: 0) {
             if !model.uploadError.isEmpty {
-                DobbyLogActionLine(text: model.uploadError, textID: "logs.upload.error", action: "Close",
-                                   actionID: "logs.upload.error.close", perform: model.dismissUploadError)
+                DobbyLogActionLine(text: model.uploadError, textID: "logs.upload.error", actions: [
+                    .init(title: "Close", label: "Close upload error", id: "logs.upload.error.close", perform: model.dismissUploadError),
+                ])
+            }
+            if let result = model.uploadResult {
+                DobbyLogActionLine(text: "Uploaded: \(result.reference)", textID: "logs.upload.result", actions: [
+                    .init(title: "Copy", label: "Copy upload number", id: "logs.upload.copy") { copy(result.reference) },
+                    .init(title: "Close", label: "Close upload result", id: "logs.upload.close", perform: model.closeUploadResult),
+                ])
             }
             if !model.uploadStatus.isEmpty {
                 DobbyLogActionLine(text: model.uploadStatus, textID: "logs.upload.status")
@@ -684,99 +671,59 @@ private struct DobbyUploadLines: View {
     }
 }
 
-/// Upload progress or failure above the logs, in the app's text style.
+/// One upload line above the logs: the text, then its underlined actions. At
+/// accessibility text sizes the text wraps and the actions move below it.
 private struct DobbyLogActionLine: View {
+    struct Action {
+        let title: String
+        let label: String
+        let id: String
+        let perform: () -> Void
+    }
+
+    @Environment(\.sizeCategory) private var sizeCategory
     let text: String
     let textID: String
-    var action: String?
-    var actionID = ""
-    var perform: () -> Void = {}
+    var actions: [Action] = []
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: pt(10)) {
-            Text(text)
-                .dobbyFont(13)
-                .foregroundColor(.ink)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier(textID)
-            if let action {
-                Button(action: perform) {
-                    Text(action).underline().dobbyFont(12, .semibold).foregroundColor(.ink)
+        Group {
+            if sizeCategory.isAccessibilityCategory {
+                VStack(alignment: .leading, spacing: pt(6)) {
+                    label
+                    HStack(spacing: pt(16)) { buttons }
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier(actionID)
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: pt(10)) {
+                    label
+                    buttons
+                }
             }
         }
         .padding(.horizontal, pt(12))
         .padding(.vertical, pt(8))
         .accessibilityElement(children: .contain)
     }
-}
 
-/// Opens by itself when an upload finishes. The upload address is not shown;
-/// it is in the logs (`ui.logs_upload`).
-private struct DobbyUploadResultDialog: View {
-    let result: DobbyUploadReference
-    let stacked: Bool
-    let titleFocus: AccessibilityFocusState<Bool>.Binding
-    let copy: () -> Void
-    let close: () -> Void
-
-    var body: some View {
-        ZStack {
-            Color.black.opacity(0.32).ignoresSafeArea()
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack(spacing: pt(10)) {
-                        SockIcon(holey: false).frame(width: pt(26), height: pt(32.5))
-                        Text("Logs uploaded").dobbyFont(18, .semibold).foregroundColor(.ink)
-                            .accessibilityAddTraits(.isHeader)
-                            .accessibilityIdentifier("logs.upload.title")
-                            .accessibilityFocused(titleFocus)
-                    }
-                    Text("Send this number to support")
-                        .dobbyFont(14)
-                        .foregroundColor(.muted)
-                        .padding(.top, pt(8))
-                    Text(result.reference)
-                        .dobbyFont(14, design: .monospaced)
-                        .foregroundColor(.ink)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, pt(10))
-                        .padding(.vertical, pt(8))
-                        .overlay(RoundedRectangle(cornerRadius: pt(6)).stroke(Color.rule, lineWidth: 1))
-                        .padding(.top, pt(10))
-                        .accessibilityIdentifier("logs.upload.reference")
-                    Group {
-                        if stacked {
-                            VStack(spacing: pt(8)) { actions }
-                        } else {
-                            HStack(spacing: pt(8)) { actions }
-                        }
-                    }
-                    .padding(.top, pt(14))
-                }
-                .padding(EdgeInsets(top: pt(16), leading: pt(16), bottom: pt(12), trailing: pt(16)))
-                .background(Color.surface, in: buttonShape)
-                .overlay(buttonShape.stroke(Color.ink, lineWidth: 1.5))
-                .frame(maxWidth: 420)
-                .padding(.horizontal, pt(24))
-                .padding(.vertical, pt(12))
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier("logs.upload.dialog")
-                .accessibilityAddTraits(.isModal)
-            }
-            .accessibilityIdentifier("logs.upload.dialog.scroll")
-        }
+    private var label: some View {
+        Text(text)
+            .dobbyFont(13)
+            .foregroundColor(.ink)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier(textID)
     }
 
-    @ViewBuilder
-    private var actions: some View {
-        DialogButton(title: "Copy", filled: true, action: copy).accessibilityIdentifier("logs.upload.copy")
-        DialogButton(title: "Close", filled: false, action: close).accessibilityIdentifier("logs.upload.close")
+    private var buttons: some View {
+        ForEach(actions, id: \.id) { action in
+            Button(action: action.perform) {
+                Text(action.title).underline().dobbyFont(12, .semibold).foregroundColor(.ink)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(action.label)
+            .accessibilityIdentifier(action.id)
+        }
     }
 }
 

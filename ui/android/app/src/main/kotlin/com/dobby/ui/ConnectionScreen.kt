@@ -4,6 +4,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -409,20 +411,9 @@ private fun Logs(controller: SessionController, modifier: Modifier) {
     val density = LocalDensity.current
     var menuAt by remember { mutableStateOf<IntOffset?>(null) }
     val uploadAction = remember { intArrayOf(-1) }
-    if (state.showUploadSuccess) {
-        AlertDialog(
-            onDismissRequest = { controller.dismissUploadSuccess() },
-            title = { Text("Logs uploaded") },
-            text = { Column {
-                Text("Send this number to support")
-                Text(state.uploadedReference, Modifier.padding(top = 8.dp).testTag("logs.upload.success"), fontFamily = FontFamily.Monospace)
-            } },
-            confirmButton = { TextButton(onClick = { controller.copyUploadReference() }, modifier = Modifier.testTag("logs.upload.success.copy")) { Text("Copy") } },
-            dismissButton = { TextButton(onClick = { controller.dismissUploadSuccess() }, modifier = Modifier.testTag("logs.upload.success.close")) { Text("Close") } },
-        )
-    }
     Column(modifier.fillMaxWidth().background(Surface)) {
         Box(Modifier.fillMaxWidth().height(1.5.dp).background(Ink))
+        UploadLine(controller)
         Box(Modifier.fillMaxWidth().weight(1f)) {
             AndroidView(
                 factory = { context ->
@@ -448,11 +439,44 @@ private fun Logs(controller: SessionController, modifier: Modifier) {
                 LogsMenu(controller, position, close = { menuAt = null })
             }
         }
-        if (state.uploadingLogs) {
-            Text("Uploading logs…", Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp).testTag("logs.upload.progress"))
-        }
         Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
     }
+}
+
+// "Uploading logs…", then "Uploaded: <number>" with Copy and Close: one line above the logs
+// in the app's text style. Nothing covers the screen; the logs and the main button stay usable.
+@Composable
+private fun UploadLine(controller: SessionController) {
+    val state = controller.state
+    val reference = state.uploadedReference
+    val view = LocalView.current
+    LaunchedEffect(reference) {
+        @Suppress("DEPRECATION") // TalkBack hears the number once when the line appears.
+        if (reference.isNotEmpty()) view.announceForAccessibility("Logs uploaded $reference")
+    }
+    val line = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
+    if (state.uploadingLogs) {
+        Text("Uploading logs…", line.testTag("logs.upload.progress"), color = Ink, fontSize = 13.sp)
+    } else if (reference.isNotEmpty()) {
+        FlowRow(line, horizontalArrangement = Arrangement.spacedBy(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Uploaded: $reference", Modifier.testTag("logs.upload.success"), color = Ink, fontSize = 13.sp)
+            UploadAction("Copy", "Copy upload number", "logs.upload.success.copy") { controller.copyUploadReference() }
+            UploadAction("Close", "Close upload result", "logs.upload.success.close") { controller.dismissUploadSuccess() }
+        }
+    }
+}
+
+@Composable
+private fun UploadAction(title: String, label: String, tag: String, onClick: () -> Unit) {
+    Text(
+        title,
+        color = Ink,
+        fontSize = 12.sp,
+        fontWeight = FontWeight.SemiBold,
+        textDecoration = TextDecoration.Underline,
+        modifier = Modifier.testTag(tag).clickable(role = Role.Button, onClickLabel = label, onClick = onClick)
+            .semantics { contentDescription = label }.padding(vertical = 4.dp),
+    )
 }
 
 // The logs menu opens at the double-tap point as one panel in the app's button style:

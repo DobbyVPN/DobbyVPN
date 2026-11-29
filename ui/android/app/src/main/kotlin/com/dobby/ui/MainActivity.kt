@@ -701,7 +701,6 @@ internal data class ScreenState(
     val exportingLogs: Boolean = false,
     val uploadingLogs: Boolean = false,
     val uploadedReference: String = "",
-    val showUploadSuccess: Boolean = false,
     // An import link waits here until the user confirms that it may replace the saved subscription.
     val pendingImport: String? = null,
 )
@@ -1447,7 +1446,7 @@ internal class SessionController(
         val selected = latest
         val attempt = LogUploader(activity.applicationContext)
         uploader = attempt
-        state = state.copy(uploadingLogs = true, uploadError = "")
+        state = state.copy(uploadingLogs = true, uploadError = "", uploadedReference = "")
         uploadWorker.execute {
             val outcome = runCatching { attempt.upload(selected.sessionId, selected.digest) }
             NativeVpnBridge.recordDiagnostic(activity.applicationContext, "logs.upload_completed",
@@ -1459,14 +1458,13 @@ internal class SessionController(
                     // The number is shown once, right after the upload; it is not kept.
                     state = state.copy(uploadingLogs = false,
                         uploadedReference = outcome.getOrNull()?.reference.orEmpty(),
-                        showUploadSuccess = outcome.isSuccess,
                         uploadError = outcome.exceptionOrNull()?.message.orEmpty())
                 }
             }
         }
     }
 
-    fun dismissUploadSuccess() { state = state.copy(showUploadSuccess = false, uploadedReference = "") }
+    fun dismissUploadSuccess() { state = state.copy(uploadedReference = "") }
     fun copyUploadReference() { clipboard.setPrimaryClip(ClipData.newPlainText("DobbyVPN logs", state.uploadedReference)) }
 
     fun close() {
