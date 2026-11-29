@@ -9,6 +9,10 @@ on:
       android_pairing:
         value: ${{ jobs.qualification.outputs.android_pairing }}
     inputs:
+      android_native_case:
+        description: Single native case for focused diagnostics; Test leaves empty.
+        type: string
+        default: ''
       diagnostic_scenario:
         description: Optional Android scenario or isolated N11 diagnosis; Test leaves empty.
         type: string
@@ -87,6 +91,7 @@ jobs:
       DOBBYVPN_COMMIT_SHA: ${{ inputs.source_sha }}
       SELECTED_BUILD_RUN_ID: ${{ inputs.build_run_id }}
       ANDROID_DIAGNOSTIC_SCENARIO: ${{ inputs.diagnostic_scenario }}
+      ANDROID_NATIVE_CASE: ${{ inputs.android_native_case }}
     steps:
       - name: Initialize runner-local qualification paths
         shell: bash
@@ -966,6 +971,7 @@ jobs:
           sleep 2
 
       - name: Run canonical test set against exact selected package
+        if: inputs.android_native_case == ''
         id: functional
         env:
           DIAGNOSTIC_SCENARIO: ${{ inputs.diagnostic_scenario }}
@@ -1031,7 +1037,7 @@ jobs:
             run_with_functional_capture env python3 -m torturer_runner.desktop_platform "${release_args[@]}"
           fi
       - name: Exercise Android sustained load with native log interaction
-        if: inputs.platform == 'android' && inputs.diagnostic_scenario == ''
+        if: inputs.platform == 'android' && inputs.diagnostic_scenario == '' && inputs.android_native_case == ''
         working-directory: torturer
         shell: bash
         run: |
