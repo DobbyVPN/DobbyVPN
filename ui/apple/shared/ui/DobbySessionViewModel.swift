@@ -47,7 +47,8 @@ public enum DobbyProfileStatus: String {
 
 @MainActor
 public final class DobbySessionViewModel: ObservableObject {
-    @Published public private(set) var snapshot = DobbySessionSnapshot.empty
+    @Published public private(set) var snapshot = DobbySessionSnapshot.empty { didSet { reconnect.observe(snapshot, busy: busy) } }
+    var reconnect = ReconnectStatus() // read by reconnectText(now:) in DobbySessionClient.swift
     @Published public private(set) var busy = false
     @Published public private(set) var error = ""
     @Published public private(set) var importError = ""
@@ -65,6 +66,7 @@ public final class DobbySessionViewModel: ObservableObject {
     @Published var uploadStatus = ""
     @Published var uploadError = ""
     @Published var latestUpload: DobbyUploadReference?
+    @Published var uploadResult: DobbyUploadReference?
     private var uploadTask: Task<Void, Never>?
     private var uploadCancellation: DobbyUploadCancellation?
     private let uploadReferenceKey = "DobbyVPN.latestLogUpload"
@@ -124,9 +126,7 @@ public final class DobbySessionViewModel: ObservableObject {
     ) {
         self.client = client
         self.debounceScheduler = debounceScheduler
-        if let data = UserDefaults.standard.data(forKey: uploadReferenceKey) {
-            latestUpload = try? JSONDecoder().decode(DobbyUploadReference.self, from: data)
-        }
+        latestUpload = DobbyLatestUploadFile.load(forLog: client.uiDiagnosticPath, defaultsKey: uploadReferenceKey)
         if !Self.cleanedUploadDirectories {
             Self.cleanedUploadDirectories = true
             do { try DobbyUploadDirectory.removeAbandoned() }
@@ -169,7 +169,7 @@ public final class DobbySessionViewModel: ObservableObject {
         snapshot.configured && snapshot.sequence >= acceptedSequence && !sourceIsDirty && !loading && (loadError.isEmpty || snapshot.sourceURL == sourceText)
     }
 
-    private var protectedRetryState: Bool {
+    var protectedRetryState: Bool {
         snapshot.state == "FAILED" && snapshot.vpnActive && snapshot.canRetry && snapshot.primaryAction == "RETRY"
     }
 
@@ -436,6 +436,7 @@ public final class DobbySessionViewModel: ObservableObject {
     }
 
     private func performCommand(index: Int?, stopping: Bool, retrying: Bool = false) {
+        reconnect.userActed()
         if stopping { acknowledgeDisplayedTransportFailure() } else { resetClosedFailures() }
         busy = true
         setError("", origin: .other)
@@ -676,8 +677,10 @@ extension DobbySessionViewModel {
                 self.uploadStatus = "Uploading logs…"
                 try await uploadDiagnostics(preparation, file: file)
                 let result = DobbyUploadReference(reference: preparation.reference, completed: Date(), provider: preparation.provider)
-                self.latestUpload = result
-                UserDefaults.standard.set(try JSONEncoder().encode(result), forKey: self.uploadReferenceKey)
+                self.finishUpload(result)
+                // The upload already succeeded; failing to save the reference must not be reported as a failed upload.
+                do { try DobbyLatestUploadFile.save(result, forLog: client.uiDiagnosticPath, defaultsKey: self.uploadReferenceKey) }
+                catch { self.recordError("Could not save latest upload reference: \(String(reflecting: error))") }
             } catch is CancellationError {
                 self.uploadError = "Log upload cancelled"
             } catch {
@@ -727,6 +730,7 @@ extension DobbySessionViewModel {
     private var connected: Bool { snapshot.primaryAction == "STOP" }
 
     public var mainActionTitle: String {
+        if vpnPermissionNeeded { return "Allow VPN" }
         if protectedRetryState { return busy ? "Retrying…" : "Retry" }
         if !networkCanBeStopped { return busy ? "Connecting…" : "Auto connect" }
         if snapshot.state == "CONNECTED" && snapshot.pendingTarget == nil { return "Disconnect" }
@@ -734,10 +738,11 @@ extension DobbySessionViewModel {
         return busy ? "Stopping…" : "Stop"
     }
 
-    public var mainActionEnabled: Bool { canRetryActiveSelection || canStop || canAct() }
+    public var mainActionEnabled: Bool { canRetryVPNSetup || canRetryActiveSelection || canStop || canAct() }
 
     public func mainAction() {
-        if protectedRetryState { retryActiveSelection() }
+        if vpnPermissionNeeded { retryVPNSetup() }
+        else if protectedRetryState { retryActiveSelection() }
         else if networkCanBeStopped { stop() }
         else { performPrimaryAction() }
     }

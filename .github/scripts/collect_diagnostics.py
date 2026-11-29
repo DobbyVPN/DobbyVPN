@@ -83,7 +83,7 @@ def _source_files(source: Path, errors: list[Exception]) -> list[Path]:
     return sorted(files)
 
 
-def collect(sources: list[Path], output: Path) -> list[dict[str, object]]:
+def collect(sources: list[Path], output: Path, *, partial_setup: bool = False) -> list[dict[str, object]]:
     if output.exists():
         raise CollectionError("diagnostics output already exists")
     output_resolved = output.resolve()
@@ -93,6 +93,15 @@ def collect(sources: list[Path], output: Path) -> list[dict[str, object]]:
     seen_destinations: set[Path] = set()
     errors: list[Exception] = []
     for source in sources:
+        if partial_setup:
+            try:
+                source.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                error.add_note(f"diagnostics source could not be inspected: {source}")
+                errors.append(error)
+                continue
         if not source.is_dir() or source.is_symlink():
             errors.append(CollectionError(f"diagnostics source is unavailable: {source}"))
             continue
@@ -159,7 +168,7 @@ def collect(sources: list[Path], output: Path) -> list[dict[str, object]]:
         raise CollectionError("diagnostics collection encountered failures") from ExceptionGroup(
             "diagnostic collection failures", errors,
         )
-    if not records:
+    if not records and not partial_setup:
         raise CollectionError("diagnostics sources contain no readable files")
     return records
 
@@ -168,8 +177,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, action="append", required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--partial-setup", action="store_true",
+                        help="allow uncreated or empty sources when input setup failed")
     args = parser.parse_args(argv)
-    collect(args.source, args.output)
+    collect(args.source, args.output, partial_setup=args.partial_setup)
     return 0
 
 

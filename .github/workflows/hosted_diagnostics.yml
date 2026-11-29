@@ -1,0 +1,156 @@
+name: Hosted native diagnostics
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: Successful main Build supplying the unchanged package under diagnosis.
+        required: true
+        type: string
+      torturer_sha:
+        description: Exact reviewed private test revision.
+        required: true
+        type: string
+      platform:
+        required: true
+        type: choice
+        options: [linux, windows, android, ios, macos-source]
+      android_native_case:
+        description: Single Android native case; empty exercises the ordinary hosted mini lane.
+        type: string
+        default: ''
+      ios_shard:
+        description: iOS Simulator shard to exercise when platform is ios.
+        type: choice
+        options: [logs, interaction, subscription]
+        default: logs
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: hosted-native-diagnostics-${{ inputs.platform }}
+  cancel-in-progress: false
+
+jobs:
+  bind:
+    name: Bind diagnostic packages and tests
+    runs-on: ubuntu-24.04
+    environment: release-tests
+    timeout-minutes: 10
+    outputs:
+      source_sha: ${{ steps.bind.outputs.source_sha }}
+      packages: ${{ steps.bind.outputs.packages }}
+      torturer_sha: ${{ inputs.torturer_sha }}
+      tree: ${{ steps.bind.outputs.tree }}
+    steps:
+      - name: Require main and exact diagnostic selection
+        env:
+          TORTURER_SHA: ${{ inputs.torturer_sha }}
+          PLATFORM: ${{ inputs.platform }}
+          ANDROID_NATIVE_CASE: ${{ inputs.android_native_case }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$TORTURER_SHA" =~ ^[0-9a-f]{40}$ ]]
+          case "$PLATFORM" in linux|windows|ios|macos-source) test -z "$ANDROID_NATIVE_CASE" ;; android) ;; *) exit 1 ;; esac
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: DobbyVPN/Torturer
+          ref: ${{ inputs.torturer_sha }}
+          path: torturer
+          ssh-key: ${{ secrets.TORTURER_READ_KEY }}
+          persist-credentials: false
+      - name: Bind completed Build and exact private tree
+        id: bind
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          TORTURER_SHA: ${{ inputs.torturer_sha }}
+          ANDROID_NATIVE_CASE: ${{ inputs.android_native_case }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          from pathlib import Path
+          sys.path[:0] = [".github/scripts/release", "torturer"]
+          from package_readiness import package_snapshot
+          from release_guard import tests_tree_sha256
+          from torturer_runner.native_cases import validate_native_cases
+          if subprocess.check_output(["git", "-C", "torturer", "rev-parse", "HEAD"], text=True).strip() != os.environ["TORTURER_SHA"]:
+              raise SystemExit("private tests differ from selection")
+          if os.environ["ANDROID_NATIVE_CASE"]:
+              validate_native_cases("android", "mini", [os.environ["ANDROID_NATIVE_CASE"]])
+          build, packages = package_snapshot(os.environ["GITHUB_REPOSITORY"], int(os.environ["BUILD_RUN_ID"]), Path(os.environ["RUNNER_TEMP"]) / "build-manifest")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"source_sha={build['source_sha']}\npackages={json.dumps(packages, separators=(',', ':'))}\ntree={tests_tree_sha256(Path('torturer'))}\n")
+          print("Focused diagnostic only; no Test result or release-guard mutation")
+          PY
+
+  android_test_inputs:
+    if: inputs.platform == 'android'
+    needs: bind
+    secrets: inherit
+    uses: ./.github/workflows/android_test_inputs.yml
+    with:
+      torturer_sha: ${{ needs.bind.outputs.torturer_sha }}
+      torturer_tree_sha256: ${{ needs.bind.outputs.tree }}
+      build_run_id: ${{ inputs.build_run_id }}
+      source_sha: ${{ needs.bind.outputs.source_sha }}
+
+  fixture_host:
+    if: ${{ !cancelled() && inputs.platform != 'ios' && inputs.platform != 'macos-source' && needs.bind.result == 'success' && (inputs.platform != 'android' || needs.android_test_inputs.result == 'success') }}
+    needs: [bind, android_test_inputs]
+    secrets: inherit
+    uses: ./.github/workflows/fixture_host.yml
+    with:
+      source_sha: ${{ needs.bind.outputs.source_sha }}
+      torturer_sha: ${{ needs.bind.outputs.torturer_sha }}
+      torturer_tree_sha256: ${{ needs.bind.outputs.tree }}
+      fixture_key: ${{ inputs.platform }}
+      freshness_jobs: '[]'
+      consumer_names: '["diagnose / Hosted mini / ${{ inputs.platform }} / default"]'
+
+  diagnose:
+    if: ${{ !cancelled() && inputs.platform != 'ios' && inputs.platform != 'macos-source' && needs.bind.result == 'success' && (inputs.platform != 'android' || needs.android_test_inputs.result == 'success') }}
+    needs: [bind, android_test_inputs]
+    secrets: inherit
+    uses: ./.github/workflows/qualification_platform.yml
+    with:
+      build_packages: ${{ toJSON(fromJSON(needs.bind.outputs.packages)[inputs.platform]) }}
+      torturer_sha: ${{ needs.bind.outputs.torturer_sha }}
+      torturer_tree_sha256: ${{ needs.bind.outputs.tree }}
+      platform: ${{ inputs.platform }}
+      android_native_case: ${{ inputs.android_native_case }}
+      android_companion_manifest_sha256: ${{ needs.android_test_inputs.outputs.manifest_sha256 }}
+      android_companion_producer_attempt: ${{ needs.android_test_inputs.outputs.producer_attempt }}
+      build_run_id: ${{ inputs.build_run_id }}
+      source_sha: ${{ needs.bind.outputs.source_sha }}
+      fixture_artifact_name: vpn-fixtures-${{ github.run_id }}-${{ inputs.platform }}-attempt-${{ github.run_attempt }}
+      fixture_host_name: fixture_host / Serve fixtures / ${{ inputs.platform }}
+
+  ios_diagnose:
+    if: inputs.platform == 'ios'
+    needs: bind
+    secrets: inherit
+    uses: ./.github/workflows/ios_simulator_test.yml
+    with:
+      source_sha: ${{ needs.bind.outputs.source_sha }}
+      torturer_sha: ${{ needs.bind.outputs.torturer_sha }}
+      torturer_tree_sha256: ${{ needs.bind.outputs.tree }}
+      shard: ${{ inputs.ios_shard }}
+
+  source_diagnose:
+    if: inputs.platform == 'macos-source'
+    needs: bind
+    secrets: inherit
+    uses: ./.github/workflows/source_tests.yml
+    with:
+      runner: macos-15
+      checks: go-native-runtime
+      source_sha: ${{ needs.bind.outputs.source_sha }}
+      torturer_sha: ${{ needs.bind.outputs.torturer_sha }}
+      torturer_tree_sha256: ${{ needs.bind.outputs.tree }}

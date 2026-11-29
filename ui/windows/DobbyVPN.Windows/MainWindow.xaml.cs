@@ -79,6 +79,8 @@ public sealed partial class MainWindow : Window
         FocusSink.LostFocus += (_, _) => FocusSink.IsTabStop = false;
         Root.Loaded += (_, _) =>
         {
+            Root.XamlRoot.Changed -= OnXamlRootChanged;
+            Root.XamlRoot.Changed += OnXamlRootChanged;
             if (ErrorShown) KeepFocusInError();
             else ClearFocus();
         };
@@ -254,14 +256,23 @@ public sealed partial class MainWindow : Window
     [DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr window);
 
+    private double _minimumSizeScale;
+
+    // The minimum size is in physical pixels, so it is recomputed when the window moves to a monitor with another DPI.
+    private void ApplyMinimumSize(double scale)
+    {
+        if (scale == _minimumSizeScale || AppWindow.Presenter is not OverlappedPresenter presenter) return;
+        _minimumSizeScale = scale;
+        presenter.PreferredMinimumWidth = (int)(320 * scale);
+        presenter.PreferredMinimumHeight = (int)(460 * scale);
+    }
+
+    private void OnXamlRootChanged(XamlRoot sender, XamlRootChangedEventArgs args) => ApplyMinimumSize(sender.RasterizationScale);
+
     private void SizeWindow()
     {
         var scale = GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this)) / 96.0;
-        if (AppWindow.Presenter is OverlappedPresenter presenter)
-        {
-            presenter.PreferredMinimumWidth = (int)(320 * scale);
-            presenter.PreferredMinimumHeight = (int)(460 * scale);
-        }
+        ApplyMinimumSize(scale);
         AppWindow.ResizeClient(new SizeInt32((int)(380 * scale), (int)(680 * scale)));
         var area = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary).WorkArea;
         AppWindow.Move(new PointInt32(area.X + (area.Width - AppWindow.Size.Width) / 2, area.Y + (area.Height - AppWindow.Size.Height) / 2));
@@ -1388,7 +1399,12 @@ public sealed partial class MainWindow : Window
         [JsonPropertyName("max_bytes")] public long MaxBytes { get; init; }
     }
 
-    private sealed record LastLogUpload(string Reference, string Provider, DateTimeOffset Time);
+    // Same file and JSON as dobby-cli (`<ui log>.upload`), so an upload made in either place is visible in both.
+    private sealed record LastLogUpload(
+        [property: JsonPropertyName("reference"), JsonRequired] string Reference,
+        [property: JsonPropertyName("provider"), JsonRequired] string Provider,
+        [property: JsonPropertyName("time"), JsonRequired] DateTimeOffset Time);
+    private static string LatestUploadPath => NativeDiagnostics.Current.UiPath + ".upload";
     private static string LogUploadDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DobbyVPN", "LogUploads");
     private void RestoreLogUpload()
     {
@@ -1418,10 +1434,10 @@ public sealed partial class MainWindow : Window
                 }
             }
             finally { if (acquired) cleanupGate.ReleaseMutex(); }
-            var metadata = Path.Combine(LogUploadDirectory, "latest.json");
+            var metadata = LatestUploadPath;
             if (!File.Exists(metadata)) return;
             var latest = JsonSerializer.Deserialize<LastLogUpload>(File.ReadAllText(metadata));
-            if (latest is null) return;
+            if (latest is null || string.IsNullOrEmpty(latest.Reference) || latest.Provider is null) return;
             _lastLogReference = latest.Reference;
             UploadStatusText.Text = $"Uploaded: {latest.Reference} · {latest.Time.LocalDateTime:g} · {latest.Provider}";
             UploadStatusPanel.Visibility = Visibility.Visible;
@@ -1534,10 +1550,20 @@ public sealed partial class MainWindow : Window
             CopyUploadItem.Text = $"Copy upload {latest.Reference} ({latest.Time.LocalDateTime:g})";
             CopyUploadItem.Visibility = Visibility.Visible;
             ShareUploadItem.Visibility = Visibility.Visible;
-            var metadata = Path.Combine(directory, "latest.json");
-            var staging = metadata + ".tmp";
-            await File.WriteAllTextAsync(staging, JsonSerializer.Serialize(latest));
-            File.Move(staging, metadata, true);
+            var metadata = LatestUploadPath;
+            Directory.CreateDirectory(Path.GetDirectoryName(metadata)!);
+            // A unique name per write: several windows (or dobby-cli) may save at the same time.
+            var staging = metadata + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                await File.WriteAllTextAsync(staging, JsonSerializer.Serialize(latest));
+                File.Move(staging, metadata, true);
+            }
+            finally
+            {
+                try { File.Delete(staging); }
+                catch (Exception error) { _diagnostics.Record(error.ToString(), "logs.upload.latest.cleanup"); }
+            }
         }
         catch (OperationCanceledException) when (upload.IsCancellationRequested) { UploadStatusPanel.Visibility = Visibility.Collapsed; }
         catch (Exception error) when (!_lifetime.IsClosing)
