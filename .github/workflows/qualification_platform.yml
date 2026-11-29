@@ -198,6 +198,7 @@ jobs:
           path: ${{ runner.temp }}/private-android-companion
 
       - name: Check package and prepare qualification directories
+        id: qualification_setup
         shell: bash
         run: |
           set -euo pipefail
@@ -1056,7 +1057,7 @@ jobs:
 
 
       - name: Stop Android live ADB diagnostics
-        if: always() && (steps.android_live_diagnostics.outcome == 'success' || steps.android_live_diagnostics.outcome == 'failure')
+        if: always() && (steps.android_live_diagnostics.outcome == 'success' || steps.android_live_diagnostics.outcome == 'failure' || steps.android_live_diagnostics.outcome == 'cancelled')
         continue-on-error: true
         shell: bash
         run: |
@@ -1347,10 +1348,16 @@ jobs:
 
       - name: Collect complete qualification diagnostics
         if: always() && env.QUALIFICATION_SETUP_STARTED == 'true'
+        env:
+          QUALIFICATION_SETUP_OUTCOME: ${{ steps.qualification_setup.outcome }}
         shell: bash
         run: |
           set -euo pipefail
-          python3 .github/scripts/collect_diagnostics.py \
+          setup_args=()
+          if [ "$QUALIFICATION_SETUP_OUTCOME" != success ]; then
+            setup_args+=(--partial-setup)
+          fi
+          python3 .github/scripts/collect_diagnostics.py "${setup_args[@]}" \
             --source "$RESULT_DIR" \
             --source "$RUN_DIR" \
             --output "$ARTIFACT_DIR"
