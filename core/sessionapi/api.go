@@ -346,8 +346,8 @@ type session struct {
 	id           string
 	state        State
 	generation   uint64
-	attemptID string
-	loaded    profileInventory
+	attemptID    string
+	loaded       profileInventory
 	logsEndpoint string
 	sourceError  string
 
