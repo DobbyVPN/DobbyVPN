@@ -668,8 +668,9 @@ public sealed partial class MainWindow : Window
 
     /// <summary>
     /// The tray is as tall as on macOS (trayHeight in DobbyRootView.swift, whose points are these units): room for four
-    /// rows, less in a short window so that the log keeps a quarter of its height. It also gives way when the other
-    /// parts would leave the log less than its minimum. Runs after every layout pass and writes only a changed height.
+    /// rows, less in a short window so that the log keeps a quarter of its height. The log's minimum comes first: when
+    /// the controls and the upload line leave less, the tray shrinks below its own, down to nothing, and its list
+    /// scrolls in what is left. Runs after every layout pass and writes only a changed height.
     /// </summary>
     private void SizeTray()
     {
@@ -680,7 +681,7 @@ public sealed partial class MainWindow : Window
         var tray = Math.Max(Math.Min(height - 135 - height / 4, fourRows), 54);
         var margins = ConnectionsTray.Margin.Top + ConnectionsTray.Margin.Bottom;
         var room = height - ControlsRow.ActualHeight - SeparatorRow.ActualHeight - UploadRow.ActualHeight - LogRow.MinHeight;
-        var wanted = Math.Max(Math.Min(tray + margins, room), ConnectionsTray.MinHeight + margins);
+        var wanted = Math.Max(Math.Min(tray + margins, room), 0);
         if (Math.Abs(TrayRow.Height.Value - wanted) > 0.5) TrayRow.Height = new GridLength(wanted);
     }
 

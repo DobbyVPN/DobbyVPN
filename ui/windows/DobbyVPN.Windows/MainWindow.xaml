@@ -142,7 +142,7 @@
 
         </StackPanel>
 
-        <Border x:Name="ConnectionsTray" Grid.Row="1" Margin="9,6,9,9" MinHeight="54" CornerRadius="10.5" Background="{StaticResource Tray}">
+        <Border x:Name="ConnectionsTray" Grid.Row="1" Margin="9,6,9,9" CornerRadius="10.5" Background="{StaticResource Tray}">
           <Grid>
             <StackPanel x:Name="EmptyState" Spacing="7.5" HorizontalAlignment="Center" VerticalAlignment="Center">
               <local:SockIcon Width="30" Height="37.5"
