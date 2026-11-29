@@ -14,7 +14,7 @@ on:
       platform:
         required: true
         type: choice
-        options: [windows, android]
+        options: [windows, android, ios]
       android_native_case:
         description: Single Android native case; empty exercises the ordinary hosted mini lane.
         type: string
@@ -49,7 +49,7 @@ jobs:
           set -euo pipefail
           test "$GITHUB_REF" = refs/heads/main
           [[ "$TORTURER_SHA" =~ ^[0-9a-f]{40}$ ]]
-          case "$PLATFORM" in windows) test -z "$ANDROID_NATIVE_CASE" ;; android) ;; *) exit 1 ;; esac
+          case "$PLATFORM" in windows|ios) test -z "$ANDROID_NATIVE_CASE" ;; android) ;; *) exit 1 ;; esac
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -97,7 +97,7 @@ jobs:
       source_sha: ${{ needs.bind.outputs.source_sha }}
 
   fixture_host:
-    if: ${{ !cancelled() && needs.bind.result == 'success' && (inputs.platform != 'android' || needs.android_test_inputs.result == 'success') }}
+    if: ${{ !cancelled() && inputs.platform != 'ios' && needs.bind.result == 'success' && (inputs.platform != 'android' || needs.android_test_inputs.result == 'success') }}
     needs: [bind, android_test_inputs]
     secrets: inherit
     uses: ./.github/workflows/fixture_host.yml
@@ -110,7 +110,7 @@ jobs:
       consumer_names: '["diagnose / Hosted mini / ${{ inputs.platform }} / default"]'
 
   diagnose:
-    if: ${{ !cancelled() && needs.bind.result == 'success' && (inputs.platform != 'android' || needs.android_test_inputs.result == 'success') }}
+    if: ${{ !cancelled() && inputs.platform != 'ios' && needs.bind.result == 'success' && (inputs.platform != 'android' || needs.android_test_inputs.result == 'success') }}
     needs: [bind, android_test_inputs]
     secrets: inherit
     uses: ./.github/workflows/qualification_platform.yml
@@ -126,3 +126,14 @@ jobs:
       source_sha: ${{ needs.bind.outputs.source_sha }}
       fixture_artifact_name: vpn-fixtures-${{ github.run_id }}-${{ inputs.platform }}-attempt-${{ github.run_attempt }}
       fixture_host_name: fixture_host / Serve fixtures / ${{ inputs.platform }}
+
+  ios_diagnose:
+    if: inputs.platform == 'ios'
+    needs: bind
+    secrets: inherit
+    uses: ./.github/workflows/ios_simulator_test.yml
+    with:
+      source_sha: ${{ needs.bind.outputs.source_sha }}
+      torturer_sha: ${{ needs.bind.outputs.torturer_sha }}
+      torturer_tree_sha256: ${{ needs.bind.outputs.tree }}
+      shard: logs
