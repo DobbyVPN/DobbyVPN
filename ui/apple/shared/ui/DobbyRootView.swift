@@ -161,8 +161,7 @@ public struct DobbyRootView: View {
 #if os(macOS)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshClipboard()
-            // The window becomes main right after the app turns active.
-            DispatchQueue.main.async { announceUpload() }
+            announceUpload()
         }
 #endif
         .onOpenURL { model.importLink($0) }
@@ -608,13 +607,12 @@ extension DobbyRootView {
 
     /// The upload number is announced once, as soon as it can be heard.
     private func announceUpload() {
-        guard canAnnounce, let text = model.takeUploadAnnouncement() else { return }
-        announce(text)
+        model.announceUpload(audible: canAnnounce, post: announce)
     }
 
     private var canAnnounce: Bool {
 #if os(macOS)
-        scenePhase == .active && NSApp.mainWindow != nil
+        scenePhase == .active || NSApp.isActive
 #else
         scenePhase == .active
 #endif
@@ -624,11 +622,11 @@ extension DobbyRootView {
 #if os(iOS)
         UIAccessibility.post(notification: .announcement, argument: text)
 #elseif os(macOS)
-        if let window = NSApp.mainWindow {
-            NSAccessibility.post(element: window, notification: .announcementRequested, userInfo: [
-                .announcement: text, .priority: NSAccessibilityPriorityLevel.medium.rawValue,
-            ])
-        }
+        // Without a main or key window the app itself carries the announcement.
+        let element: Any = NSApp.mainWindow ?? NSApp.keyWindow ?? NSApp
+        NSAccessibility.post(element: element, notification: .announcementRequested, userInfo: [
+            .announcement: text, .priority: NSAccessibilityPriorityLevel.medium.rawValue,
+        ])
 #endif
     }
 }
