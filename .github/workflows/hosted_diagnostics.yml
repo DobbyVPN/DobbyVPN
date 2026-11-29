@@ -19,6 +19,11 @@ on:
         description: Single Android native case; empty exercises the ordinary hosted mini lane.
         type: string
         default: ''
+      ios_shard:
+        description: iOS Simulator shard to exercise when platform is ios.
+        type: choice
+        options: [logs, interaction, subscription]
+        default: logs
 
 permissions:
   contents: read
@@ -136,4 +141,4 @@ jobs:
       source_sha: ${{ needs.bind.outputs.source_sha }}
       torturer_sha: ${{ needs.bind.outputs.torturer_sha }}
       torturer_tree_sha256: ${{ needs.bind.outputs.tree }}
-      shard: logs
+      shard: ${{ inputs.ios_shard }}
