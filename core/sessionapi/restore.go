@@ -19,12 +19,13 @@ type ActivationStore interface {
 }
 
 type savedActivation struct {
-	Version int       `json:"version"`
-	Enabled bool      `json:"enabled"`
-	Mode    StartMode `json:"mode"`
-	Index   int       `json:"index"`
-	Digest  string    `json:"digest,omitempty"`
-	Source  string    `json:"source,omitempty"`
+	Version        int       `json:"version"`
+	Enabled        bool      `json:"enabled"`
+	ProtectionOnly bool      `json:"protection_only,omitempty"`
+	Mode           StartMode `json:"mode"`
+	Index          int       `json:"index"`
+	Digest         string    `json:"digest,omitempty"`
+	Source         string    `json:"source,omitempty"`
 }
 
 func (s FileSourceStore) LoadActivation(ctx context.Context) ([]byte, error) {
@@ -44,6 +45,12 @@ func decodeActivation(raw []byte) (savedActivation, error) {
 	if err := json.Unmarshal(raw, &saved); err != nil {
 		return saved, failureWithCause(FailureMalformedConfig, "saved activation is invalid", err)
 	}
+	if saved.ProtectionOnly {
+		if saved != (savedActivation{Version: 2, ProtectionOnly: true}) {
+			return savedActivation{}, failure(FailureMalformedConfig, "saved protection-only activation is invalid")
+		}
+		return saved, nil
+	}
 	if !saved.Enabled && (saved.Version == 1 || saved.Version == 2 && saved.Source == "") {
 		return saved, nil
 	}
@@ -58,14 +65,16 @@ func decodeActivation(raw []byte) (savedActivation, error) {
 
 // Called with session.mu held, in the same order as accepted Start/Stop
 // commands. Internal health recovery and OS teardown do not change user intent.
-func (m *Manager) saveActivationLocked(ctx context.Context, kind ConfigSourceKind, source, digest string, target StartTarget) error {
+func (m *Manager) saveActivationLocked(ctx context.Context, inventory profileInventory, target StartTarget) error {
 	store, ok := m.sourceStore.(ActivationStore)
 	if !ok {
 		return nil
 	}
-	saved := savedActivation{Version: 2}
-	if kind == ConfigSourceURL && source != "" {
-		saved = savedActivation{Version: 2, Enabled: true, Mode: target.Mode, Index: target.Index, Digest: digest, Source: source}
+	// Inline configuration stays in memory. Retain just the user's protection
+	// intent so a new service does not mistake a restart for explicit Stop.
+	saved := savedActivation{Version: 2, ProtectionOnly: m.protection != nil}
+	if inventory.sourceKind == ConfigSourceURL && inventory.sourceURL != "" {
+		saved = savedActivation{Version: 2, Enabled: true, Mode: target.Mode, Index: target.Index, Digest: inventory.digest, Source: inventory.sourceURL}
 	}
 	raw, err := json.Marshal(saved)
 	if err == nil {
@@ -136,6 +145,9 @@ func (m *Manager) restoreAttempt(ctx context.Context, onlyPreviouslyEnabled bool
 	if err != nil {
 		return StartResult{}, err
 	}
+	if saved.ProtectionOnly && m.protection != nil {
+		return StartResult{}, m.restoreInlineProtection(ctx, s, sequence, epoch)
+	}
 	if !saved.Enabled && (onlyPreviouslyEnabled || saved.Version == 1 || saved.Source == "") {
 		return StartResult{}, m.reconcileDisabledRestore(ctx, s, epoch)
 	}
@@ -159,6 +171,13 @@ func (m *Manager) restoreAttempt(ctx context.Context, onlyPreviouslyEnabled bool
 	return result, waitForRestoredNetwork(ctx, s, result.Generation)
 }
 
+func (m *Manager) restoreInlineProtection(ctx context.Context, s *session, sequence, epoch uint64) error {
+	if _, err := m.prepareRestoreProtection(ctx, s, sequence, epoch); err != nil {
+		return err
+	}
+	return failure(FailurePlatform, "VPN protection is still active. Reapply the inline configuration to reconnect, or Stop to restore ordinary connectivity.")
+}
+
 func (m *Manager) loadRestoreActivation(ctx context.Context, store ActivationStore) (savedActivation, error) {
 	raw, err := store.LoadActivation(ctx)
 	if err != nil {
@@ -170,26 +189,104 @@ func (m *Manager) loadRestoreActivation(ctx context.Context, store ActivationSto
 	return decodeActivation(raw)
 }
 
+type protectionPreparation struct {
+	cancel  context.CancelFunc
+	cleanup context.Context
+}
+
+// releaseProtectionLocked is the explicit Stop path. A previously failed
+// preparation may have left policy installed even without a working tunnel.
+func (m *Manager) releaseProtectionLocked(ctx context.Context, s *session) error {
+	if m.protection == nil {
+		return nil
+	}
+	if err := m.protection.SetEnabled(ctx, false); err != nil {
+		return err
+	}
+	if s.retainedProtection || s.protectionCleanupPending {
+		s.restorePrepared = true
+	}
+	s.retainedProtection = false
+	if s.protectionCleanupPending {
+		s.protectionCleanupPending = false
+		s.lastFailure, s.lastFailureMessage = "", ""
+		m.appendLocked(s)
+	}
+	return nil
+}
+
+// Configure and Start need any pending platform change to settle before they
+// load a subscription or connect. Snapshot and Stop remain available while
+// macOS is waiting for the user to approve an extension.
+func (s *session) lockAfterProtectionSetup(ctx context.Context) error {
+	s.mu.Lock()
+	for s.protectionSetup != nil {
+		changed := s.changed
+		s.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return failureWithCause(FailureCanceled, "canceled while waiting for protection setup", ctx.Err())
+		}
+		s.mu.Lock()
+	}
+	if s.protectionCleanupPending {
+		s.mu.Unlock()
+		return failure(FailureCleanup, "Stop to clean up the previous protection request")
+	}
+	return nil
+}
+
 // The kernel can have no existing policy after reboot or installation upgrade.
-// Rebuild it from enabled Go intent before the first network operation. Publish
-// an actionable generation so that Stop can cancel the fetch on a cold boot.
+// Publish the pending setup before asking the OS and protect the first fetch.
 func (m *Manager) prepareRestoreProtection(ctx context.Context, s *session, sequence, epoch uint64) (uint64, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.restoreEpoch != epoch || s.sequence != sequence || s.closing {
+	if s.restoreEpoch != epoch || s.sequence != sequence || s.closing || s.protectionSetup != nil {
+		s.mu.Unlock()
 		return 0, failure(FailureConflict, "automatic startup was superseded")
 	}
 	if m.protection == nil || s.retainedProtection {
+		s.mu.Unlock()
 		return sequence, nil
 	}
-	if err := m.protection.PrepareRestore(ctx); err != nil {
-		return 0, failureWithCause(FailurePlatform, "could not establish network protection before subscription recovery", err)
-	}
-	s.retainedProtection = true
+	request, cancel := context.WithCancel(ctx)
+	setup := &protectionPreparation{cancel: cancel}
+	s.protectionSetup = setup
+	s.cleanupDone = false
 	if s.generation == 0 {
 		s.generation++
 	}
 	m.appendLocked(s)
+	s.mu.Unlock()
+
+	err := m.protection.PrepareRestore(request)
+	cancel()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if setup.cleanup != nil {
+		s.mu.Unlock()
+		cleanupErr := m.protection.SetEnabled(setup.cleanup, false)
+		s.mu.Lock()
+		s.cleanupBudget.finish()
+		s.protectionCleanupPending = cleanupErr != nil
+		if cleanupErr != nil {
+			s.lastFailure, s.lastFailureMessage = FailureCleanup, cleanupErr.Error()
+		}
+	} else {
+		s.retainedProtection = err == nil
+		// An OS request can apply part of its policy before returning an
+		// error. Explicit Stop must still be able to reconcile that state.
+		s.protectionCleanupPending = err != nil
+	}
+	s.protectionSetup = nil
+	s.cleanupDone = true
+	m.appendLocked(s)
+	if setup.cleanup != nil || s.closing || s.restoreEpoch != epoch {
+		return 0, failure(FailureConflict, "automatic startup was superseded")
+	}
+	if err != nil {
+		return 0, failureWithCause(FailurePlatform, "could not establish network protection before subscription recovery", err)
+	}
 	return s.sequence, nil
 }
 

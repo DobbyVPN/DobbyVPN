@@ -24,7 +24,11 @@ import (
 	"golang.org/x/sys/windows/svc"
 )
 
-type managerService struct{ initLog func() error }
+type managerService struct {
+	initLog func() error
+	// prepareControl opens the desktop control pipe; nil selects prepareDesktopControl.
+	prepareControl func() (net.Listener, error)
+}
 
 func prepareDesktopControl() (net.Listener, error) {
 	return prepareDesktopControlWith(
@@ -133,10 +137,17 @@ func (service *managerService) Execute(_ []string, requests <-chan svc.ChangeReq
 		reportStartupFailure("initialize local logging", err, true)
 		return true, 1
 	}
+	defer func() { _ = log.Flush() }()
 	log.Infof(desktopLogCategory, "Windows service dispatcher connected, preparing desktop control")
-	listener, err := prepareDesktopControl()
+	prepare := service.prepareControl
+	if prepare == nil {
+		prepare = prepareDesktopControl
+	}
+	listener, err := prepare()
 	if err != nil {
 		log.Errorf(desktopLogCategory, "failed to prepare desktop control: %v", err)
+		// The SCM only reports "Incorrect function" (MSI: Error 1920); the Application log keeps the reason.
+		reportStartupFailure("prepare desktop control", err, true)
 		return true, 1
 	}
 	stopControl, serveDone := serveDesktopControl(listener)
@@ -198,7 +209,9 @@ func run() {
 }
 
 func (c *Executor) Execute(mode string) {
-	if code := executeWith(mode, initExplicitLocalLog, run, runService); code != 0 {
+	code := executeWith(mode, initExplicitLocalLog, run, runService)
+	_ = log.Flush()
+	if code != 0 {
 		os.Exit(code)
 	}
 }
