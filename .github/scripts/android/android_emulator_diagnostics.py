@@ -279,6 +279,15 @@ def _finish_children(
     return unresolved or bool(forced), drain_error
 
 
+def configure_adb_trace() -> None:
+    """Keep ordinary logcat/status collection lightweight unless opted in."""
+    if os.environ.get("ENABLE_ADB_TRACE") == "1":
+        flags = [value for value in os.environ.get("ADB_TRACE", "").split(",") if value]
+        os.environ["ADB_TRACE"] = ",".join(dict.fromkeys([*flags, "transport", "sockets"]))
+    else:
+        os.environ.pop("ADB_TRACE", None)
+
+
 def _capture(adb: str, run_dir: Path, deadline_epoch: float) -> int:
     global _EVENT_WRITE_FAILED
     _EVENT_WRITE_FAILED = False
@@ -301,11 +310,7 @@ def _capture(adb: str, run_dir: Path, deadline_epoch: float) -> int:
         })
         return 1
 
-    tracker_environment = os.environ.copy()
-    trace_flags = [value for value in tracker_environment.get("ADB_TRACE", "").split(",") if value]
-    if "transport" not in trace_flags:
-        trace_flags.append("transport")
-    os.environ["ADB_TRACE"] = ",".join(trace_flags)
+    configure_adb_trace()
 
     selector = selectors.DefaultSelector()
     raw_output = None

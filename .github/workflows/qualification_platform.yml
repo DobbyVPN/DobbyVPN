@@ -9,6 +9,10 @@ on:
       android_pairing:
         value: ${{ jobs.qualification.outputs.android_pairing }}
     inputs:
+      enable_adb_trace:
+        description: Enable verbose Android transport and daemon tracing.
+        type: boolean
+        default: false
       android_native_case:
         description: Single native case for focused diagnostics; Test leaves empty.
         type: string
@@ -92,6 +96,8 @@ jobs:
       SELECTED_BUILD_RUN_ID: ${{ inputs.build_run_id }}
       ANDROID_DIAGNOSTIC_SCENARIO: ${{ inputs.diagnostic_scenario }}
       ANDROID_NATIVE_CASE: ${{ inputs.android_native_case }}
+      ENABLE_ADB_TRACE: ${{ inputs.enable_adb_trace && '1' || '0' }}
+      TORTURER_ANDROID_ADB_TRACE: ${{ inputs.enable_adb_trace && '1' || '0' }}
     steps:
       - name: Initialize runner-local qualification paths
         shell: bash
@@ -633,7 +639,11 @@ jobs:
               else
                 adb_start_stdout="$RUN_DIR/android-adb-start-server.stdout.log"
                 adb_start_stderr="$RUN_DIR/android-adb-start-server.stderr.log"
-                if run_timed android-adb-start-server env ADB_TRACE=transport,sockets \
+                adb_trace_env=()
+                if [ "$ENABLE_ADB_TRACE" = 1 ]; then
+                  adb_trace_env+=(ADB_TRACE=transport,sockets)
+                fi
+                if run_timed android-adb-start-server env -u ADB_TRACE "${adb_trace_env[@]}" \
                   ANDROID_ADB_LOG_PATH="$RUN_DIR/android-adb-server.log" adb start-server \
                   >"$adb_start_stdout" 2>"$adb_start_stderr"; then
                   adb_start_status=0
@@ -688,12 +698,14 @@ jobs:
               }
               run_timed android-emulator-boot wait_for_android_boot
               adbd_trace_status=0
-              adbd_setup_deadline="$(python3 -c 'import os,time; print(min(float(os.environ["RUN_DEADLINE_EPOCH"]), time.time() + 30))')"
+              if [ "$ENABLE_ADB_TRACE" = 1 ]; then
+                adbd_setup_deadline="$(python3 -c 'import os,time; print(min(float(os.environ["RUN_DEADLINE_EPOCH"]), time.time() + 30))')"
               run_timed android-adbd-trace-prepare python3 -m torturer_runner.android_adbd_diagnostics prepare \
                 --adb "$(command -v adb)" --run-dir "$RUN_DIR" --deadline-epoch "$adbd_setup_deadline" \
                 || adbd_trace_status=$?
+              fi
               run_timed android-emulator-root timeout 120s bash .github/scripts/android/require_adb_root.sh "$RUN_DIR"
-              if [ "$adbd_trace_status" -eq 0 ]; then
+              if [ "$ENABLE_ADB_TRACE" = 1 ] && [ "$adbd_trace_status" -eq 0 ]; then
                 adbd_verify_deadline="$(python3 -c 'import os,time; print(min(float(os.environ["RUN_DEADLINE_EPOCH"]), time.time() + 30))')"
                 run_timed android-adbd-trace-verify python3 -m torturer_runner.android_adbd_diagnostics verify \
                   --adb "$(command -v adb)" --run-dir "$RUN_DIR" --deadline-epoch "$adbd_verify_deadline" \
@@ -1343,7 +1355,7 @@ jobs:
           PY
 
       - name: Retain Android daemon transport diagnostics
-        if: always() && inputs.platform == 'android' && env.ANDROID_EMULATOR_PID != ''
+        if: always() && inputs.platform == 'android' && inputs.enable_adb_trace && env.ANDROID_EMULATOR_PID != ''
         continue-on-error: ${{ inputs.diagnostic_scenario != 'android.n11-consent-grant-selection' }}
         shell: bash
         run: |

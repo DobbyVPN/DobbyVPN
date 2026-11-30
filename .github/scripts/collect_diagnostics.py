@@ -133,7 +133,7 @@ def collect(sources: list[Path], output: Path, *, partial_setup: bool = False) -
                     kind = "binary"
                     mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
                     stored = payload
-                if kind == "text":
+                if kind == "text" and os.environ.get("DOBBY_COLLECT_VERBOSE_STDERR") == "1":
                     _forward_text_payload(relative, stored)
                 destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 destination.write_bytes(stored)
@@ -149,6 +149,7 @@ def collect(sources: list[Path], output: Path, *, partial_setup: bool = False) -
                     "mime_type": mime,
                     "mime": mime,
                     "bytes": len(stored),
+                    "line_count": (stored.count(b"\n") + int(bool(stored) and not stored.endswith(b"\n"))) if kind == "text" else None,
                     "sha256": _sha256(stored),
                 }
                 records.append(record)
@@ -156,7 +157,7 @@ def collect(sources: list[Path], output: Path, *, partial_setup: bool = False) -
             except (OSError, CollectionError) as error:
                 error.add_note(f"diagnostics file: {relative}")
                 errors.append(error)
-    manifest = {"schema": 3, "files": records}
+    manifest = {"schema": 4, "files": records}
     manifest_path = output / "manifest.json"
     try:
         manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
