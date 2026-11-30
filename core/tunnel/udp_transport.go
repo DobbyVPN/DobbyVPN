@@ -3,6 +3,7 @@ package tunnel
 import (
 	"errors"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,6 +26,9 @@ type trackedUDPOrigin struct {
 	closed     bool
 	release    func()
 	lastIO     atomic.Int64
+	// refused reports, per datagram, that the attempt now refuses this IPv6
+	// flow's destination; nil for flows that are never refused.
+	refused func() bool
 }
 
 var _ adapter.TransportHandler = (*switchingProxy)(nil)
@@ -55,6 +59,13 @@ func (c *trackedUDPOrigin) Close() error {
 
 func (c *trackedUDPOrigin) ReadFrom(b []byte) (int, net.Addr, error) {
 	n, addr, err := c.UDPConn.ReadFrom(b)
+	if n > 0 && c.refused != nil && c.refused() {
+		// IPv6 turned out to be unavailable after this flow opened: end it, so
+		// the application's next datagram opens a new flow, which the packet
+		// stack answers with "unreachable".
+		_ = c.Close()
+		return 0, nil, net.ErrClosed
+	}
 	if n > 0 && c.release != nil {
 		c.lastIO.Store(time.Since(flowClock).Nanoseconds())
 	}
@@ -101,6 +112,11 @@ func (p *switchingProxy) HandleUDP(conn adapter.UDPConn) {
 	}
 	defer target.flows.endDial()
 	origin := &trackedUDPOrigin{UDPConn: conn, owner: &target.flows, generation: target.generation, started: time.Now(), release: release}
+	if id := conn.ID(); id != nil {
+		if dst, ok := netip.AddrFromSlice(id.LocalAddress.AsSlice()); ok && dst.Is6() && !dst.Is4In6() {
+			origin.refused = func() bool { return target.bypass.RefusesIPv6(dst) }
+		}
+	}
 	if !target.flows.track(origin) {
 		_ = origin.Close() // Retains a failed close in the sealed owner.
 		return

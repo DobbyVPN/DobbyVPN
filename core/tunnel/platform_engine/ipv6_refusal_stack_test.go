@@ -155,3 +155,37 @@ func TestStackPassesIPv6WhenTheProfileCarriesIt(t *testing.T) {
 		t.Fatalf("want SYN-ACK for an accepted IPv6 SYN, got flags %v", flags)
 	}
 }
+
+// A flow accepted while the check was still running, then closed once IPv6 is
+// refused: the application's next datagram on the same addresses opens a new
+// flow, which the stack answers with "unreachable".
+func TestNextDatagramAfterAClosedFlowGetsUnreachable(t *testing.T) {
+	handler := &ipv6Transport{refuse: false}
+	ep := channel.New(16, TunnelMTU, "")
+	s, err := createStack(ep, handler, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	first := ipv6DNSDatagram()
+	ep.InjectInbound(header.IPv6ProtocolNumber, first)
+	first.DecRef()
+	if handler.udpServed.Load() != 1 {
+		t.Fatal("the first datagram must reach the transport") // HandleUDP closes it at once
+	}
+	handler.refuse = true // the check finished: no IPv6
+	second := ipv6DNSDatagram()
+	ep.InjectInbound(header.IPv6ProtocolNumber, second)
+	second.DecRef()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	answer := ep.ReadContext(ctx)
+	if answer == nil {
+		t.Fatal("the next datagram got no answer")
+	}
+	defer answer.DecRef()
+	icmp := header.ICMPv6(header.IPv6(answer.ToView().AsSlice()).Payload())
+	if icmp.Type() != header.ICMPv6DstUnreachable || icmp.Code() != header.ICMPv6PortUnreachable {
+		t.Fatalf("want ICMPv6 port unreachable, got type=%d code=%d", icmp.Type(), icmp.Code())
+	}
+}
