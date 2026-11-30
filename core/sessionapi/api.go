@@ -7,10 +7,12 @@ package sessionapi
 import (
 	"context"
 	"core/diagnostics"
+	"core/iprange"
 	"core/log"
 	"core/protocol"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -136,10 +138,26 @@ type Selection struct {
 	Index  int
 }
 
+// profileInventory is replaced as a unit. Once published, its profiles are read-only.
+// A saved URL can be visible before any profiles have been accepted.
+type profileInventory struct {
+	profiles   []RuntimeProfile
+	digest     string
+	sourceKind ConfigSourceKind
+	sourceURL  string
+}
+
+func inventoryFromSavedURL(saved []byte) profileInventory {
+	source := strings.TrimSpace(string(saved))
+	if source == "" {
+		return profileInventory{}
+	}
+	return profileInventory{sourceKind: ConfigSourceURL, sourceURL: source}
+}
+
 type pendingStart struct {
-	target   StartTarget
-	profiles []RuntimeProfile
-	digest   string
+	target    StartTarget
+	inventory profileInventory
 }
 
 type StartResult struct {
@@ -163,6 +181,7 @@ type StateChange struct {
 }
 
 type SnapshotResult struct {
+	OfflineAcceptedAt   string
 	SessionID           string
 	Sequence            uint64
 	Generation          uint64
@@ -188,6 +207,11 @@ type SnapshotResult struct {
 	CleanupComplete     bool
 	Recovering          bool
 	PrimaryAction       string
+
+	ServiceRestorePending bool
+	// NextRetryAt is when a FAILED session with its tunnel kept retries by
+	// itself; zero when no automatic retry is scheduled.
+	NextRetryAt time.Time
 }
 
 // SessionRef is passed to every platform/runtime operation.  It prevents a
@@ -202,10 +226,12 @@ type SessionRef struct {
 type RuntimeProfile struct {
 	Summary ProfileSummary
 	Config  protocol.Config
-	// ExcludeCIDRs is interpreted once by Go and remains private to the
+	// ExcludeSet and ExcludeHosts are interpreted once by Go per accepted
+	// configuration, shared by all its profiles and remain private to the
 	// runtime. Platform shells must not parse routing inputs from the original
 	// configuration.
-	ExcludeCIDRs []string
+	ExcludeSet   *iprange.Set
+	ExcludeHosts []string
 }
 
 // Runtime owns protocol process/device work. Implementations must honor ctx;
@@ -251,22 +277,45 @@ type PlatformAdapter interface {
 
 type PlatformLease interface{ Release(context.Context) error }
 
+// DesktopProtection owns the kernel policy that can survive a service process.
+// Go user intent determines when the platform may release that policy.
+type DesktopProtection interface {
+	PrepareRestore(context.Context) error
+	Recover(context.Context) (bool, error)
+	SetEnabled(context.Context, bool) error
+}
+
+// FirstStartProtection rolls back a newly requested desktop guard when every
+// candidate fails before the user's first successful connection.
+type FirstStartProtection interface {
+	RollbackFirstStart(context.Context) error
+}
+
 type ManagerOptions struct {
-	Runtime     Runtime
-	Platform    PlatformAdapter
-	Loader      ConfigLoader
-	SourceStore SourceStore
-	Now         func() time.Time
+	RestoreLoader      ConfigLoader // Used only before a retained desktop tunnel has been re-established.
+	Protection         DesktopProtection
+	RetainedProtection bool
+	Runtime            Runtime
+	Platform           PlatformAdapter
+	Loader             ConfigLoader
+	SourceStore        SourceStore
+	Now                func() time.Time
+	// StartupFailure, when set, is reported as the last failure of the initial
+	// idle session until the next Start. Nil leaves behavior unchanged.
+	StartupFailure error
 }
 
 type Manager struct {
-	runtime     Runtime
-	platform    PlatformAdapter
-	loader      ConfigLoader
-	sourceStore SourceStore
-	now         func() time.Time
-	initErr     error
-	session     *session
+	restoreLoader ConfigLoader
+	protection    DesktopProtection
+	runtime       Runtime
+	platform      PlatformAdapter
+	loader        ConfigLoader
+	sourceStore   SourceStore
+	now           func() time.Time
+	afterFunc     func(time.Duration, func()) func() bool
+	initErr       error
+	session       *session
 }
 
 const (
@@ -276,14 +325,21 @@ const (
 )
 
 type session struct {
-	mu            sync.Mutex
-	closing       bool
-	changed       chan struct{}
-	cleanupBudget *cleanupBudget
+	protectionSetup          *protectionPreparation
+	protectionCleanupPending bool
+	cancelRestoreFetch       context.CancelFunc
+	offlineAcceptedAt        string
+	offlineRefreshPending    bool
+	retainedProtection       bool
+	mu                       sync.Mutex
+	closing                  bool
+	changed                  chan struct{}
+	cleanupBudget            *cleanupBudget
 
 	networkGeneration     uint64
 	networkLedger         *ledger
 	vpnActive             bool
+	rollbackFirstStart    bool
 	stopRequested         bool
 	startOriginGeneration uint64
 
@@ -291,24 +347,24 @@ type session struct {
 	state        State
 	generation   uint64
 	attemptID    string
-	configured   bool
+	loaded       profileInventory
 	logsEndpoint string
-	digest       string
-	sourceKind   ConfigSourceKind
-	sourceURL    string
 	sourceError  string
-	profiles     []RuntimeProfile
 
 	switchOriginGeneration     uint64
 	configureRequest           uint64
-	activeProfiles             []RuntimeProfile
-	activeDigest               string
+	restoreEpoch               uint64
+	restorePrepared            bool
+	serviceRestorePending      bool
+	activeInventory            profileInventory
 	pending                    *pendingStart
 	active                     *ProfileSummary
 	lastFailure                FailureCode
 	lastFailureMessage         string
+	startupFailure             *Error
 	cleanupDone                bool
 	cleanupFailed              bool
+	attemptCtx                 context.Context
 	cancel                     context.CancelFunc
 	ledger                     *ledger
 	activeTarget               StartTarget
@@ -325,6 +381,13 @@ type session struct {
 
 	probeGeneration uint64
 	prober          ProbingLease
+
+	autoRetryCount      int
+	autoRetryToken      uint64
+	autoRetryAt         time.Time
+	stopAutoRetry       func() bool
+	autoRetryOrigin     uint64 // first generation of the current retry chain
+	autoRetryGeneration uint64 // generation started by the last automatic retry
 }
 
 // NewManager never starts a real core.  Its default runtime fails with the
@@ -347,26 +410,34 @@ func NewManager(options ManagerOptions) *Manager {
 		now = time.Now
 	}
 	id, initErr := randomID()
-	sourceURL := ""
-	sourceKind := ConfigSourceKind("")
+	var loaded profileInventory
 	sourceError := ""
 	if options.SourceStore != nil {
-		saved, err := options.SourceStore.Load(context.Background())
+		saved, err := storedSource(context.Background(), options.SourceStore)
 		if err != nil {
 			sourceError = fmt.Sprintf("saved configuration URL could not be read: %v", err)
-		} else if len(saved) > 0 {
-			sourceURL = strings.TrimSpace(string(saved))
-			if sourceURL != "" {
-				sourceKind = ConfigSourceURL
-			}
+		} else {
+			loaded = inventoryFromSavedURL(saved)
 		}
+	}
+	initial := &session{
+		retainedProtection: options.RetainedProtection,
+		id:                 id, state: StateIdle, cleanupDone: true, sequence: 1,
+		loaded: loaded, sourceError: sourceError, changed: make(chan struct{}),
+	}
+	if options.RetainedProtection {
+		// Adopt an actionable generation before the control transport opens.
+		// All native Stop commands fence a positive generation.
+		initial.generation = 1
+	}
+	if options.StartupFailure != nil {
+		initial.startupFailure = &Error{Code: CodeOf(options.StartupFailure), Message: options.StartupFailure.Error()}
+		initial.lastFailure, initial.lastFailureMessage = initial.startupFailure.Code, initial.startupFailure.Message
 	}
 	return &Manager{
 		runtime: r, platform: p, loader: loader, sourceStore: options.SourceStore, now: now, initErr: initErr,
-		session: &session{
-			id: id, state: StateIdle, cleanupDone: true, sequence: 1, sourceURL: sourceURL,
-			sourceKind: sourceKind, sourceError: sourceError, changed: make(chan struct{}),
-		},
+		afterFunc: autoRetryAfterFunc,
+		session:   initial, protection: options.Protection, restoreLoader: options.RestoreLoader,
 	}
 }
 
@@ -385,24 +456,21 @@ func (m *Manager) AttachSourceStore(ctx context.Context, store SourceStore) erro
 	m.sourceStore = store
 	s.mu.Unlock()
 
-	saved, err := store.Load(ctx)
+	saved, err := storedSource(ctx, store)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {
 		s.sourceError = fmt.Sprintf("saved configuration URL could not be read: %v", err)
-	} else if !s.configured && s.sourceURL == "" && len(saved) > 0 {
-		s.sourceURL = strings.TrimSpace(string(saved))
-		if s.sourceURL != "" {
-			s.sourceKind = ConfigSourceURL
-		}
+	} else if s.loaded.digest == "" && s.loaded.sourceURL == "" && len(saved) > 0 {
+		s.loaded = inventoryFromSavedURL(saved)
 		s.sourceError = ""
 	}
 	m.appendLocked(s)
 	return nil
 }
 
-func (m *Manager) loadConfig(ctx context.Context, rawConfig []byte) (LoadedConfig, parsedConfig, error) {
-	loaded, err := m.loader.Load(ctx, rawConfig)
+func loadConfig(ctx context.Context, loader ConfigLoader, rawConfig []byte) (LoadedConfig, parsedConfig, error) {
+	loaded, err := loader.Load(ctx, rawConfig)
 	if err != nil {
 		return LoadedConfig{}, parsedConfig{}, safeConfigError(rawConfig, err)
 	}
@@ -435,56 +503,180 @@ func safeConfigError(raw []byte, err error) error {
 }
 
 func (m *Manager) Configure(ctx context.Context, sessionID string, expectedSequence uint64, rawConfig []byte) (ConfigureResult, error) {
+	return m.configure(ctx, sessionID, expectedSequence, rawConfig, nil)
+}
+
+func (m *Manager) configure(ctx context.Context, sessionID string, expectedSequence uint64, rawConfig []byte, restoreEpoch *uint64) (ConfigureResult, error) {
 	s, err := m.get(sessionID)
 	if err != nil {
 		return ConfigureResult{}, err
 	}
-	s.mu.Lock()
+	if err := s.lockAfterProtectionSetup(ctx); err != nil {
+		return ConfigureResult{}, err
+	}
 	preloadErr := validateConfigureBeforeLoad(ctx, s, expectedSequence)
+	if preloadErr == nil && restoreEpoch != nil && s.restoreEpoch != *restoreEpoch {
+		preloadErr = failure(FailureConflict, "automatic startup was superseded")
+	}
+	loader := m.loader
+	var cancelFetch context.CancelFunc
 	if preloadErr == nil {
+		ctx, cancelFetch, loader = m.configurationLoaderLocked(ctx, s, restoreEpoch != nil)
+		if restoreEpoch == nil {
+			s.offlineRefreshPending = false
+			s.restoreEpoch++
+		}
 		s.configureRequest++
 	}
+	cache, hasCache := m.sourceStore.(AcceptedStore)
 	request := s.configureRequest
 	s.mu.Unlock()
 	if preloadErr != nil {
 		return ConfigureResult{}, preloadErr
 	}
 
-	loaded, parsed, loadErr := m.loadConfig(ctx, rawConfig)
+	if cancelFetch != nil {
+		defer s.finishProtectedFetch(request, cancelFetch)
+	}
+	loaded, parsed, loadErr := loadConfig(ctx, loader, rawConfig)
+	if loadErr != nil && restoreEpoch != nil && hasCache && ctx.Err() == nil && isUnreachableLoad(loadErr) {
+		loaded, parsed, loadErr = m.loadForRestore(ctx, cache, rawConfig, loadErr)
+	}
 	if loadErr != nil {
 		return ConfigureResult{}, loadErr
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := validateRestoreSource(s, restoreEpoch, loaded, rawConfig); err != nil {
+		return ConfigureResult{}, err
+	}
 	if acceptErr := validateConfigureBeforeAccept(ctx, s, request); acceptErr != nil {
 		return ConfigureResult{}, acceptErr
 	}
-	if m.sourceStore != nil {
-		if loaded.Kind == ConfigSourceURL {
-			if err := m.sourceStore.Save(ctx, []byte(loaded.SourceURL)); err != nil {
-				return ConfigureResult{}, failureWithCause(FailurePlatform, "accepted configuration URL could not be saved", err)
-			}
-		} else if err := m.sourceStore.Clear(ctx); err != nil {
-			return ConfigureResult{}, failureWithCause(FailurePlatform, "saved configuration URL could not be cleared", err)
-		}
+	return m.acceptConfigurationLocked(ctx, s, loaded, parsed, restoreEpoch != nil)
+}
+
+func validateRestoreSource(s *session, epoch *uint64, loaded LoadedConfig, rawConfig []byte) error {
+	if epoch == nil {
+		return nil
 	}
-	s.profiles, s.digest, s.sourceKind, s.sourceURL, s.configured = parsed.profiles, parsed.digest, loaded.Kind, loaded.SourceURL, true
+	if loaded.Kind != ConfigSourceURL || loaded.SourceURL != string(rawConfig) {
+		return failure(FailureConflict, "automatic startup source changed; connect again")
+	}
+	if s.restoreEpoch != *epoch {
+		return failure(FailureConflict, "automatic startup was superseded")
+	}
+	return nil
+}
+
+func (s *session) finishProtectedFetch(request uint64, cancel context.CancelFunc) {
+	cancel()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.configureRequest == request {
+		s.cancelRestoreFetch = nil
+	}
+}
+
+func (m *Manager) configurationLoaderLocked(ctx context.Context, s *session, restoring bool) (context.Context, context.CancelFunc, ConfigLoader) {
+	s.cancelProtectedFetchLocked()
+	if restoring && s.retainedProtection && !s.vpnActive && m.restoreLoader != nil {
+		request, cancel := context.WithCancel(ctx)
+		s.cancelRestoreFetch = cancel
+		return request, cancel, m.restoreLoader
+	}
+	return ctx, nil, m.loader
+}
+
+func (s *session) cancelProtectedFetchLocked() {
+	if s.cancelRestoreFetch != nil {
+		s.cancelRestoreFetch()
+		s.cancelRestoreFetch = nil
+	}
+}
+
+func (m *Manager) acceptConfigurationLocked(ctx context.Context, s *session, loaded LoadedConfig, parsed parsedConfig, restoring bool) (ConfigureResult, error) {
+	if err := m.saveConfigurationSourceLocked(ctx, loaded, parsed.digest); err != nil {
+		return ConfigureResult{}, err
+	}
+	s.offlineAcceptedAt = loaded.OfflineAcceptedAt
+	s.restorePrepared = restoring
+	s.offlineRefreshPending = loaded.OfflineAcceptedAt != ""
+	s.loaded = profileInventory{profiles: parsed.profiles, digest: parsed.digest, sourceKind: loaded.Kind, sourceURL: loaded.SourceURL}
+	if s.activeInventory.digest != "" && parsed.digest != s.activeInventory.digest {
+		// A changed subscription replaces what a scheduled or running
+		// automatic retry would connect.
+		m.cancelAutoRetryAttemptLocked(s)
+		m.resetAutoRetryLocked(s)
+	}
 	s.logsEndpoint = parsed.logsEndpoint
 	s.sourceError = ""
-	if s.cleanupDone && !s.cleanupFailed && !s.recovering && s.pending == nil {
-		s.active, s.lastFailure, s.lastFailureMessage, s.state = nil, "", "", StateConfigured
-		s.activeDigest, s.activeProfiles, s.activeTarget = "", nil, StartTarget{}
-		s.recoveryOriginGeneration, s.recoveryCount = 0, 0
-	}
-	if s.activeDigest == "" {
-		retainPolicy(s.digest, s.profiles)
+	resetConfiguredSessionLocked(s)
+	if s.activeInventory.digest == "" {
+		s.loaded.retainPolicy()
 	} else {
-		log.Info("CONFIGURATION", "profile inventory loaded", map[string]any{"loaded_configuration_digest": s.digest, "profiles": summaries(s.profiles)})
+		log.Info("CONFIGURATION", "profile inventory loaded", map[string]any{"loaded_configuration_digest": s.loaded.digest, "profiles": summaries(s.loaded.profiles)})
 	}
 	m.appendLocked(s)
-	result := ConfigureResult{Digest: s.digest, Sequence: s.sequence, Profiles: summaries(s.profiles), SourceKind: s.sourceKind}
+	result := ConfigureResult{Digest: s.loaded.digest, Sequence: s.sequence, Profiles: summaries(s.loaded.profiles), SourceKind: s.loaded.sourceKind}
 	return result, nil
+}
+
+// resetConfiguredSessionLocked updates idle inventory without disturbing an active network.
+func resetConfiguredSessionLocked(s *session) {
+	if s.cleanupDone && !s.cleanupFailed && !s.recovering && s.pending == nil {
+		s.active, s.lastFailure, s.lastFailureMessage, s.state = nil, "", "", StateConfigured
+		if s.startupFailure != nil {
+			// Reported until the first Start; Configure must not hide it.
+			s.lastFailure, s.lastFailureMessage = s.startupFailure.Code, s.startupFailure.Message
+		}
+		s.activeInventory, s.activeTarget = profileInventory{}, StartTarget{}
+		s.recoveryOriginGeneration, s.recoveryCount = 0, 0
+	}
+}
+
+// saveConfigurationSourceLocked persists the accepted source while the session is locked.
+func (m *Manager) saveConfigurationSourceLocked(ctx context.Context, loaded LoadedConfig, digest string) error {
+	if m.sourceStore == nil {
+		return nil
+	}
+	if cache, ok := m.sourceStore.(AcceptedStore); ok {
+		return m.saveAcceptedSource(ctx, cache, loaded, digest)
+	}
+	if loaded.Kind == ConfigSourceURL {
+		if err := m.sourceStore.Save(ctx, []byte(loaded.SourceURL)); err != nil {
+			return failureWithCause(FailurePlatform, "accepted configuration URL could not be saved", err)
+		}
+	} else if err := m.sourceStore.Clear(ctx); err != nil {
+		return failureWithCause(FailurePlatform, "saved configuration URL could not be cleared", err)
+	}
+	return nil
+}
+
+func (m *Manager) saveAcceptedSource(ctx context.Context, cache AcceptedStore, loaded LoadedConfig, digest string) error {
+	if loaded.OfflineAcceptedAt != "" {
+		return nil
+	}
+	if loaded.Kind == ConfigSourceURL {
+		record := acceptedConfiguration{Version: 1, Source: loaded.SourceURL, Digest: digest, Body: loaded.Raw, AcceptedAt: m.now().UTC()}
+		raw, err := json.Marshal(record)
+		if err == nil {
+			err = cache.SaveAccepted(ctx, raw)
+		}
+		if err != nil {
+			return failureWithCause(FailurePlatform, "accepted configuration could not be saved", err)
+		}
+		return nil
+	}
+	// Clear legacy state first so a crash cannot resurrect an older URL.
+	if err := m.sourceStore.Clear(ctx); err != nil {
+		return failureWithCause(FailurePlatform, "saved configuration URL could not be cleared", err)
+	}
+	if err := cache.ClearAccepted(ctx); err != nil {
+		return failureWithCause(FailurePlatform, "cached configuration could not be cleared", err)
+	}
+	return nil
 }
 
 // Configuration belongs to the application, which may outlive its mobile VPN
@@ -520,7 +712,11 @@ func configurationBlocked(s *session) bool {
 	return s.closing || s.pending != nil || s.state == StateProbing || s.state == StatePreparing || s.state == StateConnected || s.state == StateStopping || s.recovering || !s.cleanupDone || s.cleanupFailed
 }
 
-func (m *Manager) Start(requestCtx context.Context, sessionID string, expectedSequence uint64, target StartTarget) (result StartResult, err error) {
+func (m *Manager) Start(requestCtx context.Context, sessionID string, expectedSequence uint64, target StartTarget) (StartResult, error) {
+	return m.start(requestCtx, sessionID, expectedSequence, target, nil)
+}
+
+func (m *Manager) start(requestCtx context.Context, sessionID string, expectedSequence uint64, target StartTarget, restoreEpoch *uint64) (result StartResult, err error) {
 	s, err := m.get(sessionID)
 	if err != nil {
 		return StartResult{}, err
@@ -543,17 +739,26 @@ func (m *Manager) Start(requestCtx context.Context, sessionID string, expectedSe
 		}
 		expectedSequence = configured.Sequence
 	}
-	s.mu.Lock()
+	if setupErr := s.lockAfterProtectionSetup(requestCtx); setupErr != nil {
+		return StartResult{}, setupErr
+	}
+	if restoreEpoch != nil && s.restoreEpoch != *restoreEpoch {
+		s.mu.Unlock()
+		return StartResult{}, failure(FailureConflict, "automatic startup was superseded")
+	}
 	if s.sequence != expectedSequence {
 		s.mu.Unlock()
 		return StartResult{}, failure(FailureConflict, "session changed; refresh its snapshot before starting")
 	}
-	if !s.configured {
+	if s.loaded.digest == "" {
 		s.mu.Unlock()
 		return StartResult{}, failure(FailureNotConfigured, "configure a session before starting it")
 	}
 	if canRetry(s) {
-		result, err = m.retryLocked(s, target, source != nil)
+		result, err = m.retryLocked(requestCtx, s, target, source != nil)
+		if err == nil {
+			s.acceptStartLocked(restoreEpoch)
+		}
 		s.mu.Unlock()
 		return result, err
 	}
@@ -563,19 +768,27 @@ func (m *Manager) Start(requestCtx context.Context, sessionID string, expectedSe
 	}
 	if configurationBlocked(s) {
 		result, err = m.replaceLocked(requestCtx, s, target)
+		if err == nil {
+			s.acceptStartLocked(restoreEpoch)
+		}
 		s.mu.Unlock()
 		return result, err
 	}
-	if err := m.saveActivationLocked(requestCtx, s, target); err != nil {
+	if err := m.saveActivationLocked(requestCtx, s.loaded, target); err != nil {
 		s.mu.Unlock()
 		return StartResult{}, err
 	}
-	s.activeProfiles, s.activeDigest = s.profiles, s.digest
+	s.acceptStartLocked(restoreEpoch)
+	// On macOS the user can retry an unsuccessful first activation with
+	// ordinary internet restored. Retained and restored networks stay guarded.
+	_, rollback := m.protection.(FirstStartProtection)
+	s.rollbackFirstStart = rollback && !s.retainedProtection && restoreEpoch == nil
+	s.activeInventory = s.loaded
 	// A new direct Start supersedes any stop intent from an earlier completed
 	// switch. While that switch is active, Stop accepts its origin generation
 	// so a UI action racing connection completion still stops the current target.
 	s.switchOriginGeneration = 0
-	retainPolicy(s.activeDigest, s.activeProfiles)
+	s.activeInventory.retainPolicy()
 	s.networkGeneration++
 	s.networkLedger = &ledger{}
 	s.vpnActive, s.stopRequested = false, false
@@ -588,12 +801,15 @@ func (m *Manager) Start(requestCtx context.Context, sessionID string, expectedSe
 	// Accepted work outlives the request and is canceled by Stop or recovery.
 	ctx, cancel := context.WithCancel(context.WithoutCancel(requestCtx))
 	s.cleanupBudget = &cleanupBudget{}
+	s.attemptCtx = ctx
 	s.cancel, s.ledger, s.cleanupDone, s.cleanupFailed, s.active, s.lastFailure, s.lastFailureMessage = cancel, &ledger{}, false, false, nil, "", ""
+	s.startupFailure = nil
 	s.activeTarget, s.restartAfterCleanup, s.failureAfterCleanup = target, false, ""
 	s.failureMessageAfterCleanup = ""
 	s.recovering, s.recoveryOriginGeneration, s.recoveryCount = false, 0, 0
 	s.lastConnectedAt = time.Time{}
 	s.hasConnectedAt = false
+	m.resetAutoRetryLocked(s)
 	s.state = StateProbing
 	m.appendLocked(s)
 	result = StartResult{Generation: generation, Sequence: s.sequence}
@@ -602,40 +818,59 @@ func (m *Manager) Start(requestCtx context.Context, sessionID string, expectedSe
 	return result, nil
 }
 
+// An accepted manual start supersedes any pending automatic restore.
+func (s *session) acceptStartLocked(restoreEpoch *uint64) {
+	s.restorePrepared = false
+	if restoreEpoch == nil {
+		s.restoreEpoch++
+	}
+}
+
 func validateStartTarget(s *session, target StartTarget) error {
 	if target.Mode != AutoSelect && target.Mode != ProfileIndex {
 		return failure(FailureInvalidArgument, "start mode must be AUTO_SELECT or PROFILE_INDEX")
 	}
-	if target.Mode == ProfileIndex && (target.Index < 0 || target.Index >= len(s.profiles)) {
+	if target.Mode == ProfileIndex && (target.Index < 0 || target.Index >= len(s.loaded.profiles)) {
 		return failure(FailureInvalidArgument, "profile index is out of range")
 	}
-	if target.Digest != "" && target.Digest != s.digest {
+	if target.Digest != "" && target.Digest != s.loaded.digest {
 		return failure(FailureConflict, "profile inventory changed; refresh its snapshot")
 	}
 	return nil
 }
 
-func (m *Manager) retryLocked(s *session, target StartTarget, suppliedSource bool) (StartResult, error) {
+func (m *Manager) retryLocked(requestCtx context.Context, s *session, target StartTarget, suppliedSource bool) (StartResult, error) {
 	if suppliedSource || target.ReplaceCurrent || target.Mode != s.activeTarget.Mode ||
 		(target.Mode == ProfileIndex && target.Index != s.activeTarget.Index) ||
-		(target.Digest != "" && target.Digest != s.activeDigest) {
+		(target.Digest != "" && target.Digest != s.activeInventory.digest) {
 		return StartResult{}, failure(FailureConflict, "retry requires the saved active selection")
 	}
+	if err := m.saveActivationLocked(requestCtx, s.activeInventory, s.activeTarget); err != nil {
+		return StartResult{}, err
+	}
+	m.resetAutoRetryLocked(s)
+	generation := m.restartFailedLocked(s)
+	return StartResult{Generation: generation, Sequence: s.sequence}, nil
+}
+
+// restartFailedLocked starts a new attempt for the saved selection on the
+// kept network. Retry and the automatic retry both use it.
+func (m *Manager) restartFailedLocked(s *session) uint64 {
 	s.recoveryCount, s.recoveryOriginGeneration = 0, 0
 	ctx, generation, attempt := m.beginAttemptLocked(s, s.activeTarget)
 	s.startOriginGeneration = generation
-	go m.runStart(ctx, s, attempt, generation, target)
-	return StartResult{Generation: generation, Sequence: s.sequence}, nil
+	go m.runStart(ctx, s, attempt, generation, s.activeTarget)
+	return generation
 }
 
 func (m *Manager) replaceLocked(ctx context.Context, s *session, target StartTarget) (StartResult, error) {
 	if !target.ReplaceCurrent || !canSwitch(s) {
 		return StartResult{}, failure(FailureConflict, "previous generation has not completed cleanup")
 	}
-	if err := m.saveActivationLocked(ctx, s, target); err != nil {
+	if err := m.saveActivationLocked(ctx, s.loaded, target); err != nil {
 		return StartResult{}, err
 	}
-	s.pending = &pendingStart{target: target, profiles: s.profiles, digest: s.digest}
+	s.pending = &pendingStart{target: target, inventory: s.loaded}
 	s.switchOriginGeneration = s.generation
 	s.state = StateStopping
 	s.cleanupBudget.begin()
@@ -650,7 +885,8 @@ func retryableCleanup(s *session) bool {
 
 func acceptsStop(s *session, generation uint64) bool {
 	return generation != 0 && (generation == s.generation ||
-		s.recovering && generation == s.recoveryOriginGeneration || generation == s.switchOriginGeneration || generation == s.startOriginGeneration)
+		s.recovering && generation == s.recoveryOriginGeneration || generation == s.switchOriginGeneration || generation == s.startOriginGeneration ||
+		autoRetryStopAccepted(s, generation))
 }
 
 func (m *Manager) acknowledgeStoppedLocked(s *session, generation uint64) (StopResult, error) {
@@ -659,7 +895,7 @@ func (m *Manager) acknowledgeStoppedLocked(s *session, generation uint64) (StopR
 	// generation is fully cleaned, stop is an idempotent acknowledgement;
 	// it must not turn a clean terminal state into a misleading stale-stop
 	// failure. Cleanup failures remain errors and still block restart.
-	if s.generation == generation && s.cleanupDone && !s.cleanupFailed && s.state != StateConfigured {
+	if s.generation == generation && s.cleanupDone && !s.cleanupFailed && (s.state != StateConfigured || s.restorePrepared || s.retainedProtection) {
 		if s.recovering || s.recoveryOriginGeneration != 0 {
 			s.recovering, s.restartAfterCleanup, s.recoveryOriginGeneration = false, false, 0
 			m.appendLocked(s)
@@ -680,10 +916,34 @@ func (m *Manager) Stop(ctx context.Context, sessionID string, generation uint64)
 	if !acceptsStop(s, generation) {
 		return StopResult{}, failure(FailureStaleGeneration, "generation is not active for this session")
 	}
+	if stopGenerationInactive(s, generation) {
+		return StopResult{}, failure(FailureStaleGeneration, "generation is no longer active")
+	}
 	log.StageMark("cancel", "stop-requested", s.attemptID, "")
+	s.restoreEpoch++
+	m.resetAutoRetryLocked(s)
+	s.cancelProtectedFetchLocked()
+	s.offlineRefreshPending = false
+	s.configureRequest++
 	// A persistence failure is reported, but cannot prevent the requested
 	// release of app-owned protection. OS teardown does not call this path.
 	persistErr := m.stopActivationLocked(ctx)
+	if setup := s.protectionSetup; setup != nil {
+		// The preparation worker owns any late installation and disarms it
+		// before admitting another Configure or Start.
+		s.restorePrepared = false
+		if setup.cleanup == nil {
+			s.cleanupBudget = &cleanupBudget{}
+			setup.cleanup = s.cleanupBudget.begin()
+			setup.cancel()
+		}
+		s.stopRequested = true
+		s.cleanupDone = false
+		m.appendLocked(s)
+		return StopResult{Generation: generation, Sequence: s.sequence}, persistErr
+	}
+	defer func() { s.restorePrepared = false }()
+	persistErr = errors.Join(persistErr, m.releaseProtectionLocked(ctx, s))
 	defer func() { err = errors.Join(err, persistErr) }()
 	// A stop from cleanup may arrive just after its replacement is reserved.
 	generation = s.generation
@@ -733,6 +993,20 @@ func (m *Manager) Stop(ctx context.Context, sessionID string, generation uint64)
 		// keeps this generation STOPPING until that worker can release its lease.
 	}
 	return result, nil
+}
+
+// stopGenerationInactive is evaluated while holding the session mutex.
+func stopGenerationInactive(s *session, generation uint64) bool {
+	if s.protectionSetup != nil || s.protectionCleanupPending {
+		return false
+	}
+	if s.state != StateIdle && s.state != StateConfigured && s.state != StateFailed {
+		return false
+	}
+	if retryableCleanup(s) || (s.state == StateFailed && s.vpnActive && !s.cleanupFailed) {
+		return false
+	}
+	return s.generation != generation || !s.cleanupDone || s.cleanupFailed || (s.state == StateConfigured && !s.restorePrepared && !s.retainedProtection)
 }
 
 // ProtectSocket is the session API path for platform socket protection.
@@ -809,9 +1083,8 @@ func (m *Manager) prepareHealthRecoveryLocked(s *session, generation uint64, cau
 }
 
 // NetworkEvent reports a system wake or network-path change. When a connected
-// generation is monitored it triggers an immediate health check; otherwise the
-// event is only logged. It never changes state itself, so reconnects stay under
-// the automatic-recovery limit.
+// generation is monitored it triggers an immediate health check. An offline inventory can request
+// one fresh load through the current protected connection.
 func (m *Manager) NetworkEvent(_ context.Context, sessionID, reason string) error {
 	s, err := m.get(sessionID)
 	if err != nil {
@@ -820,14 +1093,23 @@ func (m *Manager) NetworkEvent(_ context.Context, sessionID, reason string) erro
 	if len(reason) > 64 {
 		reason = reason[:64]
 	}
+	// A wake or path change may mean another network: endpoint answers kept
+	// for DNS failures must not carry over.
+	if network, ok := m.runtime.(interface{ NetworkChanged() }); ok {
+		network.NetworkChanged()
+	}
 	s.mu.Lock()
 	state, generation := s.state, s.generation
+	if s.offlineRefreshPending && s.attemptCtx != nil && s.vpnActive && state == StateConnected && !s.stopRequested && !s.closing {
+		s.offlineRefreshPending = false
+		go m.refreshAfterOfflineRestore(s.attemptCtx, s.loaded.sourceURL, s.restoreEpoch, generation)
+	}
 	probe := s.prober != nil && s.probeGeneration == generation && state == StateConnected && !s.stopRequested
 	if probe {
 		s.prober.ProbeNow(reason)
 	}
 	s.mu.Unlock()
-	log.Info("SESSION", "network event", map[string]any{"reason": reason, "state": string(state), "generation": generation, "probe": probe})
+	log.Info("SESSION", "network event", map[string]any{"reason": reason, "state": string(state), logGeneration: generation, "probe": probe})
 	return nil
 }
 
@@ -849,9 +1131,9 @@ func (m *Manager) prepareNetwork(ctx context.Context, s *session) error {
 		return nil
 	}
 	ref := SessionRef{SessionID: s.id, Generation: s.networkGeneration}
-	profile := s.activeProfiles[0]
+	profile := s.activeInventory.profiles[0]
 	if s.activeTarget.Mode == ProfileIndex {
-		profile = s.activeProfiles[s.activeTarget.Index]
+		profile = s.activeInventory.profiles[s.activeTarget.Index]
 	}
 	work := s.networkLedger
 	s.mu.Unlock()
@@ -879,6 +1161,9 @@ func (m *Manager) prepareNetwork(ctx context.Context, s *session) error {
 	}
 	s.mu.Lock()
 	s.vpnActive = true
+	if m.protection != nil && !s.stopRequested && !s.closing {
+		s.retainedProtection = true
+	}
 	m.appendLocked(s)
 	s.mu.Unlock()
 	return ctx.Err()
@@ -894,7 +1179,7 @@ func (m *Manager) runStart(ctx context.Context, s *session, attempt string, gene
 		return
 	}
 	s.mu.Lock()
-	profiles := append([]RuntimeProfile(nil), s.activeProfiles...)
+	profiles := s.activeInventory.profiles
 	s.mu.Unlock()
 	if target.Mode == ProfileIndex {
 		profiles = profiles[target.Index : target.Index+1]
@@ -927,8 +1212,10 @@ func (m *Manager) runStart(ctx context.Context, s *session, attempt string, gene
 		if err == nil && ctx.Err() == nil {
 			if m.advanceConnected(s, generation, &profile.Summary, lease) {
 				m.waitForAttemptEnd(ctx, s, generation, lease)
+				m.finish(s, generation, nil)
+				return
 			}
-			m.finish(s, generation, nil)
+			m.finish(s, generation, canceledStart(ctx))
 			return
 		}
 		candidateError := errors.Join(err, ctx.Err())
@@ -954,6 +1241,16 @@ func (m *Manager) runStart(ctx context.Context, s *session, attempt string, gene
 		}
 	}
 	m.finish(s, generation, failureWithCause(FailureProbe, "no configured profile became ready", errors.Join(candidateErrors...)))
+}
+
+// canceledStart is the cause for a ready attempt whose connection was not
+// published because it was canceled after its last check, for example by a
+// subscription change. Nil when the attempt was not canceled.
+func canceledStart(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return failureWithCause(FailureCanceled, "start was canceled", err)
+	}
+	return nil
 }
 
 func prepareCandidate(ctx context.Context, s *session, index int, generation uint64) (attemptContext context.Context, attemptGeneration uint64, err error) {
@@ -1010,7 +1307,8 @@ func (m *Manager) advanceConnected(s *session, generation uint64, profile *Profi
 
 func (m *Manager) advanceWithLease(s *session, generation uint64, state State, profile *ProfileSummary, lease RuntimeLease) bool {
 	s.mu.Lock()
-	if s.generation != generation || s.state == StateStopping || s.stopRequested {
+	if s.generation != generation || s.state == StateStopping || s.stopRequested ||
+		s.attemptCtx != nil && s.attemptCtx.Err() != nil {
 		s.mu.Unlock()
 		return false
 	}
@@ -1025,6 +1323,8 @@ func (m *Manager) advanceWithLease(s *session, generation uint64, state State, p
 		s.startOriginGeneration = 0
 		s.lastConnectedAt = m.now()
 		s.hasConnectedAt = true
+		m.connectedForAutoRetryLocked(s)
+		s.rollbackFirstStart = false
 		s.lastFailure, s.lastFailureMessage = "", ""
 		s.recovering = false
 		s.recoveryOriginGeneration = 0
@@ -1060,7 +1360,10 @@ func (m *Manager) finish(s *session, generation uint64, cause error) {
 	if s.generation != generation {
 		return
 	}
-	s.cancel = nil
+	if releaseNetwork && cleanupErr == nil {
+		cleanupErr = m.recoverPartialProtectionLocked(s, cause)
+	}
+	s.attemptCtx, s.cancel = nil, nil
 	s.cleanupFailed = cleanupErr != nil || CodeOf(cause) == FailureCleanup
 	if s.cleanupFailed {
 		s.pending = nil
@@ -1096,16 +1399,36 @@ func (m *Manager) finish(s *session, generation uint64, cause error) {
 		target := s.activeTarget
 		if s.pending != nil {
 			target = s.pending.target
-			s.activeProfiles, s.activeDigest = s.pending.profiles, s.pending.digest
+			s.activeInventory = s.pending.inventory
 			s.pending = nil
 			s.recoveryCount = 0
-			retainPolicy(s.activeDigest, s.activeProfiles)
+			s.activeInventory.retainPolicy(log.DesktopTunnelPolicyKey)
 		}
 		ctx, next, attempt := m.beginAttemptLocked(s, target)
 		go m.runStart(ctx, s, attempt, next, target)
 		return
 	}
 	m.finishProtectedFailureLocked(s, cause)
+}
+
+func (m *Manager) recoverPartialProtectionLocked(s *session, cause error) error {
+	// Preparation can install the base policy before the network lease is
+	// ready. After rollback, inspect the kernel under the same intent lock as
+	// Stop so a surviving guard remains visible and can be released.
+	if m.shouldRollbackFirstStart(s, cause) {
+		ctx := s.cleanupBudget.begin()
+		if err := errors.Join(m.stopActivationLocked(ctx), m.protection.(FirstStartProtection).RollbackFirstStart(ctx)); err != nil {
+			return err
+		}
+		s.retainedProtection, s.rollbackFirstStart = false, false
+		return nil
+	}
+	if cause != nil && !s.vpnActive && !s.stopRequested && !s.closing && m.protection != nil {
+		retained, err := m.protection.Recover(s.cleanupBudget.begin())
+		s.retainedProtection = retained
+		return err
+	}
+	return nil
 }
 
 func (m *Manager) finishProtectedFailureLocked(s *session, cause error) {
@@ -1119,7 +1442,12 @@ func (m *Manager) finishProtectedFailureLocked(s *session, cause error) {
 	s.state, s.active, s.lastFailure, s.lastFailureMessage = StateFailed, nil, code, message
 	s.recovering, s.recoveryOriginGeneration = false, 0
 	s.failureAfterCleanup, s.failureMessageAfterCleanup = "", ""
+	m.scheduleAutoRetryLocked(s, cause)
 	m.appendLocked(s)
+}
+
+func (m *Manager) shouldRollbackFirstStart(s *session, cause error) bool {
+	return cause != nil && s.rollbackFirstStart && !s.stopRequested && !s.closing && s.pending == nil && !s.restartAfterCleanup
 }
 
 func (m *Manager) retireFinishedResources(s *session, work *ledger, cause error) (releaseNetwork bool, cleanupErr error) {
@@ -1131,7 +1459,7 @@ func (m *Manager) retireFinishedResources(s *session, work *ledger, cause error)
 		end(stageResult(cleanupErr))
 	}
 	s.mu.Lock()
-	releaseNetwork = s.stopRequested || s.closing || !s.vpnActive
+	releaseNetwork = s.stopRequested || s.closing || !s.vpnActive || m.shouldRollbackFirstStart(s, cause)
 	network := s.networkLedger
 	s.mu.Unlock()
 	if cleanupErr == nil && CodeOf(cause) != FailureCleanup && releaseNetwork && network != nil {
@@ -1176,6 +1504,7 @@ func (m *Manager) beginAttemptLocked(s *session, target StartTarget) (attemptCon
 	diagnostics.SetAttemptID(attempt)
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cleanupBudget = &cleanupBudget{}
+	s.attemptCtx = ctx
 	s.cancel, s.ledger = cancel, &ledger{}
 	s.cleanupDone, s.cleanupFailed, s.stopRequested = false, false, false
 	s.active, s.activeTarget = nil, target
@@ -1186,9 +1515,10 @@ func (m *Manager) beginAttemptLocked(s *session, target StartTarget) (attemptCon
 	return ctx, s.generation, attempt
 }
 
-func retainPolicy(digest string, profiles []RuntimeProfile) {
-	if err := log.SetPolicy(digest, map[string]any{"exclude_ips": profiles[0].ExcludeCIDRs, "profiles": summaries(profiles)}); err != nil {
-		log.Error("CONFIGURATION", "retain routing policy diagnostics failed", map[string]any{"cause": err.Error(), "configuration_digest": digest})
+func (config profileInventory) retainPolicy(keepDetails ...string) {
+	excluded := map[string]any{"ranges": config.profiles[0].ExcludeSet.Len(), "hosts": len(config.profiles[0].ExcludeHosts), "sha256": config.profiles[0].ExcludeSet.Hash()}
+	if err := log.SetPolicy(config.digest, map[string]any{"exclude_ips": excluded, "profiles": summaries(config.profiles)}, keepDetails...); err != nil {
+		log.Error("CONFIGURATION", "retain routing policy diagnostics failed", map[string]any{"cause": err.Error(), "configuration_digest": config.digest})
 	}
 }
 
@@ -1197,11 +1527,11 @@ func (m *Manager) appendLocked(s *session) {
 	s.changed = make(chan struct{})
 	s.sequence++
 	now := m.now()
-	digest := s.activeDigest
+	digest := s.activeInventory.digest
 	if digest == "" {
-		digest = s.digest
+		digest = s.loaded.digest
 	}
-	details := map[string]any{"session_id": s.id, "generation": s.generation, "configuration_digest": digest, "loaded_configuration_digest": s.digest, "sequence": s.sequence, "state": s.state, "cleanup_complete": s.cleanupDone, "vpn_active": s.vpnActive, "network_generation": s.networkGeneration, "recovering": s.recovering, "active_profile": s.active}
+	details := map[string]any{"session_id": s.id, logGeneration: s.generation, "configuration_digest": digest, "loaded_configuration_digest": s.loaded.digest, "sequence": s.sequence, "state": s.state, "cleanup_complete": s.cleanupDone, "vpn_active": s.vpnActive, "network_generation": s.networkGeneration, "recovering": s.recovering, "active_profile": s.active}
 	if !s.lastTransitionAt.IsZero() {
 		details["previous_state_duration_ms"] = now.Sub(s.lastTransitionAt).Milliseconds()
 	}
@@ -1231,17 +1561,19 @@ func (m *Manager) get(id string) (*session, error) {
 func snapshotLocked(s *session) SnapshotResult {
 	var pending *Selection
 	if s.pending != nil {
-		pending = &Selection{Digest: s.pending.digest, Mode: s.pending.target.Mode, Index: s.pending.target.Index}
+		pending = &Selection{Digest: s.pending.inventory.digest, Mode: s.pending.target.Mode, Index: s.pending.target.Index}
 	}
 	return SnapshotResult{
 		SessionID: s.id, Sequence: s.sequence, Generation: s.generation, State: s.state,
 		VPNActive: s.vpnActive, NetworkGeneration: s.networkGeneration, CanRetry: canRetry(s),
-		Configured: s.configured, LogsUploadAvailable: s.logsEndpoint != "", Digest: s.digest, SourceKind: s.sourceKind, SourceURL: s.sourceURL, SourceError: s.sourceError,
-		ActiveDigest: s.activeDigest, ActiveMode: s.activeTarget.Mode, ActiveIndex: s.activeTarget.Index, PendingTarget: pending, CanSwitch: canSwitch(s),
-		Profiles:      summaries(s.profiles),
+		Configured: s.loaded.digest != "", LogsUploadAvailable: s.logsEndpoint != "", Digest: s.loaded.digest, SourceKind: s.loaded.sourceKind, SourceURL: s.loaded.sourceURL, SourceError: s.sourceError,
+		ActiveDigest: s.activeInventory.digest, ActiveMode: s.activeTarget.Mode, ActiveIndex: s.activeTarget.Index, PendingTarget: pending, CanSwitch: canSwitch(s),
+		Profiles:      summaries(s.loaded.profiles),
 		ActiveProfile: cloneSummaryPtr(s.active), LastFailure: s.lastFailure,
 		LastFailureMessage: s.lastFailureMessage, CleanupComplete: s.cleanupDone,
 		Recovering: s.recovering, PrimaryAction: primaryActionLocked(s),
+		ServiceRestorePending: s.serviceRestorePending, OfflineAcceptedAt: s.offlineAcceptedAt,
+		NextRetryAt: s.autoRetryAt,
 	}
 }
 
@@ -1254,12 +1586,13 @@ func canRetry(s *session) bool {
 }
 
 const primaryActionStop = "STOP"
+const logGeneration = "generation"
 
 func primaryActionLocked(s *session) string {
 	if canRetry(s) {
 		return "RETRY"
 	}
-	if s.state == StateFailed && s.cleanupFailed {
+	if s.protectionCleanupPending || s.protectionSetup != nil || s.retainedProtection && !s.vpnActive && s.state != StateStopping || s.state == StateFailed && s.cleanupFailed {
 		return primaryActionStop
 	}
 	if s.pending != nil {

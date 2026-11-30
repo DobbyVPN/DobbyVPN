@@ -49,14 +49,18 @@ public enum DiagnosticFiles {
         init(_ message: String) { description = message }
     }
 
+    // Capture occurrence time before waiting for the writer lock.
     public static func append(
         _ message: String, event: String, level: String, source: String, to path: URL,
         fields: [String: Any] = [:], rotating: Bool = true, legacyDesktop: Bool = false, legacyExcludedPaths: [String] = [], legacyHome: URL? = nil,
-        flattenFields: Bool = false
+        flattenFields: Bool = false, timestampDate: Date = Date()
     ) throws {
         processLock.lock()
         defer { processLock.unlock() }
         try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // A migration that fails before its commit marker exists must not stop the record from being written
+        // (the error is thrown after the write). Any other failure throws before writing, as before.
+        var migrationError: Error?
         try withLock(path, writing: true) {
 #if os(macOS)
             if rotating && !initialized.contains(path.path) {
@@ -64,8 +68,12 @@ public enum DiagnosticFiles {
                 let configured = ProcessInfo.processInfo.environment["DOBBY_UI_LOG_PATH"].flatMap { $0.isEmpty ? nil : $0 }
                     ?? home.appendingPathComponent("Library/Logs/DobbyVPN/ui_diagnostics.jsonl").path
                 let ownsLegacy = legacyDesktop && (legacyHome != nil || path.standardizedFileURL.path == URL(fileURLWithPath: configured).standardizedFileURL.path)
-                try migrateDesktopLegacy(path, includeLegacy: ownsLegacy, excluding: legacyExcludedPaths, homeDirectory: home)
-                initialized.insert(path.path)
+                do {
+                    try migrateDesktopLegacy(path, includeLegacy: ownsLegacy, excluding: legacyExcludedPaths, homeDirectory: home)
+                    initialized.insert(path.path)
+                } catch let failure as BeforeCommitFailure {
+                    migrationError = failure.underlying
+                }
             }
 #endif
             sequence += 1
@@ -75,7 +83,7 @@ public enum DiagnosticFiles {
             let configuration = "Release"
 #endif
             let record: [String: Any] = [
-                "schema": "dobby.log/v1", "timestamp": ISO8601DateFormatter().string(from: Date()),
+                "schema": "dobby.log/v1", "timestamp": ISO8601DateFormatter().string(from: timestampDate),
                 "source": source, "level": level, "event": event, "message": message,
                 "process_id": ProcessInfo.processInfo.processIdentifier, "run_id": runID, "process_sequence": sequence,
                 "build": ["version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "development",
@@ -94,6 +102,7 @@ public enum DiagnosticFiles {
             }
             try withFile(try open(path, flags: O_WRONLY | O_CREAT | O_APPEND)) { try $0.write(contentsOf: data) }
         }
+        if let migrationError { throw migrationError }
     }
 
     static func previous(_ path: URL) -> URL { URL(fileURLWithPath: path.path + ".previous") }

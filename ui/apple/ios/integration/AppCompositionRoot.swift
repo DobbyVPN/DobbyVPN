@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(DobbyDiagnosticFiles)
+import DobbyDiagnosticFiles
+#endif
 
 public let appGroupIdentifier = "group.vpn.dobby.app"
 

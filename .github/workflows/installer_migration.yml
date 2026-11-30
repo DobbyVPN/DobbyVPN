@@ -2,9 +2,12 @@ name: Test installer migration qualification
 
 on:
   workflow_call:
+    secrets:
+      TORTURER_READ_KEY:
+        required: true
     inputs:
       build_packages:
-        description: Exact readiness-selected Build artifacts, when overlapping Build.
+        description: Exact artifact selections from the referenced Build.
         type: string
         required: false
         default: ''
@@ -40,9 +43,9 @@ env:
 jobs:
   migration:
     name: Installer migration / ${{ inputs.platform }} / ${{ inputs.architecture }}
+    environment: release-tests
     runs-on: ${{ inputs.platform == 'windows' && 'windows-2022' || inputs.architecture == 'arm64' && 'macos-15' || 'macos-15-intel' }}
     timeout-minutes: 20
-    environment: release-tests
     env:
       DOBBY_PRODUCT_ROOT: ${{ github.workspace }}
       PYTHONPATH: ${{ github.workspace }}/torturer
@@ -126,6 +129,7 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          repository: DobbyVPN/DobbyVPN
           ref: ${{ inputs.source_sha }}
           persist-credentials: false
 
@@ -158,10 +162,10 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: dobbyVPN-${{ inputs.platform }}-${{ inputs.platform == 'windows' && 'amd64.msi' || inputs.architecture == 'arm64' && 'aarch64.pkg' || 'amd64.pkg' }}
+          ARTIFACT_NAME: dobbyVPN-${{ inputs.platform }}-${{ inputs.platform == 'windows' && 'amd64.msi' || 'universal.pkg' }}
           DOWNLOAD_DIR: ${{ runner.temp }}/dobbyvpn-installer-migration/package
         run: |
-          python3 .github/scripts/release/download_artifact.py \
+          python3 .github/scripts/release/download_artifact.py --repository DobbyVPN/DobbyVPN \
             "${{ inputs.build_run_id }}" "$ARTIFACT_NAME" "$DOWNLOAD_DIR"
 
       - name: Qualify fresh install, upgrade, rollback, and final uninstall
@@ -175,8 +179,8 @@ jobs:
           set -euo pipefail
           case "$PLATFORM:$ARCHITECTURE" in
             windows:amd64) package=dobbyVPN-windows-amd64.msi ;;
-            macos:arm64) package=dobbyVPN-macos-aarch64.pkg ;;
-            macos:amd64) package=dobbyVPN-macos-amd64.pkg ;;
+            macos:arm64) package=dobbyVPN-macos-universal.pkg ;;
+            macos:amd64) package=dobbyVPN-macos-universal.pkg ;;
             *) exit 1 ;;
           esac
           python3 -m torturer_runner.installer_migration \

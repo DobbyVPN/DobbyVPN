@@ -1,8 +1,25 @@
 import Foundation
 import IOSIntegration
+import DobbyVPNRuntime
 
-final class IOSSessionClient: DobbyOnDemandClient, @unchecked Sendable {
+final class IOSSessionClient: DobbyDisconnectObserving, DobbyVPNSetupProviding, @unchecked Sendable {
     private let shell = IOSAppCompositionRoot.sessionShell
+
+    private let history = IOSAppCompositionRoot.vpnManager.disconnectHistory
+    var disconnectFailure: String { history.message }
+    func beginSnapshotObservation() -> UInt64 { history.begin("Snapshot") }
+    func observedSnapshot(_ snapshot: DobbySessionSnapshot, ticket: UInt64) {
+        history.observedSnapshot(ticket, state: snapshot.state, recovering: snapshot.recovering)
+        let path = IOSAppCompositionRoot.sharedLogPath("provider-run.json")
+        if let previous = (try? IOSProviderRunRecord.load(from: path))?.unexpectedPreviousLaunch {
+            history.observedReplacement(of: previous)
+        }
+    }
+    func acknowledgeDisconnect(_ message: String) { history.acknowledge(message) }
+
+    func setUpVPNSnapshot() -> String {
+        shell.call(method: "Snapshot", parameters: ["session_id": ""], setUpVPN: true)
+    }
 
     var diagnosticPaths: [URL] { IOSAppCompositionRoot.diagnosticPaths() }
     var uiDiagnosticPath: URL { IOSAppCompositionRoot.goLogFilePath() }
@@ -13,10 +30,22 @@ final class IOSSessionClient: DobbyOnDemandClient, @unchecked Sendable {
         Bundle.main.infoDictionary?["DobbySourceCommit"] as? String ?? "N/A"
     }
 
+    func flushDiagnostics() throws {
+        do {
+            try DobbyResponse.check(shell.call(method: "FlushDiagnostics", parameters: [:]))
+        } catch DobbyClientError.command(code: "PROVIDER_INACTIVE", message: _) {
+            // Existing diagnostic files are available without starting the provider.
+        }
+    }
+
     func call(_ method: String, parameters: [String: Any]) -> String {
+        if method == "ParseImportLink" {
+            return DobbyvpnParseImportLink(parameters["link"] as? String ?? "")
+        }
         // One user command is one attempt. The same identity crosses the
         // provider boundary, so app and provider stage records of this command
         // join; the reply's generation joins the Go engine records.
+        let ticket = history.begin(method)
         let attempt = DiagnosticsAttempt.reset()
         let operation = method == "Stop" ? "cancel" : "connect"
         let store = DobbyLogStore(path: IOSAppCompositionRoot.appLogPath())
@@ -24,6 +53,7 @@ final class IOSSessionClient: DobbyOnDemandClient, @unchecked Sendable {
         store.writeStage(operation: operation, stage: "command", role: "ios-app", phase: "begin",
                          attemptID: attempt, fields: ["command": method])
         let reply = shell.call(method: method, parameters: parameters, attemptID: attempt)
+        if method == "Start", (try? DobbyResponse.check(reply)) != nil { history.acceptedStart(ticket) }
         let succeeded = !reply.contains("\"error\"")
         let elapsed = Int(((ProcessInfo.processInfo.systemUptime - started) * 1000).rounded())
         var fields: [String: Any] = ["command": method]
@@ -45,13 +75,5 @@ final class IOSSessionClient: DobbyOnDemandClient, @unchecked Sendable {
             if let value = result["generation"] as? Int { return Int64(value) }
         }
         return nil
-    }
-
-    func onDemandEnabled() async throws -> Bool {
-        try await IOSAppCompositionRoot.vpnManager.onDemandEnabled()
-    }
-
-    func setOnDemandEnabled(_ enabled: Bool) async throws {
-        try await IOSAppCompositionRoot.vpnManager.setOnDemandEnabled(enabled)
     }
 }

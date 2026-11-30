@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,22 +20,50 @@ type SourceStore interface {
 	Clear(context.Context) error
 }
 
-type FileSourceStore struct {
-	Path string
+// SourceDirectoryOwner binds desktop state directories to the authenticated peer.
+// Root is the peer's account home, not a configuration-supplied path.
+type SourceDirectoryOwner struct {
+	Root     string
+	UID, GID int
 }
 
-func (s FileSourceStore) Load(ctx context.Context) ([]byte, error) {
+type FileSourceStore struct {
+	ProtectedDirectory string
+	Path               string
+	DirectoryOwner     *SourceDirectoryOwner
+}
+
+func (s FileSourceStore) Load(ctx context.Context) (raw []byte, resultErr error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	raw, err := s.read(s.Path)
-	if err == nil {
-		return raw, nil
+	if s.DirectoryOwner != nil {
+		if err := prepareSourceDirectory(filepath.Dir(s.Path), s.DirectoryOwner); err != nil {
+			return nil, fmt.Errorf("prepare saved configuration directory: %w", err)
+		}
 	}
+	if s.Path == "" {
+		return nil, nil
+	}
+	if err := validateSourcePath(filepath.Dir(s.Path), s.Path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	file, err := os.Open(s.Path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
-	return nil, err
+	if err != nil {
+		return nil, err
+	}
+	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
+	raw, err = io.ReadAll(io.LimitReader(file, maxStoredSourceURL+1))
+	if len(raw) > maxStoredSourceURL {
+		return nil, fmt.Errorf("saved configuration URL exceeds %d bytes", maxStoredSourceURL)
+	}
+	return raw, err
 }
 
 func (s FileSourceStore) Save(ctx context.Context, raw []byte) error {
@@ -51,7 +80,7 @@ func (s FileSourceStore) Save(ctx context.Context, raw []byte) error {
 	if err := validateNoSymlinkAncestors(dir); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := prepareSourceDirectory(dir, s.DirectoryOwner); err != nil {
 		return fmt.Errorf("create saved configuration directory: %w", err)
 	}
 	if err := validateSourcePath(dir, s.Path); err != nil {
@@ -100,24 +129,14 @@ func (s FileSourceStore) Clear(ctx context.Context) error {
 	return nil
 }
 
-func (s FileSourceStore) read(path string) ([]byte, error) {
-	if path == "" {
-		return nil, os.ErrNotExist
+// RemoveInstallation clears the saved selection before removing its source.
+func (s FileSourceStore) RemoveInstallation(ctx context.Context) error {
+	activation := s
+	activation.Path += activationSuffix
+	if err := activation.Clear(ctx); err != nil {
+		return err
 	}
-	if err := validateSourcePath(filepath.Dir(path), path); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, os.ErrNotExist
-		}
-		return nil, err
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	if len(raw) > maxStoredSourceURL {
-		return nil, fmt.Errorf("saved configuration URL exceeds %d bytes", maxStoredSourceURL)
-	}
-	return raw, nil
+	return errors.Join(s.Clear(ctx), s.ClearAccepted(ctx))
 }
 
 func validateSourcePath(dir, path string) error {
