@@ -60,7 +60,7 @@ _SERVER_ERROR = re.compile(
 )
 _RESET_OR_HTTP2 = re.compile(
     r"(?:connection reset|reset by peer|connection aborted|broken pipe|"
-    r"remote end closed|unexpected eof|http\s*/2\s+(?:stream|error|framing|protocol|reset|goaway)|"
+    r"remote end closed|unexpected eof|unexpected end of json input|http\s*/2\s+(?:stream|error|framing|protocol|reset|goaway)|"
     r"http2\s*:\s*(?:stream|error|framing|protocol|reset|goaway|server sent goaway|client connection lost)|"
     r"stream error:\s*stream ID \d+;\s*(?:INTERNAL_ERROR|REFUSED_STREAM);\s*received from peer|"
     r"curl:\s*\(92\))",
