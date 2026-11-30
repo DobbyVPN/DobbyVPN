@@ -475,19 +475,20 @@ func newJSONLineHandler(writer io.Writer) slog.Handler {
 	})
 }
 
-// StageBegin emits one lifecycle stage begin record to the structured log and
-// mirrors it into the diagnostics timeline. The returned end writer closes the
-// stage with its result and monotonic elapsed milliseconds.
+// StageBegin emits one lifecycle stage begin record into the process's retained
+// log at the ordinary level, so a shipped build keeps the entered stage and can
+// still be read during a blocked stop. The returned end writer closes the stage
+// with its result and monotonic elapsed milliseconds.
 func StageBegin(operation, stage, attemptID string) (end func(result string)) {
 	if attemptID == "" {
 		attemptID = diagnostics.CurrentAttemptID()
 	}
 	role := diagnostics.Role()
 	started := time.Now()
-	writeStageRecord(slog.LevelDebug, operation, stage, attemptID, role, "begin", "", nil)
+	writeStageRecord(slog.LevelInfo, operation, stage, attemptID, role, "begin", "", nil)
 	return func(result string) {
 		elapsed := time.Since(started).Milliseconds()
-		writeStageRecord(slog.LevelDebug, operation, stage, attemptID, role, "end", result, &elapsed)
+		writeStageRecord(slog.LevelInfo, operation, stage, attemptID, role, "end", result, &elapsed)
 	}
 }
 
