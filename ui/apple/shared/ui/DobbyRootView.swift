@@ -152,7 +152,10 @@ public struct DobbyRootView: View {
         .onAppear { model.setLogsVisible(true); refreshClipboard() }
         .onDisappear { model.setLogsVisible(false) }
         .onChange(of: model.status) { announceStatus($0) }
-        .onChange(of: showingError) { if $0 { sourceFocused = false } }
+        .onChange(of: showingError) { if $0 { sourceFocused = false } else { announceUpload() } }
+        // A number that finished behind a dialog is announced once the dialog closes.
+        .onChange(of: model.pendingImport == nil) { if $0 { announceUpload() } }
+        .onChange(of: model.vpnSetupExplanationVisible) { if !$0 { announceUpload() } }
         .onChange(of: scenePhase) { phase in
             model.setLogsVisible(phase == .active)
             refreshClipboard()

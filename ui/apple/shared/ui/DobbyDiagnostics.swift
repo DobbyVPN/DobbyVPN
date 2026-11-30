@@ -104,10 +104,11 @@ extension DobbySessionViewModel {
     func closeUploadResult() { uploadResult = nil }
 
     /// Posts "Logs uploaded <number>" once per upload, while its line is shown and only when
-    /// it can be heard; an upload that finished in the background is announced when the app
-    /// is active again.
+    /// it can be heard: the app is active and no error dialog, import confirmation or iOS VPN
+    /// setup explanation hides the window. Otherwise it waits and is posted when they close.
     func announceUpload(audible: Bool, post: (String) -> Void) {
-        guard audible, let reference = uploadResult?.reference, reference != announcedUploadReference else { return }
+        let hidden = !visibleFailure.isEmpty || pendingImport != nil || vpnSetupExplanationVisible
+        guard audible, !hidden, let reference = uploadResult?.reference, reference != announcedUploadReference else { return }
         announcedUploadReference = reference
         post("Logs uploaded \(reference)")
     }
