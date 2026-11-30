@@ -417,7 +417,7 @@ private fun Logs(controller: SessionController, modifier: Modifier) {
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
             val lineMaxHeight = maxHeight / 2
             Column(Modifier.fillMaxSize()) {
-                UploadLine(controller, Modifier.heightIn(max = lineMaxHeight))
+                UploadLine(controller, lineMaxHeight)
                 Box(Modifier.fillMaxWidth().weight(1f)) {
                     AndroidView(
                         factory = { context ->
@@ -452,7 +452,7 @@ private fun Logs(controller: SessionController, modifier: Modifier) {
 // "Uploading logs…", then "Uploaded: <number>" with Copy and Close: one line above the logs
 // in the app's text style. Nothing covers the screen; the logs and the main button stay usable.
 @Composable
-private fun UploadLine(controller: SessionController, bounds: Modifier) {
+private fun UploadLine(controller: SessionController, maxHeight: Dp) {
     val state = controller.state
     val reference = state.uploadedReference
     val view = LocalView.current
@@ -460,9 +460,10 @@ private fun UploadLine(controller: SessionController, bounds: Modifier) {
         @Suppress("DEPRECATION") // TalkBack hears the number once when the line appears.
         if (reference.isNotEmpty()) view.announceForAccessibility("Logs uploaded $reference")
     }
-    val line = bounds.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
+    val line = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
+    val capped = Modifier.heightIn(max = maxHeight)
     if (state.uploadingLogs) {
-        Text("Uploading logs…", line.verticalScroll(rememberScrollState()).testTag("logs.upload.progress"), color = Ink, fontSize = 13.sp)
+        Text("Uploading logs…", capped.then(line).verticalScroll(rememberScrollState()).testTag("logs.upload.progress"), color = Ink, fontSize = 13.sp)
     } else if (reference.isNotEmpty()) {
         val number = @Composable { modifier: Modifier ->
             Text("Uploaded: $reference", modifier.testTag("logs.upload.success"), color = Ink, fontSize = 13.sp)
@@ -472,14 +473,16 @@ private fun UploadLine(controller: SessionController, bounds: Modifier) {
             UploadAction("Close", "Close upload result", "logs.upload.success.close") { controller.dismissUploadSuccess() }
         }
         if (LocalDensity.current.fontScale >= 1.3f) {
-            // Large text: Copy and Close stay in one row beside the number, which scrolls
-            // when it needs more lines than the line may take.
-            Row(line, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                number(Modifier.weight(1f).verticalScroll(rememberScrollState()))
+            // Large text: Copy and Close keep their full height in one row beside the number;
+            // only the number is limited to the line's share and scrolls inside it.
+            // Less vertical padding here, so a short window keeps room for the logs.
+            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                number(Modifier.weight(1f).heightIn(max = (maxHeight - 4.dp).coerceAtLeast(0.dp))
+                    .verticalScroll(rememberScrollState()))
                 actions()
             }
         } else {
-            FlowRow(line.verticalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(14.dp),
+            FlowRow(capped.then(line).verticalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 number(Modifier)
                 actions()
