@@ -62,7 +62,7 @@ func registerOutlineWebsocketStreams(providers *configurl.ProviderContainer) {
 			}
 			conn, err := connect(ctx)
 			if err != nil {
-				return nil, fmt.Errorf("WebSocket stream upgrade response=%q %s context_error=%v: %w", response.status(), response.timings(), ctx.Err(), err)
+				return nil, fmt.Errorf("WebSocket stream upgrade response=%q %s context_error=%s: %w", response.status(), response.timings(), fmt.Sprint(ctx.Err()), err)
 			}
 			return conn, nil
 		}), nil
