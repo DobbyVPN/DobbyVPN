@@ -59,7 +59,7 @@ func (c *trackedUDPOrigin) Close() error {
 
 func (c *trackedUDPOrigin) ReadFrom(b []byte) (int, net.Addr, error) {
 	n, addr, err := c.UDPConn.ReadFrom(b)
-	if n > 0 && c.refused != nil && c.refused() {
+	if (n > 0 || err == nil) && c.refused != nil && c.refused() {
 		// IPv6 turned out to be unavailable after this flow opened: end it, so
 		// the application's next datagram opens a new flow, which the packet
 		// stack answers with "unreachable".
