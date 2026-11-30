@@ -233,6 +233,39 @@ jobs:
           esac
           [[ "$RUN_DEADLINE_EPOCH" =~ ^[0-9]+$ ]]
 
+      - name: Ensure local hostname resolves without network DNS
+        if: inputs.platform == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import socket, subprocess
+
+          fqdn = socket.gethostname().strip()
+          short = fqdn.split(".", 1)[0]
+          names = [n for n in dict.fromkeys((fqdn, short)) if n]
+          hosts = Path("/etc/hosts").read_text(encoding="utf-8", errors="replace").splitlines()
+          missing = []
+          for name in names:
+              found = any(
+                  not line.lstrip().startswith("#")
+                  and line.split()[:1] in (["127.0.0.1"], ["127.0.1.1"])
+                  and name in line.split()[1:]
+                  for line in hosts
+              )
+              if not found:
+                  missing.append(name)
+          if missing:
+              entry = "127.0.1.1 " + " ".join(missing) + "\n"
+              subprocess.run(["sudo", "tee", "-a", "/etc/hosts"], input=entry, text=True, check=True, stdout=subprocess.DEVNULL)
+          PY
+          sudoers_tmp="$(mktemp)"
+          printf 'Defaults !fqdn\n' > "$sudoers_tmp"
+          sudo install -m 0440 -o root -g root "$sudoers_tmp" /etc/sudoers.d/dobbyvpn-local-hostname
+          rm -f "$sudoers_tmp"
+          sudo visudo -cf /etc/sudoers.d/dobbyvpn-local-hostname
+
       - name: Install selected protocol-check Go toolchain
         if: inputs.platform == 'linux'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
