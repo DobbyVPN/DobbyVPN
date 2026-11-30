@@ -53,7 +53,6 @@ type OutlineDevice struct {
 	websocket     bool
 	hasTCPPath    bool
 	hasUDPPath    bool
-	ipv6          ipv6Capability
 	dnsRequests   chan struct{}
 }
 

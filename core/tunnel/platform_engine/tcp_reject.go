@@ -12,6 +12,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
@@ -20,6 +21,12 @@ import (
 // another address instead of a connection that succeeds locally and dies.
 type tcpRejecter interface {
 	RejectTCP(dst netip.Addr) bool
+}
+
+// udpRejecter refuses a new IPv6 UDP flow; the stack then answers the first
+// datagram with "port unreachable", so the application stops waiting at once.
+type udpRejecter interface {
+	RejectUDP(dst netip.Addr) bool
 }
 
 // Same values as the tun2socks forwarder this one replaces.
@@ -44,6 +51,9 @@ func createStack(dev stack.LinkEndpoint, handler stackAdapter.TransportHandler, 
 		return s, err
 	}
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, newTCPForwarder(s, handler, rejecter, admission).HandlePacket)
+	if udpRefusal, ok := handler.(udpRejecter); ok {
+		s.SetTransportProtocolHandler(udp.ProtocolNumber, newUDPForwarder(s, handler, udpRefusal).HandlePacket)
+	}
 	gate.open()
 	return s, nil
 }
@@ -105,6 +115,32 @@ func newTCPForwarder(s *stack.Stack, handler stackAdapter.TransportHandler, reje
 		handler.HandleTCP(&tcpConn{TCPConn: gonet.NewTCPConn(&wq, ep), id: id, release: release})
 	})
 }
+
+// newUDPForwarder is the tun2socks UDP forwarder with a refusal check first.
+// Returning false leaves the datagram unhandled, and the stack answers it with
+// ICMP port unreachable.
+func newUDPForwarder(s *stack.Stack, handler stackAdapter.TransportHandler, rejecter udpRejecter) *udp.Forwarder {
+	return udp.NewForwarder(s, func(r *udp.ForwarderRequest) bool {
+		id := r.ID()
+		if dst, ok := netip.AddrFromSlice(id.LocalAddress.AsSlice()); ok && rejecter.RejectUDP(dst) {
+			return false
+		}
+		var wq waiter.Queue
+		ep, err := r.CreateEndpoint(&wq)
+		if err != nil {
+			return false
+		}
+		handler.HandleUDP(&udpConn{UDPConn: gonet.NewUDPConn(&wq, ep), id: id})
+		return true
+	})
+}
+
+type udpConn struct {
+	*gonet.UDPConn
+	id stack.TransportEndpointID
+}
+
+func (c *udpConn) ID() *stack.TransportEndpointID { return &c.id }
 
 func setTCPSocketOptions(s *stack.Stack, ep tcpip.Endpoint) {
 	ep.SocketOptions().SetKeepAlive(true)

@@ -145,6 +145,12 @@ func MeasureTunnelProbeAverageLatencyMillisWithContext(ctx context.Context, time
 	return measureTunnelProbe(ctx, timeout, dialContext)
 }
 
+// SOCKS5DialContext dials through a protocol device's local SOCKS endpoint
+// ("user:password@host:port"), as the tunnel probe does.
+func SOCKS5DialContext(proxyAddr string, timeout time.Duration) (func(context.Context, string, string) (net.Conn, error), error) {
+	return socks5DialContext(proxyAddr, timeout)
+}
+
 func socks5DialContext(proxyAddr string, timeout time.Duration) (func(context.Context, string, string) (net.Conn, error), error) {
 	if proxyAddr == "" {
 		return nil, errors.New("empty SOCKS endpoint")

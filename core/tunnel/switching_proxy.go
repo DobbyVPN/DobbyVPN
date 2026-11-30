@@ -103,7 +103,14 @@ func (p *switchingProxy) DialUDP(metadata *M.Metadata) (net.PacketConn, error) {
 
 // RejectTCP lets the packet stack refuse an IPv6 connection that the current
 // attempt's transport cannot carry, so the application falls back to IPv4.
-func (p *switchingProxy) RejectTCP(dst netip.Addr) bool {
+func (p *switchingProxy) RejectTCP(dst netip.Addr) bool { return p.refuseIPv6(dst, "TCP") }
+
+// RejectUDP lets the packet stack answer an IPv6 datagram that the current
+// attempt's transport cannot carry with "unreachable", so DNS clients and QUIC
+// move on to IPv4 instead of waiting.
+func (p *switchingProxy) RejectUDP(dst netip.Addr) bool { return p.refuseIPv6(dst, "UDP") }
+
+func (p *switchingProxy) refuseIPv6(dst netip.Addr, network string) bool {
 	if !dst.Is6() || dst.Is4In6() {
 		return false
 	}
@@ -111,10 +118,7 @@ func (p *switchingProxy) RejectTCP(dst netip.Addr) bool {
 		p.mu.Lock()
 		target, _ := p.target.(*DobbyProxy)
 		p.mu.Unlock()
-		if target == nil || target.bypass == nil || target.bypass.ipv6Unavailable == nil {
-			return false
-		}
-		if !target.bypass.ipv6Unavailable() || target.bypass.IsBypass(&M.Metadata{DstIP: dst}) {
+		if target == nil || !target.bypass.RefusesIPv6(dst) {
 			return false
 		}
 		// Detach and Attach may have replaced the attempt while its policy ran; a
@@ -125,7 +129,7 @@ func (p *switchingProxy) RejectTCP(dst netip.Addr) bool {
 		if current != proxy.Proxy(target) {
 			continue
 		}
-		log.Debugf(Category, "[Router] IPv6 refused, transport has no IPv6 dst=%s", dst)
+		log.Debugf(Category, "[Router] IPv6 %s refused, transport has no IPv6 dst=%s", network, dst)
 		return true
 	}
 }

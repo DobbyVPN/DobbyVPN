@@ -34,6 +34,15 @@ func (p *BypassPolicy) WithIPv6Availability(unavailable func() bool) *BypassPoli
 	return &policy
 }
 
+// RefusesIPv6 reports whether a connection to dst is refused now: dst is IPv6,
+// the attempt's transport does not carry IPv6, and dst is not routed directly.
+func (p *BypassPolicy) RefusesIPv6(dst netip.Addr) bool {
+	if p == nil || p.ipv6Unavailable == nil || !dst.Is6() || dst.Is4In6() {
+		return false
+	}
+	return p.ipv6Unavailable() && !p.IsBypass(&M.Metadata{DstIP: dst})
+}
+
 // Excluded returns the user's excluded addresses without the protocol
 // upstream addresses: the configuration's shared ranges and the small set of
 // its resolved host names, kept apart so the large set is never rebuilt.

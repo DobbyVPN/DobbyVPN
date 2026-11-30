@@ -418,9 +418,13 @@ func (r *runtime) startLocked(ctx context.Context, ref sessionapi.SessionRef, pr
 			return fail(fmt.Errorf("extend bypass policy with numeric protocol upstreams: %w", err))
 		}
 	}
-	if capability, ok := device.(interface{ IPv6Unavailable() bool }); ok {
-		bypass = bypass.WithIPv6Availability(capability.IPv6Unavailable)
-	}
+	// Every protocol: probe IPv6 through the device's SOCKS endpoint and refuse
+	// IPv6 at once while the profile does not carry it (#341). The probe stops
+	// before the device closes.
+	ipv6 := newIPv6Check(device.GetProxyAddr())
+	owned.ipv6 = ipv6
+	owned.push(ipv6.stop)
+	bypass = bypass.WithIPv6Availability(ipv6.unavailable)
 	owned.proxyAddr, owned.bypass = device.GetProxyAddr(), bypass
 	if ready, ok := device.(interface{ WaitReady(context.Context) error }); ok {
 		owned.waitReady = ready.WaitReady
@@ -432,6 +436,7 @@ func (r *runtime) startLocked(ctx context.Context, ref sessionapi.SessionRef, pr
 	if err := device.Open(mark, iface); err != nil {
 		return fail(fmt.Errorf("open protocol: %w", err))
 	}
+	ipv6.unavailable() // start the probe now, alongside the readiness check
 	if err := ctx.Err(); err != nil {
 		return fail(err)
 	}
@@ -560,6 +565,7 @@ func connectContext(ctx context.Context, client sessionCore) error {
 type lease struct {
 	socketContext context.Context
 	bypass        *tunnel.BypassPolicy
+	ipv6          *ipv6Check
 	proxyAddr     string
 	waitReady     func(context.Context) error
 	stopMu        sync.Mutex
