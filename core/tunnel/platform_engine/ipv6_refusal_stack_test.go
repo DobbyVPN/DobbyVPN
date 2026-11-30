@@ -23,8 +23,8 @@ type ipv6Transport struct {
 	udpServed atomic.Int32
 }
 
-func (h *ipv6Transport) RejectTCP(dst netip.Addr) bool { return h.refuse && dst.Is6() }
-func (h *ipv6Transport) RejectUDP(dst netip.Addr) bool { return h.refuse && dst.Is6() }
+func (h *ipv6Transport) RejectTCP(dst netip.AddrPort) bool { return h.refuse && dst.Addr().Is6() }
+func (h *ipv6Transport) RejectUDP(dst netip.AddrPort) bool { return h.refuse && dst.Addr().Is6() }
 func (h *ipv6Transport) HandleTCP(conn stackAdapter.TCPConn) {
 	h.tcpServed.Add(1)
 	_ = conn.Close()

@@ -122,7 +122,7 @@ func waitUntil(t *testing.T, what string, done func() bool) {
 	}
 }
 
-var ipv6Site = netip.MustParseAddr("2a02:6b8::1d0")
+var ipv6Site = netip.MustParseAddrPort("[2a02:6b8::1d0]:443")
 
 // A profile whose server has no IPv6 -> IPv6 is refused at once and apps use
 // IPv4, for every protocol: the runtime checks IPv6 through the device's SOCKS
@@ -140,7 +140,7 @@ func TestProfileWithoutIPv6RefusesIPv6AtOnceForEveryProtocol(t *testing.T) {
 			waitUntil(t, "the check started with the attempt", func() bool { return server.ipv4Answers.Load() > 0 })
 			waitUntil(t, "IPv6 refusal", func() bool { return attempt.bypass.RefusesIPv6(ipv6Site) })
 			t.Logf("%s: IPv6 refused %s after the attempt started", name, time.Since(started).Round(time.Millisecond))
-			if attempt.bypass.RefusesIPv6(netip.MustParseAddr("192.0.2.1")) {
+			if attempt.bypass.RefusesIPv6(netip.MustParseAddrPort("192.0.2.1:443")) {
 				t.Fatal("IPv4 must not be refused")
 			}
 		})

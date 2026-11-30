@@ -114,7 +114,8 @@ func (p *switchingProxy) HandleUDP(conn adapter.UDPConn) {
 	origin := &trackedUDPOrigin{UDPConn: conn, owner: &target.flows, generation: target.generation, started: time.Now(), release: release}
 	if id := conn.ID(); id != nil {
 		if dst, ok := netip.AddrFromSlice(id.LocalAddress.AsSlice()); ok && dst.Is6() && !dst.Is4In6() {
-			origin.refused = func() bool { return target.bypass.RefusesIPv6(dst) }
+			destination := netip.AddrPortFrom(dst, id.LocalPort)
+			origin.refused = func() bool { return target.bypass.RefusesIPv6(destination) }
 		}
 	}
 	if !target.flows.track(origin) {

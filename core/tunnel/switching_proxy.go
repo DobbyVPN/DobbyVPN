@@ -103,15 +103,15 @@ func (p *switchingProxy) DialUDP(metadata *M.Metadata) (net.PacketConn, error) {
 
 // RejectTCP lets the packet stack refuse an IPv6 connection that the current
 // attempt's transport cannot carry, so the application falls back to IPv4.
-func (p *switchingProxy) RejectTCP(dst netip.Addr) bool { return p.refuseIPv6(dst, "TCP") }
+func (p *switchingProxy) RejectTCP(dst netip.AddrPort) bool { return p.refuseIPv6(dst, "TCP") }
 
 // RejectUDP lets the packet stack answer an IPv6 datagram that the current
 // attempt's transport cannot carry with "unreachable", so DNS clients and QUIC
 // move on to IPv4 instead of waiting.
-func (p *switchingProxy) RejectUDP(dst netip.Addr) bool { return p.refuseIPv6(dst, "UDP") }
+func (p *switchingProxy) RejectUDP(dst netip.AddrPort) bool { return p.refuseIPv6(dst, "UDP") }
 
-func (p *switchingProxy) refuseIPv6(dst netip.Addr, network string) bool {
-	if !dst.Is6() || dst.Is4In6() {
+func (p *switchingProxy) refuseIPv6(dst netip.AddrPort, network string) bool {
+	if !dst.Addr().Is6() || dst.Addr().Is4In6() {
 		return false
 	}
 	for {

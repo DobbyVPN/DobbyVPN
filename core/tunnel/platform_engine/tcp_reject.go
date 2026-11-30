@@ -20,13 +20,13 @@ import (
 // handshake. The application then sees "connection refused" and falls back to
 // another address instead of a connection that succeeds locally and dies.
 type tcpRejecter interface {
-	RejectTCP(dst netip.Addr) bool
+	RejectTCP(dst netip.AddrPort) bool
 }
 
 // udpRejecter refuses a new IPv6 UDP flow; the stack then answers the first
 // datagram with "port unreachable", so the application stops waiting at once.
 type udpRejecter interface {
-	RejectUDP(dst netip.Addr) bool
+	RejectUDP(dst netip.AddrPort) bool
 }
 
 // Same values as the tun2socks forwarder this one replaces.
@@ -73,7 +73,7 @@ func newTCPForwarder(s *stack.Stack, handler stackAdapter.TransportHandler, reje
 	}
 	return tcp.NewForwarder(s, 0, maxInFlight, func(r *tcp.ForwarderRequest) {
 		id := r.ID()
-		if dst, ok := netip.AddrFromSlice(id.LocalAddress.AsSlice()); ok && rejecter != nil && rejecter.RejectTCP(dst) {
+		if dst, ok := netip.AddrFromSlice(id.LocalAddress.AsSlice()); ok && rejecter != nil && rejecter.RejectTCP(netip.AddrPortFrom(dst, id.LocalPort)) {
 			r.Complete(true)
 			return
 		}
@@ -122,7 +122,7 @@ func newTCPForwarder(s *stack.Stack, handler stackAdapter.TransportHandler, reje
 func newUDPForwarder(s *stack.Stack, handler stackAdapter.TransportHandler, rejecter udpRejecter) *udp.Forwarder {
 	return udp.NewForwarder(s, func(r *udp.ForwarderRequest) bool {
 		id := r.ID()
-		if dst, ok := netip.AddrFromSlice(id.LocalAddress.AsSlice()); ok && rejecter.RejectUDP(dst) {
+		if dst, ok := netip.AddrFromSlice(id.LocalAddress.AsSlice()); ok && rejecter.RejectUDP(netip.AddrPortFrom(dst, id.LocalPort)) {
 			return false
 		}
 		var wq waiter.Queue
