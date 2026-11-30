@@ -986,18 +986,17 @@ jobs:
           run_with_functional_capture() {
             local command_status=0 forward_status=0 stream_status=0
             local command_pid stdout_pid stderr_pid
+            if [ "$PLATFORM" = linux ]; then
+              # Keep the supervised shell alive while TERM-resistant children
+              # finish, so GNU timeout can still escalate for the whole group.
+              trap 'wait' TERM
+            fi
             # Follow regular retained files, so progress is visible while the
             # command runs and inherited descendant output pipes cannot hold
             # forwarding open after the owned command exits.
             : > "$RUN_DIR/functional.stdout.log"
             : > "$RUN_DIR/functional.stderr.log"
-            if [ "$PLATFORM" = linux ]; then
-              # Keep the original execution deadline and existing 30-second
-              # recovery allowance even if Python stops checking its clock.
-              timeout --signal=TERM --kill-after=5s "$((lane_timeout + 30))s" "$@" > "$RUN_DIR/functional.stdout.log" 2> "$RUN_DIR/functional.stderr.log" &
-            else
-              "$@" > "$RUN_DIR/functional.stdout.log" 2> "$RUN_DIR/functional.stderr.log" &
-            fi
+            "$@" > "$RUN_DIR/functional.stdout.log" 2> "$RUN_DIR/functional.stderr.log" &
             command_pid=$!
             tail -c +1 --follow=descriptor --pid="$command_pid" "$RUN_DIR/functional.stdout.log" &
             stdout_pid=$!
@@ -1022,6 +1021,14 @@ jobs:
             printf 'functional lane has no provider-bound execution budget\n' >&2
             exit 1
           fi
+          capture=(run_with_functional_capture)
+          if [ "$PLATFORM" = linux ]; then
+            # Bound command execution AND forwarding waits at the original
+            # deadline/recovery allowance, including a blocked output pipe.
+            export -f run_with_functional_capture
+            capture=(timeout --signal=TERM --kill-after=5s "$((lane_timeout + 30))s"
+                     bash -euo pipefail -c 'run_with_functional_capture "$@"' --)
+          fi
           if [ "$PLATFORM" = android ]; then
             scenario_args=()
             if [ "$DIAGNOSTIC_SCENARIO" = android.n11-consent-grant-selection ]; then
@@ -1029,7 +1036,7 @@ jobs:
             elif [ -n "$DIAGNOSTIC_SCENARIO" ]; then
               scenario_args=(--scenario "$DIAGNOSTIC_SCENARIO")
             fi
-            run_with_functional_capture env python3 -m torturer_runner.hosted \
+            "${capture[@]}" env python3 -m torturer_runner.hosted \
               --platform android --suite mini --adb "$ADB" --profile "$GITHUB_WORKSPACE/fixtures/profile.toml" --source-sha "$DOBBYVPN_COMMIT_SHA" \
               --app-apk "$ANDROID_SIGNED_APP" --test-companion-apk "$ANDROID_SIGNED_COMPANION" \
               --platform-version "$PLATFORM_VERSION" --lane-timeout-seconds "$lane_timeout" --output "$RESULT_PATH" \
@@ -1056,7 +1063,7 @@ jobs:
             if [ "$PLATFORM" = linux ]; then
               export DOBBYVPN_CONTROL_SOCKET="$SERVICE_SOCKET"
             fi
-            run_with_functional_capture env python3 -m torturer_runner.desktop_platform "${release_args[@]}"
+            "${capture[@]}" env python3 -m torturer_runner.desktop_platform "${release_args[@]}"
           fi
       - name: Exercise Android sustained load with native log interaction
         if: inputs.platform == 'android' && inputs.diagnostic_scenario == '' && inputs.android_native_case == ''
