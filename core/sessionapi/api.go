@@ -1560,6 +1560,12 @@ func stageResult(err error) string {
 
 func (m *Manager) beginAttemptLocked(s *session, target StartTarget) (attemptContext context.Context, generation uint64, attempt string) {
 	s.generation++
+	// A continued attempt keeps its record but must not present the previous
+	// generation's through-tunnel observation as current while the new
+	// connection is still being established.
+	if s.publicIP != nil {
+		s.publicIP.After = PublicIPMeasurement{}
+	}
 	attempt = diagnostics.NewAttemptID()
 	s.attemptID = attempt
 	diagnostics.SetAttemptID(attempt)

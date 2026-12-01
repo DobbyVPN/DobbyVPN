@@ -645,6 +645,7 @@ extension DobbyRootView {
                 .foregroundColor(.ink)
                 .lineLimit(1)
                 .accessibilityIdentifier(identifier)
+                .accessibilityLabel("\(label): \(display)")
         }
     }
 
