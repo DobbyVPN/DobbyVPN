@@ -62,6 +62,7 @@ func initExplicitLocalLog() (resultErr error) {
 		return err
 	}
 	localLogPath = path
+	diagnostics.SetRole(diagnostics.RoleBackend)
 	return nil
 }
 
@@ -72,7 +73,7 @@ func captureServiceLogs(ctx context.Context, since map[string]int64, metadataOnl
 	if path == "" {
 		return nil, errors.New("service log path is unavailable")
 	}
-	snapshot, captureErr := diagnostics.Capture([]string{path})
+	snapshot, captureErr := diagnostics.Capture([]string{path, path + ".stderr"})
 	if captureErr != nil {
 		return nil, errors.Join(captureErr, snapshot.Close())
 	}

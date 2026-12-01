@@ -58,8 +58,10 @@ func diagnosticPaths() ([]string, error) {
 			backend = "/var/log/dobbyvpn/backend.jsonl"
 		}
 	}
-	paths := make([]string, 0, 2)
-	paths = append(paths, backend)
+	paths := make([]string, 0, 3)
+	// Raw backend stderr is retained beside the structured log where the
+	// capturing producer has not folded it into the log itself.
+	paths = append(paths, backend, backend+".stderr")
 	cli, err := cliLogPath()
 	if err != nil {
 		return nil, err
@@ -137,10 +139,14 @@ func serviceLogPaths(backend string) (paths map[string]bool, absolute string) {
 	if err != nil {
 		return nil, ""
 	}
+	stderr := absolute + ".stderr"
 	return map[string]bool{
 		absolute:                              true,
 		absolute + ".lock":                    true,
 		absolute + diagnostics.PreviousSuffix: true,
+		stderr:                                true,
+		stderr + ".lock":                      true,
+		stderr + diagnostics.PreviousSuffix:   true,
 	}, absolute
 }
 
@@ -238,8 +244,13 @@ func reportLogsFailure(err error, backend string) int {
 }
 
 func diagnosticHeader() string {
-	metadata, _ := json.Marshal(buildinfo.Fields())
-	return fmt.Sprintf("DobbyVPN diagnostics\nBuild: %s\nCaptured: %s\n", metadata, time.Now().UTC().Format(time.RFC3339Nano))
+	fields := buildinfo.Fields()
+	metadata, _ := json.Marshal(fields)
+	return fmt.Sprintf(
+		"DobbyVPN diagnostics\nBuild: %s\nToolchain: %v\nPlatform: %v/%v\nConfiguration: %v\nCaptured: %s\n",
+		metadata, fields["go_version"], fields["platform"], fields["architecture"], fields["configuration"],
+		time.Now().UTC().Format(time.RFC3339Nano),
+	)
 }
 
 // diagnosticInputs is one capture of the diagnostics destinations: the files
