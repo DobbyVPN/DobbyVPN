@@ -12,7 +12,6 @@ runs:
         fixture_status=0
         # Root owns both supervision and tests so SO_MARK and timeout cleanup work.
         sudo -n env \
-          "PATH=$PATH" \
           "DOBBY_PRODUCT_ROOT=$DOBBY_PRODUCT_ROOT" \
           "PYTHONPATH=$DOBBY_TESTS_ROOT" \
           "DOBBY_WEBSOCKET_FIXTURE_PROFILE=$GITHUB_WORKSPACE/fixtures/websocket-profile.toml" \
@@ -34,10 +33,10 @@ runs:
         profile = Path(os.environ["DOBBY_WEBSOCKET_FIXTURE_PROFILE"])
         if not profile.is_file() or profile.stat().st_size == 0:
             raise RuntimeError("disposable protocol fixtures require the selected nonempty profile")
-        # Consume the same execution deadline; the caller owns the cleanup margin.
+        # Preserve the functional lane's existing provider deadline and recovery reserve.
         environment = os.environ.copy()
         environment[COMMAND_DEADLINE_ENV] = str(
-            time.monotonic() + float(os.environ["RUN_DEADLINE_EPOCH"]) - time.time()
+            time.monotonic() + float(os.environ["RUN_DEADLINE_EPOCH"]) - time.time() - 300
         )
         command = [
             sys.executable, "-m", "source_tests.checks", "go-unit",
@@ -58,5 +57,9 @@ runs:
         if [ "$fixture_status" -ne 0 ]; then exit "$fixture_status"; fi
         if [ "$stdout_status" -ne 0 ]; then exit "$stdout_status"; fi
         if [ "$stderr_status" -ne 0 ]; then exit "$stderr_status"; fi
-        python3 "$DOBBY_PRODUCT_ROOT/.github/scripts/fixture_protocol_check.py" "$fixture_stdout" \
-          2>&1 | tee -a "$fixture_stderr" >&2
+        for test_name in TestWebSocketProtocolFixtures TestTrustTunnelProtocolFixture; do
+          if ! grep -Eq "^--- PASS: ${test_name}([[:space:]]|$)" "$fixture_stdout"; then
+            printf 'Selected protocol fixture test %s did not execute and pass\n' "$test_name" | tee -a "$fixture_stderr" >&2
+            exit 1
+          fi
+        done
