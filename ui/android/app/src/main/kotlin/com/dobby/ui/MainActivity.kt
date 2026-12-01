@@ -873,12 +873,8 @@ internal class SessionController(
             val currentAtCompletion = !closed && request.revision == sourceLoads.revision
             val message = "Subscription revision=${request.revision} source=${request.source} " +
                 "current=$currentAtCompletion closed=$closed succeeded=${outcome.isSuccess}"
-            if (!currentAtCompletion && failure != null) {
-                NativeVpnBridge.recordDiagnostic(activity.applicationContext, "subscription.load_completed",
-                    "$message superseded_failure=${failure.stackTraceToString()}")
-            } else {
-                NativeVpnBridge.recordDiagnostic(activity.applicationContext, "subscription.load_completed", message, failure)
-            }
+            NativeVpnBridge.recordDiagnostic(
+                activity.applicationContext, "subscription.load_completed", message, failure = failure)
             post {
                 sourceLoads.complete(request, succeeded = outcome.isSuccess) { current ->
                     state = state.copy(loading = false)

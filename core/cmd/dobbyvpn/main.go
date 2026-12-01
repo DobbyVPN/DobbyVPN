@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -100,7 +101,11 @@ func initApplicationLogger() error {
 	if err != nil {
 		return err
 	}
-	return applicationlog.SetPath(path)
+	if err := applicationlog.SetPath(path); err != nil {
+		return err
+	}
+	diagnostics.SetRole(diagnostics.RoleCLI)
+	return nil
 }
 
 func prepareCLIHistory() error {
@@ -489,10 +494,12 @@ func applicationLogPath(home string) string {
 	return filepath.Join(home, ".dobbyvpn", "app_logs.txt")
 }
 
-func clearApplicationLog() int {
+func clearApplicationLog(client controljson.Client) int {
 	paths, err := diagnosticPaths()
 	if err == nil {
-		err = saveViewBoundary(paths)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		err = saveViewBoundary(ctx, client, paths)
 	}
 	if err != nil {
 		return reportFailure(fmt.Errorf("clear diagnostic view: %w", err))
