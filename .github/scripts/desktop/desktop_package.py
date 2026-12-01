@@ -20,6 +20,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 import uuid
 from typing import Any
@@ -38,11 +39,21 @@ WINDOWS_MSI_VERIFY_TIMEOUT_SECONDS = 180
 # its own identity so it never replaces the release build.
 WINDOWS_RELEASE_UPGRADE_CODE = "{AC1AE299-9E08-57FF-A64E-70B0AC9ADB9B}"
 WINDOWS_DEBUG_UPGRADE_CODE = "{5C16B3D0-831C-4024-AB10-A76DA27D14FB}"
+# Must equal the REINSTALLMODE property of Package.wxs.
+WINDOWS_REINSTALL_MODE = "amus"
 WINDOWS_TEMP_PREFLIGHT_TIMEOUT_SECONDS = 30
+# launchd reports the service running before the backend has created its
+# control socket, so the smoke test waits for the socket before first contact.
+MACOS_CONTROL_SOCKET = Path("/var/run/dobbyvpn/control.sock")
+MACOS_CONTROL_SOCKET_TIMEOUT_SECONDS = 30.0
+MACOS_CONTROL_SOCKET_POLL_SECONDS = 0.2
+MACOS_SERVICE_LABEL = "system/com.dobby.vpnservice"
 WINDOWS_TEMP_PATH_BUFFER_CAPACITY = 32768
 WIX_VERSION = "6.0.0"
 
 sys.path.insert(0, str(SCRIPT_DIR.parent))
+sys.path.insert(0, str(SCRIPT_DIR))
+import windows_runtime_guard
 from bounded_process import (
     COMMAND_DEADLINE_ENV,
     CommandDeadlineError,
@@ -440,7 +451,7 @@ def _select_host(platform: str, architecture: str | None) -> tuple[str, str]:
     return platform, selected_arch
 
 
-MACOS_EXECUTABLES = ("DobbyVPNMacApp", "dobbyvpn-backend", "dobby-cli")
+MACOS_EXECUTABLES = ("DobbyVPNMacApp", "dobbyvpn-backend", "dobby-cli", "DobbyPacketTunnel", "DobbyProtection")
 
 
 def _macos_uuids(path: Path) -> set[tuple[bytes, bytes]]:
@@ -516,10 +527,18 @@ def _build(args: argparse.Namespace) -> int:
                 env=environment,
             )
 
+        if platform == "macos":
+            import desktop_build
+            go = desktop_build.prepare_toolchain("macos", args.skip_deps)
+            _run("macOS Network Extensions", [
+                sys.executable, str(Path(__file__).with_name("macos_extensions.py")),
+                str(go), arch, str(directory), *(["--debug"] if args.debug else []),
+            ], env=environment)
+
         if args.debug and platform == "macos":
             symbols = directory / "DebugSymbols"
             symbols.mkdir(exist_ok=True)
-            for name in ("DobbyVPNMacApp", "dobbyvpn-backend", "dobby-cli"):
+            for name in MACOS_EXECUTABLES:
                 _run("macOS debug symbols", ["dsymutil", str(directory / name), "-o", str(symbols / f"{name}.dSYM")], env=environment)
 
     if architecture == "universal":
@@ -676,7 +695,12 @@ def _verify_macos_package_source(
     expected = {"arm64", "x86_64"} if architecture == "universal" else {
         "arm64" if architecture == "arm64" else "x86_64"
     }
-    for rel in ("MacOS/DobbyVPNMacApp", "Resources/dobbyvpn-backend", "Resources/dobby-cli"):
+    binaries = ["MacOS/DobbyVPNMacApp", "Resources/dobbyvpn-backend", "Resources/dobby-cli"]
+    version = tuple(map(int, info["CFBundleShortVersionString"].split(".")))
+    if version >= (1, 5, 17) or (contents / "Library/SystemExtensions").is_dir():
+        for suffix, executable in (("PacketTunnel", "DobbyPacketTunnel"), ("Protection", "DobbyProtection")):
+            binaries.append(f"Library/SystemExtensions/vpn.dobby.desktop.{suffix}.systemextension/Contents/MacOS/{executable}")
+    for rel in binaries:
         binary = contents / rel
         observed = _run("read macOS executable architectures", ["lipo", "-archs", str(binary)], capture=True)
         if set((observed.stdout or b"").decode().split()) != expected:
@@ -764,8 +788,9 @@ def _build_windows_msi(
         cwd=installer,
         env=env,
     )
+    # The explicit .\ path works with NoDefaultCurrentDirectoryInExePath=1, which hides the current directory from cmd.
     completed = _run(
-        "Windows MSI build", ["cmd.exe", "/c", "build.bat"],
+        "Windows MSI build", ["cmd.exe", "/c", r".\build.bat"],
         cwd=installer, env=env, capture=True, check=False,
     )
     if completed.returncode != 0:
@@ -822,6 +847,10 @@ if ($upgradeCode -ne $env:DOBBYVPN_EXPECTED_UPGRADE_CODE) { throw "MSI UpgradeCo
 $productName = Get-MsiProperty "ProductName"
 Write-Output "MSI ProductName=$productName"
 if ($productName -ne $env:DOBBYVPN_EXPECTED_PRODUCT_NAME) { throw "MSI ProductName mismatch: expected $env:DOBBYVPN_EXPECTED_PRODUCT_NAME" }
+# 'a' copies every file regardless of version, so an older bundled runtime is not skipped by a major upgrade (see Package.wxs).
+$reinstallMode = Get-MsiProperty "REINSTALLMODE"
+Write-Output "MSI REINSTALLMODE=$reinstallMode"
+if ($reinstallMode -cne $env:DOBBYVPN_EXPECTED_REINSTALLMODE) { throw "MSI REINSTALLMODE mismatch: expected $env:DOBBYVPN_EXPECTED_REINSTALLMODE" }
 $view = $database.GetType().InvokeMember("OpenView", "InvokeMethod", $null, $database, 'SELECT `FileName` FROM `File`')
 $view.GetType().InvokeMember("Execute", "InvokeMethod", $null, $view, $null)
 $files = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -834,11 +863,23 @@ while ($true) {
 foreach ($required in @("dobbyvpn-backend.exe", "dobby_bridge.dll", "wintun.dll")) {
   if (-not $files.Contains($required)) { throw "MSI is missing $required" }
 }
+# An install under SYSTEM without DOBBYVPN_CONTROL_PIPE_SID must stop before anything is installed (see AppComponents.wxs).
+$view = $database.GetType().InvokeMember("OpenView", "InvokeMethod", $null, $database, 'SELECT `Condition` FROM `LaunchCondition`')
+$view.GetType().InvokeMember("Execute", "InvokeMethod", $null, $view, $null)
+$systemGuard = 0
+while ($true) {
+  $record = $view.GetType().InvokeMember("Fetch", "InvokeMethod", $null, $view, $null)
+  if ($null -eq $record) { break }
+  $condition = $record.GetType().InvokeMember("StringData", "GetProperty", $null, $record, 1)
+  if ($condition.Contains("DOBBYVPN_CONTROL_PIPE_SID") -and $condition.Contains("S-1-5-18") -and $condition.Contains("UserSID") -and $condition.Contains("REMOVE")) { $systemGuard++ }
+}
+if ($systemGuard -ne 1) { throw "MSI must contain exactly one SYSTEM install launch condition, found $systemGuard" }
 '''
     verify_env = env.copy()
     verify_env["DOBBYVPN_PACKAGE"] = str(package)
     verify_env["DOBBYVPN_EXPECTED_VERSION"] = version
     verify_env["DOBBYVPN_EXPECTED_UPGRADE_CODE"] = WINDOWS_DEBUG_UPGRADE_CODE if debug else WINDOWS_RELEASE_UPGRADE_CODE
+    verify_env["DOBBYVPN_EXPECTED_REINSTALLMODE"] = WINDOWS_REINSTALL_MODE
     verify_env["DOBBYVPN_EXPECTED_PRODUCT_NAME"] = "DobbyVPN Debug" if debug else "DobbyVPN"
     _run(
         "Windows MSI content and version check",
@@ -846,6 +887,50 @@ foreach ($required in @("dobbyvpn-backend.exe", "dobby_bridge.dll", "wintun.dll"
         env=verify_env,
         timeout_seconds=WINDOWS_MSI_VERIFY_TIMEOUT_SECONDS,
     )
+    _check_msi_runtime(package, env)
+
+
+def _msi_runtime_version(package: Path, env: dict[str, str]) -> str:
+    """Read the version of the bundled coreclr.dll from the MSI File table."""
+    script = r'''
+$ErrorActionPreference = "Stop"
+$msi = (Resolve-Path $env:DOBBYVPN_PACKAGE).Path
+$installer = New-Object -ComObject WindowsInstaller.Installer
+$database = $installer.GetType().InvokeMember("OpenDatabase", "InvokeMethod", $null, $installer, @($msi, 0))
+$view = $database.GetType().InvokeMember("OpenView", "InvokeMethod", $null, $database, 'SELECT `FileName`, `Version` FROM `File`')
+$view.GetType().InvokeMember("Execute", "InvokeMethod", $null, $view, $null)
+while ($true) {
+  $record = $view.GetType().InvokeMember("Fetch", "InvokeMethod", $null, $view, $null)
+  if ($null -eq $record) { break }
+  $name = $record.GetType().InvokeMember("StringData", "GetProperty", $null, $record, 1)
+  if ((($name -split '\|')[-1]) -ieq 'coreclr.dll') {
+    Write-Output ("RUNTIME_VERSION=" + $record.GetType().InvokeMember("StringData", "GetProperty", $null, $record, 2))
+  }
+}
+'''
+    run_env = env.copy()
+    run_env["DOBBYVPN_PACKAGE"] = str(package)
+    completed = _run(
+        f"read the bundled runtime of {package.name}",
+        ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+        env=run_env, capture=True, timeout_seconds=WINDOWS_MSI_VERIFY_TIMEOUT_SECONDS,
+    )
+    found = re.findall(r"^RUNTIME_VERSION=(\S+)\s*$", (completed.stdout or b"").decode("utf-8", errors="replace"), re.MULTILINE)
+    if len(found) != 1:
+        _fail(f"{package.name} must contain exactly one coreclr.dll, found {len(found)}")
+    return found[0]
+
+
+def _check_msi_runtime(package: Path, env: dict[str, str]) -> None:
+    """The bundled .NET runtime must not be older than the shipped floor or the previous release's."""
+    candidate = _msi_runtime_version(package, env)
+    previous_msi = env.get("DOBBYVPN_PREVIOUS_RELEASE_MSI")
+    previous = _msi_runtime_version(Path(previous_msi), env) if previous_msi else None
+    _log(f"bundled runtime: {candidate}; previous release: {previous or 'not available'}")
+    try:
+        windows_runtime_guard.check_runtime(candidate, floor=windows_runtime_guard.load_floor(), previous=previous)
+    except windows_runtime_guard.RuntimeGuardError as error:
+        _fail(str(error))
 
 
 def _build_macos_pkg(
@@ -1128,6 +1213,72 @@ def _uninstall(args: argparse.Namespace) -> int:
     return 0
 
 
+def _macos_service_state() -> str:
+    """Summarize launchd's view of the service for a readiness failure."""
+    result = _run(
+        "read macOS service state",
+        ["launchctl", "print", MACOS_SERVICE_LABEL],
+        check=False,
+        capture=True,
+        timeout_seconds=10,
+    )
+    if result.returncode != 0:
+        return f"launchctl print {MACOS_SERVICE_LABEL} exited {result.returncode}"
+    fields = {}
+    for line in result.stdout.decode("utf-8", errors="replace").splitlines():
+        key, separator, value = line.strip().partition(" = ")
+        if separator and key in ("state", "pid", "last exit code", "runs") and key not in fields:
+            fields[key] = value
+    return ", ".join(f"{key} = {value}" for key, value in fields.items()) or "no state reported"
+
+
+def _wait_for_macos_control_socket(
+    path: Path = MACOS_CONTROL_SOCKET,
+    *,
+    timeout_seconds: float = MACOS_CONTROL_SOCKET_TIMEOUT_SECONDS,
+    poll_seconds: float = MACOS_CONTROL_SOCKET_POLL_SECONDS,
+    clock: Any = time.monotonic,
+    sleep: Any = time.sleep,
+    service_state: Any = _macos_service_state,
+) -> None:
+    """Wait until the installed backend has created its control socket.
+
+    Only the socket's presence is awaited: whatever the first command then
+    reports is the smoke test's result, so other failures are not retried.
+    """
+    try:
+        remaining = command_deadline_remaining(None)
+    except CommandDeadlineError as error:
+        raise DesktopPlatformError(f"wait for macOS control socket: {error}") from error
+    if remaining is not None:
+        timeout_seconds = remaining
+    started = clock()
+    last_error = "not created yet"
+    while True:
+        try:
+            mode = path.stat().st_mode
+            if stat.S_ISSOCK(mode):
+                _log(f"macOS control socket {path} appeared after {clock() - started:.1f} s")
+                return
+            last_error = f"exists but is not a socket (mode {stat.filemode(mode)})"
+        except (FileNotFoundError, PermissionError) as error:
+            # The backend creates its directory owner-only and opens it to
+            # clients only after the socket is ready.
+            last_error = f"{type(error).__name__}: {error.strerror}"
+        left = timeout_seconds - (clock() - started)
+        if left <= 0:
+            break
+        sleep(min(poll_seconds, left))
+    try:
+        launchd = service_state()
+    except Exception as error:  # keep the socket diagnostic if launchd cannot be read
+        launchd = f"unavailable ({error})"
+    _fail(
+        f"macOS control socket {path} was not ready {timeout_seconds:g} s after package installation "
+        f"({last_error}); launchd {MACOS_SERVICE_LABEL}: {launchd}"
+    )
+
+
 def _smoke_macos(args: argparse.Namespace) -> int:
     if _host() != ("macos", "arm64"):
         _fail("the universal package smoke test requires a native ARM macOS runner")
@@ -1136,7 +1287,7 @@ def _smoke_macos(args: argparse.Namespace) -> int:
     installed = args.run_dir / "installed.json"
     _describe(argparse.Namespace(
         platform="macos", arch="universal", version=args.version, source_sha=args.source_sha,
-        package=args.package, output=build, debug=args.debug,
+        package=args.package, output=build,
     ))
     executable = Path("/Applications/Dobby VPN.app/Contents/MacOS/DobbyVPNMacApp")
     if executable.parent.parent.parent.exists():
@@ -1147,6 +1298,7 @@ def _smoke_macos(args: argparse.Namespace) -> int:
         _install(argparse.Namespace(
             build_descriptor=build, run_dir=args.run_dir, output=installed, control_pipe_sid=None,
         ))
+        _wait_for_macos_control_socket()
         ui = subprocess.Popen(["arch", "-arm64", str(executable)], stdin=subprocess.DEVNULL)
         cli = executable.parent.parent / "Resources/dobby-cli"
         _run("native ARM CLI and backend Snapshot", ["arch", "-arm64", str(cli), "snapshot"], timeout_seconds=30)
@@ -1196,6 +1348,7 @@ def _parser() -> argparse.ArgumentParser:
     describe.add_argument("--arch", choices=("amd64", "arm64", "universal"))
     describe.add_argument("--version", required=True)
     describe.add_argument("--source-sha", required=True)
+    describe.add_argument("--debug", action="store_true")
     describe.add_argument("--package", type=Path, required=True)
     describe.add_argument("--output", type=Path, required=True)
     smoke = commands.add_parser("smoke-macos", help="verify native ARM execution of the exact universal package")
@@ -1203,7 +1356,6 @@ def _parser() -> argparse.ArgumentParser:
     smoke.add_argument("--version", required=True)
     smoke.add_argument("--source-sha", required=True)
     smoke.add_argument("--run-dir", type=Path, required=True)
-    smoke.add_argument("--debug", action="store_true")
     install = commands.add_parser("install", help="install the package described by a build result")
     install.add_argument("--build-descriptor", type=Path, required=True)
     install.add_argument("--run-dir", type=Path, required=True)

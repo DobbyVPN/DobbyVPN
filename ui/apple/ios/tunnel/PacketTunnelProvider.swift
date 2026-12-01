@@ -134,8 +134,14 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     private let launchId = UUID().uuidString
     private let resourceQueue = DispatchQueue(label: "vpn.dobby.provider-resources")
     private var resourceTimer: DispatchSourceTimer?
+    private var pressureSource: DispatchSourceMemoryPressure?
+    private var systemPressure = IOSFlowPressure.normal
+    private var resourceOwner: (session: String, generation: Int64)?
+    private var resourceAsleep = false
+    private var resourceInterval = DispatchTimeInterval.milliseconds(250)
     private var resourceRecord: IOSProviderRunRecord?
     private var savedResourcePeak: UInt64 = 0
+    private var savedAdmission = ""
     private var lastResourceWrite: TimeInterval = 0
     private var resourcePath: URL { IOSAppCompositionRoot.sharedLogPath("provider-run.json") }
     let tunnelId = UUID().uuidString
@@ -180,6 +186,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
     var pathMonitor: Network.NWPathMonitor?
     var lastPathSignature: String?
+    var lastFlowPath: String?
     let physicalPathLock = NSLock()
     var physicalPath: Network.NWPath?
     var physicalRevision: UInt64 = 0
@@ -321,24 +328,29 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         logs.writeLog(log: "[tunnel:\(tunnelId)] resources event=\(event) footprint_bytes=\(footprint) \(DobbyvpnResourceDiagnostics())")
     }
 
-    private func persistResources() {
-        guard let resourceRecord else { return }
+    @discardableResult
+    private func persistResources() -> Bool {
+        guard let resourceRecord else { return false }
+        defer { lastResourceWrite = ProcessInfo.processInfo.systemUptime }
         do {
             try resourceRecord.save(to: resourcePath)
             savedResourcePeak = resourceRecord.peakBytes
+            return true
         } catch {
             logs.writeLog(level: "ERROR", log: "[tunnel] resource checkpoint failed: \(error)")
+            return false
         }
-        lastResourceWrite = ProcessInfo.processInfo.systemUptime
     }
 
     private func beginResourceRecord() {
         resourceQueue.sync {
+            resourceAsleep = false
             do {
                 let previous = try IOSProviderRunRecord.load(from: resourcePath)
                 if let previous, previous.launchID != launchId, previous.protected {
                     logs.writeLog(level: "WARN", log: "[tunnel] unexpected previous launch=\(previous.launchID) " +
-                                  "peak_footprint_bytes=\(previous.peakBytes) \(previous.peakResources)")
+                                  "peak_footprint_bytes=\(previous.peakBytes) \(previous.peakResources) " +
+                                  "latest=[\(previous.latestResources ?? "")]")
                 }
                 resourceRecord = IOSProviderRunRecord(launchID: launchId, replacing: previous)
             } catch {
@@ -349,34 +361,83 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    func recordProtection(_ protected: Bool) {
+    func recordProtection(_ protected: Bool, sessionID: String? = nil, generation: Int64 = 0) {
         resourceQueue.sync {
             guard resourceRecord?.protected != protected, resourceRecord != nil else { return }
             resourceRecord?.protected = protected
-            resourceTimer?.cancel()
-            resourceTimer = nil
-            if protected {
-                let timer = DispatchSource.makeTimerSource(queue: resourceQueue)
-                timer.schedule(deadline: .now(), repeating: .milliseconds(250), leeway: .milliseconds(50))
-                timer.setEventHandler { [weak self] in self?.sampleResourcePeak() }
-                resourceTimer = timer
-                timer.resume()
+            if protected, let sessionID {
+                resourceOwner = (sessionID, generation)
+                systemPressure = .normal
+                let source = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: resourceQueue)
+                source.setEventHandler { [weak self] in
+                    guard let self, self.resourceOwner?.session == sessionID,
+                          self.resourceOwner?.generation == generation,
+                          let source = self.pressureSource else { return }
+                    let events = source.data
+                    self.systemPressure = events.contains(.critical) ? .critical : events.contains(.warning) ? .warning : .normal
+                    self.sampleResourcePeak()
+                }
+                pressureSource = source
+                source.resume()
+            } else {
+                pressureSource?.cancel()
+                pressureSource = nil
+                resourceOwner = nil
             }
+            updateResourceTimer()
             persistResources()
         }
     }
 
+    private func updateResourceTimer() {
+        guard resourceOwner != nil, !resourceAsleep else {
+            resourceTimer?.cancel()
+            resourceTimer = nil
+            return
+        }
+        guard resourceTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: resourceQueue)
+        resourceInterval = .milliseconds(250)
+        timer.schedule(deadline: .now(), repeating: resourceInterval, leeway: .milliseconds(50))
+        timer.setEventHandler { [weak self] in self?.sampleResourcePeak() }
+        resourceTimer = timer
+        timer.resume()
+    }
+
+    func retirePhysicalPathFlows(revision: UInt64) {
+        let attempt = DobbyvpnActiveFlowGeneration()
+        guard attempt > 0, let owner = resourceQueue.sync(execute: { resourceOwner }) else { return }
+        commandQueue.async {
+            _ = DobbyvpnCloseFlowsForPath(owner.session, owner.generation, attempt, Int64(clamping: revision))
+        }
+    }
+
     private func sampleResourcePeak() {
-        guard var record = resourceRecord, record.protected else { return }
+        guard var record = resourceRecord, record.protected, let owner = resourceOwner else { return }
+        let pressure = IOSFlowPressure.effective(system: systemPressure, availableBytes: UInt64(os_proc_available_memory()))
+        _ = DobbyvpnSetFlowPressure(owner.session, owner.generation, pressure.rawValue)
+        let resources = DobbyvpnResourceDiagnostics()
+        let idle = resources.contains(" activeTCP=0 ") && resources.contains(" activeUDP=0 ")
+        let interval: DispatchTimeInterval = pressure == .normal && idle ? .seconds(2) : .milliseconds(250)
+        if interval != resourceInterval {
+            resourceInterval = interval
+            resourceTimer?.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(50))
+        }
         if let bytes = physicalFootprint().0, bytes > record.peakBytes {
             record.peakBytes = bytes
-            record.peakResources = DobbyvpnResourceDiagnostics()
-            resourceRecord = record
+            record.peakResources = resources
         }
+        // TCP admission counters keep changing after the footprint peak, so the
+        // latest sample is kept too and saved when those counters change.
+        record.latestResources = resources
+        resourceRecord = record
+        let admission = resources.range(of: " admitActiveTCP=").map { String(resources[$0.lowerBound...]) } ?? ""
         let elapsed = ProcessInfo.processInfo.systemUptime - lastResourceWrite
-        if record.peakBytes > savedResourcePeak,
-           elapsed >= 1 || record.peakBytes - savedResourcePeak >= 4 * 1024 * 1024 {
-            persistResources()
+        let peakChanged = record.peakBytes > savedResourcePeak &&
+            (elapsed >= 1 || record.peakBytes - savedResourcePeak >= 4 * 1024 * 1024)
+        // A failed save keeps the old value, so the counters are retried later.
+        if peakChanged || (admission != savedAdmission && elapsed >= 1), persistResources() {
+            savedAdmission = admission
         }
     }
 
@@ -446,11 +507,21 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     override func sleep(completionHandler: @escaping () -> Void) {
+        resourceQueue.sync {
+            resourceAsleep = true
+            updateResourceTimer()
+            persistResources()
+        }
         logs.writeLog(log: "[tunnel:\(tunnelId)] sleep()")
         completionHandler()
     }
 
     override func wake() {
+        resourceQueue.async { [weak self] in
+            guard let self else { return }
+            self.resourceAsleep = false
+            self.updateResourceTimer()
+        }
         logs.writeLog(log: "[tunnel:\(tunnelId)] wake()")
     }
 

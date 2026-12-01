@@ -64,13 +64,17 @@ the physical return path for TCP connections that those peers initiate.
 Connections initiated by the Linux host continue to follow the VPN policy.
 
 
+### Connecting for the first time on macOS
+
+Install the universal package and open **Dobby VPN** from Applications. On the first connection, macOS asks you to approve **DobbyVPN Protection** and **DobbyVPN PacketTunnel** in System Settings. Allow Dobby VPN to add its VPN configuration and filter network traffic. The window and `dobby-cli` use the same connection and approvals. Keep System Integrity Protection enabled.
+
 ### Uninstalling on macOS
 
 ```sh
 sudo /usr/local/libexec/dobbyvpn-uninstall
 ```
 
-The script must run as root. It stops and unregisters the
+macOS may ask for administrator approval to remove each system extension. The script must run as root. It stops and unregisters the
 `com.dobby.vpnservice` background service, then removes
 `/Library/LaunchDaemons/com.dobby.vpnservice.plist`, the control socket
 `/var/run/dobbyvpn/control.sock` (and its directory if empty), the
@@ -89,19 +93,23 @@ the accepted URL and restores it when the app reopens. The startup log shows the
 version and commit. File and inline configuration remain available in the CLI.
 
 The VPN interface, routes and DNS stay active while DobbyVPN switches protocols.
-If no protocol works, the app shows the failure with **Retry** and **Stop**.
-Retry uses the saved selection without removing the interface; Stop releases
-the app's VPN protection. Existing application connections may need to reconnect
-after a transport failure.
+If a server becomes unreachable and VPN protection is still active, DobbyVPN
+retries the saved selection automatically. **Retry** starts the next attempt
+immediately. **Stop** cancels scheduled attempts and releases VPN protection.
+Existing application connections may need to reconnect after a transport failure.
 
 VPN DNS uses `9.9.9.9`, `1.1.1.1`, `2620:fe::fe` and
 `2606:4700:4700::1111`. Gateway hostnames use the underlying network's DNS.
+If that resolver temporarily fails, DobbyVPN can reuse a recent address for
+the VPN server from the same network.
 IPv4 and IPv6 application traffic are supported independently of the gateway's
 address family. IPv6 destinations require IPv6 connectivity at the VPN exit. Xray configurations retain their protocol and transport settings,
 including Trojan and Hysteria2.
 
-Android supports the system's **Always-on VPN** and **Block connections without
-VPN** settings. On iOS, connect once to save a selection, then enable **Connect on
+On Android, allowing notifications lets you retry a protected failure or
+disconnect from the VPN notification. You can still connect if you decline
+notification permission. Android supports the system's **Always-on VPN** and
+**Block connections without VPN** settings. On iOS, connect once to save a selection, then enable **Connect on
 demand** to let the system start it automatically. Stop disables On Demand.
 
 Logs show timestamps and messages, with emphasis for warnings and errors.
@@ -129,7 +137,9 @@ logs and exports remain unsanitized.
 When enabled by your provider, Upload in the log menu sends a complete compressed
 snapshot and shows a support reference after the server confirms it. You can
 cancel the upload, copy the full reference, or share its text. Linux and other
-desktop platforms also support `dobby-cli logs upload`. Manual Share/Save remains
+desktop platforms also support `dobby-cli logs upload`. On macOS and Windows,
+the window and `dobby-cli logs` show the same latest successful upload reference.
+Manual Share/Save remains
 available if an upload fails or exceeds the size limit.
 
 For providers, the [HTTPS log-upload guide](docs/log-upload.md) explains the
@@ -145,7 +155,7 @@ DobbyVPN. Updates will arrive through F-Droid.
 
 From 1.5.3, [GitHub Releases](https://github.com/DobbyVPN/DobbyVPN/releases)
 include native Debug builds with a `-debug` filename suffix: Linux DEB,
-Windows MSI, macOS PKGs for Intel and Apple silicon, an Android APK, and an
+Windows MSI, a universal macOS PKG for Intel and Apple silicon, an Android APK, and an
 unsigned iOS Xcode archive. These builds retain symbols and disable Go
 optimization and inlining for debugging. Prebuilt third-party libraries retain
 their upstream build settings.
@@ -163,8 +173,9 @@ Subscriptions use TOML. The CLI also accepts TOML files and inline configuration
 HTTP URLs are rejected, redirects must remain HTTPS, and downloaded or inline
 configuration is limited to 1 MiB. Add each connection variant in an ordered
 `[[Outline]]`, `[[Xray]]`, or `[[TrustTunnel]]` section. The optional root
-`[ExcludeIPs]` section bypasses the VPN for the destinations in its `IPs` list.
-Any other root section or key rejects the whole configuration. TrustTunnel
+`[ExcludeIPs]` section bypasses the VPN for connections you open to destinations in its `IPs` list.
+Listing a peer leaves the policy for incoming connections from that peer unchanged.
+An optional `logs_endpoint` root setting enables provider log uploads. Place it before the first table, including when piping the subscription to `dobby-cli configure -`. Other root sections or keys are rejected. TrustTunnel
 certificate verification is required, so keep `skip_verification = false`
 (or omit it). This setting is valid only inside `[TrustTunnel.endpoint]`; a
 profile-level `skip_verification` key is rejected. In `[[Xray]]`, the first
@@ -226,9 +237,8 @@ tunnel becomes ready. Selecting a profile explicitly uses only that profile,
 including during recovery. On desktop,
 `dobby-cli configure <file-or-https-url>` accepts a TOML file or HTTPS
 subscription URL and returns the ordered backend profile inventory as JSON.
-It also accepts a raw TOML value as its source argument; quote that argument
-using your shell's syntax and begin it with a `[[Outline]]`, `[[Xray]]`, or
-`[[TrustTunnel]]` profile table. All three forms are parsed and validated by Go.
+It also accepts a complete TOML subscription as a single argument quoted for
+your shell. Root settings can precede the first profile table in the inline subscription.
 `dobby-cli configure -` reads the HTTPS subscription URL (or a TOML profile)
 from standard input instead, so the URL does not appear in the process list or
 shell history: `printf '%s\n' "$SUBSCRIPTION_URL" | dobby-cli configure -`.
@@ -254,17 +264,19 @@ exits with 2 even when the service is down.
 After an automatically selected connection becomes unhealthy, DobbyVPN allows
 up to three automatic recovery attempts. If another health failure occurs
 before five uninterrupted connected minutes, the connection fails while VPN
-protection remains active. Choose Retry to start another selection attempt or
-Stop to release it. Five uninterrupted connected minutes reset the
-recovery allowance. The same ordered `[[Outline]]`, `[[Xray]]`, and
+protection remains active. Five uninterrupted connected minutes reset this
+initial recovery allowance. After a retryable protected failure, DobbyVPN
+tries again after 5, 15, 30 and 60 seconds, then every two minutes. Thirty
+seconds of healthy connection reset the delay for the next protected failure.
+The same ordered `[[Outline]]`, `[[Xray]]`, and
 `[[TrustTunnel]]` section format works for one profile or several.
 
 `[ExcludeIPs]` intentionally bypasses the VPN for the destinations in `IPs`. The
 traffic still enters the tunnel on some platforms before the runtime routes it
-outside the proxy; platform routing details differ. Protection is tied to the
-running VPN service or provider. Process termination, OS shutdown and reboot
-have platform-specific behavior; DobbyVPN does not promise persistent lockdown
-on every platform. Android's optional system lockdown is controlled in Android
+outside the proxy. On Linux and Windows, base firewall protection can remain
+active after the VPN service exits unexpectedly. On restart, the service
+reconciles that policy. Use Stop to release the protection. Behavior after
+shutdown or reboot depends on the platform. Android's optional system lockdown is controlled in Android
 settings.
 
 **Clean ShadowSocks** (best performance)
@@ -342,9 +354,7 @@ supported.
 
 ## macOS package signing
 
-Production macOS packages are signed with Developer ID, notarized by Apple and
-include a stapled notarization ticket. Test and Release use the same package bytes.
-Debug packages remain unsigned to support debugging.
+From 1.5.17, the distributed Release and Debug installers use Developer ID signing and Apple notarization. The Debug package includes symbols. For live debugger attachment, use a development-signed build with the debugging entitlement.
 
 ## Pull request reviews
 

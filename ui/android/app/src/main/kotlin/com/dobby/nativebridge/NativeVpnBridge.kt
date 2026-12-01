@@ -261,6 +261,9 @@ object NativeVpnBridge {
     @JvmStatic
     fun finishUnderlying(queryID: Long) { service?.finishUnderlying(queryID) }
 
+    // Redraws the VPN notification, for example once the notification permission is granted.
+    fun redrawNotification() { service?.redrawNotification() }
+
     @JvmStatic
     fun publishState(sessionID: String, generation: Long, state: String, failureCode: String) {
         service?.publishState(sessionID, generation, state, failureCode)
@@ -287,6 +290,13 @@ object NativeVpnBridge {
         val stamp = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US).format(Date())
         val archive = File.createTempFile("DobbyVPN_logs_${stamp}_", ".jsonl.gz", context.cacheDir)
         try {
+            if (NativeGoSession.isLoggerReady()) {
+                val failure = NativeGoSession.flushDiagnostics()
+                if (failure != "") {
+                    recordNativeFailure(context, "logs.export_flush_failed",
+                        IOException(failure ?: "Go logger returned no diagnostic flush result"))
+                }
+            }
             val metadata = JSONObject().put("app_version", com.dobby.vpn.BuildConfig.VERSION_NAME)
                 .put("source_commit", com.dobby.vpn.BuildConfig.PROJECT_REPOSITORY_COMMIT)
                 .put("platform", "Android ${Build.VERSION.RELEASE}")
