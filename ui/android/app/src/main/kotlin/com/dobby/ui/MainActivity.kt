@@ -95,6 +95,7 @@ class MainActivity : ComponentActivity() {
         private const val PENDING_CONSENT = "com.dobby.ui.PENDING_CONSENT"
         private const val PENDING_IMPORT = "com.dobby.ui.PENDING_IMPORT"
         private const val UPLOADED_REFERENCE = "com.dobby.ui.UPLOADED_REFERENCE"
+        private const val UPLOAD_IN_FLIGHT = "com.dobby.ui.UPLOAD_IN_FLIGHT"
         private const val EXPORT_NAME = "com.dobby.ui.EXPORT_NAME"
         private const val EXPORT_LAUNCHED = "com.dobby.ui.EXPORT_LAUNCHED"
         private const val EXPORT_RETURNED = "com.dobby.ui.EXPORT_RETURNED"
@@ -305,6 +306,8 @@ class MainActivity : ComponentActivity() {
                 // Rotation, dark mode or locale recreate the activity; the number stays until Close.
                 // A fresh launch has no saved state, so nothing comes back after a restart.
                 savedInstanceState?.getString(UPLOADED_REFERENCE)?.let(controller::restoreUploadedReference)
+                // The recreation cancelled a running upload; say so instead of dropping the line.
+                if (savedInstanceState?.getBoolean(UPLOAD_IN_FLIGHT) == true) controller.reportInterruptedUpload()
             }
             startupDiagnostics.observe("MainActivity.onCreate.setContent") {
                 setContent { DobbyApp(controller) }
@@ -331,6 +334,7 @@ class MainActivity : ComponentActivity() {
             controller.state.pendingImport?.let { outState.putString(PENDING_IMPORT, it) } ?: outState.remove(PENDING_IMPORT)
             controller.state.uploadedReference.takeIf(String::isNotEmpty)?.let { outState.putString(UPLOADED_REFERENCE, it) }
                 ?: outState.remove(UPLOADED_REFERENCE)
+            outState.putBoolean(UPLOAD_IN_FLIGHT, controller.state.uploadingLogs)
         }
     }
 
@@ -1408,6 +1412,12 @@ internal class SessionController(
     fun restoreUploadedReference(reference: String) {
         announcedUploadReference = reference
         state = state.copy(uploadedReference = reference)
+    }
+
+    fun reportInterruptedUpload() {
+        val message = "Log upload was interrupted. Upload logs again."
+        dismissedErrors = dismissedErrors - message  // an earlier, closed interruption must not hide this one
+        state = state.copy(uploadError = message)
     }
 
 
