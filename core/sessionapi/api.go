@@ -1503,6 +1503,10 @@ func (m *Manager) finishProtectedFailureLocked(s *session, cause error) {
 		// No continuation is scheduled, so the attempt is over and its
 		// observations must not present as the current connection's values.
 		s.publicIP = nil
+	} else if s.publicIP != nil {
+		// The record is kept for the scheduled continuation, but the dead
+		// generation's through-tunnel observation is no longer current.
+		s.publicIP.After = PublicIPMeasurement{}
 	}
 	m.appendLocked(s)
 }
