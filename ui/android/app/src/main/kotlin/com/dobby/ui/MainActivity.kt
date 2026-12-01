@@ -94,6 +94,7 @@ class MainActivity : ComponentActivity() {
         private const val DISMISSED_ERRORS = "com.dobby.ui.DISMISSED_ERRORS"
         private const val PENDING_CONSENT = "com.dobby.ui.PENDING_CONSENT"
         private const val PENDING_IMPORT = "com.dobby.ui.PENDING_IMPORT"
+        private const val UPLOADED_REFERENCE = "com.dobby.ui.UPLOADED_REFERENCE"
         private const val EXPORT_NAME = "com.dobby.ui.EXPORT_NAME"
         private const val EXPORT_LAUNCHED = "com.dobby.ui.EXPORT_LAUNCHED"
         private const val EXPORT_RETURNED = "com.dobby.ui.EXPORT_RETURNED"
@@ -301,6 +302,9 @@ class MainActivity : ComponentActivity() {
                     controller.importLink(intent.dataString.orEmpty())
                 }
                 savedInstanceState?.getString(PENDING_IMPORT)?.let(controller::restorePendingImport)
+                // Rotation, dark mode or locale recreate the activity; the number stays until Close.
+                // A fresh launch has no saved state, so nothing comes back after a restart.
+                savedInstanceState?.getString(UPLOADED_REFERENCE)?.let(controller::restoreUploadedReference)
             }
             startupDiagnostics.observe("MainActivity.onCreate.setContent") {
                 setContent { DobbyApp(controller) }
@@ -325,6 +329,8 @@ class MainActivity : ComponentActivity() {
             controller.pendingConsent()?.let { outState.putBundle(PENDING_CONSENT, it.toBundle()) }
                 ?: outState.remove(PENDING_CONSENT)
             controller.state.pendingImport?.let { outState.putString(PENDING_IMPORT, it) } ?: outState.remove(PENDING_IMPORT)
+            controller.state.uploadedReference.takeIf(String::isNotEmpty)?.let { outState.putString(UPLOADED_REFERENCE, it) }
+                ?: outState.remove(UPLOADED_REFERENCE)
         }
     }
 
@@ -1395,6 +1401,14 @@ internal class SessionController(
     fun cancelImport() { state = state.copy(pendingImport = null) }
 
     fun restorePendingImport(source: String) { state = state.copy(pendingImport = source) }
+
+    /** The number TalkBack already heard; a restored line is not announced again. */
+    var announcedUploadReference = ""
+
+    fun restoreUploadedReference(reference: String) {
+        announcedUploadReference = reference
+        state = state.copy(uploadedReference = reference)
+    }
 
 
     private var logStamp: List<Long>? = null

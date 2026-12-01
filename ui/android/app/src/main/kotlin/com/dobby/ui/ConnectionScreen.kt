@@ -457,8 +457,11 @@ private fun UploadLine(controller: SessionController, maxHeight: Dp) {
     val reference = state.uploadedReference
     val view = LocalView.current
     LaunchedEffect(reference) {
-        @Suppress("DEPRECATION") // TalkBack hears the number once when the line appears.
-        if (reference.isNotEmpty()) view.announceForAccessibility("Logs uploaded $reference")
+        if (reference.isNotEmpty() && reference != controller.announcedUploadReference) {
+            controller.announcedUploadReference = reference
+            @Suppress("DEPRECATION") // TalkBack hears the number once when the line appears.
+            view.announceForAccessibility("Logs uploaded $reference")
+        }
     }
     val line = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
     val capped = Modifier.heightIn(max = maxHeight)
