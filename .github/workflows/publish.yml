@@ -740,6 +740,7 @@ jobs:
           fi
           cat "$release_lookup_stderr" >&2
           if [ "$exact_release_count" -eq 1 ]; then
+            created_draft=0
             echo "GitHub Release $tag already exists; checking its Build/Test/Release provenance."
             mkdir "$RUNNER_TEMP/existing-release"
             gh release download "$tag" --dir "$RUNNER_TEMP/existing-release"
@@ -762,6 +763,7 @@ jobs:
               --asset dobbyVPN-macos-universal-debug.pkg \
               --asset DobbyVPN.xcarchive-debug.tar.gz --asset "DobbyVPN-v$RELEASE_VERSION-debug.apk"
           else
+            created_draft=1
             echo "GitHub Release $tag is absent from the complete paginated list; checking the local tag."
             if git show-ref --verify --quiet "refs/tags/$tag"; then
               test "$(git rev-list -n1 "$tag^{commit}")" = "$RELEASE_SOURCE_SHA"
@@ -780,11 +782,16 @@ jobs:
             gh release create "$tag" --draft --verify-tag --title "$tag" \
               --notes-file "$RUNNER_TEMP/prepared-release/release-notes.md" release/*
           fi
+          [ -z "${GITHUB_ENV:-}" ] || echo "CREATED_DRAFT_RELEASE=$created_draft" >> "$GITHUB_ENV"
           gh release view "$tag" --json body,isDraft,isPrerelease > "$RUNNER_TEMP/release.json"
-          python3 - "$RUNNER_TEMP/release.json" <<'PYTHON'
+          python3 - "$RUNNER_TEMP/release.json" "$created_draft" <<'PYTHON'
           import hashlib, json, os, sys
           release = json.load(open(sys.argv[1], encoding="utf-8"))
-          if release.get("isDraft") is not True or release.get("isPrerelease") is not False:
+          must_be_draft = sys.argv[2] == "1"
+          is_draft = release.get("isDraft")
+          if not isinstance(is_draft, bool) or release.get("isPrerelease") is not False:
+              raise SystemExit("GitHub Release has invalid draft or prerelease state")
+          if must_be_draft and is_draft is not True:
               raise SystemExit("GitHub Release must remain a non-prerelease draft before Delivery")
           body = release.get("body")
           if not isinstance(body, str):
@@ -799,6 +806,7 @@ jobs:
           ANDROID_VERSION_CODE: ${{ steps.metadata.outputs.version_code }}
           APPLE_BUILD_NUMBER: ${{ needs.resolve_inputs.outputs.apple_build_number }}
           RELEASE_NOTES_SHA256: ${{ steps.prepared.outputs.release_notes_sha256 }}
+          CREATED_DRAFT_RELEASE: ${{ env.CREATED_DRAFT_RELEASE }}
         run: |
           set -euo pipefail
           mkdir -p published
@@ -824,7 +832,11 @@ jobs:
           python3 - "$RUNNER_TEMP/release.json" <<'PYTHON'
           import hashlib, json, os, sys
           release = json.load(open(sys.argv[1], encoding="utf-8"))
-          if release.get("isDraft") is not True or release.get("isPrerelease") is not False:
+          must_be_draft = os.environ.get("CREATED_DRAFT_RELEASE", "1") == "1"
+          is_draft = release.get("isDraft")
+          if not isinstance(is_draft, bool) or release.get("isPrerelease") is not False:
+              raise SystemExit("staged GitHub Release has invalid draft or prerelease state")
+          if must_be_draft and is_draft is not True:
               raise SystemExit("staged GitHub Release must remain a non-prerelease draft before Delivery")
           body = release.get("body")
           if not isinstance(body, str) or hashlib.sha256(body.encode("utf-8")).hexdigest() != os.environ["RELEASE_NOTES_SHA256"]:

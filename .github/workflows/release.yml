@@ -28,7 +28,7 @@ jobs:
     permissions:
       deployments: read
       actions: read
-      contents: read
+      contents: write
     outputs:
       source_sha: ${{ steps.selection.outputs.source_sha }}
       tag: ${{ steps.selection.outputs.tag }}
