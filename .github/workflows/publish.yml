@@ -777,13 +777,15 @@ jobs:
               git tag --annotate "$tag" "$RELEASE_SOURCE_SHA" --message "DobbyVPN $tag"
               git push origin "refs/tags/$tag"
             fi
-            gh release create "$tag" --verify-tag --title "$tag" \
+            gh release create "$tag" --draft --verify-tag --title "$tag" \
               --notes-file "$RUNNER_TEMP/prepared-release/release-notes.md" release/*
           fi
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > "$RUNNER_TEMP/release.json"
+          gh release view "$tag" --json body,isDraft,isPrerelease > "$RUNNER_TEMP/release.json"
           python3 - "$RUNNER_TEMP/release.json" <<'PYTHON'
           import hashlib, json, os, sys
           release = json.load(open(sys.argv[1], encoding="utf-8"))
+          if release.get("isDraft") is not True or release.get("isPrerelease") is not False:
+              raise SystemExit("GitHub Release must remain a non-prerelease draft before Delivery")
           body = release.get("body")
           if not isinstance(body, str):
               raise SystemExit("GitHub Release body is missing or invalid")
@@ -818,13 +820,15 @@ jobs:
             --asset dobbyVPN-linux-debug.deb --asset dobbyVPN-windows-amd64-debug.msi \
             --asset dobbyVPN-macos-universal-debug.pkg \
             --asset DobbyVPN.xcarchive-debug.tar.gz --asset "DobbyVPN-v$RELEASE_VERSION-debug.apk"
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$RELEASE_VERSION" > "$RUNNER_TEMP/release.json"
+          gh release view "v$RELEASE_VERSION" --json body,isDraft,isPrerelease > "$RUNNER_TEMP/release.json"
           python3 - "$RUNNER_TEMP/release.json" <<'PYTHON'
           import hashlib, json, os, sys
           release = json.load(open(sys.argv[1], encoding="utf-8"))
+          if release.get("isDraft") is not True or release.get("isPrerelease") is not False:
+              raise SystemExit("staged GitHub Release must remain a non-prerelease draft before Delivery")
           body = release.get("body")
           if not isinstance(body, str) or hashlib.sha256(body.encode("utf-8")).hexdigest() != os.environ["RELEASE_NOTES_SHA256"]:
-              raise SystemExit("published GitHub Release notes do not match the reviewed Release input")
+              raise SystemExit("staged GitHub Release notes do not match the reviewed Release input")
           PYTHON
       - name: Record the successful Release identity for Delivery
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

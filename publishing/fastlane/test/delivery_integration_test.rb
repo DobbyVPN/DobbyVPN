@@ -42,7 +42,8 @@ class DeliveryIntegrationTest < Minitest::Test
       notes_path = File.read(env_file).match(/^APP_STORE_RELEASE_NOTES_FILE=(.*)$/)[1]
       assert_equal notes.b, File.binread(notes_path)
       assert_equal "resolve_publish", jobs.fetch("app_store").fetch("needs")
-      assert_equal "resolve_publish", jobs.fetch("fdroid").fetch("needs")
+      assert_equal "resolve_publish", jobs.fetch("github_release").fetch("needs")
+      assert_equal %w[resolve_publish github_release], jobs.fetch("fdroid").fetch("needs")
     end
   end
 
