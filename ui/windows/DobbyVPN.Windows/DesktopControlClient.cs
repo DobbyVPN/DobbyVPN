@@ -1,14 +1,14 @@
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 
 namespace DobbyVPN.Windows;
 
-internal sealed class DesktopControlClient(NativeDiagnostics diagnostics)
+internal sealed class DesktopControlClient(NativeDiagnostics diagnostics, string pipeName = "DobbyVPN.Control")
 {
-    private const string PipeName = "DobbyVPN.Control";
     private readonly DesktopControlDiagnostics _requests = new();
 
     internal async Task<T> CallAsync<T>(string method, object parameters, CancellationToken cancellationToken)
@@ -25,9 +25,13 @@ internal sealed class DesktopControlClient(NativeDiagnostics diagnostics)
         if (operation.Sampled) diagnostics.RecordInfo("control.command.begin", "Started desktop control command", fields());
         try
         {
-            await using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+            // Match the server DACL without requesting CreateNewInstance. Use
+            // anonymous impersonation even before the server is authenticated.
+            await using var pipe = new NamedPipeClientStream(".", pipeName, DesktopControlServer.ClientAccess,
+                PipeOptions.Asynchronous, TokenImpersonationLevel.Anonymous, HandleInheritability.None);
             if (method == "Configure") diagnostics.RecordInfo("subscription.configure-pipe-connect-start", "Started connecting the Configure named pipe", new { method, parameters });
             await pipe.ConnectAsync(3000, timeout.Token);
+            DesktopControlServer.Verify(pipe.SafePipeHandle);
             if (method == "Configure") diagnostics.RecordInfo("subscription.configure-pipe-connect-end", "Connected the Configure named pipe", new { method, parameters });
             await using var writer = new StreamWriter(pipe, new UTF8Encoding(false), 1024, leaveOpen: true) { AutoFlush = true };
             using var reader = new StreamReader(pipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
