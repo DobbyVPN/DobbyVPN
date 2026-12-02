@@ -84,6 +84,7 @@ public sealed partial class MainWindow : Window
             if (ErrorShown) KeepFocusInError();
             else ClearFocus();
         };
+        Root.LayoutUpdated += (_, _) => SizeTray();
         SourceEditor.KeyDown += (_, args) =>
         {
             if (args.Key == global::Windows.System.VirtualKey.Enter) ClearFocus();
@@ -575,6 +576,14 @@ public sealed partial class MainWindow : Window
         ConnectionButton.BorderBrush = Palette(outlined ? "Ink" : "Rule");
         ConnectionButton.BorderThickness = new Thickness(filled ? 0 : outlined ? 2 : 1.5);
 
+        var publicIP = _snapshot?.PublicIP;
+        PublicIPPanel.Visibility = publicIP is null ? Visibility.Collapsed : Visibility.Visible;
+        if (publicIP is not null)
+        {
+            PublicIPBeforeText.Text = $"Before connection: {PublicIPDisplay(publicIP.Before)}";
+            PublicIPAfterText.Text = $"With VPN: {PublicIPDisplay(publicIP.After)}";
+        }
+
         ActiveFailurePanel.Visibility = ShowActiveFailure ? Visibility.Visible : Visibility.Collapsed;
         ActiveFailureText.Text = _snapshot?.LastFailure is { } failure
             ? $"{failure.Message} ({failure.Code})"
@@ -605,6 +614,14 @@ public sealed partial class MainWindow : Window
             FrameworkElementAutomationPeer.FromElement(ConnectionButton)?.RaiseNotificationEvent(
                 AutomationNotificationKind.ActionCompleted, AutomationNotificationProcessing.MostRecent, status, "connection.status");
     }
+
+    private static string PublicIPDisplay(PublicIPMeasurement measurement) => measurement.State switch
+    {
+        "observed" => measurement.Value,
+        "measuring" => "Measuring…",
+        "unavailable" => "Unavailable",
+        _ => "—",
+    };
 
     private void RenderTray()
     {
@@ -663,6 +680,25 @@ public sealed partial class MainWindow : Window
                 [ProtocolName(profile.Protocol), status], IsOn(status), title, CanAct(index) && title != "Connected",
                 token => PerformActionAsync(index, false, token)));
         }
+    }
+
+    /// <summary>
+    /// The tray is as tall as on macOS (trayHeight in DobbyRootView.swift, whose points are these units): room for four
+    /// rows, less in a short window so that the log keeps a quarter of its height. The log's minimum comes first: when
+    /// the controls and the upload line leave less, the tray shrinks below its own, down to nothing, and its list
+    /// scrolls in what is left. Runs after every layout pass and writes only a changed height.
+    /// </summary>
+    private void SizeTray()
+    {
+        var height = Root.ActualHeight;
+        if (height <= 0) return;
+        var rowHeight = ProfileList.Children.OfType<FrameworkElement>().Select(row => row.ActualHeight).DefaultIfEmpty(0).Max();
+        var fourRows = 4 * Math.Max(rowHeight, 42) + 5 * 6;
+        var tray = Math.Max(Math.Min(height - 135 - height / 4, fourRows), 54);
+        var margins = ConnectionsTray.Margin.Top + ConnectionsTray.Margin.Bottom;
+        var room = height - ControlsRow.ActualHeight - SeparatorRow.ActualHeight - UploadRow.ActualHeight - LogRow.MinHeight;
+        var wanted = Math.Max(Math.Min(tray + margins, room), 0);
+        if (Math.Abs(TrayRow.Height.Value - wanted) > 0.5) TrayRow.Height = new GridLength(wanted);
     }
 
     private Button CreateRow(string id, string name, string?[] details, bool on, string action, bool enabled, Func<CancellationToken, Task> click)
@@ -983,6 +1019,9 @@ public sealed partial class MainWindow : Window
                 sequence = _snapshot?.Sequence,
                 source_dirty = _subscriptionLoad.SourceDirty,
                 is_loading = _subscriptionLoad.IsLoading,
+                accepted_source = _acceptedInThisWindow,
+                source_initialized = _sourceInitialized,
+                editor_focus_state = SourceEditor.FocusState.ToString(),
                 busy = Busy
             });
         // A duplicate notification did not start a new attempt. Keep any load

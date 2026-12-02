@@ -161,11 +161,11 @@ if [[ "$target" == iosarchive && "$output" != *.tar.gz ]]; then
 fi
 archive="$derived/DobbyVPN.xcarchive"
 xcodebuild "${xcode_args[@]}" -archivePath "$archive" CODE_SIGN_STYLE=Manual archive
-if [[ "$configuration" == Debug ]]; then
-  test -d "$archive/dSYMs"
-  find "$archive/dSYMs" -type f -print
-  test -n "$(find "$archive/dSYMs" -type f -path '*/DWARF/*' -print)"
-fi
+# Every shipped configuration must carry the dSYMs a symbol reader needs;
+# a Release archive without them cannot name the crash it reports.
+test -d "$archive/dSYMs"
+find "$archive/dSYMs" -type f -print
+test -n "$(find "$archive/dSYMs" -type f -path '*/DWARF/*' -print)"
 if [[ "$target" == iosarchive ]]; then
   python3 "$archive_tool" pack --archive-dir "$archive" --output "$output" "${metadata[@]}"
 else
