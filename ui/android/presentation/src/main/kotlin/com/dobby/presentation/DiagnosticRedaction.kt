@@ -17,13 +17,13 @@ import java.util.IdentityHashMap
 object DiagnosticRedaction {
     const val REDACTED = "[redacted]"
 
-    private val urlPattern = Regex("""[A-Za-z][A-Za-z0-9+.\-]*://[^\s"\\]+""")
+    private val urlPattern = Regex("""[A-Za-z][A-Za-z0-9+.\-]*://(?:\\[^\r\n]|[^\s"\\])+""")
     private val bracketIPv6 = Regex("""\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?\]""")
     private val ipv6Token = Regex("""[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?""")
     private val macAddress = Regex("""\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b""")
     private val dottedIpv4 = Regex("""\b\d{1,3}(?:\.\d{1,3}){3}\b""")
     private val dottedName = Regex("""[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+""")
-    private val typeConvention = Regex("""^[A-Z]+[a-z][A-Za-z]*$""")
+    private val typeConvention = Regex("""^(?:[A-Z][A-Za-z]*)?(?:Error|Exception)$""")
     private val lettersOnly = Regex("""^(?:[A-Za-z]{2,}|[Xx][Nn]--[A-Za-z0-9-]+)$""")
 
     fun redact(text: String): String {
