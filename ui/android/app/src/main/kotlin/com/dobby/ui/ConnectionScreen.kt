@@ -119,7 +119,6 @@ private data class ProfileScrollRequest(
     val foregroundEpoch: Int,
     val sessionId: String,
     val digest: String,
-    val targetKey: String,
 )
 
 @Composable
@@ -359,15 +358,14 @@ private fun Connections(controller: SessionController, modifier: Modifier) {
             else -> null
         }
     }
-    val request = remember(foregroundEpoch, session.sessionId, session.digest, targetKey) {
-        targetKey?.let { ProfileScrollRequest(foregroundEpoch, session.sessionId, session.digest, it) }
+    val request = remember(foregroundEpoch, session.sessionId, session.digest) {
+        ProfileScrollRequest(foregroundEpoch, session.sessionId, session.digest)
     }
     val itemCount = session.profiles.size + if (orphan != null) 1 else 0
-    LaunchedEffect(foreground, request, session.profiles, orphanKey, targetPosition, itemCount, dragged) {
-        if (request == null) {
+    LaunchedEffect(foreground, request, session.profiles, orphanKey, targetKey, targetPosition, itemCount, dragged) {
+        if (!foreground || targetKey == null || targetPosition < 0 || consumedRequest == request) {
             return@LaunchedEffect
         }
-        if (!foreground || consumedRequest == request) return@LaunchedEffect
         if (dragged || listState.isScrollInProgress) {
             consumedRequest = request
             return@LaunchedEffect
@@ -391,7 +389,7 @@ private fun Connections(controller: SessionController, modifier: Modifier) {
             consumedRequest = request
             return@LaunchedEffect
         }
-        val shown = layout.visibleItemsInfo.firstOrNull { it.key == request.targetKey }
+        val shown = layout.visibleItemsInfo.firstOrNull { it.key == targetKey }
         val start = layout.viewportStartOffset + layout.beforeContentPadding
         val end = layout.viewportEndOffset - layout.afterContentPadding
         if (shown == null || shown.offset < start || shown.offset + shown.size > end) {
