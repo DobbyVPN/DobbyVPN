@@ -65,12 +65,12 @@ func (app *App) Run(ctx context.Context, initResult chan<- error) (runErr error)
 	plan := routing.NewPlan(config.TunDeviceName)
 	var engine *tunnel.Engine
 	tunFD := -1
-	app.setCleanup(func(cleanup context.Context) error {
+	app.setCleanup(namedRelease{"engine-stop", func(cleanup context.Context) error {
 		if engine != nil {
 			return engine.Stop(cleanup)
 		}
 		return nil
-	}, plan.Close, func(context.Context) error {
+	}}, namedRelease{"plan-close", plan.Close}, namedRelease{"tun-close", func(context.Context) error {
 		if tunFD >= 0 {
 			closeErr := unix.Close(tunFD)
 			tunFD = -1 // Linux releases the descriptor even when close reports an error.
@@ -80,7 +80,7 @@ func (app *App) Run(ctx context.Context, initResult chan<- error) (runErr error)
 		}
 		protected_dialer.SetLinuxSocketMark(0)
 		return nil
-	})
+	}})
 	_, err = plan.AcquireLinuxOutputGuard(ctx, config.TunDeviceName, config.RoutingTableID)
 	if err != nil {
 		return fail(err)

@@ -28,7 +28,7 @@ jobs:
     permissions:
       deployments: read
       actions: read
-      contents: read
+      contents: write
     outputs:
       source_sha: ${{ steps.selection.outputs.source_sha }}
       tag: ${{ steps.selection.outputs.tag }}
@@ -137,9 +137,35 @@ jobs:
           APP_STORE_ISSUER_ID: ${{ secrets.APP_STORE_ISSUER_ID }}
         run: cd publishing && bundle exec fastlane ios submit_app_store_review
 
+  github_release:
+    name: Publish staged GitHub Release
+    needs: resolve_publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Undraft and verify GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve_publish.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > "$RUNNER_TEMP/published-release.json"
+          python3 - "$RUNNER_TEMP/published-release.json" <<'PYTHON'
+          import json, sys
+          release = json.load(open(sys.argv[1], encoding="utf-8"))
+          if release.get("draft") is not False or release.get("prerelease") is not False:
+              raise SystemExit("GitHub Release did not publish as a stable release")
+          PYTHON
+
   fdroid:
     name: Publish F-Droid catalog
-    needs: resolve_publish
+    needs:
+      - resolve_publish
+      - github_release
     permissions:
       actions: read
       contents: read

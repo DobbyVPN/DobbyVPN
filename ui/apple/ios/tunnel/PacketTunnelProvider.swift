@@ -487,7 +487,9 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         logResources("stop")
-        let operationID = "ios-stop-\(UUID().uuidString)"
+        // The app's Stop adopted its attempt before calling the provider; an OS
+        // stop keeps the identity of the attempt whose resources are released.
+        let operationID = DiagnosticsAttempt.current
         logs.writeLog(log: "[tunnel] stopTunnel teardown=begin operation_id=\(operationID) reason=\(reason)")
         Task {
             await teardownForStop(
@@ -540,6 +542,14 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     private func dispatchProviderCommand(_ messageData: Data, trace: Bool) -> Data {
         IOSProviderCommandHandler.dispatch(
             messageData, trace: trace, tunnelID: tunnelId,
+            adoptAttempt: { DiagnosticsAttempt.adopt($0) },
+            recordStage: { phase, result, elapsedMs, attemptID, method in
+                self.logs.writeStage(
+                    operation: method == "Stop" ? "cancel" : "connect",
+                    stage: "command", role: "ios-tunnel", phase: phase,
+                    attemptID: attemptID, fields: ["command": method],
+                    result: result, elapsedMs: elapsedMs)
+            },
             loadMailbox: { self.secrets.data(for: SharedKeychainSecretStore.sessionConfigurationMailboxKey) },
             callGo: { method, operationID, params, configuration in
                 GomobileProviderSessionClient.call(method: method, operationID: operationID, params: params, rawConfiguration: configuration)
