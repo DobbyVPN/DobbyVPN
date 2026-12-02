@@ -214,6 +214,14 @@ jobs:
           APP_STORE_ISSUER_ID: ${{ secrets.APP_STORE_ISSUER_ID }}
         run: bash .github/scripts/desktop/macos_signing.sh sign-package "$PACKAGE"
 
+      - name: Finalize macOS Release symbol package identity
+        if: inputs.release
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/release/symbol_manifest.py finalize-package \
+            --bundle "$RUNNER_TEMP/apple-packages/dobbyvpn-symbols-macos-universal.tar.gz" \
+            --package "$RUNNER_TEMP/apple-packages/dobbyVPN-macos-universal.pkg"
+
       - name: Remove macOS signing keychain
         if: ${{ always() && (steps.macos_signing.outcome == 'success' || steps.macos_signing.outcome == 'failure') }}
         run: bash .github/scripts/desktop/macos_signing.sh cleanup

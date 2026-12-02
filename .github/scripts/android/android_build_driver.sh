@@ -366,25 +366,12 @@ write_symbol_bundle() {
   local build_root="$source_root/ui/android/app/build"
   local kept="$build_root/generated/go-symbols/release"
   local stripped="$build_root/generated/go-libs-stripped/release"
-  local debug_apk="$source_root/runtime/android-release/DobbyVPN-v${version_name}-debug.apk"
   [[ -d "$kept" ]] || { echo "no unstripped ABI libs at $kept" >&2; exit 1; }
   [[ -d "$stripped" ]] || { echo "no stripped ABI libs at $stripped" >&2; exit 1; }
-  if [[ ! -f "$debug_apk" ]]; then
-    # The diagnostic variant is built here so the symbol bundle carries its
-    # identity: a variant name without its bytes proves nothing.
-    mkdir -p "$(dirname -- "$debug_apk")"
-    ( cd -- "$source_root"
-      "$gradle_bin" -p ui/android :app:assembleDebug "${gradle_flags[@]}" \
-        -PprojectRepositoryCommit="$source_commit" -PprojectRepositoryCommitLink="$source_commit_link" \
-        -PdobbyGoBinary="$go_bin" \
-        -Pandroid.injected.version.code="$version_code" -Pandroid.injected.version.name="$version_name"
-    )
-    cp -- "$source_root/ui/android/app/build/outputs/apk/debug/app-debug.apk" "$debug_apk"
-  fi
   python3 "$source_root/.github/scripts/release/symbol_manifest.py" create-android \
     --product-root "$source_root" \
     --go-libs "$kept" --stripped-libs "$stripped" \
-    --release-apk "$output" --debug-apk "$debug_apk" \
+    --release-apk "$output" \
     --output "$destination" --version "$version_name" \
     --source-sha "$source_commit" --source-tree "$source_tree" \
     --android-version-code "$version_code"

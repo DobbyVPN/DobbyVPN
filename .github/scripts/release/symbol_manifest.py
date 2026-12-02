@@ -16,7 +16,7 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import struct
@@ -543,7 +543,9 @@ def _json_bytes(document: dict[str, Any]) -> bytes:
     ).encode("utf-8")
 
 
-def _validate_metadata(document: dict[str, Any]) -> None:
+def _validate_metadata(
+    document: dict[str, Any], *, allow_pending_diagnostic_variant: bool = False,
+) -> None:
     if set(document) != DOCUMENT_KEYS:
         raise SymbolManifestError("build identity has unexpected or missing fields")
     if document.get("schema") != SCHEMA or document.get("kind") != KIND:
@@ -583,17 +585,29 @@ def _validate_metadata(document: dict[str, Any]) -> None:
     if variant is not None and (
         not isinstance(variant, dict)
         or set(variant) != {"name", "sha256", "application_id", "debuggable"}
+        or not isinstance(variant.get("name"), str) or not variant["name"]
         or not isinstance(variant.get("sha256"), str) or not SHA256.fullmatch(variant["sha256"])
+        or not isinstance(variant.get("application_id"), str) or not variant["application_id"]
+        or type(variant.get("debuggable")) is not bool
     ):
         raise SymbolManifestError("build identity has an invalid diagnostic variant")
-    if document.get("platform") == "android" and variant is None:
+    if (
+        document.get("platform") == "android"
+        and variant is None
+        and not allow_pending_diagnostic_variant
+    ):
         raise SymbolManifestError("Android build identity must name its diagnostic variant")
 
 
-def write_identity(directory: Path, document: dict[str, Any]) -> Path:
+def write_identity(
+    directory: Path, document: dict[str, Any], *,
+    allow_pending_diagnostic_variant: bool = False,
+) -> Path:
     """Write ``build-identity.json`` into a bundle directory after validating it."""
     directory = Path(directory)
-    _validate_metadata(document)
+    _validate_metadata(
+        document, allow_pending_diagnostic_variant=allow_pending_diagnostic_variant,
+    )
     for binary in document["binaries"]:
         if not isinstance(binary, dict) or set(binary) != BINARY_KEYS:
             raise SymbolManifestError("build identity has an invalid binary record")
@@ -610,7 +624,10 @@ def write_identity(directory: Path, document: dict[str, Any]) -> Path:
     return target
 
 
-def verify_identity(directory: Path, *, package_sha256: str | None = None) -> dict[str, Any]:
+def verify_identity(
+    directory: Path, *, package_sha256: str | None = None,
+    allow_pending_diagnostic_variant: bool = False,
+) -> dict[str, Any]:
     """Verify a bundle's manifest against the bundle bytes on disk."""
     directory = Path(directory)
     manifest = directory / "build-identity.json"
@@ -620,7 +637,9 @@ def verify_identity(directory: Path, *, package_sha256: str | None = None) -> di
         raise SymbolManifestError(f"build identity is unreadable: {manifest}") from error
     if not isinstance(document, dict):
         raise SymbolManifestError("build identity must contain a JSON object")
-    _validate_metadata(document)
+    _validate_metadata(
+        document, allow_pending_diagnostic_variant=allow_pending_diagnostic_variant,
+    )
     if package_sha256 is not None and package_sha256 != document["package"]["sha256"]:
         raise SymbolManifestError("package digest does not match the shipped package")
     for binary in document["binaries"]:
@@ -675,6 +694,87 @@ def _tar_bundle(root: Path, output: Path, top: str) -> Path:
         temporary.unlink(missing_ok=True)
         raise
     return output
+
+
+def finalize_package(bundle: Path, package: Path) -> Path:
+    """Rewrite a macOS symbol bundle's package record from the final shipped file.
+
+    Signing and stapling replace the installer, so the producer's package record
+    is stale by the time the bundle is published.  Every other document field,
+    including every binary-to-symbol binding, is preserved.
+    """
+    bundle = Path(bundle)
+    package = Path(package)
+    if bundle.is_symlink() or not bundle.is_file():
+        raise SymbolManifestError(f"symbol bundle is missing: {bundle}")
+    if package.is_symlink() or not package.is_file():
+        raise SymbolManifestError(f"package is missing: {package}")
+    if package.stat().st_size <= 0:
+        raise SymbolManifestError("package is empty")
+    temporary = Path(tempfile.mkdtemp(prefix="dobbyvpn-symbols-finalize-"))
+    try:
+        try:
+            with tarfile.open(bundle, mode="r:gz") as archive:
+                members = archive.getmembers()
+                if not members:
+                    raise SymbolManifestError("symbol bundle is empty")
+                roots: set[str] = set()
+                manifests: list[tarfile.TarInfo] = []
+                for member in members:
+                    path = PurePosixPath(member.name)
+                    if (
+                        path.is_absolute() or ".." in path.parts
+                        or "\\" in member.name or not path.parts
+                    ):
+                        raise SymbolManifestError("symbol bundle contains an unsafe path")
+                    if not (member.isfile() or member.isdir()):
+                        raise SymbolManifestError("symbol bundle contains a special file")
+                    roots.add(path.parts[0])
+                    if member.name == f"{path.parts[0]}/build-identity.json":
+                        manifests.append(member)
+                if len(roots) != 1:
+                    raise SymbolManifestError(
+                        "symbol bundle must contain one top-level directory"
+                    )
+                if len(manifests) != 1:
+                    raise SymbolManifestError(
+                        "symbol bundle must contain exactly one build identity"
+                    )
+                top = next(iter(roots))
+                try:
+                    archive.extractall(temporary, filter="data")
+                except TypeError:
+                    # Python before 3.12 has no extraction filter; the member
+                    # checks above already reject unsafe paths and special files.
+                    archive.extractall(temporary)
+        except (tarfile.TarError, OSError) as error:
+            raise SymbolManifestError(f"symbol bundle is unreadable: {bundle}") from error
+        root = temporary / top
+        manifest = root / "build-identity.json"
+        if manifest.is_symlink() or not manifest.is_file():
+            raise SymbolManifestError("symbol bundle build identity is not a regular file")
+        try:
+            document = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise SymbolManifestError(f"build identity is unreadable: {manifest}") from error
+        if not isinstance(document, dict):
+            raise SymbolManifestError("build identity must contain a JSON object")
+        _validate_metadata(document)
+        if document.get("platform") != "macos":
+            raise SymbolManifestError("only a macOS symbol bundle carries a package installer")
+        if document["package"]["name"] != package.name:
+            raise SymbolManifestError("package name does not match the symbol bundle")
+        verify_identity(root)
+        document["package"] = {
+            "name": package.name,
+            "sha256": sha256_of(package),
+            "size": package.stat().st_size,
+        }
+        write_identity(root, document)
+        verify_identity(root, package_sha256=document["package"]["sha256"])
+        return _tar_bundle(root, bundle, top)
+    finally:
+        shutil.rmtree(temporary, ignore_errors=True)
 
 
 def _stage(root: Path, relative: str, source: Path) -> Path:
@@ -921,7 +1021,6 @@ def collect_android_symbols(
     go_libs: Path,
     stripped_libs: Path,
     release_apk: Path,
-    debug_apk: Path,
     output: Path,
     version: str,
     source_sha: str,
@@ -988,12 +1087,9 @@ def collect_android_symbols(
             android_version_code=android_version_code, apple_build_number=apple_build_number,
             platform="android", architecture="+".join(abis), toolchain=toolchain,
             build_flags=build_flags, diagnostics=diagnostics,
-            diagnostic_variant={
-                "name": Path(debug_apk).name,
-                "sha256": _sha256(Path(debug_apk)),
-                "application_id": "com.dobby.vpn.debug",
-                "debuggable": True,
-            },
+            # The shipped Debug APK comes from the separate android_debug job;
+            # Publish binds its bytes into the final release identity.
+            diagnostic_variant=None,
             package={
                 "name": Path(release_apk).name,
                 "sha256": hashlib.sha256(apk_bytes).hexdigest(),
@@ -1001,11 +1097,172 @@ def collect_android_symbols(
             },
             binaries=binaries, third_party=[],
         )
-        write_identity(root, document)
-        verify_identity(root)
+        write_identity(root, document, allow_pending_diagnostic_variant=True)
+        verify_identity(root, allow_pending_diagnostic_variant=True)
         return _tar_bundle(root, Path(output), "dobbyvpn-symbols-android")
     finally:
         shutil.rmtree(root, ignore_errors=True)
+
+
+def _bundle_identity(path: Path) -> dict[str, Any]:
+    """Read the single build identity carried by one symbol archive."""
+    try:
+        with tarfile.open(path, mode="r:gz") as archive:
+            members = [
+                member for member in archive.getmembers()
+                if member.name.endswith("/build-identity.json")
+            ]
+            if len(members) != 1 or not members[0].isfile():
+                raise SymbolManifestError(
+                    f"symbol bundle must carry exactly one build identity: {path.name}"
+                )
+            member = members[0]
+            manifest = PurePosixPath(member.name)
+            if (
+                manifest.is_absolute() or ".." in manifest.parts
+                or "\\" in member.name or not manifest.parts
+            ):
+                raise SymbolManifestError(f"symbol bundle has an unsafe identity path: {path.name}")
+            payload = archive.extractfile(member)
+            if payload is None:
+                raise SymbolManifestError(f"symbol bundle identity is unreadable: {path.name}")
+            document = json.loads(payload.read().decode("utf-8"))
+    except (tarfile.TarError, OSError, ValueError) as error:
+        raise SymbolManifestError(f"symbol bundle is unreadable: {path.name}") from error
+    if not isinstance(document, dict):
+        raise SymbolManifestError(f"symbol bundle identity is not an object: {path.name}")
+    return document
+
+
+def _published_package(
+    platform: str, release_directory: Path, version: str, ios_package: Path,
+) -> Path:
+    if platform == "linux":
+        return release_directory / "dobbyVPN-linux.deb"
+    if platform == "windows":
+        return release_directory / "dobbyVPN-windows-amd64.msi"
+    if platform == "macos":
+        return release_directory / "dobbyVPN-macos-universal.pkg"
+    if platform == "android":
+        return release_directory / f"DobbyVPN-v{version}-unsign.apk"
+    return ios_package
+
+
+def create_release_identity(
+    *,
+    bundles: Path,
+    release_directory: Path,
+    ios_package: Path,
+    output: Path,
+    version: str,
+    source_sha: str,
+    build_run_id: int,
+    build_run_number: int,
+    android_version_code: int,
+    apple_build_number: int,
+) -> Path:
+    """Assemble the public release identity after binding every published asset."""
+    bundles = Path(bundles)
+    release_directory = Path(release_directory)
+    ios_package = Path(ios_package)
+    output = Path(output)
+    if ios_package.name != "DobbyVPN.xcarchive.tar.gz":
+        raise SymbolManifestError(
+            "iOS build identity must bind the Release DobbyVPN.xcarchive.tar.gz"
+        )
+    if not bundles.is_dir():
+        raise SymbolManifestError(f"selected symbol bundles are missing: {bundles}")
+    platforms: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for bundle_dir in sorted(bundles.iterdir()):
+        if bundle_dir.is_symlink() or not bundle_dir.is_dir():
+            raise SymbolManifestError(
+                f"selected symbol bundle is not a directory: {bundle_dir.name}"
+            )
+        entries = list(bundle_dir.iterdir())
+        if len(entries) != 1:
+            raise SymbolManifestError(
+                f"symbol bundle is missing or ambiguous: {bundle_dir.name}"
+            )
+        archive = entries[0]
+        if archive.is_symlink() or not archive.is_file() or not archive.name.endswith(".tar.gz"):
+            raise SymbolManifestError(
+                f"symbol bundle archive is invalid: {bundle_dir.name}"
+            )
+        document = _bundle_identity(archive)
+        platform = document.get("platform")
+        if platform not in PLATFORMS:
+            raise SymbolManifestError(
+                f"symbol bundle names an unsupported platform: {bundle_dir.name}"
+            )
+        if platform in seen:
+            raise SymbolManifestError(f"symbol bundle platform is duplicated: {platform}")
+        seen.add(platform)
+        _validate_metadata(
+            document, allow_pending_diagnostic_variant=(platform == "android"),
+        )
+        if document["version"] != version:
+            raise SymbolManifestError(f"symbol bundle version does not match: {platform}")
+        if document["source_sha"] != source_sha:
+            raise SymbolManifestError(f"symbol bundle source does not match: {platform}")
+        published = _published_package(platform, release_directory, version, ios_package)
+        if published.is_symlink() or not published.is_file() or published.stat().st_size <= 0:
+            raise SymbolManifestError(f"published package is missing: {published.name}")
+        record = document["package"]
+        if (
+            record["name"] != published.name
+            or record["sha256"] != sha256_of(published)
+            or record["size"] != published.stat().st_size
+        ):
+            raise SymbolManifestError(
+                f"symbol bundle package record does not match the published asset: {platform}"
+            )
+        if platform == "android":
+            debug_apk = release_directory / f"DobbyVPN-v{version}-debug.apk"
+            if debug_apk.is_symlink() or not debug_apk.is_file() or debug_apk.stat().st_size <= 0:
+                raise SymbolManifestError(f"published Debug APK is missing: {debug_apk.name}")
+            published_variant = {
+                "name": debug_apk.name,
+                "sha256": sha256_of(debug_apk),
+                "application_id": "com.dobby.vpn.debug",
+                "debuggable": True,
+            }
+            if (
+                document["diagnostic_variant"] is not None
+                and document["diagnostic_variant"] != published_variant
+            ):
+                raise SymbolManifestError(
+                    "Android build identity names a different diagnostic variant"
+                )
+            document["diagnostic_variant"] = published_variant
+            _validate_metadata(document)
+        platforms.append(document)
+    if seen != set(PLATFORMS):
+        missing = ", ".join(sorted(set(PLATFORMS) - seen)) or "none"
+        raise SymbolManifestError(
+            f"release identity needs every shipped platform; missing: {missing}"
+        )
+    platforms.sort(key=lambda document: document["platform"])
+    document = {
+        "schema": 1,
+        "kind": "dobbyvpn-release-build-identity",
+        "tag": f"v{version}",
+        "version": version,
+        "source_sha": source_sha,
+        "build_run_id": int(build_run_id),
+        "build_run_number": int(build_run_number),
+        "android_version_code": int(android_version_code),
+        "apple_build_number": int(apple_build_number),
+        "platforms": platforms,
+    }
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output.with_name(f".{output.name}.tmp")
+    try:
+        temporary.write_bytes(_json_bytes(document))
+        temporary.replace(output)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return output
 
 
 ANDROID_BUILD_FLAGS = {
@@ -1047,11 +1304,16 @@ def main(argv: list[str] | None = None) -> int:
     verify = commands.add_parser("verify", help="verify one expanded symbol bundle")
     verify.add_argument("--directory", type=Path, required=True)
     verify.add_argument("--package-sha256")
+    verify.add_argument("--allow-pending-diagnostic-variant", action="store_true")
+    finalize = commands.add_parser(
+        "finalize-package", help="rebind a macOS symbol bundle to the final signed package",
+    )
+    finalize.add_argument("--bundle", type=Path, required=True)
+    finalize.add_argument("--package", type=Path, required=True)
     android = commands.add_parser("create-android", help="create the Android ABI symbol bundle")
     android.add_argument("--go-libs", type=Path, required=True)
     android.add_argument("--stripped-libs", type=Path, required=True)
     android.add_argument("--release-apk", type=Path, required=True)
-    android.add_argument("--debug-apk", type=Path, required=True)
     android.add_argument("--output", type=Path, required=True)
     android.add_argument("--version", required=True)
     android.add_argument("--source-sha", required=True)
@@ -1060,16 +1322,43 @@ def main(argv: list[str] | None = None) -> int:
     android.add_argument("--apple-build-number", type=int, default=0)
     android.add_argument("--product-root", type=Path, default=None)
     android.add_argument("--java-version")
+    release = commands.add_parser(
+        "create-release", help="aggregate selected symbol bundles into the public release identity",
+    )
+    release.add_argument("--bundles", type=Path, required=True)
+    release.add_argument("--release-directory", type=Path, required=True)
+    release.add_argument("--ios-package", type=Path, required=True)
+    release.add_argument("--output", type=Path, required=True)
+    release.add_argument("--version", required=True)
+    release.add_argument("--source-sha", required=True)
+    release.add_argument("--build-run-id", type=int, required=True)
+    release.add_argument("--build-run-number", type=int, required=True)
+    release.add_argument("--android-version-code", type=int, required=True)
+    release.add_argument("--apple-build-number", type=int, required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == "verify":
-            document = verify_identity(args.directory, package_sha256=args.package_sha256)
+            document = verify_identity(
+                args.directory, package_sha256=args.package_sha256,
+                allow_pending_diagnostic_variant=args.allow_pending_diagnostic_variant,
+            )
             print(json.dumps({"verified": document["platform"], "binaries": len(document["binaries"])}))
+        elif args.command == "finalize-package":
+            print(finalize_package(args.bundle, args.package))
+        elif args.command == "create-release":
+            print(create_release_identity(
+                bundles=args.bundles, release_directory=args.release_directory,
+                ios_package=args.ios_package, output=args.output,
+                version=args.version, source_sha=args.source_sha,
+                build_run_id=args.build_run_id, build_run_number=args.build_run_number,
+                android_version_code=args.android_version_code,
+                apple_build_number=args.apple_build_number,
+            ))
         else:
             product_root = args.product_root or Path(__file__).resolve().parents[3]
             produced = collect_android_symbols(
                 go_libs=args.go_libs, stripped_libs=args.stripped_libs,
-                release_apk=args.release_apk, debug_apk=args.debug_apk, output=args.output,
+                release_apk=args.release_apk, output=args.output,
                 version=args.version, source_sha=args.source_sha, source_tree=args.source_tree,
                 android_version_code=args.android_version_code,
                 apple_build_number=args.apple_build_number,
