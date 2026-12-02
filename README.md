@@ -92,6 +92,11 @@ the current connection running. Failed loads offer **Retry**; **Stop** or
 the accepted URL and restores it when the app reopens. The startup log shows the
 version and commit. File and inline configuration remain available in the CLI.
 
+On Android, returning to the app brings an off-screen active profile into view.
+An already visible active row keeps its position, and ordinary foreground
+scrolling is not pinned to the active row. With no active connection, the list
+keeps its scroll position across background returns and Activity recreation.
+
 The VPN interface, routes and DNS stay active while DobbyVPN switches protocols.
 If a server becomes unreachable and VPN protection is still active, DobbyVPN
 retries the saved selection automatically. **Retry** starts the next attempt
