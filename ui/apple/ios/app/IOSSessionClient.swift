@@ -1,6 +1,9 @@
 import Foundation
 import IOSIntegration
 import DobbyVPNRuntime
+#if canImport(DobbyDiagnosticFiles)
+import DobbyDiagnosticFiles
+#endif
 
 final class IOSSessionClient: DobbyDisconnectObserving, DobbyVPNSetupProviding, @unchecked Sendable {
     private let shell = IOSAppCompositionRoot.sessionShell
@@ -43,8 +46,44 @@ final class IOSSessionClient: DobbyDisconnectObserving, DobbyVPNSetupProviding, 
             return DobbyvpnParseImportLink(parameters["link"] as? String ?? "")
         }
         let ticket = history.begin(method)
-        let response = shell.call(method: method, parameters: parameters)
+        // Only a user operation is an attempt. A Snapshot poll or a diagnostics
+        // flush must neither mint nor record an operation identity, otherwise it
+        // would replace the provider's current teardown identity.
+        guard IOSProviderCommand.isLifecycleCommand(method) else {
+            let response = shell.call(method: method, parameters: parameters)
+            return response
+        }
+        // One user command is one attempt. The same identity crosses the
+        // provider boundary, so app and provider stage records of this command
+        // join; the reply's generation joins the Go engine records.
+        let attempt = DiagnosticsAttempt.reset()
+        let operation = method == "Stop" ? "cancel" : "connect"
+        let store = DobbyLogStore(path: IOSAppCompositionRoot.appLogPath())
+        let started = DiagnosticFiles.monotonicNow()
+        store.writeStage(operation: operation, stage: "command", role: "ios-app", phase: "begin",
+                         attemptID: attempt, fields: ["command": method])
+        let response = shell.call(method: method, parameters: parameters, attemptID: attempt)
         if method == "Start", (try? DobbyResponse.check(response)) != nil { history.acceptedStart(ticket) }
+        let succeeded = (try? DobbyResponse.check(response)) != nil
+        var fields: [String: Any] = ["command": method]
+        if let generation = Self.generation(in: response) { fields["generation"] = generation }
+        store.writeStage(operation: operation, stage: "command", role: "ios-app", phase: "end",
+                         attemptID: attempt, fields: fields,
+                         result: succeeded ? "ok" : "failed",
+                         elapsedMs: DiagnosticFiles.elapsedMs(since: started))
         return response
+    }
+
+    /// The generation a reply reports, when it carries one.
+    static func generation(in reply: String) -> Int64? {
+        guard let data = reply.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        if let value = object["generation"] as? Int64 { return value }
+        if let value = object["generation"] as? Int { return Int64(value) }
+        if let result = object["result"] as? [String: Any] {
+            if let value = result["generation"] as? Int64 { return value }
+            if let value = result["generation"] as? Int { return Int64(value) }
+        }
+        return nil
     }
 }

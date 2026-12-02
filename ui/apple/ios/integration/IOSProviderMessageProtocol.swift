@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(DobbyDiagnosticFiles)
+import DobbyDiagnosticFiles
+#endif
 
 private func isJSONBoolean(_ number: NSNumber) -> Bool {
     String(cString: number.objCType) == "c"
@@ -83,18 +86,44 @@ public enum IOSMailboxLifecycle {
 /// desktop Go dispatcher; the remaining fields correlate the NetworkExtension
 /// transport exchange.
 public struct IOSProviderCommand: Equatable {
-    public static let version = 2
+    public static let version = 3
 
     public let method: String
     public let requestID: String
     public let params: Data
+    /// The operation identity the containing app minted for this command. It
+    /// rides the real app-to-provider boundary so app and provider stage
+    /// records of one user operation share one identity. Lifecycle commands
+    /// require it; other commands (Snapshot polls, diagnostics flush) carry
+    /// none so they cannot replace the current operation identity.
+    public let attemptID: String?
+
+    /// Commands that represent one user operation and therefore carry an
+    /// attempt identity.
+    public static func isLifecycleCommand(_ method: String) -> Bool {
+        ["Start", "StartWithSource", "Stop", "Configure"].contains(method)
+    }
+
+    /// One attempt identity: 32 lowercase hex characters.
+    static func isAttemptIdentity(_ value: String) -> Bool {
+        value.count == 32
+            && value.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
+    }
 
     public init(
         method: String,
         requestID: String,
-        params: Data
+        params: Data,
+        attemptID: String? = nil
     ) throws {
         guard !method.isEmpty, !requestID.isEmpty else {
+            throw IOSProviderMessageError.malformed
+        }
+        if let attemptID {
+            guard Self.isAttemptIdentity(attemptID) else {
+                throw IOSProviderMessageError.malformed
+            }
+        } else if Self.isLifecycleCommand(method) {
             throw IOSProviderMessageError.malformed
         }
         guard (try? JSONSerialization.jsonObject(with: params, options: [.fragmentsAllowed])) != nil else {
@@ -103,6 +132,7 @@ public struct IOSProviderCommand: Equatable {
         self.method = method
         self.requestID = requestID
         self.params = params
+        self.attemptID = attemptID?.lowercased()
     }
 
     /// Correlate the native envelope with Go's existing session and generation.
@@ -115,13 +145,15 @@ public struct IOSProviderCommand: Equatable {
 
     public func encoded() throws -> Data {
         let parameters = try JSONSerialization.jsonObject(with: params, options: [.fragmentsAllowed])
+        var value: [String: Any] = [
+            "method": method,
+            "params": parameters,
+            "request_id": requestID,
+            "version": Self.version,
+        ]
+        if let attemptID { value["attempt_id"] = attemptID }
         return try JSONSerialization.data(
-            withJSONObject: [
-                "method": method,
-                "params": parameters,
-                "request_id": requestID,
-                "version": Self.version,
-            ],
+            withJSONObject: value,
             options: [.sortedKeys, .withoutEscapingSlashes]
         )
     }
@@ -135,11 +167,15 @@ public struct IOSProviderCommand: Equatable {
               let parameters = object["params"] else {
             throw IOSProviderMessageError.malformed
         }
+        let attemptID = object["attempt_id"] as? String
+        if let attemptID, !isAttemptIdentity(attemptID) {
+            throw IOSProviderMessageError.malformed
+        }
         let params = try JSONSerialization.data(
             withJSONObject: parameters,
             options: [.sortedKeys, .withoutEscapingSlashes, .fragmentsAllowed]
         )
-        return try Self(method: method, requestID: requestID, params: params)
+        return try Self(method: method, requestID: requestID, params: params, attemptID: attemptID)
     }
 
     fileprivate static func int64(_ value: Any?) throws -> Int64? {

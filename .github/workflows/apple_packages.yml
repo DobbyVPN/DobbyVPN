@@ -138,6 +138,15 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ inputs.retention_days }}
 
+      - name: Upload iOS Release symbol bundle
+        if: inputs.release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dobbyvpn-symbols-ios.tar.gz${{ env.ARTIFACT_SUFFIX }}
+          path: ${{ runner.temp }}/apple-packages/dobbyvpn-symbols-ios.tar.gz
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention_days }}
+
       # Both distributed packages use Developer ID. Debug retains its symbols,
       # and the local development identity provides debugger entitlement.
       - name: Prepare macOS Developer ID signing
@@ -205,6 +214,14 @@ jobs:
           APP_STORE_ISSUER_ID: ${{ secrets.APP_STORE_ISSUER_ID }}
         run: bash .github/scripts/desktop/macos_signing.sh sign-package "$PACKAGE"
 
+      - name: Finalize macOS Release symbol package identity
+        if: inputs.release
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/release/symbol_manifest.py finalize-package \
+            --bundle "$RUNNER_TEMP/apple-packages/dobbyvpn-symbols-macos-universal.tar.gz" \
+            --package "$RUNNER_TEMP/apple-packages/dobbyVPN-macos-universal.pkg"
+
       - name: Remove macOS signing keychain
         if: ${{ always() && (steps.macos_signing.outcome == 'success' || steps.macos_signing.outcome == 'failure') }}
         run: bash .github/scripts/desktop/macos_signing.sh cleanup
@@ -224,6 +241,15 @@ jobs:
         with:
           name: dobbyVPN-macos-universal.pkg${{ env.ARTIFACT_SUFFIX }}
           path: ${{ runner.temp }}/apple-packages/dobbyVPN-macos-universal.pkg
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention_days }}
+
+      - name: Upload macOS Release symbol bundle
+        if: inputs.release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dobbyvpn-symbols-macos-universal.tar.gz${{ env.ARTIFACT_SUFFIX }}
+          path: ${{ runner.temp }}/apple-packages/dobbyvpn-symbols-macos-universal.tar.gz
           if-no-files-found: error
           retention-days: ${{ inputs.retention_days }}
 

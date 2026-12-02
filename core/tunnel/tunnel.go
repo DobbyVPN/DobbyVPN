@@ -17,6 +17,7 @@ import (
 	stackTunnel "github.com/xjasonlyu/tun2socks/v2/tunnel"
 	"github.com/xjasonlyu/tun2socks/v2/tunnel/statistic"
 
+	"core/diagnostics"
 	"core/dnscache"
 	"core/log"
 	"core/tunnel/platform_engine"
@@ -599,19 +600,14 @@ func (e *Engine) Stop(ctx context.Context) error {
 	}
 	capture := e.captureStopStacks
 	if capture == nil {
-		capture = func() ([]byte, bool, error) {
-			buffer := make([]byte, 64*1024)
-			n := runtime.Stack(buffer, true)
-			if n == 0 {
-				return nil, false, errors.New("runtime stack capture returned no data")
-			}
-			return buffer[:n], n == len(buffer), nil
-		}
+		capture = diagnostics.CaptureGoroutines
 	}
 	var diagnosticOnce sync.Once
 	stopTimer := after(3*time.Second, func() {
 		diagnosticOnce.Do(func() {
 			stage := phase.Load().(string)
+			// Announce the entered phase before the expensive capture, so a
+			// reader learns the stop is stuck even when capturing takes a while.
 			log.Warnf(Category, "[Engine] stop slow operation=%d generation=%d interface=%s phase=%s elapsed=%s contextError=%v", operation, generation, iface, stage, time.Since(started), ctx.Err())
 			stacks, truncated, err := capture()
 			if len(stacks) > 64*1024 {
@@ -620,23 +616,26 @@ func (e *Engine) Stop(ctx context.Context) error {
 			}
 			if err != nil {
 				log.Errorf(Category, "[Engine] stop stack capture failed operation=%d generation=%d interface=%s phase=%s truncated=%t err=%v", operation, generation, iface, stage, truncated, err)
-				if len(stacks) == 0 {
-					return
-				}
 			}
-			log.Warnf(Category, "[Engine] stop stacks operation=%d generation=%d interface=%s phase=%s truncated=%t\n%s", operation, generation, iface, stage, truncated, stacks)
+			// Exactly one bounded capture record, written even when the
+			// collection was refused, so an export can tell the two apart.
+			log.HangCapture(truncated, err, stacks)
+			log.StageMark("cleanup", "capture", "", diagnostics.CaptureResult(truncated, err))
 		})
 	})
 	defer stopTimer()
 	runPhase := func(name string, fn func() error) error {
 		phase.Store(name)
+		ended := log.StageBegin("cleanup", name, "")
 		phaseStarted := time.Now()
 		log.Infof(Category, "[Engine] stop phase=%s started operation=%d generation=%d interface=%s", name, operation, generation, iface)
 		err := fn()
 		if err != nil {
 			log.Errorf(Category, "[Engine] stop phase=%s failed operation=%d generation=%d interface=%s elapsed=%s err=%v", name, operation, generation, iface, time.Since(phaseStarted), err)
+			ended("failed")
 		} else {
 			log.Infof(Category, "[Engine] stop phase=%s finished operation=%d generation=%d interface=%s elapsed=%s", name, operation, generation, iface, time.Since(phaseStarted))
+			ended("ok")
 		}
 		return err
 	}
