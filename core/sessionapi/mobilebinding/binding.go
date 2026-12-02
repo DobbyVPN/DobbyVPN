@@ -415,16 +415,8 @@ func (b *Binding) CallJSONWithConfiguration(
 		}
 		return b.ConfigureContext(ctx, value.SessionID, value.ExpectedSequence, []byte(*value.Source))
 	case "Start":
-		if hasConfiguration {
-			if rawConfiguration == nil {
-				rawConfiguration = []byte{}
-			}
-			return b.startContext(ctx, value.SessionID, value.ExpectedSequence, value.Mode, value.Index, rawConfiguration, value.ReplaceCurrent, value.Digest)
-		}
-		if value.Source != nil {
-			return b.startContext(ctx, value.SessionID, value.ExpectedSequence, value.Mode, value.Index, []byte(*value.Source), value.ReplaceCurrent, value.Digest)
-		}
-		return b.startContext(ctx, value.SessionID, value.ExpectedSequence, value.Mode, value.Index, nil, value.ReplaceCurrent, value.Digest)
+		source := startConfiguration(value.Source, rawConfiguration, hasConfiguration)
+		return b.startContext(ctx, value.SessionID, value.ExpectedSequence, value.Mode, value.Index, source, value.ReplaceCurrent, value.Digest)
 	case "Stop":
 		if value.ActivationID != 0 {
 			owner, ok := b.manager.(interface {
@@ -448,6 +440,21 @@ func (b *Binding) CallJSONWithConfiguration(
 	default:
 		return failed(&sessionapi.Error{Code: sessionapi.FailureInvalidArgument, Message: "unknown command"})
 	}
+}
+
+// A supplied empty source must stay non-nil so Start validates it rather than
+// reusing the current configuration. The secret mailbox takes precedence.
+func startConfiguration(source *string, raw []byte, supplied bool) []byte {
+	if supplied {
+		if raw == nil {
+			return []byte{}
+		}
+		return raw
+	}
+	if source != nil {
+		return []byte(*source)
+	}
+	return nil
 }
 
 func nonNegative(value int64, name string) (uint64, error) {

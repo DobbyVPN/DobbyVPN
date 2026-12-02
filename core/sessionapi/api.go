@@ -1176,8 +1176,7 @@ func (m *Manager) networkEvent(_ context.Context, sessionID string, networkGener
 		reason = reason[:64]
 	}
 	s.mu.Lock()
-	if guarded && (s.networkGeneration != networkGeneration || s.stopRequested || s.closing ||
-		(!s.vpnActive && s.mobileRestoreCancel == nil)) {
+	if guarded && !s.networkOwnerActiveLocked(networkGeneration) {
 		s.mu.Unlock()
 		return failure(FailureStaleGeneration, "network event belongs to a retired owner")
 	}
@@ -1203,6 +1202,12 @@ func (m *Manager) networkEvent(_ context.Context, sessionID string, networkGener
 	s.mu.Unlock()
 	log.Info("SESSION", "network event", map[string]any{"reason": reason, "state": string(state), logGeneration: generation, "probe": probe})
 	return nil
+}
+
+// Called with session.mu held so ownership and retirement are checked together.
+func (s *session) networkOwnerActiveLocked(generation uint64) bool {
+	return s.networkGeneration == generation && !s.stopRequested && !s.closing &&
+		(s.vpnActive || s.mobileRestoreCancel != nil)
 }
 
 func (m *Manager) Snapshot(_ context.Context, sessionID string) (result SnapshotResult, err error) {

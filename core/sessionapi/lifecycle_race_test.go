@@ -82,7 +82,11 @@ func TestSwitchRetiresAutomaticRetryAuthorization(t *testing.T) {
 			awaitLifecycle(t, m, failedWithRetry)
 			_, retry, _ := timers.last()
 			retry()
-			connected := awaitLifecycle(t, m, func(s SnapshotResult) bool { return s.State == StateConnected })
+			// CONNECTED is published before the public-IP observation. Wait for
+			// that final notification before taking the sequence used by Start.
+			connected := awaitLifecycle(t, m, func(s SnapshotResult) bool {
+				return s.State == StateConnected && s.PublicIP != nil && s.PublicIP.After.State == PublicIPUnavailable
+			})
 			if connected.ActivationID != original.ActivationID {
 				t.Fatal("automatic retry changed activation")
 			}

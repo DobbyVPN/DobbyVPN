@@ -38,11 +38,6 @@ func (o *flowOwner) done() <-chan struct{} {
 	return o.retired
 }
 
-func (o *flowOwner) beginDial() error {
-	_, err := o.beginPathDial()
-	return err
-}
-
 func (o *flowOwner) beginPathDial() (uint64, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -65,7 +60,7 @@ func (o *flowOwner) pendingTCPContext(parent context.Context) (dialCtx context.C
 	}
 	generation, cancelGeneration, closed := o.tcpContext, o.cancelTCP, o.closed
 	o.mu.Unlock()
-	// Stop may seal the owner between beginDial and context registration.
+	// Stop may seal the owner between beginPathDial and context registration.
 	if closed {
 		cancelGeneration()
 	}
@@ -90,22 +85,6 @@ func (o *flowOwner) endDial() {
 	if o.pending == 0 {
 		close(o.settled)
 	}
-}
-
-func (o *flowOwner) cancelPendingTCP() {
-	o.mu.Lock()
-	cancel := o.cancelTCP
-	o.tcpContext, o.cancelTCP = nil, nil
-	o.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-}
-
-func (o *flowOwner) track(conn io.Closer) bool {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return o.trackLocked(conn, o.pathEpoch)
 }
 
 func (o *flowOwner) trackPath(conn io.Closer, epoch uint64) bool {

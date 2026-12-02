@@ -159,6 +159,10 @@ func (m *Manager) restoreAttempt(ctx context.Context, onlyPreviouslyEnabled bool
 	if err != nil {
 		return StartResult{}, err
 	}
+	return m.startRestoredSelection(ctx, s, sessionID, sequence, epoch, saved)
+}
+
+func (m *Manager) startRestoredSelection(ctx context.Context, s *session, sessionID string, sequence, epoch uint64, saved savedActivation) (StartResult, error) {
 	configured, err := m.configure(ctx, sessionID, sequence, []byte(saved.Source), &epoch)
 	if err != nil {
 		// Marks a failure before any connection attempt exists, the only kind a startup retry may repeat.
