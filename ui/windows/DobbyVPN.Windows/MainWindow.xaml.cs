@@ -356,7 +356,7 @@ public sealed partial class MainWindow : Window
                 _renderedSource = sourceToDisplay;
                 _sourceInitialized = true;
             }
-            var restoreKey = result.SessionId + "|" + SourceEditor.Text;
+            var restoreKey = result.SessionId + "|" + (_acceptedInThisWindow ?? "");
             if (result.ServiceRestorePending && (previous?.ServiceRestorePending != true || previous?.SessionId != result.SessionId))
                 _diagnostics.RecordInfo("subscription.restore-pending", "Waiting for the service to restore its saved VPN session",
                     new { sessionId = result.SessionId });
@@ -999,6 +999,9 @@ public sealed partial class MainWindow : Window
                 sequence = _snapshot?.Sequence,
                 source_dirty = _subscriptionLoad.SourceDirty,
                 is_loading = _subscriptionLoad.IsLoading,
+                accepted_source = _acceptedInThisWindow,
+                source_initialized = _sourceInitialized,
+                editor_focus_state = SourceEditor.FocusState.ToString(),
                 busy = Busy
             });
         // A duplicate notification did not start a new attempt. Keep any load
