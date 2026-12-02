@@ -154,5 +154,5 @@ func (grpcBridge) Fatalf(format string, args ...any) { grpcFatal(fmt.Sprintf(for
 func (grpcBridge) V(level int) bool                  { return level <= 0 }
 func grpcFatal(message string) {
 	Error("GRPC", message, nil)
-	panic(message)
+	panic("gRPC fatal error; see sanitized diagnostics")
 }

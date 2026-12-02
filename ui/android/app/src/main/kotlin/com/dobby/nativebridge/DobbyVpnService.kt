@@ -8,6 +8,7 @@ import android.content.Intent
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import com.dobby.presentation.DiagnosticRedaction
 import com.dobby.presentation.PartialTunnelCleanup
 import com.dobby.vpn.R
 import com.dobby.ui.decodeSessionSnapshot
@@ -199,7 +200,7 @@ class DobbyVpnService : VpnService() {
             dnsServers.forEach { builder.addDnsServer(it) }
             builder.establish()
         } catch (failure: Throwable) {
-            Log.e(TAG, "VPN interface establish failed", failure)
+            Log.e(TAG, "VPN interface establish failed" + "\n" + DiagnosticRedaction.redactFailure(failure))
             recordFailure("vpn.service.establish_failed", failure)
             return -1
         } ?: run {
@@ -223,7 +224,7 @@ class DobbyVpnService : VpnService() {
         val duplicate = try {
             ParcelFileDescriptor.dup(established.fileDescriptor)
         } catch (failure: Throwable) {
-            Log.e(TAG, "VPN interface duplication failed", failure)
+            Log.e(TAG, "VPN interface duplication failed" + "\n" + DiagnosticRedaction.redactFailure(failure))
             recordFailure("vpn.service.duplicate_failed", failure)
             return -1
         }
@@ -233,7 +234,7 @@ class DobbyVpnService : VpnService() {
             try { duplicate.close() } catch (cleanupFailure: Throwable) {
                 failure.addSuppressed(cleanupFailure)
             }
-            Log.e(TAG, "VPN descriptor transfer failed", failure)
+            Log.e(TAG, "VPN descriptor transfer failed" + "\n" + DiagnosticRedaction.redactFailure(failure))
             recordFailure("vpn.service.detach_failed", failure)
             return -1
         }
@@ -402,7 +403,7 @@ class DobbyVpnService : VpnService() {
         }
         val failure = phases?.release()
         if (failure != null) {
-            Log.e(TAG, "VPN close failed", failure)
+            Log.e(TAG, "VPN close failed" + "\n" + DiagnosticRedaction.redactFailure(failure))
             recordFailure("vpn.service.close_failed", failure)
             return false
         }

@@ -26,7 +26,7 @@ const redacted = "[redacted]"
 // free text cannot tell them apart, and the readable-error direction is
 // chosen deliberately there.
 var (
-	urlPattern     = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.\-]*://[^\s"\\]+`)
+	urlPattern     = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.\-]*://[^\s]+`)
 	bracketIPv6    = regexp.MustCompile(`\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?\]`)
 	ipv6Token      = regexp.MustCompile(`[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?`)
 	macAddress     = regexp.MustCompile(`\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b`)
@@ -36,13 +36,22 @@ var (
 	lettersOnly    = regexp.MustCompile(`^(?:[A-Za-z]{2,}|[Xx][Nn]--[A-Za-z0-9-]+)$`)
 )
 
+// RedactText sanitizes free-form diagnostic text. Structured fields should also
+// pass through redactArguments so opaque credentials are removed by field name.
+func RedactText(text string) string { return redactText(text) }
+
+var credentialText = regexp.MustCompile(`(?i)(["']?(?:password|passwd|token|access_token|refresh_token|secret|authorization|private_key|privatekey|api_key|apikey)["']?\s*[:=]\s*)(?:Bearer\s+|Basic\s+)?(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s,;]+)`)
+var endpointText = regexp.MustCompile(`(?i)(\b(?:peer|server|host|hostname|address|endpoint)=)[\pL\pN_-]+(?:\.[\pL\pN_-]+)*(:[0-9]{1,5})?`)
+
 func redactText(text string) string {
+	text = credentialText.ReplaceAllString(text, "${1}"+redacted)
 	text = urlPattern.ReplaceAllString(text, redacted)
 	text = bracketIPv6.ReplaceAllString(text, redacted)
 	text = replaceTokens(text, ipv6Token, redactIPv6Token)
 	text = macAddress.ReplaceAllString(text, redacted)
 	text = dottedIPv4.ReplaceAllString(text, redacted)
 	text = dottedName.ReplaceAllStringFunc(text, redactDottedName)
+	text = endpointText.ReplaceAllString(text, "${1}"+redacted+"${2}")
 	return text
 }
 
@@ -104,10 +113,7 @@ func redactDottedName(token string) string {
 	return redacted
 }
 
-// encodeDiagnosticJSON encodes a value the way the diagnostic handler needs it
-// before text redaction. JSON's default HTML escaping turns & into \u0026,
-// which would cut a URL at its first query separator; disabling it keeps the
-// URL a single text token that redacts as a whole.
+// encodeDiagnosticJSON serializes sanitized diagnostic values.
 func encodeDiagnosticJSON(value any) ([]byte, error) {
 	var buffer bytes.Buffer
 	encoder := json.NewEncoder(&buffer)
@@ -118,14 +124,18 @@ func encodeDiagnosticJSON(value any) ([]byte, error) {
 	return bytes.TrimSuffix(buffer.Bytes(), []byte("\n")), nil
 }
 
-// scrubJSON encodes value and redacts the encoded text, for values that are
-// retained as JSON and also rendered in records.
+// scrubJSON walks decoded values before serialization so escaping cannot split URLs.
 func scrubJSON(value any) (json.RawMessage, error) {
 	encoded, err := encodeDiagnosticJSON(value)
 	if err != nil {
 		return nil, err
 	}
-	return json.RawMessage(redactText(string(encoded))), nil
+	decoded, ok := decodeJSON(encoded)
+	if !ok {
+		return nil, fmt.Errorf("invalid diagnostic JSON")
+	}
+	encoded, err = encodeDiagnosticJSON(scrubDecoded(decoded))
+	return json.RawMessage(encoded), err
 }
 
 // redactValue scrubs strings and composite values through their JSON form (the
@@ -145,20 +155,20 @@ func redactValue(value any) any {
 		}
 		// A URL value's struct JSON form would keep its path and query in clear;
 		// its string form is the meaningful one and redacts as a whole URL.
-		return redactText(typed.String())
+		return redacted
 	case url.URL:
-		return redactText(typed.String())
+		return redacted
 	case json.RawMessage:
 		if decoded, ok := decodeJSON(typed); ok {
 			if encoded, err := scrubJSON(decoded); err == nil {
 				return encoded
 			}
 		}
-		return json.RawMessage(redactText(string(typed)))
+		return json.RawMessage(`"[redacted]"`)
 	default:
 		encoded, err := scrubJSON(typed)
 		if err != nil {
-			return redactText(fmt.Sprintf("%v", typed))
+			return redacted
 		}
 		return encoded
 	}
@@ -186,7 +196,49 @@ func redactArguments(arguments map[string]any) map[string]any {
 	}
 	scrubbed := make(map[string]any, len(arguments))
 	for key, value := range arguments {
-		scrubbed[key] = redactValue(value)
+		if sensitiveField(key) {
+			scrubbed[key] = redacted
+		} else {
+			scrubbed[key] = redactValue(value)
+		}
 	}
 	return scrubbed
+}
+
+// Normalize common JSON, Go and native spellings before comparing field names.
+func sensitiveField(key string) bool {
+	key = strings.ToLower(strings.NewReplacer("_", "", "-", "", " ", "").Replace(key))
+	switch key {
+	case "username", "clientsecret", "source", "sourceurl", "url", "uri", "password", "passwd", "token", "accesstoken", "refreshtoken", "secret", "authorization", "proxyauthorization", "privatekey", "presharedkey", "apikey", "credential", "credentials", "host", "hostname", "server", "address", "endpoint", "rawquery", "userinfo":
+		return true
+	}
+	return false
+}
+
+func scrubDecoded(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		// net/url.URL serializes as a struct when nested in a composite.
+		if _, scheme := v["Scheme"]; scheme {
+			if _, host := v["Host"]; host {
+				if _, query := v["RawQuery"]; query {
+					return redacted
+				}
+			}
+		}
+		for key, child := range v {
+			if sensitiveField(key) {
+				v[key] = redacted
+			} else {
+				v[key] = scrubDecoded(child)
+			}
+		}
+	case []any:
+		for i, child := range v {
+			v[i] = scrubDecoded(child)
+		}
+	case string:
+		return redactText(v)
+	}
+	return value
 }

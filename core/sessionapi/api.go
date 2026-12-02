@@ -451,7 +451,7 @@ func NewManager(options ManagerOptions) *Manager {
 	if options.SourceStore != nil {
 		saved, err := storedSource(context.Background(), options.SourceStore)
 		if err != nil {
-			sourceError = fmt.Sprintf("saved configuration URL could not be read: %v", err)
+			sourceError = "saved configuration URL could not be read"
 		} else {
 			loaded = inventoryFromSavedURL(saved)
 		}
@@ -467,7 +467,7 @@ func NewManager(options ManagerOptions) *Manager {
 		initial.generation = 1
 	}
 	if options.StartupFailure != nil {
-		initial.startupFailure = &Error{Code: CodeOf(options.StartupFailure), Message: options.StartupFailure.Error()}
+		initial.startupFailure = &Error{Code: CodeOf(options.StartupFailure), Message: PublicFailureMessage(options.StartupFailure), Cause: options.StartupFailure}
 		initial.lastFailure, initial.lastFailureMessage = initial.startupFailure.Code, initial.startupFailure.Message
 	}
 	return &Manager{
@@ -496,7 +496,7 @@ func (m *Manager) AttachSourceStore(ctx context.Context, store SourceStore) erro
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {
-		s.sourceError = fmt.Sprintf("saved configuration URL could not be read: %v", err)
+		s.sourceError = "saved configuration URL could not be read"
 	} else if s.loaded.digest == "" && s.loaded.sourceURL == "" && len(saved) > 0 {
 		s.loaded = inventoryFromSavedURL(saved)
 		s.sourceError = ""
@@ -1104,7 +1104,7 @@ func (m *Manager) reportHealthFailure(s *session, generation uint64, cause error
 }
 
 func (m *Manager) prepareHealthRecoveryLocked(s *session, generation uint64, cause error) {
-	healthFailure := fmt.Sprintf("connected health check failed: %v", cause)
+	healthFailure := "connected health check failed: " + PublicFailureMessage(cause)
 	if s.recovering && s.lastFailureMessage != "" {
 		healthFailure = s.lastFailureMessage + "; " + healthFailure
 	}
@@ -1714,7 +1714,7 @@ func errorMessage(err error) string {
 	if err == nil {
 		return ""
 	}
-	return err.Error()
+	return PublicFailureMessage(err)
 }
 
 func randomID() (string, error) {

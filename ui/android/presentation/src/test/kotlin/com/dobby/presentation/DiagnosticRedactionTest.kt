@@ -18,6 +18,13 @@ class DiagnosticRedactionTest {
         val cases = listOf(
             "Loading subscription revision=104 source=https://example.test/sub?token=SYNTHETIC_SECRET&id=7" to
                 "Loading subscription revision=104 source=[redacted]",
+            "https://example.test/sub?x=\\&token=TRAILING_CANARY" to "[redacted]",
+            "https://example.test/sub?x=\"&token=TRAILING_CANARY" to "[redacted]",
+            "password=PASSWORD_CANARY" to "password=[redacted]",
+            "Authorization: Bearer AUTH_CANARY" to "Authorization: [redacted]",
+            "peer=edge:443" to "peer=[redacted]:443",
+            "peer=vpn.Example:443" to "peer=[redacted]:443",
+            "peer=vpn.рф:443" to "peer=[redacted]:443",
             "peer=2001:db8::" to "peer=[redacted]",
             "peer=fe80::1." to "peer=[redacted].",
             "peer=3fff::1" to "peer=[redacted]",

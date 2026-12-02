@@ -1,3 +1,6 @@
+#if canImport(DobbyDiagnosticFiles)
+import DobbyDiagnosticFiles
+#endif
 import SwiftUI
 #if os(iOS)
 import UIKit
@@ -534,9 +537,9 @@ extension DobbyRootView {
 
     @ViewBuilder
     private var errorPopup: some View {
-        let detail = model.visibleFailure
+        let detail = DiagnosticRedaction.text(model.visibleFailure)
         if !detail.isEmpty {
-            let loadFailed = detail == model.loadError
+            let loadFailed = detail == DiagnosticRedaction.text(model.loadError)
             GeometryReader { geometry in
               ZStack {
                 Color.black.opacity(0.32).ignoresSafeArea().onTapGesture(perform: model.closeFailure)
@@ -940,6 +943,7 @@ struct ErrorCopyObservation {
 #if os(macOS)
 func copyError(_ text: String, to pasteboard: NSPasteboard = .general,
                onObservation: (ErrorCopyObservation) -> Void = { _ in }) {
+    let text = DiagnosticRedaction.text(text)
     let scalarCount = text.unicodeScalars.count
     let utf8Count = text.utf8.count
     onObservation(ErrorCopyObservation(phase: "requested", scalarCount: scalarCount, utf8Count: utf8Count,
@@ -952,6 +956,7 @@ func copyError(_ text: String, to pasteboard: NSPasteboard = .general,
 #elseif os(iOS)
 func copyError(_ text: String, onObservation: (ErrorCopyObservation) -> Void = { _ in }) {
     let pasteboard = UIPasteboard.general
+    let text = DiagnosticRedaction.text(text)
     let scalarCount = text.unicodeScalars.count
     let utf8Count = text.utf8.count
     onObservation(ErrorCopyObservation(phase: "requested", scalarCount: scalarCount, utf8Count: utf8Count,

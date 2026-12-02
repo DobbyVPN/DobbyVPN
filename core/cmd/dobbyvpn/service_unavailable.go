@@ -29,7 +29,7 @@ func (e *serviceUnavailableError) Error() string {
 		reason = "access to the Dobby VPN service was denied"
 		hint = "run dobby-cli as the user Dobby VPN was installed for, without sudo or another account"
 	}
-	return fmt.Sprintf("%s (%v); %s", reason, e.cause, hint)
+	return fmt.Sprintf("%s; %s", reason, hint)
 }
 
 func (e *serviceUnavailableError) Unwrap() error { return e.cause }

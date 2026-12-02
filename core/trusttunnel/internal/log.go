@@ -35,7 +35,7 @@ func SetLogLevel(level tt.LogLevel) {
 func ExtractLogLevel(config map[string]any) (tt.LogLevel, error) {
 	level, ok := config["loglevel"].(string)
 	if !ok && config["loglevel"] != nil {
-		return tt.LogInfo, fmt.Errorf("invalid TrustTunnel loglevel: %v", config["loglevel"])
+		return tt.LogInfo, fmt.Errorf("TrustTunnel loglevel must be a string")
 	}
 
 	switch level {

@@ -85,7 +85,7 @@ public enum DiagnosticFiles {
 #endif
             let record: [String: Any] = [
                 "schema": "dobby.log/v1", "timestamp": ISO8601DateFormatter().string(from: timestampDate),
-                "source": source, "level": level, "event": event, "message": message,
+                "source": source, "level": level, "event": event, "message": DiagnosticRedaction.text(message),
                 "process_id": ProcessInfo.processInfo.processIdentifier, "run_id": runID, "process_sequence": sequence,
                 "build": ["version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "development",
                           "commit": Bundle.main.infoDictionary?["DobbySourceCommit"] as? String ?? "N/A",
@@ -93,8 +93,8 @@ public enum DiagnosticFiles {
             ]
             var recordWithFields = record
             if !fields.isEmpty {
-                if flattenFields { recordWithFields.merge(fields) { _, new in new } }
-                else { recordWithFields["fields"] = fields }
+                if flattenFields { recordWithFields.merge(DiagnosticRedaction.fields(fields)) { _, new in new } }
+                else { recordWithFields["fields"] = DiagnosticRedaction.fields(fields) }
             }
             var data = try JSONSerialization.data(withJSONObject: recordWithFields)
             data.append(0x0A)
@@ -672,7 +672,7 @@ extension DiagnosticFiles {
                        source: role, to: path, fields: fields, rotating: rotating, flattenFields: true)
             return true
         } catch {
-            let message = "stage record write failed path=\(path.path): \(String(reflecting: error))\n"
+            let message = "stage record write failed\n"
             do { try FileHandle.standardError.write(contentsOf: Data(message.utf8)) }
             catch { /* The caller still receives the original write failure. */ }
             return false
@@ -685,5 +685,50 @@ extension DiagnosticFiles {
     /// Elapsed milliseconds from a monotonic start.
     public static func elapsedMs(since start: TimeInterval) -> Int {
         Int(((ProcessInfo.processInfo.systemUptime - start) * 1000).rounded())
+    }
+}
+
+// Shared by diagnostic writers and error presentation; configuration stays intact.
+public enum DiagnosticRedaction {
+    private static let marker = "[redacted]"
+    private static let sensitive: Set<String> = [
+        "username", "clientsecret", "source", "sourceurl", "url", "uri", "password", "passwd", "token", "accesstoken", "refreshtoken",
+        "secret", "authorization", "proxyauthorization", "privatekey", "presharedkey", "apikey", "credential",
+        "credentials", "host", "hostname", "server", "address", "endpoint"
+    ]
+
+    public static func text(_ text: String) -> String {
+        if let data = text.data(using: .utf8),
+           let value = try? JSONSerialization.jsonObject(with: data),
+           value is [String: Any] || value is [Any],
+           let encoded = try? JSONSerialization.data(withJSONObject: scrub(value), options: [.sortedKeys]),
+           let result = String(data: encoded, encoding: .utf8) { return result }
+        var result = text
+        for (pattern, replacement) in [
+            (#"(?i)(["']?(?:password|passwd|token|access_token|refresh_token|secret|authorization|private_key|privatekey|api_key|apikey)["']?\s*[:=]\s*)(?:Bearer\s+|Basic\s+)?(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s,;]+)"#, "$1" + marker),
+            (#"[A-Za-z][A-Za-z0-9+.\-]*://[^\s]+"#, marker),
+            (#"(?i)(\b(?:peer|server|host|hostname|address|endpoint)=)[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*(:[0-9]{1,5})?"#, "$1" + marker + "$2"),
+        ] {
+            result = result.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
+        }
+        return result
+    }
+
+    public static func fields(_ fields: [String: Any]) -> [String: Any] {
+        var result: [String: Any] = [:]
+        for (key, value) in fields {
+            let normalized = key.lowercased().replacingOccurrences(of: "_", with: "").replacingOccurrences(of: "-", with: "").replacingOccurrences(of: " ", with: "")
+            result[key] = sensitive.contains(normalized) ? marker : scrub(value)
+        }
+        return result
+    }
+
+    private static func scrub(_ value: Any) -> Any {
+        if value is URL { return marker }
+        if let error = value as? NSError { return ["code": error.code] }
+        if let fields = value as? [String: Any] { return self.fields(fields) }
+        if let values = value as? [Any] { return values.map(scrub) }
+        if let text = value as? String { return self.text(text) }
+        return value
     }
 }

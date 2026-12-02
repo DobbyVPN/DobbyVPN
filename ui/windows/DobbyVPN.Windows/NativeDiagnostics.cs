@@ -92,7 +92,7 @@ internal sealed class NativeDiagnostics(string backendPath, string uiPath)
             var line = JsonSerializer.Serialize(new
             {
                 schema = "dobby.log/v1", timestamp = DateTimeOffset.UtcNow,
-                source = "windows-ui", level, @event = category, message, fields,
+                source = "windows-ui", level, @event = category, message = DiagnosticRedaction.Text(message), fields = DiagnosticRedaction.Fields(fields),
                 process_id = Environment.ProcessId, run_id = _run, process_sequence = ++_sequence,
                 build = new {
                     version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(),
@@ -106,7 +106,7 @@ internal sealed class NativeDiagnostics(string backendPath, string uiPath)
         }
         catch (Exception error)
         {
-            WriteFailure = $"UI diagnostic write failed: {error}\nOriginal diagnostic: {message}";
+            WriteFailure = $"UI diagnostic write failed: {error.GetType().Name}";
             System.Diagnostics.Trace.TraceError(WriteFailure);
         }
     }
@@ -646,4 +646,44 @@ internal static class NativeLogFiles
         }
         return false;
     }
+}
+
+// Applies only at diagnostic and error presentation boundaries, never transport.
+internal static class DiagnosticRedaction
+{
+    private const string Marker = "[redacted]";
+    private static readonly System.Text.RegularExpressions.Regex Url = new(@"[A-Za-z][A-Za-z0-9+.\-]*://[^\s]+");
+    private static readonly System.Text.RegularExpressions.Regex Credential = new("""(?i)(["']?(?:password|passwd|token|access_token|refresh_token|secret|authorization|private_key|privatekey|api_key|apikey)["']?\s*[:=]\s*)(?:Bearer\s+|Basic\s+)?(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s,;]+)""");
+    private static readonly System.Text.RegularExpressions.Regex Endpoint = new(@"(?i)(\b(?:peer|server|host|hostname|address|endpoint)=)[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*(:[0-9]{1,5})?");
+
+    internal static string Text(string text)
+    {
+        // Decode embedded response objects before matching text, so JSON escapes
+        // cannot split a URL or hide a credential field.
+        try
+        {
+            using var json = JsonDocument.Parse(text);
+            if (json.RootElement.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+                return JsonSerializer.Serialize(Scrub(json.RootElement));
+        }
+        catch (JsonException) { }
+        text = Credential.Replace(text, "${1}" + Marker);
+        text = Url.Replace(text, Marker);
+        return Endpoint.Replace(text, "${1}" + Marker + "${2}");
+    }
+
+    internal static object? Fields(object? fields) => fields is null ? null : Scrub(JsonSerializer.SerializeToElement(fields));
+
+    private static bool Sensitive(string key) => key.Replace("_", "").Replace("-", "").Replace(" ", "").ToLowerInvariant() is
+        "username" or "clientsecret" or "source" or "sourceurl" or "url" or "uri" or "password" or "passwd" or "token" or "accesstoken" or
+        "refreshtoken" or "secret" or "authorization" or "proxyauthorization" or "privatekey" or "presharedkey" or
+        "apikey" or "credential" or "credentials" or "host" or "hostname" or "server" or "address" or "endpoint";
+
+    private static object? Scrub(JsonElement value) => value.ValueKind switch
+    {
+        JsonValueKind.Object => value.EnumerateObject().ToDictionary(p => p.Name, p => Sensitive(p.Name) ? Marker : Scrub(p.Value)),
+        JsonValueKind.Array => value.EnumerateArray().Select(Scrub).ToArray(),
+        JsonValueKind.String => Text(value.GetString() ?? ""),
+        _ => value.Clone(),
+    };
 }

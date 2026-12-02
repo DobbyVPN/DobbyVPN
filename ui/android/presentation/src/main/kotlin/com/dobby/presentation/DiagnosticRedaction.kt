@@ -17,7 +17,7 @@ import java.util.IdentityHashMap
 object DiagnosticRedaction {
     const val REDACTED = "[redacted]"
 
-    private val urlPattern = Regex("""[A-Za-z][A-Za-z0-9+.\-]*://[^\s"\\]+""")
+    private val urlPattern = Regex("""[A-Za-z][A-Za-z0-9+.\-]*://[^\s]+""")
     private val bracketIPv6 = Regex("""\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?\]""")
     private val ipv6Token = Regex("""[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?""")
     private val macAddress = Regex("""\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b""")
@@ -26,17 +26,22 @@ object DiagnosticRedaction {
     private val typeConvention = Regex("""^[A-Z]+[a-z][A-Za-z]*$""")
     private val lettersOnly = Regex("""^(?:[A-Za-z]{2,}|[Xx][Nn]--[A-Za-z0-9-]+)$""")
 
+    private val credential = Regex("""(?i)(["']?(?:password|passwd|token|access_token|refresh_token|secret|authorization|private_key|privatekey|api_key|apikey)["']?\s*[:=]\s*)(?:Bearer\s+|Basic\s+)?(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s,;]+)""")
+    private val endpoint = Regex("""(?i)(\b(?:peer|server|host|hostname|address|endpoint)=)[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*(:[0-9]{1,5})?""")
+
     fun redact(text: String): String {
-        var result = urlPattern.replace(text, REDACTED)
+        var result = credential.replace(text, "\$1" + REDACTED)
+        result = urlPattern.replace(result, REDACTED)
         result = bracketIPv6.replace(result, REDACTED)
         result = replaceAddressTokens(result)
         result = macAddress.replace(result, REDACTED)
         result = dottedIpv4.replace(result, REDACTED)
-        return dottedName.replace(result) { match ->
+        result = dottedName.replace(result) { match ->
             val token = match.value
             val label = token.substringAfterLast('.')
             if (lettersOnly.matches(label) && !typeConvention.matches(label)) REDACTED else token
         }
+        return endpoint.replace(result, "\$1" + REDACTED + "\$2")
     }
 
     /**

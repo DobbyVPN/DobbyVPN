@@ -8,7 +8,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"time"
 
 	"core/log"
@@ -166,14 +165,7 @@ func (b *Binding) AttachFileSourceStore(path string) error {
 
 func success(value interface{}) string { return encode(wire.Response[any]{OK: true, Result: value}) }
 func failed(err error) string {
-	message := err.Error()
-	var domain *sessionapi.Error
-	if errors.As(err, &domain) {
-		message = domain.Message
-		if domain.Cause != nil {
-			message += ": " + domain.Cause.Error()
-		}
-	}
+	message := sessionapi.PublicFailureMessage(err)
 	return encode(wire.Response[any]{OK: false, Error: &wire.Failure{Code: string(sessionapi.CodeOf(err)), Message: message}})
 }
 func encode(value interface{}) string {

@@ -277,10 +277,10 @@ object NativeVpnBridge {
         } catch (diagnosticFailure: Throwable) {
             if (diagnosticFailure !== failure) failure.addSuppressed(diagnosticFailure)
             try {
-                Log.e("DobbyVPN", "Native failure could not be stored: $event", failure)
+                Log.e("DobbyVPN", "Native failure could not be stored: ${DiagnosticRedaction.redact(event)}\n${DiagnosticRedaction.redactFailure(failure)}")
             } catch (loggingFailure: Throwable) {
                 if (loggingFailure !== failure) failure.addSuppressed(loggingFailure)
-                System.err.println("Native failure could not be stored: $event\n${failure.stackTraceToString()}")
+                System.err.println("Native failure could not be stored: ${DiagnosticRedaction.redact(event)}\n${DiagnosticRedaction.redactFailure(failure)}")
             }
         }
     }
@@ -435,7 +435,7 @@ object NativeVpnBridge {
         nativeDiagnosticWriteFailed = true
         Log.e("DobbyVPN", "Native diagnostic file write failed; full record and error follow as base64 chunks")
         emitNativeDiagnosticChunks("record", record) { Log.e("DobbyVPN", it) }
-        emitNativeDiagnosticChunks("write-error", error.stackTraceToString()) { Log.e("DobbyVPN", it) }
+        emitNativeDiagnosticChunks("write-error", DiagnosticRedaction.redactFailure(error)) { Log.e("DobbyVPN", it) }
     }
 
     internal fun emitNativeDiagnosticChunks(kind: String, content: String, emit: (String) -> Unit) {

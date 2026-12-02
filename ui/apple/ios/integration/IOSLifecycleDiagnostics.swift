@@ -43,38 +43,20 @@ public func reversibleDiagnosticText(_ data: Data) -> String {
     return "[invalid-utf8-hex:\(hex)]"
 }
 
-/// Render the complete NSError details and its underlying cause chain for the
-/// exported native diagnostic log. `localizedDescription` alone often drops
-/// the domain, code, and NetworkExtension's underlying failure information.
+/// Keep only allowlisted error metadata. NSError descriptions and userInfo may
+/// contain failing URLs, authorization values, or arbitrary configuration bytes.
 public func diagnosticErrorDescription(_ error: Error) -> String {
     var visited = Set<ObjectIdentifier>()
-
-    func describe(_ error: Error, indentation: String) -> String {
-        let nsError = error as NSError
-        let identity = ObjectIdentifier(nsError)
-        guard visited.insert(identity).inserted else {
-            return "\(indentation)[underlying error cycle: \(nsError.domain)(\(nsError.code))]"
-        }
-
-        var lines = [
-            "\(indentation)error=\(String(reflecting: error))",
-            "\(indentation)domain=\(nsError.domain)",
-            "\(indentation)code=\(nsError.code)",
-            "\(indentation)localizedDescription=\(nsError.localizedDescription)",
-        ]
-        for key in nsError.userInfo.keys.sorted() where key != NSUnderlyingErrorKey {
-            if let value = nsError.userInfo[key] {
-                lines.append("\(indentation)userInfo[\(key)]=\(String(reflecting: value))")
-            }
-        }
-        if let cause = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
-            lines.append("\(indentation)underlying:")
-            lines.append(describe(cause, indentation: indentation + "  "))
-        }
-        return lines.joined(separator: "\n")
+    let safeDomains: Set<String> = [NSURLErrorDomain, NSPOSIXErrorDomain, NSCocoaErrorDomain, "NEVPNErrorDomain", "NEVPNConnectionErrorDomain"]
+    func describe(_ error: Error) -> String {
+        let error = error as NSError
+        guard visited.insert(ObjectIdentifier(error)).inserted else { return "[underlying error cycle]" }
+        let domain = safeDomains.contains(error.domain) ? error.domain : "Error"
+        var result = "domain=\(domain) code=\(error.code)"
+        if let cause = error.userInfo[NSUnderlyingErrorKey] as? Error { result += "\nunderlying: " + describe(cause) }
+        return result
     }
-
-    return describe(error, indentation: "")
+    return describe(error)
 }
 
 /// Execute the provider exchange and encode its original error in the normal response.

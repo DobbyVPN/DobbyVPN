@@ -320,3 +320,97 @@ func isolateLogger(t *testing.T) {
 		initMu.Unlock()
 	})
 }
+
+func TestCredentialFieldsAndEscapedURLs(t *testing.T) {
+	for _, source := range []string{
+		`https://subscription.invalid/sub?x="&token=TRAILING_CANARY`,
+		`https://subscription.invalid/sub?x=\&token=TRAILING_CANARY`,
+	} {
+		raw, _ := json.Marshal(map[string]any{"detail": map[string]any{"Source_URL": source, "Password": "PASSWORD_CANARY", "Authorization": "Bearer AUTH_CANARY", "private-key": "KEY_CANARY", "token": "00000000-1111-2222-3333-444444444444", "host": "edge", "port": 443}})
+		for _, value := range []any{
+			source,
+			map[string]any{"detail": map[string]any{"source": source, "PASSWORD": "PASSWORD_CANARY", "authorization": "Basic AUTH_CANARY", "host": "vpn.Example", "port": 443}},
+			struct {
+				Source   string
+				Password string
+				Port     int
+			}{source, "PASSWORD_CANARY", 443},
+			json.RawMessage(raw),
+		} {
+			redactedValue := redactValue(value)
+			encoded, err := json.Marshal(redactedValue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, canary := range []string{"TRAILING_CANARY", "PASSWORD_CANARY", "AUTH_CANARY", "KEY_CANARY", "00000000-1111-2222-3333-444444444444", "vpn.Example", "subscription.invalid"} {
+				if strings.Contains(string(encoded), canary) {
+					t.Fatalf("%T leaks %s: %s", value, canary, encoded)
+				}
+			}
+			if !json.Valid(encoded) {
+				t.Fatalf("invalid JSON: %s", encoded)
+			}
+		}
+	}
+	for _, input := range []string{"peer=edge:443", "peer=vpn.Example:443", "peer=vpn.рф:443"} {
+		if got := redactText(input); got != "peer=[redacted]:443" {
+			t.Fatalf("endpoint = %q", got)
+		}
+	}
+	for _, input := range []string{`password=PASSWORD_CANARY`, `Authorization: Bearer AUTH_CANARY`, `private_key="KEY_CANARY"`} {
+		if got := redactText(input); strings.Contains(got, "CANARY") {
+			t.Fatalf("credential = %q", got)
+		}
+	}
+}
+
+func TestCredentialsRedactBeforeAndAfterLoggerInitialization(t *testing.T) {
+	isolateLogger(t)
+	_ = Close()
+	fields := map[string]any{"TOKEN": "STARTUP_CANARY", "nested": map[string]any{"password": "PASSWORD_CANARY", "host": "edge", "port": 443}}
+	Info("test", "startup", fields)
+	path := filepath.Join(t.TempDir(), "diagnostic.jsonl")
+	if err := SetPath(path); err != nil {
+		t.Fatal(err)
+	}
+	Info("test", "initialized", fields)
+	if err := Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "CANARY") || strings.Contains(string(data), `"edge"`) {
+		t.Fatalf("credential retained: %s", data)
+	}
+	if !strings.Contains(string(data), "startup") || !strings.Contains(string(data), "initialized") || !strings.Contains(string(data), "443") {
+		t.Fatalf("missing safe records: %s", data)
+	}
+	if fields["TOKEN"] != "STARTUP_CANARY" {
+		t.Fatal("mutated caller fields")
+	}
+}
+
+func TestFatalPanicContainsNoOriginalMessage(t *testing.T) {
+	isolateLogger(t)
+	defer func() {
+		recovered := recover()
+		message, ok := recovered.(string)
+		if !ok || strings.Contains(message, "CANARY") || strings.Contains(message, "subscription.invalid") {
+			t.Fatalf("unsafe panic: %v", recovered)
+		}
+	}()
+	grpcFatal("https://subscription.invalid/sub?token=PANIC_CANARY")
+}
+
+func TestNestedTypedURLIsEntirelyRedacted(t *testing.T) {
+	parsed, err := url.Parse("https://user:PASS_CANARY@subscription.invalid/PATH_CANARY?x=QUERY_CANARY#FRAGMENT_CANARY")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := rawObject(t, redactValue(map[string]any{"detail": parsed, "port": 443}))
+	if got["detail"] != redacted || got["port"] != float64(443) {
+		t.Fatalf("nested URL not replaced: %v", got)
+	}
+}

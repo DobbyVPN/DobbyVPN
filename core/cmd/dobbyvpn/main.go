@@ -79,7 +79,7 @@ func run(args []string) int {
 		return runLogs(args[1:])
 	}
 	if err := initApplicationLogger(); err != nil {
-		fmt.Fprintf(os.Stderr, "dobby-cli: application logging unavailable errorType=%T error=%v\n", err, err)
+		fmt.Fprintf(os.Stderr, "dobby-cli: application logging unavailable errorType=%T error=%v\n", err, sessionapi.PublicFailureMessage(err))
 		return exitRuntime
 	}
 	applicationlog.Info("CLI", "dobby-cli command started", map[string]any{"command": args[0]})
@@ -183,6 +183,19 @@ func parseServiceCommand(args []string) (run serviceCommand, usageMessage string
 }
 
 func writeJSONResult(result any) int {
+	// Control snapshots retain the source for editors; routine CLI output does not.
+	if snapshot, ok := result.(wire.Snapshot); ok {
+		snapshot.SourceError = applicationlog.RedactText(snapshot.SourceError)
+		if snapshot.SourceURL != "" {
+			snapshot.SourceURL = "[redacted]"
+		}
+		if snapshot.LastFailure != nil {
+			failure := *snapshot.LastFailure
+			failure.Message = applicationlog.RedactText(failure.Message)
+			snapshot.LastFailure = &failure
+		}
+		result = snapshot
+	}
 	if err := json.NewEncoder(os.Stdout).Encode(wire.Response[any]{OK: true, Result: result}); err != nil {
 		return reportFailure(fmt.Errorf("encode CLI response: %w", err))
 	}
@@ -194,13 +207,13 @@ func writeJSONFailure(err error) int {
 		err = errors.New("desktop backend returned no failure details")
 	}
 	code := string(sessionapi.FailureInternal)
-	message := err.Error()
+	message := sessionapi.PublicFailureMessage(err)
 	var remote *controljson.CallError
 	var unavailable *serviceUnavailableError
 	if errors.As(err, &remote) {
-		code, message = remote.Code, remote.Message
+		code, message = remote.Code, applicationlog.RedactText(remote.Message)
 	} else if errors.As(err, &unavailable) {
-		code = failureServiceUnavailable
+		code, message = failureServiceUnavailable, unavailable.Error()
 	}
 	if encodeErr := json.NewEncoder(os.Stdout).Encode(wire.Response[any]{
 		Error: &wire.Failure{Code: code, Message: message},
@@ -214,7 +227,7 @@ func configureJSON(ctx context.Context, client controljson.Client, source string
 	raw, err := readSource(source)
 	if err != nil {
 		return writeJSONFailure(&controljson.CallError{
-			Code: string(sessionapi.FailureInvalidArgument), Message: "configuration source rejected: " + err.Error(),
+			Code: string(sessionapi.FailureInvalidArgument), Message: sessionapi.PublicFailureMessage(&sessionapi.Error{Message: "configuration source rejected; provide an HTTPS URL or a readable TOML file", Cause: err}),
 		})
 	}
 	current, err := callSnapshot(ctx, client, "")
@@ -482,7 +495,7 @@ func callSnapshot(ctx context.Context, client controljson.Client, sessionID stri
 func parseProfileIndex(value string) (int32, error) {
 	index, err := strconv.ParseInt(value, 10, 32)
 	if err != nil {
-		return 0, fmt.Errorf("parse profile index: %w", err)
+		return 0, errors.New("profile index must be an integer")
 	}
 	if index < 0 {
 		return 0, fmt.Errorf("profile index must be non-negative")
@@ -678,7 +691,7 @@ func parseSourceURL(source string) (urlSource []byte, isURL bool, err error) {
 	}
 	parsed, parseErr := url.Parse(source)
 	if parseErr != nil {
-		return nil, false, parseErr
+		return nil, false, errors.New("source URL is invalid")
 	}
 	if parsed.Scheme == "" {
 		return nil, false, nil
@@ -714,13 +727,13 @@ func reportFailure(err error) int {
 	}
 	var unavailable *serviceUnavailableError
 	if errors.As(err, &unavailable) {
-		fmt.Fprintf(os.Stderr, "dobby-cli: %v\n", unavailable)
+		fmt.Fprintf(os.Stderr, "dobby-cli: %s\n", unavailable.Error())
 		return exitConnect
 	}
 	var remote *controljson.CallError
 	if errors.As(err, &remote) {
 		if remote.Code == string(sessionapi.FailureConflict) || remote.Code == string(sessionapi.FailureInvalidArgument) {
-			fmt.Fprintf(os.Stderr, "dobby-cli: operation rejected failureCode=%s failureMessage=%q\n", remote.Code, remote.Message)
+			fmt.Fprintf(os.Stderr, "dobby-cli: operation rejected failureCode=%s failureMessage=%q\n", remote.Code, applicationlog.RedactText(remote.Message))
 			if remote.Code == string(sessionapi.FailureConflict) {
 				return exitConflict
 			}
@@ -730,7 +743,7 @@ func reportFailure(err error) int {
 	if applicationlog.IsInitialized() {
 		applicationlog.Error("CLI", "operation failed", map[string]any{"errorType": fmt.Sprintf("%T", err), "error": err.Error()})
 	}
-	fmt.Fprintf(os.Stderr, "dobby-cli: operation failed errorType=%T error=%v\n", err, err)
+	fmt.Fprintf(os.Stderr, "dobby-cli: operation failed errorType=%T error=%v\n", err, sessionapi.PublicFailureMessage(err))
 	return exitRuntime
 }
 
@@ -743,7 +756,7 @@ func reportCLIError(operation string, err error) {
 		}
 		applicationlog.Error("CLI", operation, fields)
 	}
-	fmt.Fprintf(os.Stderr, "dobby-cli: %s errorType=%T error=%v\n", operation, err, err)
+	fmt.Fprintf(os.Stderr, "dobby-cli: %s errorType=%T error=%v\n", operation, err, sessionapi.PublicFailureMessage(err))
 }
 
 func usage(message string) int {
