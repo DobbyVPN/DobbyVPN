@@ -53,7 +53,9 @@ WIX_VERSION = "6.0.0"
 
 sys.path.insert(0, str(SCRIPT_DIR.parent))
 sys.path.insert(0, str(SCRIPT_DIR))
+sys.path.insert(0, str(SCRIPT_DIR.parent / "release"))
 import windows_runtime_guard
+import symbol_manifest
 from bounded_process import (
     COMMAND_DEADLINE_ENV,
     CommandDeadlineError,
@@ -453,29 +455,200 @@ def _select_host(platform: str, architecture: str | None) -> tuple[str, str]:
 
 MACOS_EXECUTABLES = ("DobbyVPNMacApp", "dobbyvpn-backend", "dobby-cli", "DobbyPacketTunnel", "DobbyProtection")
 
+TOOLCHAIN_PROBES = {
+    "macos": {
+        "go": ["go", "version"],
+        "swift": ["swift", "--version"],
+        "xcodebuild": ["xcodebuild", "-version"],
+        "clang": ["clang", "--version"],
+    },
+    "windows": {
+        "go": ["go", "version"],
+        "dotnet": ["dotnet", "--version"],
+        "dotnet_sdks": ["dotnet", "--list-sdks"],
+        "mingw": ["gcc", "-dumpmachine"],
+    },
+    "linux": {
+        "go": ["go", "version"],
+        "gcc": ["gcc", "--version"],
+        "dpkg_deb": ["dpkg-deb", "--version"],
+    },
+}
+WINDOWS_APP_SDK_PATTERN = re.compile(r'Microsoft\.WindowsAppSDK" Version="([^"]+)"')
+LLVM_LIBCXX_VERSION = "21.1.8"
+TRUST_TUNNEL_BRIDGE_VERSION = "1.0.2"
+MACOS_MINIMUM_SYSTEM_VERSION = "12.0"
+LIBRARY_PROBES = {"linux": ("libc++.so.1", "libc++abi.so.1")}
+
+
+def _diagnostics_document() -> dict[str, Any]:
+    return {
+        "enabled": True,
+        "feature_flags": None,
+        "files": symbol_manifest.diagnostics_files(ROOT),
+        "constants": dict(symbol_manifest.DIAGNOSTIC_CONSTANTS),
+    }
+
+
+def _build_flags(platform: str, configuration: str, source_sha: str, version: str) -> dict[str, Any]:
+    """State the Go link flags this build uses, plus the platform-only flags."""
+    flags: dict[str, Any] = {
+        "go_ldflags": (
+            f"-buildid= -X core/buildinfo.Version={version}"
+            f" -X core/buildinfo.Commit={source_sha}"
+            f" -X core/buildinfo.Configuration={configuration}"
+        ),
+        "go_toolchain": "local",
+    }
+    if platform == "macos":
+        flags["extra"] = {"swift": "-Xswiftc -g", "macos_minimum": MACOS_MINIMUM_SYSTEM_VERSION}
+    elif platform == "windows":
+        flags["extra"] = {"dotnet_configuration": configuration, "platform": "x64"}
+    else:
+        flags["extra"] = {
+            "libcxx": LLVM_LIBCXX_VERSION,
+            "trust_tunnel_bridge": TRUST_TUNNEL_BRIDGE_VERSION,
+        }
+    return flags
+
+
+def _toolchain_document(
+    platform: str, environment: dict[str, str], wix_version: str | None = None,
+) -> dict[str, str]:
+    probes = TOOLCHAIN_PROBES[platform]
+    captured: dict[str, str] = {}
+    developer_dir = environment.get("DEVELOPER_DIR")
+    if developer_dir:
+        environment = {**environment, "DEVELOPER_DIR": developer_dir}
+    for name, command in probes.items():
+        try:
+            result = subprocess.run(
+                command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, check=False, env=environment, timeout=120,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            raise DesktopPlatformError(f"toolchain probe failed: {name}: {error}") from error
+        if result.returncode != 0:
+            raise DesktopPlatformError(f"toolchain probe failed: {name}: {result.stdout}")
+        lines = [line for line in (result.stdout or "").splitlines() if line.strip()]
+        if not lines:
+            raise DesktopPlatformError(f"toolchain probe produced no output: {name}")
+        captured[name] = lines[0].strip()
+    if platform == "macos":
+        captured["macos_minimum"] = MACOS_MINIMUM_SYSTEM_VERSION
+    elif platform == "windows":
+        # WiX lives only in the package build's temporary tool path, so the
+        # MSI build reports the version it ran instead of a late PATH probe.
+        if not wix_version:
+            raise DesktopPlatformError("toolchain probe produced no output: wix")
+        captured["wix"] = wix_version
+        project = ROOT / "ui" / "windows" / "DobbyVPN.Windows" / "DobbyVPN.Windows.csproj"
+        match = WINDOWS_APP_SDK_PATTERN.search(project.read_text(encoding="utf-8"))
+        if match is None:
+            raise DesktopPlatformError("Windows App SDK version is missing from the project")
+        captured["windows_app_sdk"] = match.group(1)
+    else:
+        captured["libcxx"] = LLVM_LIBCXX_VERSION
+        captured["trust_tunnel_bridge"] = TRUST_TUNNEL_BRIDGE_VERSION
+    return captured
+
+
+def _third_party_document(platform: str) -> list[dict[str, Any]]:
+    library_names = LIBRARY_PROBES.get(platform, ())
+    return [
+        {
+            "name": name,
+            "sha256": None,
+            "source": f"desktop_build.py pinned digest for {name}",
+        }
+        for name in library_names
+    ]
+
+
+def collect_symbols(
+    *, platform: str, architecture: str, service_directory: Path,
+    frontend_directory: Path | None, output_dir: Path, version: str,
+    source_sha: str, package: Path, debug: bool, environment: dict[str, str],
+    wix_version: str | None = None,
+) -> Path:
+    """Produce this platform's symbol bundle beside the package."""
+    source_tree = subprocess.run(
+        ["git", "rev-parse", "HEAD^{tree}"], cwd=ROOT, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True, check=False,
+    )
+    tree = (source_tree.stdout or "").strip()
+    if source_tree.returncode != 0 or SHA_PATTERN.fullmatch(tree) is None:
+        raise DesktopPlatformError("could not read the source tree identity")
+    return symbol_manifest.collect_desktop_symbols(
+        platform=platform,
+        architecture=architecture,
+        service_directory=service_directory,
+        frontend_directory=frontend_directory,
+        output_dir=output_dir,
+        version=version,
+        source_sha=source_sha,
+        source_tree=tree,
+        package=package,
+        toolchain=_toolchain_document(platform, environment, wix_version),
+        build_flags=_build_flags(platform, "Debug" if debug else "Release", source_sha, version),
+        diagnostics=_diagnostics_document(),
+        third_party=_third_party_document(platform),
+        debug=debug,
+    )
+
+
+def _manifest_digest(bundle: Path) -> str:
+    """Hash the build-identity.json carried inside one symbol bundle."""
+    import tarfile
+
+    with tarfile.open(bundle) as tar:
+        member = next(
+            (item for item in tar.getmembers() if item.name.endswith("/build-identity.json")),
+            None,
+        )
+        if member is None:
+            raise DesktopPlatformError(f"symbol bundle carries no manifest: {bundle}")
+        source = tar.extractfile(member)
+        if source is None:
+            raise DesktopPlatformError(f"symbol manifest is unreadable: {bundle}")
+        return hashlib.sha256(source.read()).hexdigest()
+
+
+def _strip_macos_debug_sections(binary: Path, environment: dict[str, str]) -> None:
+    """Ship the macOS frontend without debug sections; LC_UUID stays."""
+    if not binary.is_file():
+        raise DesktopPlatformError(f"macOS frontend is missing before stripping: {binary}")
+    result = subprocess.run(
+        ["strip", "-S", str(binary)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, check=False, env=environment,
+    )
+    if result.returncode != 0:
+        raise DesktopPlatformError(f"could not strip macOS debug sections: {result.stdout}")
+
 
 def _macos_uuids(path: Path) -> set[tuple[bytes, bytes]]:
     output = _run("read Mach-O UUIDs", ["dwarfdump", "--uuid", str(path)], capture=True)
     return set(re.findall(rb"UUID: ([A-Fa-f0-9-]+) \(([^)]+)\)", output.stdout or b""))
 
 
-def _merge_macos_slices(destination: Path, debug: bool) -> None:
+def _merge_macos_slices(destination: Path) -> None:
     destination.mkdir(parents=True, exist_ok=True)
     arm, intel = SERVICES / "macos-arm64", SERVICES / "macos-amd64"
     for name in MACOS_EXECUTABLES:
         binary = destination / name
         _run("merge executable slices", ["lipo", "-create", str(arm / name), str(intel / name), "-output", str(binary)])
-        if debug:
-            symbols = destination / "DebugSymbols" / f"{name}.dSYM"
-            shutil.copytree(arm / "DebugSymbols" / symbols.name, symbols, dirs_exist_ok=True)
-            dwarf = Path("Contents/Resources/DWARF") / name
-            _run("merge debug symbol slices", ["lipo", "-create",
-                 str(arm / "DebugSymbols" / symbols.name / dwarf),
-                 str(intel / "DebugSymbols" / symbols.name / dwarf),
-                 "-output", str(symbols / dwarf)])
-            ids = _macos_uuids(binary)
-            if {arch for _, arch in ids} != {b"arm64", b"x86_64"} or len(ids) != 2 or ids != _macos_uuids(symbols):
-                _fail(f"universal debug symbols do not match {binary}")
+        # Release also ships dSYMs: a symbol bundle whose dSYMs are absent or
+        # unmerged cannot be bound to a universal executable.
+        symbols = destination / "DebugSymbols" / f"{name}.dSYM"
+        shutil.copytree(arm / "DebugSymbols" / symbols.name, symbols, dirs_exist_ok=True)
+        dwarf = Path("Contents/Resources/DWARF") / name
+        _run("merge debug symbol slices", ["lipo", "-create",
+             str(arm / "DebugSymbols" / symbols.name / dwarf),
+             str(intel / "DebugSymbols" / symbols.name / dwarf),
+             "-output", str(symbols / dwarf)])
+        ids = _macos_uuids(binary)
+        if {arch for _, arch in ids} != {b"arm64", b"x86_64"} or len(ids) != 2 or ids != _macos_uuids(symbols):
+            _fail(f"universal debug symbols do not match {binary}")
 
 
 def _build(args: argparse.Namespace) -> int:
@@ -535,15 +708,24 @@ def _build(args: argparse.Namespace) -> int:
                 str(go), arch, str(directory), *(["--debug"] if args.debug else []),
             ], env=environment)
 
-        if args.debug and platform == "macos":
+        if platform == "macos":
+            # Both configurations keep symbols: a release symbol bundle whose
+            # dSYMs are not bound to the shipped binaries would prove nothing.
             symbols = directory / "DebugSymbols"
             symbols.mkdir(exist_ok=True)
             for name in MACOS_EXECUTABLES:
                 _run("macOS debug symbols", ["dsymutil", str(directory / name), "-o", str(symbols / f"{name}.dSYM")], env=environment)
 
     if architecture == "universal":
-        _merge_macos_slices(service_directory, args.debug)
+        _merge_macos_slices(service_directory)
 
+    if platform == "macos":
+        # The dSYM is read from the debug info; the shipped frontend must not
+        # carry it, and the retained symbol bundle copies the unstripped bytes
+        # and the dSYMs captured above.
+        _strip_macos_debug_sections(service_directory / "DobbyVPNMacApp", environment)
+
+    wix_version: str | None = None
     with tempfile.TemporaryDirectory(prefix="dobbyvpn-desktop-package-") as temporary:
         work = Path(temporary)
         build_environment = (
@@ -572,7 +754,7 @@ def _build(args: argparse.Namespace) -> int:
             target = output / "dobbyVPN-linux.deb"
         elif platform == "windows":
             archive = archives / f"dobby-vpn-{version}-windows-amd64.zip"
-            produced = _build_windows_msi(archive, service_directory, version, source_sha, work, build_environment, args.debug)
+            produced, wix_version = _build_windows_msi(archive, service_directory, version, source_sha, work, build_environment, args.debug)
             target = output / "dobbyVPN-windows-amd64.msi"
         else:
             archive_arch = "aarch64" if architecture == "arm64" else architecture
@@ -584,6 +766,25 @@ def _build(args: argparse.Namespace) -> int:
         if args.debug:
             target = target.with_stem(target.stem + "-debug")
         shutil.copyfile(produced, target)
+
+    frontend_directory = service_directory / "frontend" if platform == "windows" else None
+    symbols_bundle: Path | None = None
+    try:
+        symbols_bundle = collect_symbols(
+            platform=platform,
+            architecture=architecture,
+            service_directory=service_directory,
+            frontend_directory=frontend_directory,
+            output_dir=output,
+            version=version,
+            source_sha=source_sha,
+            package=target,
+            debug=args.debug,
+            environment=environment,
+            wix_version=wix_version,
+        )
+    except symbol_manifest.SymbolManifestError as error:
+        _fail(f"symbol bundle: {error}")
 
     package_record = {
         "file_name": target.name,
@@ -602,8 +803,16 @@ def _build(args: argparse.Namespace) -> int:
         "package_path": package_record["path"],
         "package_sha256": package_record["sha256"],
     }
+    if symbols_bundle is not None:
+        descriptor["symbols"] = {
+            "file_name": symbols_bundle.name,
+            "sha256": _sha256(symbols_bundle),
+            "manifest_sha256": _manifest_digest(symbols_bundle),
+        }
     _write_json(output / "desktop-package.json", descriptor)
     _log(f"built {package_record['file_name']} sha256={package_record['sha256']}")
+    if symbols_bundle is not None:
+        _log(f"symbols {symbols_bundle}")
     return 0
 
 
@@ -757,7 +966,7 @@ def _build_windows_msi(
     work: Path,
     environment: dict[str, str],
     debug: bool = False,
-) -> Path:
+) -> tuple[Path, str]:
     env = environment.copy()
     # build.bat reads DOBBYVPN_DEBUG: set it for debug, never inherit it for release.
     if debug:
@@ -782,6 +991,10 @@ def _build_windows_msi(
         env=env,
     )
     env["PATH"] = str(wix_tools) + os.pathsep + env.get("PATH", "")
+    probe = _run("WiX version", [str(wix_tools / "wix.exe"), "--version"], cwd=installer, env=env, capture=True)
+    wix_lines = [line.strip() for line in (probe.stdout or b"").decode("utf-8", "replace").splitlines() if line.strip()]
+    if not wix_lines:
+        raise DesktopPlatformError("toolchain probe produced no output: wix")
     _run(
         "install WiX Util extension",
         [str(wix_tools / "wix.exe"), "extension", "add", f"WixToolset.Util.wixext/{WIX_VERSION}"],
@@ -822,7 +1035,7 @@ def _build_windows_msi(
     finally:
         if log_path.exists():
             _emit_file("Windows MSI build log", log_path)
-    return package
+    return package, wix_lines[0]
 
 
 def _verify_msi(package: Path, version: str, env: dict[str, str], debug: bool = False) -> None:

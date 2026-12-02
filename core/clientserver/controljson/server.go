@@ -108,7 +108,10 @@ func controlFailure(fields map[string]any, phase string, err error) {
 	}
 }
 
-type Handler struct{ Binding *mobilebinding.Binding }
+type Handler struct {
+	Binding    *mobilebinding.Binding
+	StreamLogs StreamLogsFunc
+}
 
 func (h Handler) ServeConn(conn net.Conn) (resultErr error) {
 	var diagnosticFields map[string]any
@@ -151,6 +154,9 @@ func (h Handler) ServeConn(conn net.Conn) (resultErr error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
+	if request.Method == ReadServiceLogsMethod {
+		return h.serveReadServiceLogs(ctx, conn, request)
+	}
 	id := requestIdentity(request.RequestID)
 	fields := requestFields(id, request.Method, request.Params)
 	diagnosticFields = fields
@@ -160,6 +166,12 @@ func (h Handler) ServeConn(conn net.Conn) (resultErr error) {
 		log.Info(controlCategory, "desktop command accepted", fields)
 	}
 	response := json.RawMessage(h.Binding.CallJSON(ctx, request.Method, request.Params))
+	return writeCommandResponse(conn, response, fields, sampled, started)
+}
+
+// writeCommandResponse decodes the binding's reply, records its outcome and
+// writes the unchanged response line back to the frontend.
+func writeCommandResponse(conn net.Conn, response json.RawMessage, fields map[string]any, sampled bool, started time.Time) error {
 	var outcome struct {
 		OK    *bool         `json:"ok"`
 		Error *wire.Failure `json:"error"`
@@ -177,7 +189,7 @@ func (h Handler) ServeConn(conn net.Conn) (resultErr error) {
 	} else if !*outcome.OK {
 		controlFailure(fields, "command", errors.New("desktop control returned a failure without details"))
 	}
-	_, err = conn.Write(append(response, '\n'))
+	_, err := conn.Write(append(response, '\n'))
 	if err != nil {
 		controlFailure(fields, "write", err)
 		return err

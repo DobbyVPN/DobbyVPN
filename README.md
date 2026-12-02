@@ -92,14 +92,19 @@ the current connection running. Failed loads offer **Retry**; **Stop** or
 the accepted URL and restores it when the app reopens. The startup log shows the
 version and commit. File and inline configuration remain available in the CLI.
 
+On Android, returning to the app brings an off-screen active profile into view.
+An already visible active row keeps its position, and ordinary foreground
+scrolling is not pinned to the active row. With no active connection, the list
+keeps its scroll position across background returns and Activity recreation.
+
 The VPN interface, routes and DNS stay active while DobbyVPN switches protocols.
 If a server becomes unreachable and VPN protection is still active, DobbyVPN
 retries the saved selection automatically. **Retry** starts the next attempt
 immediately. **Stop** cancels scheduled attempts and releases VPN protection.
 Existing application connections may need to reconnect after a transport failure.
 
-VPN DNS uses `9.9.9.9`, `1.1.1.1`, `2620:fe::fe` and
-`2606:4700:4700::1111`. Gateway hostnames use the underlying network's DNS.
+VPN DNS uses the IPv4 resolvers `9.9.9.9` and `1.1.1.1` on every platform;
+they also answer AAAA queries. Gateway hostnames use the underlying network's DNS.
 If that resolver temporarily fails, DobbyVPN can reuse a recent address for
 the VPN server from the same network.
 IPv4 and IPv6 application traffic are supported independently of the gateway's
@@ -355,6 +360,18 @@ supported.
 ## macOS package signing
 
 From 1.5.17, the distributed Release and Debug installers use Developer ID signing and Apple notarization. The Debug package includes symbols. For live debugger attachment, use a development-signed build with the debugging entitlement.
+
+## Pull request reviews
+
+Ready (non-draft) pull requests receive an automated review pass once CI checks
+complete:
+
+- **`critic: passed`:** No blocking defects were found on the current head
+  commit. Pushing a new commit clears this label until the updated commit is
+  reviewed.
+- **`critic: needs fixes`:** One or more blocking defects were flagged in the
+  review comment. Pushing fixes triggers a follow-up review that updates the
+  label automatically.
 
 ## References:
 * 1. [Connection Prefix Disguises](https://developers.google.com/outline/docs/guides/service-providers/prefixing)

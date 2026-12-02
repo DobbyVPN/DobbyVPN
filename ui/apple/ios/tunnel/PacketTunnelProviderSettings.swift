@@ -60,9 +60,22 @@ extension PacketTunnelProvider {
 
     func releaseTunnel(sessionID: String?, generation: Int64, timeoutMillis: Int64) -> String {
         settingsQueue.sync {
+            let attempt = DiagnosticsAttempt.current
+            let started = DiagnosticFiles.monotonicNow()
+            // The OS settings release can block on the system; record that it
+            // was entered before calling it, then its outcome after.
+            logs.writeStage(
+                operation: "os-teardown", stage: "tun-settings-release", role: "ios-tunnel",
+                phase: "begin", attemptID: attempt)
             let error = settingsOwner.release(session: sessionID ?? "", generation: generation, timeout: Double(timeoutMillis) / 1000) { completed in
                 self.setTunnelNetworkSettings(nil, completionHandler: completed)
             }
+            logs.writeStage(
+                operation: "os-teardown", stage: "tun-settings-release", role: "ios-tunnel",
+                phase: "end", attemptID: attempt,
+                fields: error.map { ["error": String(reflecting: $0)] } ?? [:],
+                result: error == nil ? "ok" : "failed",
+                elapsedMs: DiagnosticFiles.elapsedMs(since: started))
             if error == nil && networkSession == sessionID && networkGeneration == generation {
                 networkSession = nil
                 networkGeneration = -1
@@ -259,6 +272,11 @@ extension PacketTunnelProvider {
     func teardownForStop(reason: String, operationID: String = "ios-stop-\(UUID().uuidString)", completionHandler: @escaping () -> Void) async {
         let started = ProcessInfo.processInfo.systemUptime
         logs.writeLog(log: "[tunnel:\(tunnelId)] [teardown] begin operation_id=\(operationID) reason=\(reason)")
+        // The app's Stop command set the attempt; a stop the OS started keeps
+        // the identity of the attempt whose resources are being released.
+        let attempt = DiagnosticsAttempt.current
+        logs.writeStage(operation: "os-teardown", stage: "teardown", role: "ios-tunnel",
+                        phase: "begin", attemptID: attempt)
         IOSProviderStopBoundary.perform(
             stopGoSessionAndWait: {
                 logs.writeLog(log: "[tunnel:\(tunnelId)] [teardown] Go stop begin operation_id=\(operationID)")
@@ -283,9 +301,18 @@ extension PacketTunnelProvider {
                     logs.writeLog(level: "ERROR", log: "[tunnel:\(tunnelId)] Go shutdown retains resources operation_id=\(operationID): \(failure)")
                 }
                 logs.writeLog(log: "[tunnel:\(tunnelId)] [teardown] end operation_id=\(operationID) reason=\(reason) cleanup_complete=\(failure.isEmpty) elapsed=\(ProcessInfo.processInfo.systemUptime - started)")
+                logs.writeStage(operation: "os-teardown", stage: "teardown", role: "ios-tunnel",
+                                phase: "end", attemptID: attempt,
+                                result: failure.isEmpty ? "ok" : "failed",
+                                elapsedMs: DiagnosticFiles.elapsedMs(since: started))
                 logs.writeLog(log: "[tunnel:\(tunnelId)] stopTunnel completion begin operation_id=\(operationID)")
                 completionHandler()
                 logs.writeLog(log: "[tunnel:\(tunnelId)] stopTunnel completion end operation_id=\(operationID)")
+            },
+            recordStage: { stage, phase, result, elapsedMs, extra in
+                self.logs.writeStage(operation: "os-teardown", stage: stage, role: "ios-tunnel",
+                                     phase: phase, attemptID: attempt, fields: extra,
+                                     result: result, elapsedMs: elapsedMs)
             }
         )
     }
