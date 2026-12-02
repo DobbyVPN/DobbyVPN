@@ -19,12 +19,12 @@ const redacted = "[redacted]"
 // and unbracketed IPv6 (colon tokens are validated as addresses, not counted),
 // MAC addresses, dotted IPv4, then dotted names.
 //
-// A dotted token is kept when its last label follows the qualified-type
-// convention (an uppercase run and then a lowercase one, as in net.OpError,
+// A dotted token is kept when its last label follows the failure-type
+// convention (an uppercase name ending in Error or Exception, as in net.OpError,
 // java.io.IOException or javax.net.ssl.SSLHandshakeException), so error kinds
-// stay readable. A hostname can be spelled identically to such a type name;
-// free text cannot tell them apart, and the readable-error direction is
-// chosen deliberately there.
+// stay readable without exempting ordinary capitalized hostname suffixes.
+// A hostname can still be spelled identically to such a failure type;
+// free text cannot distinguish those tokens.
 var (
 	urlPattern     = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.\-]*://[^\s"\\]+`)
 	bracketIPv6    = regexp.MustCompile(`\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?\]`)
@@ -32,7 +32,7 @@ var (
 	macAddress     = regexp.MustCompile(`\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b`)
 	dottedIPv4     = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}\b`)
 	dottedName     = regexp.MustCompile(`[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+`)
-	typeConvention = regexp.MustCompile(`^[A-Z]+[a-z][A-Za-z]*$`)
+	typeConvention = regexp.MustCompile(`^(?:[A-Z][A-Za-z]*)?(?:Error|Exception)$`)
 	lettersOnly    = regexp.MustCompile(`^(?:[A-Za-z]{2,}|[Xx][Nn]--[A-Za-z0-9-]+)$`)
 )
 
@@ -92,9 +92,9 @@ func redactIPv6Token(token string) (string, bool) {
 	return redacted + token[len(address):], true
 }
 
-// redactDottedName redacts hostname-shaped dotted tokens while keeping the
-// last label of qualified type names. Numeric trailing labels (versions) and
-// non-letter labels are not hostnames and stay unchanged, except ASCII
+// redactDottedName redacts hostname-shaped dotted tokens while keeping
+// qualified failure types ending in Error or Exception. Numeric trailing labels
+// (versions) and non-letter labels stay unchanged, except ASCII
 // internationalized suffixes (xn--…), which are hostname-shaped.
 func redactDottedName(token string) string {
 	label := token[strings.LastIndex(token, ".")+1:]

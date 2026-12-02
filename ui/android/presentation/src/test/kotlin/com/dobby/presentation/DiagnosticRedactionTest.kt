@@ -30,6 +30,14 @@ class DiagnosticRedactionTest {
             "server=tunnel.example.xn--p1ai:443" to "server=[redacted]:443",
             "server=tunnel.example.XN--P1AI:443" to "server=[redacted]:443",
             "mac=aa:bb:cc:dd:ee:ff" to "mac=[redacted]",
+            "lookup customer-token.Com: no such host (DNS_ERROR)" to
+                "lookup [redacted]: no such host (DNS_ERROR)",
+            "TLS x509: certificate is valid for cert-secret.Org, not customer-token.Com (TLS_ERROR)" to
+                "TLS x509: certificate is valid for [redacted], not [redacted] (TLS_ERROR)",
+            "server=customer-token.COM:443" to "server=[redacted]:443",
+            "net.OpError: lookup customer-token.Com: no such host (DNS_ERROR)" to
+                "net.OpError: lookup [redacted]: no such host (DNS_ERROR)",
+            "net.Error java.lang.Exception pkg.IOError" to "net.Error java.lang.Exception pkg.IOError",
             "net.OpError: dial tcp: connection refused" to "net.OpError: dial tcp: connection refused",
             "java.net.UnknownHostException" to "java.net.UnknownHostException",
             "java.io.IOException" to "java.io.IOException",
