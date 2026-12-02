@@ -26,7 +26,7 @@ const redacted = "[redacted]"
 // free text cannot tell them apart, and the readable-error direction is
 // chosen deliberately there.
 var (
-	urlPattern     = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.\-]*://[^\s]+`)
+	urlPattern     = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.\-]*://\S+`)
 	bracketIPv6    = regexp.MustCompile(`\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?\]`)
 	ipv6Token      = regexp.MustCompile(`[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?`)
 	macAddress     = regexp.MustCompile(`\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b`)
