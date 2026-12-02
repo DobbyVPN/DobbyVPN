@@ -29,6 +29,8 @@ APPLE_ARTIFACTS = (
     "DobbyVPN.xcarchive-debug.tar.gz",
     "dobbyVPN-macos-universal.pkg",
     "dobbyVPN-macos-universal-debug.pkg",
+    "dobbyvpn-symbols-macos-universal.tar.gz",
+    "dobbyvpn-symbols-ios.tar.gz",
 )
 
 
@@ -51,6 +53,11 @@ def required_artifacts(version: str) -> tuple[str, ...]:
         "dobbyVPN-linux-debug.deb",
         "dobbyVPN-windows-amd64.msi",
         "dobbyVPN-windows-amd64-debug.msi",
+        "dobbyvpn-symbols-linux-amd64.tar.gz",
+        "dobbyvpn-symbols-windows-amd64.tar.gz",
+        "dobbyvpn-symbols-macos-universal.tar.gz",
+        "dobbyvpn-symbols-android.tar.gz",
+        "dobbyvpn-symbols-ios.tar.gz",
         *macos_package_names(version),
     )
     return tuple(sorted(names))
