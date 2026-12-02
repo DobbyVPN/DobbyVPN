@@ -24,6 +24,7 @@
 		F20000000000000000000006 /* IOSSessionClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000003 /* IOSSessionClient.swift */; };
 		F20000000000000000000007 /* DobbySessionClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000004 /* DobbySessionClient.swift */; };
 		F20000000000000000000008 /* DobbySessionViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000005 /* DobbySessionViewModel.swift */; };
+		F20000000000000000000072 /* DobbyDiagnosticRedaction.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000072 /* DobbyDiagnosticRedaction.swift */; };
 		F20000000000000000000009 /* DobbyRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000006 /* DobbyRootView.swift */; };
 		F20000000000000000000071 /* DobbyProfileList.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000071 /* DobbyProfileList.swift */; };
 		F2000000000000000000000A /* DobbyShareSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000007 /* DobbyShareSheet.swift */; };
@@ -76,6 +77,7 @@
 		F10000000000000000000003 /* IOSSessionClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSSessionClient.swift; sourceTree = "<group>"; };
 		F10000000000000000000004 /* DobbySessionClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DobbySessionClient.swift; sourceTree = "<group>"; };
 		F10000000000000000000005 /* DobbySessionViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DobbySessionViewModel.swift; sourceTree = "<group>"; };
+		F10000000000000000000072 /* DobbyDiagnosticRedaction.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DobbyDiagnosticRedaction.swift; sourceTree = "<group>"; };
 		F10000000000000000000006 /* DobbyRootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DobbyRootView.swift; sourceTree = "<group>"; };
 		F10000000000000000000071 /* DobbyProfileList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DobbyProfileList.swift; sourceTree = "<group>"; };
 		F10000000000000000000007 /* DobbyShareSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DobbyShareSheet.swift; sourceTree = "<group>"; };
@@ -229,6 +231,7 @@
 				F10000000000000000000040 /* DobbyDiagnostics.swift */,
                 F10000000000000000000042 /* DiagnosticFiles.swift */,
 				F10000000000000000000005 /* DobbySessionViewModel.swift */,
+				F10000000000000000000072 /* DobbyDiagnosticRedaction.swift */,
 				F10000000000000000000006 /* DobbyRootView.swift */,
 				F10000000000000000000071 /* DobbyProfileList.swift */,
 				F10000000000000000000007 /* DobbyShareSheet.swift */,
@@ -435,6 +438,7 @@
 				F20000000000000000000007 /* DobbySessionClient.swift in Sources */,
 				F20000000000000000000040 /* DobbyDiagnostics.swift in Sources */,
 				F20000000000000000000008 /* DobbySessionViewModel.swift in Sources */,
+				F20000000000000000000072 /* DobbyDiagnosticRedaction.swift in Sources */,
 				F20000000000000000000009 /* DobbyRootView.swift in Sources */,
 				F20000000000000000000071 /* DobbyProfileList.swift in Sources */,
 				F2000000000000000000000A /* DobbyShareSheet.swift in Sources */,

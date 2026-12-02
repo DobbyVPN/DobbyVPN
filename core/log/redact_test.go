@@ -83,6 +83,31 @@ func TestRedactText(t *testing.T) {
 			want:  "mac=[redacted]",
 		},
 		{
+			name:  "capitalized dns suffix",
+			input: "lookup customer-token.Com: no such host (DNS_ERROR)",
+			want:  "lookup [redacted]: no such host (DNS_ERROR)",
+		},
+		{
+			name:  "capitalized tls suffixes",
+			input: "TLS x509: certificate is valid for cert-secret.Org, not customer-token.Com (TLS_ERROR)",
+			want:  "TLS x509: certificate is valid for [redacted], not [redacted] (TLS_ERROR)",
+		},
+		{
+			name:  "uppercase hostname keeps port",
+			input: "server=customer-token.COM:443",
+			want:  "server=[redacted]:443",
+		},
+		{
+			name:  "qualified failure with capitalized dns suffix",
+			input: "net.OpError: lookup customer-token.Com: no such host (DNS_ERROR)",
+			want:  "net.OpError: lookup [redacted]: no such host (DNS_ERROR)",
+		},
+		{
+			name:  "failure type suffixes stay readable",
+			input: "net.Error java.lang.Exception pkg.IOError",
+			want:  "net.Error java.lang.Exception pkg.IOError",
+		},
+		{
 			name:  "qualified go type stays readable",
 			input: "net.OpError: dial tcp: connection refused",
 			want:  "net.OpError: dial tcp: connection refused",

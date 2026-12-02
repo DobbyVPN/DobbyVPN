@@ -32,6 +32,7 @@ import com.dobby.nativebridge.LogUploader
 import com.dobby.nativebridge.NativeGoSession
 import com.dobby.nativebridge.NativeVpnBridge
 import com.dobby.presentation.ConsentRecovery
+import com.dobby.presentation.DiagnosticRedaction
 import com.dobby.presentation.LoadTrigger
 import com.dobby.presentation.PendingConsent
 import com.dobby.presentation.LogFollowState
@@ -46,6 +47,7 @@ import com.dobby.presentation.UiOperationDiagnostics
 import com.dobby.presentation.forgetClearedDismissals
 import com.dobby.presentation.sessionFailureVisible
 import com.dobby.presentation.shownError
+import com.dobby.presentation.subscriptionLoadError
 import com.dobby.vpn.BuildConfig
 import com.dobby.vpn.R
 import org.json.JSONObject
@@ -94,6 +96,8 @@ class MainActivity : ComponentActivity() {
         private const val DISMISSED_ERRORS = "com.dobby.ui.DISMISSED_ERRORS"
         private const val PENDING_CONSENT = "com.dobby.ui.PENDING_CONSENT"
         private const val PENDING_IMPORT = "com.dobby.ui.PENDING_IMPORT"
+        private const val UPLOADED_REFERENCE = "com.dobby.ui.UPLOADED_REFERENCE"
+        private const val UPLOAD_IN_FLIGHT = "com.dobby.ui.UPLOAD_IN_FLIGHT"
         private const val EXPORT_NAME = "com.dobby.ui.EXPORT_NAME"
         private const val EXPORT_LAUNCHED = "com.dobby.ui.EXPORT_LAUNCHED"
         private const val EXPORT_RETURNED = "com.dobby.ui.EXPORT_RETURNED"
@@ -301,6 +305,15 @@ class MainActivity : ComponentActivity() {
                     controller.importLink(intent.dataString.orEmpty())
                 }
                 savedInstanceState?.getString(PENDING_IMPORT)?.let(controller::restorePendingImport)
+                // Rotation, dark mode or locale recreate the activity; the number stays until Close.
+                // A fresh launch has no saved state, so nothing comes back after a restart.
+                if (savedInstanceState == null) controller.forgetUploadResult()
+                // An upload that finished after the state was saved (app in the background) wins.
+                else if (!controller.restoreUploadResult()) {
+                    savedInstanceState.getString(UPLOADED_REFERENCE)?.let(controller::restoreUploadedReference)
+                    // The recreation cancelled a running upload; say so instead of dropping the line.
+                    if (savedInstanceState.getBoolean(UPLOAD_IN_FLIGHT)) controller.reportInterruptedUpload()
+                }
             }
             startupDiagnostics.observe("MainActivity.onCreate.setContent") {
                 setContent { DobbyApp(controller) }
@@ -325,6 +338,9 @@ class MainActivity : ComponentActivity() {
             controller.pendingConsent()?.let { outState.putBundle(PENDING_CONSENT, it.toBundle()) }
                 ?: outState.remove(PENDING_CONSENT)
             controller.state.pendingImport?.let { outState.putString(PENDING_IMPORT, it) } ?: outState.remove(PENDING_IMPORT)
+            controller.state.uploadedReference.takeIf(String::isNotEmpty)?.let { outState.putString(UPLOADED_REFERENCE, it) }
+                ?: outState.remove(UPLOADED_REFERENCE)
+            outState.putBoolean(UPLOAD_IN_FLIGHT, controller.state.uploadingLogs)
         }
     }
 
@@ -713,11 +729,7 @@ internal data class ScreenState(
     val uploadError: String = "",
     val exportingLogs: Boolean = false,
     val uploadingLogs: Boolean = false,
-    val uploadPhase: String = "",
     val uploadedReference: String = "",
-    val uploadedProvider: String = "",
-    val uploadedTime: String = "",
-    val showUploadSuccess: Boolean = false,
     // An import link waits here until the user confirms that it may replace the saved subscription.
     val pendingImport: String? = null,
 )
@@ -744,10 +756,7 @@ internal class SessionController(
     var state by mutableStateOf(ScreenState(
         source = restoredSourceEditorState?.getString(SOURCE_TEXT).orEmpty(),
         sourceDirty = restoredSourceEditorState?.getBoolean(SOURCE_DIRTY) == true,
-        uploadedReference = activity.getSharedPreferences("log-upload", android.content.Context.MODE_PRIVATE).getString("reference", "").orEmpty(),
-        uploadedProvider = activity.getSharedPreferences("log-upload", android.content.Context.MODE_PRIVATE).getString("provider", "").orEmpty(),
-        uploadedTime = activity.getSharedPreferences("log-upload", android.content.Context.MODE_PRIVATE).getString("time", "").orEmpty(),
-        loadError = restoredSourceEditorState?.getString(SOURCE_LOAD_ERROR).orEmpty(),
+        loadError = DiagnosticRedaction.redact(restoredSourceEditorState?.getString(SOURCE_LOAD_ERROR).orEmpty()),
     ))
         private set
 
@@ -762,7 +771,12 @@ internal class SessionController(
     )
 
     /** Messages the user closed; they stay hidden until they clear from the snapshot or the user makes a new attempt. */
-    var dismissedErrors by mutableStateOf(restoredDismissedErrors)
+    var dismissedErrors by mutableStateOf(restoredDismissedErrors.let { dismissed ->
+        val original = restoredSourceEditorState?.getString(SOURCE_LOAD_ERROR)
+        if (!original.isNullOrEmpty() && original != state.loadError && original in dismissed)
+            dismissed - original + state.loadError
+        else dismissed
+    })
         private set
 
     private val main = Handler(Looper.getMainLooper())
@@ -904,10 +918,13 @@ internal class SessionController(
                         else {
                             val accepted = state.session.sourceUrl
                             val sameSource = state.session.configured && accepted.isNotEmpty() && accepted == request.source
-                            val owner = if (state.session.configured && !sameSource && accepted.isNotEmpty())
-                                " Showing profiles from $accepted." else ""
-                            val detail = failure?.message ?: "Subscription could not be loaded"
-                            state.copy(sourceDirty = !sameSource, loadError = "Could not load ${request.source}: $detail.$owner")
+                            state.copy(
+                                sourceDirty = !sameSource,
+                                loadError = subscriptionLoadError(
+                                    failure?.message,
+                                    showingSavedProfiles = state.session.configured && !sameSource && accepted.isNotEmpty(),
+                                ),
+                            )
                         }
                     }
                     worker.execute { refreshSnapshot() }
@@ -1422,6 +1439,43 @@ internal class SessionController(
 
     fun restorePendingImport(source: String) { state = state.copy(pendingImport = source) }
 
+    /** The number TalkBack already heard; a restored line is not announced again. */
+    var announcedUploadReference = ""
+
+    fun restoreUploadedReference(reference: String) {
+        announcedUploadReference = reference
+        state = state.copy(uploadedReference = reference)
+    }
+
+    /**
+     * Android saves the activity state when it stops, but an upload keeps running in the
+     * background; its result is kept here until Close, a new upload or a fresh launch.
+     */
+    private val uploadResult = activity.getSharedPreferences("log-upload-result", android.content.Context.MODE_PRIVATE)
+
+    fun forgetUploadResult() { uploadResult.edit().clear().commit() }
+
+    /** Returns false when no upload finished since the last Close, new upload or fresh launch. */
+    fun restoreUploadResult(): Boolean {
+        if (!uploadResult.contains("reference")) return false
+        val reference = uploadResult.getString("reference", "").orEmpty()
+        announcedUploadReference = reference
+        state = state.copy(uploadedReference = reference, uploadError = uploadResult.getString("error", "").orEmpty())
+        return true
+    }
+
+    private fun finishUpload(reference: String, error: String) {
+        uploadResult.edit().putString("reference", reference).putString("error", error).commit()
+        // The number stays until Close; a fresh launch does not bring it back.
+        state = state.copy(uploadingLogs = false, uploadedReference = reference, uploadError = error)
+    }
+
+    fun reportInterruptedUpload() {
+        val message = "Log upload was interrupted. Upload logs again."
+        dismissedErrors = dismissedErrors - message  // an earlier, closed interruption must not hide this one
+        state = state.copy(uploadError = message)
+    }
+
 
     private var logStamp: List<Long>? = null
     private var logStampRetained: Any? = null
@@ -1466,11 +1520,10 @@ internal class SessionController(
         }
         if (state.uploadingLogs || !latest.logsUploadAvailable) return
         val selected = latest
-        val attempt = LogUploader(activity.applicationContext, phase = { phase ->
-            post { if (state.uploadingLogs) state = state.copy(uploadPhase = phase) }
-        })
+        val attempt = LogUploader(activity.applicationContext)
         uploader = attempt
-        state = state.copy(uploadingLogs = true, uploadPhase = "Preparing logs…", uploadError = "")
+        forgetUploadResult()
+        state = state.copy(uploadingLogs = true, uploadError = "", uploadedReference = "")
         uploadWorker.execute {
             val outcome = runCatching { attempt.upload(selected.sessionId, selected.digest) }
             NativeVpnBridge.recordDiagnostic(activity.applicationContext, "logs.upload_completed",
@@ -1479,24 +1532,17 @@ internal class SessionController(
             post {
                 if (uploader === attempt) {
                     uploader = null
-                    state = state.copy(uploadingLogs = false,
-                        uploadedReference = outcome.getOrNull()?.reference ?: state.uploadedReference,
-                        uploadedProvider = outcome.getOrNull()?.provider ?: state.uploadedProvider,
-                        uploadedTime = outcome.getOrNull()?.time ?: state.uploadedTime,
-                        showUploadSuccess = outcome.isSuccess,
-                        uploadError = outcome.exceptionOrNull()?.message ?: outcome.getOrNull()?.persistenceError.orEmpty())
+                    finishUpload(outcome.getOrNull()?.reference.orEmpty(), outcome.exceptionOrNull()?.message.orEmpty())
                 }
             }
         }
     }
 
-    fun cancelUpload() { uploader?.cancel() }
-    fun dismissUploadSuccess() { state = state.copy(showUploadSuccess = false) }
-    fun copyUploadReference() { clipboard.setPrimaryClip(ClipData.newPlainText("DobbyVPN logs", state.uploadedReference)) }
-    fun shareUploadReference() {
-        activity.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain")
-            .putExtra(Intent.EXTRA_TEXT, "DobbyVPN logs: ${state.uploadedReference}"), "Share log reference"))
+    fun dismissUploadSuccess() {
+        forgetUploadResult()
+        state = state.copy(uploadedReference = "")
     }
+    fun copyUploadReference() { clipboard.setPrimaryClip(ClipData.newPlainText("DobbyVPN logs", state.uploadedReference)) }
 
     fun close() {
         selectionAdmission.close {
