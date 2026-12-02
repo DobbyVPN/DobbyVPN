@@ -4,7 +4,8 @@ import Foundation
 /// is VpnManagerImpl in production and a controlled in-process boundary in tests.
 public enum IOSSessionExchange {
     public static func execute(
-        method: String, requestID: String, params: Data, trace: Bool,
+        method: String, requestID: String, params: Data,
+        attemptID: String? = nil, trace: Bool,
         send: (Data) throws -> Data,
         failure: (String, String) -> String,
         log: (String, String) -> Void
@@ -12,7 +13,7 @@ public enum IOSSessionExchange {
         let started = ProcessInfo.processInfo.systemUptime
         var stage = "encode"
         do {
-            let command = try IOSProviderCommand(method: method, requestID: requestID, params: params)
+            let command = try IOSProviderCommand(method: method, requestID: requestID, params: params, attemptID: attemptID)
             if trace { log("INFO", "[session] command begin \(command.diagnosticIdentity)") }
             stage = "provider-message"
             let providerResponse = try IOSProviderResponse.decode(send(command.encoded()), expectedRequestID: requestID)
@@ -45,6 +46,8 @@ public enum IOSSessionExchange {
 public enum IOSProviderCommandHandler {
     public static func dispatch(
         _ messageData: Data, trace: Bool, tunnelID: String,
+        adoptAttempt: (String) -> Void,
+        recordStage: ((_ phase: String, _ result: String?, _ elapsedMs: Int?, _ attemptID: String, _ method: String) -> Void)? = nil,
         loadMailbox: () -> Data?,
         callGo: (String, String, Data, Data?) -> Data,
         failure: (String, String) -> Data,
@@ -55,6 +58,23 @@ public enum IOSProviderCommandHandler {
         catch {
             log("ERROR", "[tunnel:\(tunnelID)] provider command decode failed: \(String(reflecting: error))")
             return failure("INTERNAL", String(reflecting: error))
+        }
+        let lifecycle = IOSProviderCommand.isLifecycleCommand(command.method)
+        let attempt = command.attemptID
+        if lifecycle, let attempt {
+            // The app minted this command's operation identity; adopting it
+            // makes the provider's teardown records of this operation correlate
+            // with the app's command records.
+            adoptAttempt(attempt)
+            recordStage?("begin", nil, nil, attempt, command.method)
+        }
+        let stageStarted = ProcessInfo.processInfo.systemUptime
+        var goSucceeded = false
+        defer {
+            if lifecycle, let attempt {
+                let elapsed = Int(((ProcessInfo.processInfo.systemUptime - stageStarted) * 1000).rounded())
+                recordStage?("end", goSucceeded ? "ok" : "failed", elapsed, attempt, command.method)
+            }
         }
         func response(_ kind: IOSProviderResponseKind, _ payload: Data) -> Data {
             do { return try IOSProviderResponse(requestID: command.requestID, kind: kind, payload: payload).encoded() }
@@ -91,8 +111,13 @@ public enum IOSProviderCommandHandler {
         }
         stage = "go-dispatch"
         if trace { log("INFO", "[tunnel:\(tunnelID)] Go dispatch begin \(identity)") }
-        let result = callGo(command.method == "StartWithSource" ? "Start" : command.method, command.requestID, command.params, configuration)
+        // A lifecycle command's Go operation identity is the attempt the app
+        // sent; polling and flush commands keep their request ID so they cannot
+        // replace the current operation.
+        let operationID = (lifecycle ? attempt : nil) ?? command.requestID
+        let result = callGo(command.method == "StartWithSource" ? "Start" : command.method, operationID, command.params, configuration)
         let outcome = ((try? JSONSerialization.jsonObject(with: result)) as? [String: Any])?["ok"] as? Bool
+        goSucceeded = outcome == true
         if outcome != true {
             log("ERROR", "[tunnel:\(tunnelID)] Go dispatch failed \(identity) stage=\(stage) elapsed=\(ProcessInfo.processInfo.systemUptime - started) response=\(reversibleDiagnosticText(result))")
         } else if trace {
