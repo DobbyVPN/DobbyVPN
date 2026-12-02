@@ -182,8 +182,9 @@ class DobbyVpnService : VpnService() {
                 cancelDns = { underlyingNetwork?.cancelQueries() },
                 stopNetwork = { underlyingNetwork?.stop(); underlyingNetwork = null },
             )
-            val owner = UnderlyingNetworkOwner(this) {
-                NativeVpnBridge.recordServiceDiagnostic(this, "vpn.underlying_network", it)
+            val owner = UnderlyingNetworkOwner(this) { message, failure ->
+                NativeVpnBridge.recordServiceDiagnostic(
+                    this, "vpn.underlying_network", message, failure = failure)
             }
             underlyingNetwork = owner
             val physical = owner.start()

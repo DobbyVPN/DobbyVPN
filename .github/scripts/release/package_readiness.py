@@ -12,16 +12,27 @@ from version_metadata import parse_version
 
 # GitHub reports reusable job names with their caller prefix.
 PACKAGES = {
-    "linux": {"dobbyVPN-linux.deb": "build_linux / linux / amd64 package"},
-    "windows": {"dobbyVPN-windows-amd64.msi": "build_windows / windows / amd64 package"},
+    "linux": {
+        "dobbyVPN-linux.deb": "build_linux / linux / amd64 package",
+        "dobbyvpn-symbols-linux-amd64.tar.gz": "build_linux / linux / amd64 package",
+    },
+    "windows": {
+        "dobbyVPN-windows-amd64.msi": "build_windows / windows / amd64 package",
+        "dobbyvpn-symbols-windows-amd64.tar.gz": "build_windows / windows / amd64 package",
+    },
     "macos": {
         "dobbyVPN-macos-universal.pkg": "build_macos / macos / universal package",
+        "dobbyvpn-symbols-macos-universal.tar.gz": build_manifest.APPLE_PRODUCER,
     },
     "android": {
         "dobbyvpn-android-unsign.apk": "android_build / android_build",
         "dobbyvpn-android-build-metadata": "android_build / android_build",
+        "dobbyvpn-symbols-android.tar.gz": "android_build / android_build",
     },
-    "ios": {"DobbyVPNRuntime.xcframework": "ios_libraries_build / build_ios_lib"},
+    "ios": {
+        "DobbyVPNRuntime.xcframework": "ios_libraries_build / build_ios_lib",
+        "dobbyvpn-symbols-ios.tar.gz": build_manifest.APPLE_PRODUCER,
+    },
 }
 
 

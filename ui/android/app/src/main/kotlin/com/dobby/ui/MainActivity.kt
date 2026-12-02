@@ -32,6 +32,7 @@ import com.dobby.nativebridge.LogUploader
 import com.dobby.nativebridge.NativeGoSession
 import com.dobby.nativebridge.NativeVpnBridge
 import com.dobby.presentation.ConsentRecovery
+import com.dobby.presentation.DiagnosticRedaction
 import com.dobby.presentation.LoadTrigger
 import com.dobby.presentation.PendingConsent
 import com.dobby.presentation.LogFollowState
@@ -46,6 +47,7 @@ import com.dobby.presentation.UiOperationDiagnostics
 import com.dobby.presentation.forgetClearedDismissals
 import com.dobby.presentation.sessionFailureVisible
 import com.dobby.presentation.shownError
+import com.dobby.presentation.subscriptionLoadError
 import com.dobby.vpn.BuildConfig
 import com.dobby.vpn.R
 import org.json.JSONObject
@@ -640,6 +642,16 @@ private data class PendingPermissionAction(
     val fence: PermissionTarget,
     val retry: Boolean = false,
 )
+internal data class PublicIPMeasurement(val state: String = "", val value: String = "")
+
+/// How a public-address observation is shown in the connection controls.
+internal fun displayPublicIP(measurement: PublicIPMeasurement): String = when (measurement.state) {
+    "observed" -> measurement.value
+    "measuring" -> "Measuring…"
+    "unavailable" -> "Unavailable"
+    else -> "—"
+}
+
 internal data class SessionData(
     val sessionId: String = "",
     val sequence: Long = 0,
@@ -666,6 +678,9 @@ internal data class SessionData(
     val failure: String = "",
     val sourceError: String = "",
     val offlineAcceptedAt: String = "",
+    val publicIPPresent: Boolean = false,
+    val publicIPBefore: PublicIPMeasurement = PublicIPMeasurement(),
+    val publicIPAfter: PublicIPMeasurement = PublicIPMeasurement(),
 ) {
     val protectedFailure: Boolean
         get() = state == "FAILED" && vpnActive && canRetry && primaryAction == "RETRY" && !cleanupComplete
@@ -734,7 +749,7 @@ internal class SessionController(
         uploadedReference = activity.getSharedPreferences("log-upload", android.content.Context.MODE_PRIVATE).getString("reference", "").orEmpty(),
         uploadedProvider = activity.getSharedPreferences("log-upload", android.content.Context.MODE_PRIVATE).getString("provider", "").orEmpty(),
         uploadedTime = activity.getSharedPreferences("log-upload", android.content.Context.MODE_PRIVATE).getString("time", "").orEmpty(),
-        loadError = restoredSourceEditorState?.getString(SOURCE_LOAD_ERROR).orEmpty(),
+        loadError = DiagnosticRedaction.redact(restoredSourceEditorState?.getString(SOURCE_LOAD_ERROR).orEmpty()),
     ))
         private set
 
@@ -749,7 +764,12 @@ internal class SessionController(
     )
 
     /** Messages the user closed; they stay hidden until they clear from the snapshot or the user makes a new attempt. */
-    var dismissedErrors by mutableStateOf(restoredDismissedErrors)
+    var dismissedErrors by mutableStateOf(restoredDismissedErrors.let { dismissed ->
+        val original = restoredSourceEditorState?.getString(SOURCE_LOAD_ERROR)
+        if (!original.isNullOrEmpty() && original != state.loadError && original in dismissed)
+            dismissed - original + state.loadError
+        else dismissed
+    })
         private set
 
     private val main = Handler(Looper.getMainLooper())
@@ -880,12 +900,8 @@ internal class SessionController(
             val currentAtCompletion = !closed && request.revision == sourceLoads.revision
             val message = "Subscription revision=${request.revision} source=${request.source} " +
                 "current=$currentAtCompletion closed=$closed succeeded=${outcome.isSuccess}"
-            if (!currentAtCompletion && failure != null) {
-                NativeVpnBridge.recordDiagnostic(activity.applicationContext, "subscription.load_completed",
-                    "$message superseded_failure=${failure.stackTraceToString()}")
-            } else {
-                NativeVpnBridge.recordDiagnostic(activity.applicationContext, "subscription.load_completed", message, failure)
-            }
+            NativeVpnBridge.recordDiagnostic(
+                activity.applicationContext, "subscription.load_completed", message, failure = failure)
             post {
                 sourceLoads.complete(request, succeeded = outcome.isSuccess) { current ->
                     state = state.copy(loading = false)
@@ -895,10 +911,13 @@ internal class SessionController(
                         else {
                             val accepted = state.session.sourceUrl
                             val sameSource = state.session.configured && accepted.isNotEmpty() && accepted == request.source
-                            val owner = if (state.session.configured && !sameSource && accepted.isNotEmpty())
-                                " Showing profiles from $accepted." else ""
-                            val detail = failure?.message ?: "Subscription could not be loaded"
-                            state.copy(sourceDirty = !sameSource, loadError = "Could not load ${request.source}: $detail.$owner")
+                            state.copy(
+                                sourceDirty = !sameSource,
+                                loadError = subscriptionLoadError(
+                                    failure?.message,
+                                    showingSavedProfiles = state.session.configured && !sameSource && accepted.isNotEmpty(),
+                                ),
+                            )
                         }
                     }
                     worker.execute { refreshSnapshot() }
@@ -993,6 +1012,12 @@ internal class SessionController(
             else -> "Disconnected"
         }
     }
+
+    /// The before/after public-address rows; null while no attempt record exists.
+    val publicIPBeforeDisplay: String?
+        get() = if (state.session.publicIPPresent) displayPublicIP(state.session.publicIPBefore) else null
+    val publicIPAfterDisplay: String?
+        get() = if (state.session.publicIPPresent) displayPublicIP(state.session.publicIPAfter) else null
 
     private val connected get() = state.session.primaryAction == "STOP"
 
