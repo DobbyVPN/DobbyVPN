@@ -16,7 +16,7 @@ internal static class DiagnosticRedaction
     private static readonly Regex MacAddress = new(@"\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b", Options);
     private static readonly Regex DottedIpv4 = new(@"\b\d{1,3}(?:\.\d{1,3}){3}\b", Options);
     private static readonly Regex DottedName = new(@"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", Options);
-    private static readonly Regex TypeConvention = new(@"^[A-Z]+[a-z][A-Za-z]*$", Options);
+    private static readonly Regex TypeConvention = new(@"^(?:[A-Z][A-Za-z]*)?(?:Error|Exception)$", Options);
     private static readonly Regex LettersOnly = new(@"^(?:[A-Za-z]{2,}|[Xx][Nn]--[A-Za-z0-9-]+)$", Options);
 
     internal static string Redact(string text)

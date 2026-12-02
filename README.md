@@ -206,6 +206,8 @@ On Apple, Android, and Windows, subscription-load error dialogs use safe
 subscription labels and redact nested network identifiers. Copy preserves the
 complete safe diagnostic rather than the truncated display text. HTTP statuses
 and failure categories remain available without exposing subscription links.
+Capitalized hostname suffixes are redacted too; qualified failure names ending in
+`Error` or `Exception`, such as `net.OpError`, remain readable.
 
 **Connection variants** (automatic first-working selection and failover)
 ```toml

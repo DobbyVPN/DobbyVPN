@@ -10,7 +10,7 @@ enum DobbyDiagnosticRedaction {
     private static let macAddress = expression(#"\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b"#)
     private static let dottedIPv4 = expression(#"\b[0-9]{1,3}(?:\.[0-9]{1,3}){3}\b"#)
     private static let dottedName = expression(#"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"#)
-    private static let typeConvention = expression(#"^[A-Z]+[a-z][A-Za-z]*$"#)
+    private static let typeConvention = expression(#"^(?:[A-Z][A-Za-z]*)?(?:Error|Exception)$"#)
     private static let lettersOnly = expression(#"^(?:[A-Za-z]{2,}|[Xx][Nn]--[A-Za-z0-9-]+)$"#)
 
     static func redact(_ text: String) -> String {
