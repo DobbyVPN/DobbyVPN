@@ -999,6 +999,9 @@ public sealed partial class MainWindow : Window
                 sequence = _snapshot?.Sequence,
                 source_dirty = _subscriptionLoad.SourceDirty,
                 is_loading = _subscriptionLoad.IsLoading,
+                accepted_source = _acceptedInThisWindow,
+                source_initialized = _sourceInitialized,
+                editor_focus_state = SourceEditor.FocusState.ToString(),
                 busy = Busy
             });
         // A duplicate notification did not start a new attempt. Keep any load
