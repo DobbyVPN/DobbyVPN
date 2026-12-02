@@ -32,6 +32,7 @@ import com.dobby.nativebridge.LogUploader
 import com.dobby.nativebridge.NativeGoSession
 import com.dobby.nativebridge.NativeVpnBridge
 import com.dobby.presentation.ConsentRecovery
+import com.dobby.presentation.DiagnosticRedaction
 import com.dobby.presentation.LoadTrigger
 import com.dobby.presentation.PendingConsent
 import com.dobby.presentation.LogFollowState
@@ -46,6 +47,7 @@ import com.dobby.presentation.UiOperationDiagnostics
 import com.dobby.presentation.forgetClearedDismissals
 import com.dobby.presentation.sessionFailureVisible
 import com.dobby.presentation.shownError
+import com.dobby.presentation.subscriptionLoadError
 import com.dobby.vpn.BuildConfig
 import com.dobby.vpn.R
 import org.json.JSONObject
@@ -754,7 +756,7 @@ internal class SessionController(
     var state by mutableStateOf(ScreenState(
         source = restoredSourceEditorState?.getString(SOURCE_TEXT).orEmpty(),
         sourceDirty = restoredSourceEditorState?.getBoolean(SOURCE_DIRTY) == true,
-        loadError = restoredSourceEditorState?.getString(SOURCE_LOAD_ERROR).orEmpty(),
+        loadError = DiagnosticRedaction.redact(restoredSourceEditorState?.getString(SOURCE_LOAD_ERROR).orEmpty()),
     ))
         private set
 
@@ -769,7 +771,12 @@ internal class SessionController(
     )
 
     /** Messages the user closed; they stay hidden until they clear from the snapshot or the user makes a new attempt. */
-    var dismissedErrors by mutableStateOf(restoredDismissedErrors)
+    var dismissedErrors by mutableStateOf(restoredDismissedErrors.let { dismissed ->
+        val original = restoredSourceEditorState?.getString(SOURCE_LOAD_ERROR)
+        if (!original.isNullOrEmpty() && original != state.loadError && original in dismissed)
+            dismissed - original + state.loadError
+        else dismissed
+    })
         private set
 
     private val main = Handler(Looper.getMainLooper())
@@ -911,10 +918,13 @@ internal class SessionController(
                         else {
                             val accepted = state.session.sourceUrl
                             val sameSource = state.session.configured && accepted.isNotEmpty() && accepted == request.source
-                            val owner = if (state.session.configured && !sameSource && accepted.isNotEmpty())
-                                " Showing profiles from $accepted." else ""
-                            val detail = failure?.message ?: "Subscription could not be loaded"
-                            state.copy(sourceDirty = !sameSource, loadError = "Could not load ${request.source}: $detail.$owner")
+                            state.copy(
+                                sourceDirty = !sameSource,
+                                loadError = subscriptionLoadError(
+                                    failure?.message,
+                                    showingSavedProfiles = state.session.configured && !sameSource && accepted.isNotEmpty(),
+                                ),
+                            )
                         }
                     }
                     worker.execute { refreshSnapshot() }

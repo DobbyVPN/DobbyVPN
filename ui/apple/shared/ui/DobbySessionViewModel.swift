@@ -317,8 +317,9 @@ public final class DobbySessionViewModel: ObservableObject {
                         let sameSource = self.snapshot.configured && !accepted.isEmpty && accepted == source
                         if sameSource { self.sourceIsDirty = false }
                         let owner = self.snapshot.configured && !sameSource && !accepted.isEmpty
-                            ? " Showing profiles from \(accepted)." : ""
-                        self.loadError = "Could not load \(source): \(failure.localizedDescription).\(owner)"
+                            ? " Showing profiles from the previously accepted subscription." : ""
+                        let detail = DobbyDiagnosticRedaction.redact(failure.localizedDescription)
+                        self.loadError = "Could not load the subscription link: \(detail).\(owner)"
                     }
                 }
                 self.refreshSnapshot()
