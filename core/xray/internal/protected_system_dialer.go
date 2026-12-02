@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	"core/common"
 	"core/dnscache"
 
 	xrayerrors "github.com/xtls/xray-core/common/errors"
@@ -69,21 +70,15 @@ func (d *protectedSystemDialer) Dial(ctx context.Context, source xraynet.Address
 		if err != nil {
 			return nil, err
 		}
-		var failures []error
-		for _, address := range addresses {
+		return common.DialCandidates(ctx, addresses, func(ctx context.Context, address net.IPAddr) (net.Conn, error) {
 			resolved := destination
 			resolved.Address = xraynet.IPAddress(address.IP)
 			conn, err := d.dialResolved(ctx, source, resolved, net.JoinHostPort(address.String(), destination.Port.String()), sockopt)
-			if err == nil {
-				return conn, nil
+			if err != nil {
+				xrayerrors.LogDebug(ctx, "underlying destination ", resolved.String(), " unavailable: ", err)
 			}
-			xrayerrors.LogDebug(ctx, "underlying destination ", resolved.String(), " unavailable: ", err)
-			failures = append(failures, err)
-			if ctx.Err() != nil {
-				break
-			}
-		}
-		return nil, errors.Join(failures...)
+			return conn, err
+		})
 	}
 	return d.dialResolved(ctx, source, destination, destination.NetAddr(), sockopt)
 }

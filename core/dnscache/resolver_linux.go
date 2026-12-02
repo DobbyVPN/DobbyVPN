@@ -180,35 +180,19 @@ func CaptureLinuxLink(ctx context.Context, index int) (string, []netip.Addr, err
 	return link.identity, servers, nil
 }
 
-// CaptureLinuxBootstrap uses backend-owned DNS sockets for plain DNS. Native
-// DNSSEC and encrypted DNS retain resolved's configured validation policy.
-func CaptureLinuxBootstrap(ctx context.Context, index, mark int, openNative func(context.Context, int, int, []netip.AddrPort) (func() error, error)) (string, Resolver, error) {
+// CaptureLinuxBootstrap uses backend-owned DNS sockets for plain DNS.
+// Policies requiring the shared resolver fail closed until isolated sockets
+// can honor their validation and encryption requirements.
+// The optional legacy authorization hook is ignored; shared-service egress is
+// never authorized, including when a caller supplies that hook.
+func CaptureLinuxBootstrap(ctx context.Context, index, mark int, _ ...func(context.Context, int, int, []netip.AddrPort) (func() error, error)) (string, Resolver, error) {
 	link, err := captureLinuxDNSLink(ctx, index)
 	if err != nil {
 		return "", nil, err
 	}
-	upstreams := make([]string, 0, len(link.servers))
-	for _, server := range link.servers {
-		upstreams = append(upstreams, server.String())
-	}
-	dialer := LinuxPhysicalDialer(link.name, mark)
-	var resolve Resolver = func(ctx context.Context, host string) ([]net.IPAddr, error) {
-		return resolveCapturedDNSServers(ctx, host, upstreams, dialer, link.identity, []uint16{dns.TypeA, dns.TypeAAAA})
-	}
-	if link.native {
-		resolve = func(ctx context.Context, host string) (addresses []net.IPAddr, lookupErr error) {
-			release, openErr := openNative(ctx, index, mark, link.servers)
-			if openErr != nil {
-				return nil, openErr
-			}
-			defer func() {
-				if closeErr := release(); closeErr != nil {
-					addresses = nil
-					lookupErr = errors.Join(lookupErr, closeErr)
-				}
-			}()
-			return resolveOnLink(ctx, link.index, host)
-		}
+	resolve, err := linuxBootstrapResolver(link, mark)
+	if err != nil {
+		return "", nil, err
 	}
 	lookup := func(ctx context.Context, host string) ([]net.IPAddr, error) {
 		addresses, lookupErr := resolve(ctx, host)
@@ -222,6 +206,21 @@ func CaptureLinuxBootstrap(ctx context.Context, index, mark int, openNative func
 		return addresses, nil
 	}
 	return link.identity, lookup, nil
+}
+
+func linuxBootstrapResolver(link linuxDNSLink, mark int) (Resolver, error) {
+	if link.native {
+		return nil, errors.New("physical DNS policy requires unsupported isolated validation or encryption")
+	}
+	upstreams := make([]string, 0, len(link.servers))
+	for _, server := range link.servers {
+		upstreams = append(upstreams, server.String())
+	}
+	dialer := LinuxPhysicalDialer(link.name, mark)
+	var resolve Resolver = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		return resolveCapturedDNSServers(ctx, host, upstreams, dialer, link.identity, []uint16{dns.TypeA, dns.TypeAAAA})
+	}
+	return resolve, nil
 }
 
 // LinuxPhysicalDialer binds only the sockets opened by this caller to the uplink.

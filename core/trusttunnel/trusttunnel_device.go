@@ -24,8 +24,16 @@ import (
 	tt "trusttunnel-go/manager"
 )
 
+type nativeTunnel interface {
+	Start(string) error
+	Stop()
+	SetStateChangedCallback(tt.StateChangedFunc)
+	SetLogCallback(tt.LogFunc)
+	SetProtectSocketCallback(tt.ProtectSocketFunc)
+}
+
 type TrustTunnelDevice struct {
-	trusttunnelInstance *tt.TrustTunnelManager
+	trusttunnelInstance nativeTunnel
 	config              map[string]any
 	proxyAddr           string
 	socksAddress        string
@@ -37,6 +45,7 @@ type TrustTunnelDevice struct {
 	cancel              context.CancelFunc
 	readiness           *nativeReadiness
 	lifecycleMu         sync.Mutex
+	cleanup             common.Cleanup
 	nativeOwned         bool
 	closed              bool
 }
@@ -297,7 +306,8 @@ func (d *TrustTunnelDevice) WaitReady(ctx context.Context) error {
 }
 
 // UpstreamIPs returns the numeric addresses TrustTunnel can use for its native
-// upstream connection. The returned slices do not expose the device's state.
+// upstream connection, for diagnostics. This inventory does not authorize
+// application bypass. The returned slices do not expose the device's state.
 func (d *TrustTunnelDevice) UpstreamIPs() []net.IP {
 	if d == nil {
 		return nil
@@ -316,7 +326,23 @@ func (d *TrustTunnelDevice) GetProxyAddr() string {
 	return d.proxyAddr
 }
 
-func (d *TrustTunnelDevice) Close() error {
+func (d *TrustTunnelDevice) Close() error { return d.CloseContext(context.Background()) }
+
+// CloseContext retains native ownership until Stop and all forwarders finish.
+func (d *TrustTunnelDevice) CloseContext(ctx context.Context) error {
+	if d == nil {
+		return errors.New("trusttunnel device is not initialized")
+	}
+	if d.cancel != nil {
+		d.cancel()
+	}
+	if d.readiness != nil {
+		d.readiness.close()
+	}
+	return d.cleanup.CloseContext(ctx, d.close)
+}
+
+func (d *TrustTunnelDevice) close() error {
 	if d == nil {
 		return errors.New("trusttunnel device is not initialized")
 	}

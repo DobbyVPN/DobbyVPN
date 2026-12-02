@@ -233,7 +233,17 @@ func (d *OutlineDevice) Resolve(parent context.Context, _ string) (context.Conte
 	return parent, nil, d.ctx.Err()
 }
 
-func (d *OutlineDevice) Close() error {
+func (d *OutlineDevice) Close() error { return d.CloseContext(context.Background()) }
+
+// CloseContext retains one cleanup operation until its workers actually drain.
+func (d *OutlineDevice) CloseContext(ctx context.Context) error {
+	if d == nil {
+		return errors.New("outline device is not initialized")
+	}
+	return d.cleanup.CloseContext(ctx, d.close)
+}
+
+func (d *OutlineDevice) close() error {
 	if d == nil {
 		return errors.New("outline device is not initialized")
 	}

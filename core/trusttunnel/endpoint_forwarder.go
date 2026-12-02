@@ -8,6 +8,7 @@ import (
 	"net"
 	"sync"
 
+	"core/common"
 	"core/dnscache"
 	"core/log"
 	"core/tunnel/protected_dialer"
@@ -17,17 +18,20 @@ import (
 // A local endpoint keeps both its bootstrap and subsequent transport sockets
 // inside this attempt's protected dialer. TLS still uses the original hostname.
 type endpointForwarder struct {
-	ctx         context.Context
-	cancel      context.CancelFunc
-	address     string
-	tcp         net.Listener
-	udp         net.PacketConn
-	cache       *dnscache.Cache
-	mu          sync.Mutex
-	closed      bool
-	connections map[*endpointConn]struct{}
-	peers       map[string]*endpointConn
-	workers     sync.WaitGroup
+	ctx          context.Context
+	cancel       context.CancelFunc
+	address      string
+	tcp          net.Listener
+	udp          net.PacketConn
+	cache        *dnscache.Cache
+	mu           sync.Mutex
+	closed       bool
+	connections  map[*endpointConn]struct{}
+	peers        map[string]*endpointConn
+	workers      sync.WaitGroup
+	cleanup      common.Cleanup
+	setupContext func(context.Context) (context.Context, context.CancelFunc)
+	dialTCP      func(context.Context, *dnscache.Cache, string, string) (net.Conn, error)
 }
 
 type endpointConn struct {
@@ -158,7 +162,17 @@ func (f *endpointForwarder) acceptTCP() {
 		go func() {
 			defer f.workers.Done()
 			defer func() { _ = f.release(ownedLocal) }()
-			remote, err := protected_dialer.DialContextWithProtect(protected_dialer.WithServerEndpoint(f.ctx), f.cache, "tcp", f.address)
+			setup := f.setupContext
+			if setup == nil {
+				setup = common.SetupContext
+			}
+			ctx, cancel := setup(protected_dialer.WithServerEndpoint(f.ctx))
+			dial := f.dialTCP
+			if dial == nil {
+				dial = protected_dialer.DialContextWithProtect
+			}
+			remote, err := dial(ctx, f.cache, "tcp", f.address)
+			cancel()
 			if err != nil {
 				if f.ctx.Err() == nil {
 					log.Warnf("trusttunnel", "endpoint TCP dial failed destination=%s: %v", f.address, err)
@@ -244,7 +258,13 @@ func (f *endpointForwarder) returnUDP(key string, peer net.Addr, remote *endpoin
 	}
 }
 
-func (f *endpointForwarder) Close() error {
+func (f *endpointForwarder) Close() error { return f.CloseContext(context.Background()) }
+
+func (f *endpointForwarder) CloseContext(ctx context.Context) error {
+	return f.cleanup.CloseContext(ctx, f.close)
+}
+
+func (f *endpointForwarder) close() error {
 	f.cancel()
 	f.mu.Lock()
 	f.closed = true

@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -422,14 +421,8 @@ func (r *runtime) startLocked(ctx context.Context, ref sessionapi.SessionRef, pr
 	if device == nil {
 		return fail(errors.New("protocol device unavailable"))
 	}
-	// Retain the device-reported numeric upstream inventory in this
-	// attempt's direct policy, including IPv6 answers.
-	if upstreams, ok := device.(interface{ UpstreamIPs() []net.IP }); ok {
-		bypass, err = bypass.WithNumericIPs(upstreams.UpstreamIPs())
-		if err != nil {
-			return fail(fmt.Errorf("extend bypass policy with numeric protocol upstreams: %w", err))
-		}
-	}
+	// Endpoint permissions belong to protected transport sockets. Application
+	// bypass follows the configuration's exclusions.
 	if capability, ok := device.(interface{ IPv6Unavailable() bool }); ok {
 		bypass = bypass.WithIPv6Availability(capability.IPv6Unavailable)
 	}

@@ -12,6 +12,7 @@ import (
 	M "github.com/xjasonlyu/tun2socks/v2/metadata"
 	"github.com/xjasonlyu/tun2socks/v2/proxy"
 
+	"core/common"
 	"core/dnscache"
 	"core/log"
 )
@@ -149,18 +150,9 @@ func DialContextWithProtect(ctx context.Context, cache *dnscache.Cache, network,
 	if err != nil {
 		return nil, err
 	}
-	var failures []error
-	for _, address := range addresses {
-		conn, err := dialResolvedTCP(ctx, network, address)
-		if err == nil {
-			return conn, nil
-		}
-		failures = append(failures, err)
-		if ctx.Err() != nil {
-			break
-		}
-	}
-	return nil, errors.Join(failures...)
+	return common.DialCandidates(ctx, addresses, func(ctx context.Context, address string) (net.Conn, error) {
+		return dialResolvedTCP(ctx, network, address)
+	})
 }
 
 func dialResolvedTCP(ctx context.Context, network, address string) (net.Conn, error) {

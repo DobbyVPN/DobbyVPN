@@ -234,8 +234,8 @@ func TestLastKnownAnswerWarnsOncePerEpisode(t *testing.T) {
 	if warnings != 2 {
 		t.Fatalf("want one warning per failure episode (2 episodes), got %d:\n%s", warnings, raw)
 	}
-	if !strings.Contains(string(raw), "endpoint.example") || !strings.Contains(string(raw), "answer_age_ms") {
-		t.Fatalf("warning must name the host and the answer age:\n%s", raw)
+	if !strings.Contains(string(raw), `"host":"[redacted]"`) || !strings.Contains(string(raw), "answer_age_ms") {
+		t.Fatalf("warning must retain the redacted host field and the answer age:\n%s", raw)
 	}
 }
 

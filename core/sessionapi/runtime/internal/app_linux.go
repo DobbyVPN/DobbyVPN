@@ -124,7 +124,7 @@ func captureLinuxResolver(ctx context.Context, tunName string, mark int) (string
 	if err != nil {
 		return "", nil, err
 	}
-	return dnscache.CaptureLinuxBootstrap(ctx, index, mark, routing.OpenLinuxResolverQuery)
+	return dnscache.CaptureLinuxBootstrap(ctx, index, mark)
 }
 
 func maintainLinuxResolver(ctx context.Context, capture func(context.Context) (string, dnscache.Resolver, error)) error {
