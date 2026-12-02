@@ -29,6 +29,7 @@ ASSET_NAMES = (
     "dobbyVPN-windows-amd64-debug.msi",
     "DobbyVPN.xcarchive-debug.tar.gz",
     "DobbyVPN-v{version}-debug.apk",
+    "DobbyVPN-v{version}-build-identity.json",
 )
 
 
