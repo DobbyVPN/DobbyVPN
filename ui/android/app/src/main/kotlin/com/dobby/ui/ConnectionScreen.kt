@@ -365,7 +365,6 @@ private fun Connections(controller: SessionController, modifier: Modifier) {
     val itemCount = session.profiles.size + if (orphan != null) 1 else 0
     LaunchedEffect(foreground, request, session.profiles, orphanKey, targetPosition, itemCount, dragged) {
         if (request == null) {
-            consumedRequest = null
             return@LaunchedEffect
         }
         if (!foreground || consumedRequest == request) return@LaunchedEffect
