@@ -356,7 +356,7 @@ public sealed partial class MainWindow : Window
                 _renderedSource = sourceToDisplay;
                 _sourceInitialized = true;
             }
-            var restoreKey = result.SessionId + "|" + (_acceptedInThisWindow ?? "");
+            var restoreKey = result.SessionId + "|" + SourceEditor.Text;
             if (result.ServiceRestorePending && (previous?.ServiceRestorePending != true || previous?.SessionId != result.SessionId))
                 _diagnostics.RecordInfo("subscription.restore-pending", "Waiting for the service to restore its saved VPN session",
                     new { sessionId = result.SessionId });
