@@ -17,7 +17,7 @@ import java.util.IdentityHashMap
 object DiagnosticRedaction {
     const val REDACTED = "[redacted]"
 
-    private val urlPattern = Regex("""[A-Za-z][A-Za-z0-9+.\-]*://[^\s"\\]+""")
+    private val urlPattern = Regex("""[A-Za-z][A-Za-z0-9+.\-]*://(?:\\[^\r\n]|[^\s"\\])+""")
     private val bracketIPv6 = Regex("""\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?\]""")
     private val ipv6Token = Regex("""[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?""")
     private val macAddress = Regex("""\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b""")

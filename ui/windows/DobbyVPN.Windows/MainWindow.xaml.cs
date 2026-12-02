@@ -1300,8 +1300,8 @@ public sealed partial class MainWindow : Window
                 bool sameSource = _snapshot?.Configured == true && accepted.Length > 0 && request.Source == accepted;
                 if (sameSource) _subscriptionLoad.MarkAccepted(request);
                 var owner = _snapshot?.Configured == true && !sameSource && accepted.Length > 0
-                    ? $" Showing profiles from {accepted}." : "";
-                _loadError = $"Could not load {request.Source}: {error.Message}.{owner}";
+                    ? " Showing profiles from the previously accepted subscription." : "";
+                _loadError = $"Could not load the subscription link: {DiagnosticRedaction.Redact(error.Message)}.{owner}";
                 RecordError(error.ToString());
             }
         }

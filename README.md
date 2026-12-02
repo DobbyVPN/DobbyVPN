@@ -165,6 +165,10 @@ unsigned iOS Xcode archive. These builds retain symbols and disable Go
 optimization and inlining for debugging. Prebuilt third-party libraries retain
 their upstream build settings.
 
+When building desktop packages from a source archive without Git metadata, pass
+`--source-sha` and `--source-tree` to `desktop_package.py build`. The tree identity
+can also be supplied as `SOURCE_TREE`; symbol bundles retain that identity.
+
 Desktop Debug installers replace the regular installation. Android Debug uses
 a separate app named **DobbyVPN Debug** and a development certificate; a later
 Debug APK may require uninstalling the previous Debug app first. The iOS archive
@@ -197,6 +201,11 @@ name that cannot be resolved at connection time is ignored. Dropped traffic
 stays in the VPN, and the service log gets a warning with counts only.
 
 If a subscription is rejected, the error names the profile (its position in the file, counted from 1) and the field. A response that is not a DobbyVPN subscription (HTML, JSON, YAML, a base64 list or a single share link such as `vless://`) is reported as such; it is not converted. Unknown `[[Outline]]` fields, a non-string `DisguisePrefix`, and a `WebSocketPath` without `WebSocket = true` do not reject the subscription; they are written to the service log as warnings.
+
+On Apple, Android, and Windows, subscription-load error dialogs use safe
+subscription labels and redact nested network identifiers. Copy preserves the
+complete safe diagnostic rather than the truncated display text. HTTP statuses
+and failure categories remain available without exposing subscription links.
 
 **Connection variants** (automatic first-working selection and failover)
 ```toml

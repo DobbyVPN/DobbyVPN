@@ -431,6 +431,27 @@ def _source_sha(requested: str | None) -> str:
     return requested
 
 
+def _source_tree(requested: str | None) -> str:
+    if requested is not None and SHA_PATTERN.fullmatch(requested) is None:
+        _fail("--source-tree must be a full lowercase 40-character tree SHA")
+    if (ROOT / ".git").exists():
+        result = _run(
+            "source tree",
+            ["git", "rev-parse", "HEAD^{tree}"],
+            check=False,
+            capture=True,
+        )
+        observed = (result.stdout or b"").decode("ascii", errors="replace").strip()
+        if result.returncode != 0 or SHA_PATTERN.fullmatch(observed) is None:
+            _fail("could not read the full lowercase source tree SHA")
+        if requested is not None and requested != observed:
+            _fail(f"checked out tree {observed}, expected source tree {requested}")
+        return requested or observed
+    if requested is None:
+        _fail("--source-tree is required when the source archive has no Git metadata")
+    return requested
+
+
 def _version(requested: str | None) -> str:
     value = requested or (ROOT / "VERSION").read_text(encoding="utf-8").strip()
     if VERSION_PATTERN.fullmatch(value) is None:
@@ -562,16 +583,9 @@ def _third_party_document(platform: str) -> list[dict[str, Any]]:
 def collect_symbols(
     *, platform: str, architecture: str, service_directory: Path,
     frontend_directory: Path | None, output_dir: Path, version: str,
-    source_sha: str, package: Path, debug: bool, environment: dict[str, str],
+    source_sha: str, source_tree: str, package: Path, debug: bool, environment: dict[str, str],
 ) -> Path:
     """Produce this platform's symbol bundle beside the package."""
-    source_tree = subprocess.run(
-        ["git", "rev-parse", "HEAD^{tree}"], cwd=ROOT, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, text=True, check=False,
-    )
-    tree = (source_tree.stdout or "").strip()
-    if source_tree.returncode != 0 or SHA_PATTERN.fullmatch(tree) is None:
-        raise DesktopPlatformError("could not read the source tree identity")
     return symbol_manifest.collect_desktop_symbols(
         platform=platform,
         architecture=architecture,
@@ -580,7 +594,7 @@ def collect_symbols(
         output_dir=output_dir,
         version=version,
         source_sha=source_sha,
-        source_tree=tree,
+        source_tree=source_tree,
         package=package,
         toolchain=_toolchain_document(platform, environment),
         build_flags=_build_flags(platform, "Debug" if debug else "Release", source_sha, version),
@@ -648,12 +662,14 @@ def _build(args: argparse.Namespace) -> int:
     platform, architecture = _select_host(args.platform, args.arch)
     version = _version(args.version)
     source_sha = _source_sha(args.source_sha)
+    source_tree = _source_tree(args.source_tree)
     output = args.output_dir.resolve()
     service_arch = architecture
     service_directory = SERVICES / f"{platform}-{service_arch}"
     environment = os.environ.copy()
     environment["VERSION_NAME"] = version
     environment["GITHUB_SHA"] = source_sha
+    environment["SOURCE_TREE"] = source_tree
     environment["APP_MAJOR_VERSION"], environment["APP_MINOR_VERSION"], environment["APP_MAINTENANCE_VERSION"] = version.split(".")
 
     if platform == "windows":
@@ -770,6 +786,7 @@ def _build(args: argparse.Namespace) -> int:
             output_dir=output,
             version=version,
             source_sha=source_sha,
+            source_tree=source_tree,
             package=target,
             debug=args.debug,
             environment=environment,
@@ -1540,6 +1557,7 @@ def _parser() -> argparse.ArgumentParser:
     build.add_argument("--arch", choices=("amd64", "arm64", "universal"))
     build.add_argument("--version")
     build.add_argument("--source-sha")
+    build.add_argument("--source-tree", default=os.environ.get("SOURCE_TREE"))
     build.add_argument("--output-dir", type=Path, required=True)
     build.add_argument("--debug", action="store_true")
     build.add_argument("--skip-deps", action="store_true")
