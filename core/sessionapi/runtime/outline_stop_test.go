@@ -138,21 +138,6 @@ func goroutinesResolving() int {
 	return strings.Count(dump.String(), "core/dnscache.(*Cache).resolve(")
 }
 
-func waitSnapshot(t *testing.T, m *sessionapi.Manager, id string, limit time.Duration, done func(sessionapi.SnapshotResult) bool) (sessionapi.SnapshotResult, bool) {
-	t.Helper()
-	deadline := time.Now().Add(limit)
-	for {
-		snapshot, err := m.Snapshot(context.Background(), id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if done(snapshot) || time.Now().After(deadline) {
-			return snapshot, done(snapshot)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
 // connectOutline starts an Outline session over the real Manager, runtime and
 // Outline device, with a server reached by name, and returns the session, its
 // start generation, the runtime and the device's SOCKS endpoint.
@@ -198,9 +183,7 @@ func connectOutline(t *testing.T, network *testNetwork) (*sessionapi.Manager, st
 	if err != nil {
 		t.Fatal(err)
 	}
-	if connected, ok := waitSnapshot(t, m, id, 10*time.Second, func(s sessionapi.SnapshotResult) bool { return s.State == sessionapi.StateConnected }); !ok {
-		t.Fatalf("session did not connect: %#v", connected)
-	}
+	waitSnapshot(t, m, id, func(s sessionapi.SnapshotResult) bool { return s.State == sessionapi.StateConnected })
 	return m, id, started.Generation, r, endpoint.Load().(string)
 }
 
@@ -260,10 +243,10 @@ func TestOutlineServerStopsAnsweringWhileAppsReconnectThenStopReleasesProtection
 	if _, err := m.Stop(context.Background(), id, generation); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
-	stopped, ok := waitSnapshot(t, m, id, 5*time.Second, func(s sessionapi.SnapshotResult) bool {
+	stopped := waitSnapshot(t, m, id, func(s sessionapi.SnapshotResult) bool {
 		return s.State != sessionapi.StateStopping && (s.CleanupComplete || s.State == sessionapi.StateFailed)
 	})
-	if !ok || stopped.State == sessionapi.StateFailed || !stopped.CleanupComplete {
+	if time.Since(stopAt) > 5*time.Second || stopped.State == sessionapi.StateFailed || !stopped.CleanupComplete {
 		t.Fatalf("Stop did not finish within 5 s: state=%s failure=%s message=%q", stopped.State, stopped.LastFailure, stopped.LastFailureMessage)
 	}
 	t.Logf("Stop finished in %s", time.Since(stopAt).Round(time.Millisecond))
