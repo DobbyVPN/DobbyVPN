@@ -44,6 +44,13 @@ func configuredLevel(configuration, setting string) slog.Level {
 	return slog.LevelDebug - 4
 }
 
+// A hang capture is one bounded goroutine snapshot written as an ordinary log
+// record, so the retained file budget is unchanged by it.
+const (
+	HangCaptureEvent    = "hang.capture"
+	HangCaptureCategory = "HANG"
+)
+
 type logrusToSlogHook struct{}
 
 func (*logrusToSlogHook) Levels() []logrus.Level { return logrus.AllLevels }
@@ -270,7 +277,7 @@ func (w *policyWriter) flush() error {
 // SetPolicy replaces the accepted policy. A caller retaining a network can carry
 // its resolved detail into the new context. Other attempt details expire.
 func SetPolicy(digest string, policy any, keepDetails ...string) error {
-	encoded, err := json.Marshal(policy)
+	encoded, err := scrubJSON(policy)
 	if err != nil {
 		return err
 	}
@@ -292,7 +299,7 @@ func SetPolicy(digest string, policy any, keepDetails ...string) error {
 // Identical resolution is referenced by configuration digest without repeating
 // the large context. Rotation always emits the latest complete context again.
 func SetPolicyDetail(key string, value any) error {
-	detail, err := json.Marshal(value)
+	detail, err := scrubJSON(value)
 	if err != nil {
 		return err
 	}
@@ -367,6 +374,8 @@ func cloneArguments(arguments map[string]any) map[string]any {
 }
 
 func emitAt(logger *slog.Logger, occurredAt time.Time, level slog.Level, event, category, message string, arguments map[string]any) {
+	message = redactText(message)
+	arguments = redactArguments(arguments)
 	ctx := context.Background()
 	if !logger.Enabled(ctx, level) {
 		return
@@ -466,4 +475,60 @@ func newJSONLineHandler(writer io.Writer) slog.Handler {
 			return attribute
 		},
 	})
+}
+
+// StageBegin emits one lifecycle stage begin record into the process's retained
+// log at the ordinary level, so a shipped build keeps the entered stage and can
+// still be read during a blocked stop. The returned end writer closes the stage
+// with its result and monotonic elapsed milliseconds.
+func StageBegin(operation, stage, attemptID string) (end func(result string)) {
+	if attemptID == "" {
+		attemptID = diagnostics.CurrentAttemptID()
+	}
+	role := diagnostics.Role()
+	started := time.Now()
+	writeStageRecord(slog.LevelInfo, operation, stage, attemptID, role, "begin", "", nil)
+	return func(result string) {
+		elapsed := time.Since(started).Milliseconds()
+		writeStageRecord(slog.LevelInfo, operation, stage, attemptID, role, "end", result, &elapsed)
+	}
+}
+
+// StageMark records one lifecycle stage event that has no begin/end pair.
+func StageMark(operation, stage, attemptID, result string) {
+	if attemptID == "" {
+		attemptID = diagnostics.CurrentAttemptID()
+	}
+	role := diagnostics.Role()
+	writeStageRecord(slog.LevelInfo, operation, stage, attemptID, role, "mark", result, nil)
+}
+
+// HangCapture writes one bounded goroutine capture as an ordinary log record.
+// A failed capture keeps its text so an export can tell it from an absent one.
+func HangCapture(truncated bool, captureErr error, stacks []byte) {
+	arguments := map[string]any{
+		"dump_truncated": truncated,
+		"stack":          string(stacks),
+	}
+	if captureErr != nil {
+		arguments["capture_error"] = captureErr.Error()
+	} else {
+		arguments["capture_error"] = ""
+	}
+	writeEvent(slog.LevelWarn, HangCaptureEvent, HangCaptureCategory, "hang capture", arguments)
+}
+
+func writeStageRecord(level slog.Level, operation, stage, attemptID, role, phase, result string, elapsed *int64) {
+	arguments := map[string]any{
+		"attempt_id": attemptID, "operation": operation, "stage": stage,
+		"role": role, "phase": phase,
+	}
+	if result != "" {
+		arguments["result"] = result
+	}
+	if elapsed != nil {
+		arguments["elapsed_ms"] = *elapsed
+	}
+	writeEvent(level, diagnostics.TimelineEvent, diagnostics.TimelineCategory,
+		fmt.Sprintf("stage %s %s", operation, stage), arguments)
 }

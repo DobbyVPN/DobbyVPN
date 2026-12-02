@@ -92,6 +92,11 @@ the current connection running. Failed loads offer **Retry**; **Stop** or
 the accepted URL and restores it when the app reopens. The startup log shows the
 version and commit. File and inline configuration remain available in the CLI.
 
+On Android, returning to the app brings an off-screen active profile into view.
+An already visible active row keeps its position, and ordinary foreground
+scrolling is not pinned to the active row. With no active connection, the list
+keeps its scroll position across background returns and Activity recreation.
+
 The VPN interface, routes and DNS stay active while DobbyVPN switches protocols.
 If a server becomes unreachable and VPN protection is still active, DobbyVPN
 retries the saved selection automatically. **Retry** starts the next attempt
@@ -355,6 +360,18 @@ supported.
 ## macOS package signing
 
 From 1.5.17, the distributed Release and Debug installers use Developer ID signing and Apple notarization. The Debug package includes symbols. For live debugger attachment, use a development-signed build with the debugging entitlement.
+
+## Pull request reviews
+
+Ready (non-draft) pull requests receive an automated review pass once CI checks
+complete:
+
+- **`critic: passed`:** No blocking defects were found on the current head
+  commit. Pushing a new commit clears this label until the updated commit is
+  reviewed.
+- **`critic: needs fixes`:** One or more blocking defects were flagged in the
+  review comment. Pushing fixes triggers a follow-up review that updates the
+  label automatically.
 
 ## References:
 * 1. [Connection Prefix Disguises](https://developers.google.com/outline/docs/guides/service-providers/prefixing)

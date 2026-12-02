@@ -1251,10 +1251,14 @@ def build_native_ui(
     environment["MACOSX_DEPLOYMENT_TARGET"] = MACOS_MINIMUM_SYSTEM_VERSION
     swift_arch = {"arm64": "arm64", "amd64": "x86_64"}[arch or default_service_arch("macos")]
     package = ROOT_DIR / "ui" / "apple"
+    # Release keeps debug info so a dSYM can be emitted and bound to the
+    # shipped binary; the shipped Mach-O has its debug sections stripped later.
+    debug_flags = [] if debug else ["-Xswiftc", "-g"]
     command = [
         "swift", "build", "--package-path", str(package),
         "--scratch-path", str(package / ".build" / swift_arch),
         "--arch", swift_arch, "--configuration", "debug" if debug else "release",
+        *debug_flags,
     ]
     run([*command, "--product", "DobbyVPNMacApp"], cwd=ROOT_DIR, env=environment)
     bin_path = run_capture([*command, "--show-bin-path"], cwd=ROOT_DIR, env=environment)

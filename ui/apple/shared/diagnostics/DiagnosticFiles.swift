@@ -2,6 +2,42 @@ import Darwin
 import Foundation
 import zlib
 
+/// The attempt a Swift-side stage record belongs to: 32 lowercase hex
+/// characters, minted per user command and never persisted.
+public enum DiagnosticsAttempt {
+    private static let lock = NSLock()
+    private static var value = fresh()
+
+    public static var current: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    /// Starts a new attempt and returns its identity.
+    @discardableResult
+    public static func reset() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        value = fresh()
+        return value
+    }
+
+    /// Installs an identity supplied by the caller (the provider receives it
+    /// with the command so app and provider records correlate).
+    public static func adopt(_ supplied: String) {
+        guard supplied.count == 32,
+              supplied.allSatisfy({ ("0"..."9").contains($0) || ("a"..."f").contains($0) }) else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        value = supplied
+    }
+
+    private static func fresh() -> String {
+        UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    }
+}
+
 public enum DiagnosticFiles {
     public static let threshold: UInt64 = 150_000_000
     private static let processLock = NSLock()
@@ -17,7 +53,8 @@ public enum DiagnosticFiles {
     // Capture occurrence time before waiting for the writer lock.
     public static func append(
         _ message: String, event: String, level: String, source: String, to path: URL,
-        fields: [String: Any] = [:], rotating: Bool = true, legacyDesktop: Bool = false, legacyExcludedPaths: [String] = [], legacyHome: URL? = nil, timestampDate: Date = Date()
+        fields: [String: Any] = [:], rotating: Bool = true, legacyDesktop: Bool = false, legacyExcludedPaths: [String] = [], legacyHome: URL? = nil,
+        flattenFields: Bool = false, timestampDate: Date = Date()
     ) throws {
         processLock.lock()
         defer { processLock.unlock() }
@@ -55,7 +92,10 @@ public enum DiagnosticFiles {
                           "configuration": configuration, "platform": ProcessInfo.processInfo.operatingSystemVersionString],
             ]
             var recordWithFields = record
-            if !fields.isEmpty { recordWithFields["fields"] = fields }
+            if !fields.isEmpty {
+                if flattenFields { recordWithFields.merge(fields) { _, new in new } }
+                else { recordWithFields["fields"] = fields }
+            }
             var data = try JSONSerialization.data(withJSONObject: recordWithFields)
             data.append(0x0A)
             if rotating {
@@ -323,6 +363,19 @@ public enum DiagnosticFiles {
         public let message: String
         public let raw: String
         public let date: Date?
+
+        public init(
+            id: String, timestamp: String, level: String, source: String,
+            message: String, raw: String, date: Date?
+        ) {
+            self.id = id
+            self.timestamp = timestamp
+            self.level = level
+            self.source = source
+            self.message = message
+            self.raw = raw
+            self.date = date
+        }
     }
 
     private static func identity(_ file: FileHandle) throws -> String {
@@ -588,3 +641,49 @@ extension DiagnosticFiles {
     }
 }
 #endif
+
+extension DiagnosticFiles {
+    /// One lifecycle stage record with the same field vocabulary the Go stage
+    /// records use. Rotation ownership is explicit: pass true only where Swift
+    /// owns the destination (the macOS UI log); two rotation owners on one file
+    /// would corrupt its generations. A failed write is reported to stderr and
+    /// returned so a caller never treats a lost record as written.
+    @discardableResult
+    public static func stage(
+        operation: String, stage: String, role: String, phase: String,
+        result: String? = nil, elapsedMs: Int? = nil, attemptID: String? = nil,
+        extraFields: [String: Any] = [:], to path: URL, rotating: Bool
+    ) -> Bool {
+        var fields: [String: Any] = [
+            "operation": operation,
+            "stage": stage,
+            "role": role,
+            "phase": phase,
+            "attempt_id": attemptID ?? DiagnosticsAttempt.current,
+        ]
+        for (key, value) in extraFields { fields[key] = value }
+        if let result, !result.isEmpty { fields["result"] = result }
+        if let elapsedMs { fields["elapsed_ms"] = elapsedMs }
+        // The export reader orders stage records by their top-level fields, the
+        // same shape the Go records use, so flatten rather than nesting under
+        // "fields" as ordinary native records do.
+        do {
+            try append("stage \(operation) \(stage)", event: "lifecycle.stage", level: "INFO",
+                       source: role, to: path, fields: fields, rotating: rotating, flattenFields: true)
+            return true
+        } catch {
+            let message = "stage record write failed path=\(path.path): \(String(reflecting: error))\n"
+            do { try FileHandle.standardError.write(contentsOf: Data(message.utf8)) }
+            catch { /* The caller still receives the original write failure. */ }
+            return false
+        }
+    }
+
+    /// Monotonic seconds; the same clock the app's transport budget uses.
+    public static func monotonicNow() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    /// Elapsed milliseconds from a monotonic start.
+    public static func elapsedMs(since start: TimeInterval) -> Int {
+        Int(((ProcessInfo.processInfo.systemUptime - start) * 1000).rounded())
+    }
+}
