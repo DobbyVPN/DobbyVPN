@@ -103,8 +103,8 @@ retries the saved selection automatically. **Retry** starts the next attempt
 immediately. **Stop** cancels scheduled attempts and releases VPN protection.
 Existing application connections may need to reconnect after a transport failure.
 
-VPN DNS uses `9.9.9.9`, `1.1.1.1`, `2620:fe::fe` and
-`2606:4700:4700::1111`. Gateway hostnames use the underlying network's DNS.
+VPN DNS uses the IPv4 resolvers `9.9.9.9` and `1.1.1.1` on every platform;
+they also answer AAAA queries. Gateway hostnames use the underlying network's DNS.
 If that resolver temporarily fails, DobbyVPN can reuse a recent address for
 the VPN server from the same network.
 IPv4 and IPv6 application traffic are supported independently of the gateway's
