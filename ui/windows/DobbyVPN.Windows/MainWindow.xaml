@@ -81,11 +81,12 @@
                    AutomationProperties.AutomationId="Connection controls" AutomationProperties.Name="Connection controls">
       <Grid>
       <Grid.RowDefinitions>
-        <RowDefinition Height="Auto" />
-        <RowDefinition Height="2*" />
-        <RowDefinition Height="Auto" />
-        <RowDefinition Height="Auto" />
-        <RowDefinition Height="*" MinHeight="120" />
+        <RowDefinition x:Name="ControlsRow" Height="Auto" />
+        <!-- SizeTray sets the height; the log takes the rest. -->
+        <RowDefinition x:Name="TrayRow" Height="213" />
+        <RowDefinition x:Name="SeparatorRow" Height="Auto" />
+        <RowDefinition x:Name="UploadRow" Height="Auto" />
+        <RowDefinition x:Name="LogRow" Height="*" MinHeight="120" />
       </Grid.RowDefinitions>
       <StackPanel Padding="9,6,9,0" Spacing="6">
         <Border x:Name="SourceField" MinHeight="33" Padding="9,0,9,0" CornerRadius="6" BorderThickness="1.5"
@@ -149,7 +150,7 @@
 
         </StackPanel>
 
-        <Border x:Name="ConnectionsTray" Grid.Row="1" Margin="9,6,9,9" MinHeight="54" CornerRadius="10.5" Background="{StaticResource Tray}">
+        <Border x:Name="ConnectionsTray" Grid.Row="1" Margin="9,6,9,9" CornerRadius="10.5" Background="{StaticResource Tray}">
           <Grid>
             <StackPanel x:Name="EmptyState" Spacing="7.5" HorizontalAlignment="Center" VerticalAlignment="Center">
               <local:SockIcon Width="30" Height="37.5"
