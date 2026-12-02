@@ -305,9 +305,13 @@ class MainActivity : ComponentActivity() {
                 savedInstanceState?.getString(PENDING_IMPORT)?.let(controller::restorePendingImport)
                 // Rotation, dark mode or locale recreate the activity; the number stays until Close.
                 // A fresh launch has no saved state, so nothing comes back after a restart.
-                savedInstanceState?.getString(UPLOADED_REFERENCE)?.let(controller::restoreUploadedReference)
-                // The recreation cancelled a running upload; say so instead of dropping the line.
-                if (savedInstanceState?.getBoolean(UPLOAD_IN_FLIGHT) == true) controller.reportInterruptedUpload()
+                if (savedInstanceState == null) controller.forgetUploadResult()
+                // An upload that finished after the state was saved (app in the background) wins.
+                else if (!controller.restoreUploadResult()) {
+                    savedInstanceState.getString(UPLOADED_REFERENCE)?.let(controller::restoreUploadedReference)
+                    // The recreation cancelled a running upload; say so instead of dropping the line.
+                    if (savedInstanceState.getBoolean(UPLOAD_IN_FLIGHT)) controller.reportInterruptedUpload()
+                }
             }
             startupDiagnostics.observe("MainActivity.onCreate.setContent") {
                 setContent { DobbyApp(controller) }
@@ -1433,6 +1437,29 @@ internal class SessionController(
         state = state.copy(uploadedReference = reference)
     }
 
+    /**
+     * Android saves the activity state when it stops, but an upload keeps running in the
+     * background; its result is kept here until Close, a new upload or a fresh launch.
+     */
+    private val uploadResult = activity.getSharedPreferences("log-upload-result", android.content.Context.MODE_PRIVATE)
+
+    fun forgetUploadResult() { uploadResult.edit().clear().commit() }
+
+    /** Returns false when no upload finished since the last Close, new upload or fresh launch. */
+    fun restoreUploadResult(): Boolean {
+        if (!uploadResult.contains("reference")) return false
+        val reference = uploadResult.getString("reference", "").orEmpty()
+        announcedUploadReference = reference
+        state = state.copy(uploadedReference = reference, uploadError = uploadResult.getString("error", "").orEmpty())
+        return true
+    }
+
+    private fun finishUpload(reference: String, error: String) {
+        uploadResult.edit().putString("reference", reference).putString("error", error).commit()
+        // The number stays until Close; a fresh launch does not bring it back.
+        state = state.copy(uploadingLogs = false, uploadedReference = reference, uploadError = error)
+    }
+
     fun reportInterruptedUpload() {
         val message = "Log upload was interrupted. Upload logs again."
         dismissedErrors = dismissedErrors - message  // an earlier, closed interruption must not hide this one
@@ -1485,6 +1512,7 @@ internal class SessionController(
         val selected = latest
         val attempt = LogUploader(activity.applicationContext)
         uploader = attempt
+        forgetUploadResult()
         state = state.copy(uploadingLogs = true, uploadError = "", uploadedReference = "")
         uploadWorker.execute {
             val outcome = runCatching { attempt.upload(selected.sessionId, selected.digest) }
@@ -1494,16 +1522,16 @@ internal class SessionController(
             post {
                 if (uploader === attempt) {
                     uploader = null
-                    // The number is shown once, right after the upload; it is not kept.
-                    state = state.copy(uploadingLogs = false,
-                        uploadedReference = outcome.getOrNull()?.reference.orEmpty(),
-                        uploadError = outcome.exceptionOrNull()?.message.orEmpty())
+                    finishUpload(outcome.getOrNull()?.reference.orEmpty(), outcome.exceptionOrNull()?.message.orEmpty())
                 }
             }
         }
     }
 
-    fun dismissUploadSuccess() { state = state.copy(uploadedReference = "") }
+    fun dismissUploadSuccess() {
+        forgetUploadResult()
+        state = state.copy(uploadedReference = "")
+    }
     fun copyUploadReference() { clipboard.setPrimaryClip(ClipData.newPlainText("DobbyVPN logs", state.uploadedReference)) }
 
     fun close() {
