@@ -123,8 +123,12 @@ func (m *Manager) Restore(ctx context.Context, onlyPreviouslyEnabled bool) (Star
 func (m *Manager) restoreAttempt(ctx context.Context, onlyPreviouslyEnabled bool, fixedEpoch *uint64) (StartResult, error) {
 	s := m.session
 	s.mu.Lock()
+	if fixedEpoch != nil && s.restoreEpoch != *fixedEpoch {
+		s.mu.Unlock()
+		return StartResult{}, failure(FailureConflict, "automatic startup was superseded")
+	}
 	if s.vpnActive && !s.stopRequested && !s.closing {
-		result := StartResult{Generation: s.generation, Sequence: s.sequence}
+		result := StartResult{ActivationID: s.activationID, Generation: s.generation, Sequence: s.sequence}
 		s.mu.Unlock()
 		return result, nil
 	}
@@ -168,7 +172,7 @@ func (m *Manager) restoreAttempt(ctx context.Context, onlyPreviouslyEnabled bool
 	if err != nil {
 		return result, err
 	}
-	return result, waitForRestoredNetwork(ctx, s, result.Generation)
+	return result, waitForRestoredNetwork(ctx, s, result.Generation, result.ActivationID)
 }
 
 func (m *Manager) restoreInlineProtection(ctx context.Context, s *session, sequence, epoch uint64) error {
@@ -312,22 +316,35 @@ func (m *Manager) reconcileDisabledRestore(ctx context.Context, s *session, epoc
 	return nil
 }
 
-func waitForRestoredNetwork(ctx context.Context, s *session, expectedGeneration uint64) error {
+func waitForRestoredNetwork(ctx context.Context, s *session, expectedGeneration uint64, activationIDs ...uint64) error {
+	var activationID uint64
+	if len(activationIDs) > 0 {
+		activationID = activationIDs[0]
+	}
 	// Report native startup ready when protection exists. Protocol verification
 	// continues under the unchanged Go attempt and recovery budgets.
 	for {
 		s.mu.Lock()
 		active, failed, closing, message, changed := s.vpnActive, s.state == StateFailed, s.closing, s.lastFailureMessage, s.changed
-		generation := s.generation
+		generation, code, currentActivation := s.generation, s.lastFailure, s.activationID
 		stopped := s.stopRequested || s.cleanupDone
 		s.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return failureWithCause(FailureCanceled, "automatic activation canceled", err)
+		}
+		if activationID != 0 && currentActivation != activationID {
+			return failure(FailureConflict, "automatic activation was replaced")
+		}
 		if active && !closing && !stopped {
 			return nil
 		}
-		if failed || closing || stopped {
-			return fmt.Errorf("automatic activation failed: %s", message)
+		if closing || stopped && !failed {
+			return failure(FailureCanceled, "automatic activation stopped")
 		}
-		if generation != expectedGeneration {
+		if failed {
+			return failure(code, "automatic activation failed: "+message)
+		}
+		if generation != expectedGeneration && activationID == 0 {
 			return failure(FailureStaleGeneration, "automatic activation was replaced")
 		}
 		select {

@@ -73,6 +73,7 @@ func (p *switchingProxy) HandleUDP(conn adapter.UDPConn) {
 	p.mu.Lock()
 	target, _ := p.target.(*DobbyProxy)
 	var admissionErr error
+	var epoch uint64
 	var release func()
 	available := target != nil && target.udpRelay != nil
 	if available && p.udpLimit > 0 {
@@ -87,7 +88,7 @@ func (p *switchingProxy) HandleUDP(conn adapter.UDPConn) {
 	// Register pending admission before Detach can fence the router so its
 	// cleanup includes origin closure when dispatch races retirement.
 	if available && admissionErr == nil {
-		admissionErr = target.flows.beginDial()
+		epoch, admissionErr = target.flows.beginPathDial()
 	}
 	p.mu.Unlock()
 	if !available || admissionErr != nil {
@@ -101,7 +102,7 @@ func (p *switchingProxy) HandleUDP(conn adapter.UDPConn) {
 	}
 	defer target.flows.endDial()
 	origin := &trackedUDPOrigin{UDPConn: conn, owner: &target.flows, generation: target.generation, started: time.Now(), release: release}
-	if !target.flows.track(origin) {
+	if !target.flows.trackPath(origin, epoch) {
 		_ = origin.Close() // Retains a failed close in the sealed owner.
 		return
 	}

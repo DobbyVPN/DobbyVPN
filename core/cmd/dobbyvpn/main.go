@@ -328,8 +328,8 @@ func (options startOptions) start(ctx context.Context, client controljson.Client
 func waitForConnection(ctx context.Context, client controljson.Client, sessionID string, started wire.Generation) int {
 	connected := false
 	defer func() {
-		if !connected {
-			if cleanupErr := cleanupSession(client, sessionID, started.Generation); cleanupErr != nil {
+		if !connected && started.ActivationID != 0 {
+			if cleanupErr := cleanupSession(client, sessionID, started.Generation, started.ActivationID); cleanupErr != nil {
 				reportCLIError("failed connection session cleanup failed", cleanupErr)
 			}
 		}
@@ -338,6 +338,9 @@ func waitForConnection(ctx context.Context, client controljson.Client, sessionID
 		snapshot, snapshotErr := callSnapshot(ctx, client, sessionID)
 		if snapshotErr != nil {
 			return writeJSONFailure(snapshotErr)
+		}
+		if started.ActivationID == 0 || snapshot.ActivationID != started.ActivationID {
+			return writeJSONFailure(&controljson.CallError{Code: string(sessionapi.FailureConflict), Message: "activation was replaced"})
 		}
 		switch snapshot.State {
 		case string(sessionapi.StateConnected):
@@ -362,8 +365,9 @@ func takeOptionValue(args []string) (value string, remaining []string, found boo
 }
 
 type stopOptions struct {
-	sessionID  string
-	generation uint64
+	activationID uint64
+	sessionID    string
+	generation   uint64
 }
 
 func parseStopOptions(args []string) (options stopOptions, errorMessage string) {
@@ -396,11 +400,21 @@ func parseStopOptions(args []string) (options stopOptions, errorMessage string) 
 			}
 			options.generation = generation
 			args = remaining
+		case "--activation-id":
+			value, remaining, ok := takeOptionValue(args)
+			if !ok || options.activationID != 0 {
+				return options, "--activation-id requires one value"
+			}
+			activation, err := strconv.ParseUint(value, 10, 64)
+			if err != nil || activation == 0 {
+				return options, "--activation-id must be a positive integer"
+			}
+			options.activationID, args = activation, remaining
 		default:
 			return options, "unknown stop option"
 		}
 	}
-	if (options.sessionID == "") != (options.generation == 0) {
+	if (options.sessionID == "") != (options.generation == 0) || options.activationID != 0 && options.sessionID == "" {
 		return options, "stop requires paired --session-id/--generation guards"
 	}
 	return options, ""
@@ -411,7 +425,7 @@ func (options stopOptions) stop(ctx context.Context, client controljson.Client) 
 	if err != nil {
 		return writeJSONFailure(err)
 	}
-	if options.sessionID != "" && (snapshot.SessionID != options.sessionID || snapshot.Generation != options.generation) {
+	if options.sessionID != "" && (snapshot.SessionID != options.sessionID || (options.activationID == 0 && snapshot.Generation != options.generation) || (options.activationID != 0 && snapshot.ActivationID != options.activationID)) {
 		return writeJSONFailure(&controljson.CallError{Code: string(sessionapi.FailureConflict), Message: "session generation changed; refresh its snapshot before stopping"})
 	}
 	if snapshot.Generation == 0 || (snapshot.CleanupComplete && snapshot.PrimaryAction != "STOP") {
@@ -420,19 +434,24 @@ func (options stopOptions) stop(ctx context.Context, client controljson.Client) 
 		}
 		return writeJSONResult(snapshot)
 	}
-	stopped, err := callStop(ctx, client, snapshot.SessionID, snapshot.Generation)
+	stopped, err := callStop(ctx, client, snapshot.SessionID, snapshot.Generation, snapshot.ActivationID)
 	if err != nil {
 		return writeJSONFailure(err)
 	}
 	return waitForDisconnect(ctx, client, snapshot.SessionID, stopped.Generation)
 }
 
-func callStop(ctx context.Context, client controljson.Client, sessionID string, generation uint64) (wire.Generation, error) {
+func callStop(ctx context.Context, client controljson.Client, sessionID string, generation uint64, activationIDs ...uint64) (wire.Generation, error) {
+	var activationID uint64
+	if len(activationIDs) > 0 {
+		activationID = activationIDs[0]
+	}
 	var stopped wire.Generation
 	err := client.Call(ctx, "Stop", struct {
-		SessionID  string `json:"session_id"`
-		Generation uint64 `json:"generation"`
-	}{sessionID, generation}, &stopped)
+		SessionID    string `json:"session_id"`
+		Generation   uint64 `json:"generation"`
+		ActivationID uint64 `json:"activation_id,omitempty"`
+	}{sessionID, generation, activationID}, &stopped)
 	return stopped, err
 }
 
@@ -508,7 +527,11 @@ func clearApplicationLog(client controljson.Client) int {
 	return exitOK
 }
 
-func cleanupSession(client controljson.Client, sessionID string, generation uint64) error {
+func cleanupSession(client controljson.Client, sessionID string, generation uint64, activationIDs ...uint64) error {
+	var activationID uint64
+	if len(activationIDs) > 0 {
+		activationID = activationIDs[0]
+	}
 	if generation == 0 {
 		return nil
 	}
@@ -518,12 +541,14 @@ func cleanupSession(client controljson.Client, sessionID string, generation uint
 	if err != nil {
 		return fmt.Errorf("read cleanup session snapshot: %w", err)
 	}
-	if current.Generation != generation || current.CleanupComplete {
+	if (activationID != 0 && current.ActivationID != activationID) || (activationID == 0 && current.Generation != generation) || current.CleanupComplete {
 		return cleanupFailure(&current)
 	}
-	if _, err := callStop(ctx, client, sessionID, generation); err != nil {
+	stopped, err := callStop(ctx, client, sessionID, generation, activationID)
+	if err != nil {
 		return fmt.Errorf("stop cleanup session: %w", err)
 	}
+	generation = stopped.Generation
 	for {
 		select {
 		case <-ctx.Done():
@@ -534,7 +559,7 @@ func cleanupSession(client controljson.Client, sessionID string, generation uint
 		if err != nil {
 			return fmt.Errorf("poll cleanup session snapshot: %w", err)
 		}
-		if current.Generation != generation {
+		if current.Generation != generation || (activationID != 0 && current.ActivationID != activationID) {
 			return nil
 		}
 		if current.CleanupComplete {
@@ -753,7 +778,7 @@ func usage(message string) int {
 }
 
 func printHelp() {
-	fmt.Println("dobby-cli configure <file-or-https-url|-> | start (--auto | --profile <index>) [--session-id <id> --config-digest <digest>] | stop [--session-id <id> --generation <number>] | snapshot | logs [--follow] | logs export <new-file> | logs upload | logs clear | external-ip")
+	fmt.Println("dobby-cli configure <file-or-https-url|-> | start (--auto | --profile <index>) [--session-id <id> --config-digest <digest>] | stop [--session-id <id> --generation <number> [--activation-id <number>]] | snapshot | logs [--follow] | logs export <new-file> | logs upload | logs clear | external-ip")
 	fmt.Println("configure -: read the HTTPS subscription URL or TOML profile from stdin (keeps the URL out of the process list).")
 	fmt.Println("Exit codes: 0 success; 2 invalid command line or rejected configuration source; 3 Dobby VPN service unavailable; 4 operation failed; 8 conflict (state changed, take a new snapshot).")
 }

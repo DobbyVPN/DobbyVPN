@@ -56,9 +56,10 @@ func (p *platformAdapter) PrepareTunnel(_ context.Context, ref sessionapi.Sessio
 // NativeTunnelResult carries both the original platform failure and whether
 // the callback still owns settings/resources after that failure.
 type NativeTunnelResult struct {
-	FD             *int32 `json:"fd,omitempty"`
-	Error          string `json:"error,omitempty"`
-	CleanupPending bool   `json:"cleanup_pending"`
+	NetworkUnavailable bool   `json:"network_unavailable,omitempty"`
+	FD                 *int32 `json:"fd,omitempty"`
+	Error              string `json:"error,omitempty"`
+	CleanupPending     bool   `json:"cleanup_pending"`
 }
 
 func decodeTunnelResult(raw string) (NativeTunnelResult, error) {
@@ -67,6 +68,9 @@ func decodeTunnelResult(raw string) (NativeTunnelResult, error) {
 		return result, fmt.Errorf("invalid native tunnel result %q: %w", raw, err)
 	}
 	if result.Error != "" {
+		if result.NetworkUnavailable {
+			return result, &sessionapi.Error{Code: sessionapi.FailureNetworkUnavailable, Message: result.Error}
+		}
 		return result, errors.New(result.Error)
 	}
 	return result, nil

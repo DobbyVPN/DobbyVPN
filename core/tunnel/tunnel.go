@@ -369,7 +369,8 @@ func (p *DobbyProxy) DialContext(ctx context.Context, metadata *M.Metadata) (net
 }
 
 func (p *DobbyProxy) dialTCPRoute(ctx context.Context, metadata *M.Metadata, route string, px proxy.Proxy, attempt uint64, dest string, start time.Time) (net.Conn, error) {
-	if err := p.flows.beginDial(); err != nil {
+	epoch, err := p.flows.beginPathDial()
+	if err != nil {
 		log.Debugf(Category, "[Router] TCP dial error %s elapsed=%s err=%v", flowIdentity{p.generation, attempt, flowProtocolTCP, logicalFamily(metadata), route, dest}, time.Since(start), err)
 		return nil, err
 	}
@@ -387,7 +388,7 @@ func (p *DobbyProxy) dialTCPRoute(ctx context.Context, metadata *M.Metadata, rou
 	}
 	log.Debugf(Category, "[Router] TCP dial OK %s elapsed=%s local=%s remote=%s stats={%s}", flowIdentity{p.generation, attempt, flowProtocolTCP, logicalFamily(metadata), route, dest}, time.Since(start), conn.LocalAddr(), conn.RemoteAddr(), p.flowStats())
 	tracked := &trackedConn{Conn: conn, release: release, route: route, dest: dest, generation: p.generation, attempt: attempt, family: logicalFamily(metadata), started: time.Now(), owner: &p.flows}
-	if !p.flows.track(tracked) {
+	if !p.flows.trackPath(tracked, epoch) {
 		closeErr := tracked.Close()
 		log.Debugf(Category, "[Router] late TCP dial closed %s elapsed=%s err=%v", tracked.identity(), time.Since(start), closeErr)
 		return nil, errors.Join(net.ErrClosed, closeErr)
@@ -409,7 +410,8 @@ func (p *DobbyProxy) DialUDP(metadata *M.Metadata) (net.PacketConn, error) {
 }
 
 func (p *DobbyProxy) dialUDPRoute(metadata *M.Metadata, route string, px proxy.Proxy, attempt uint64, dest string, start time.Time) (net.PacketConn, error) {
-	if err := p.flows.beginDial(); err != nil {
+	epoch, err := p.flows.beginPathDial()
+	if err != nil {
 		log.Debugf(Category, "[Router] UDP dial error %s elapsed=%s err=%v", flowIdentity{p.generation, attempt, flowProtocolUDP, logicalFamily(metadata), route, dest}, time.Since(start), err)
 		return nil, err
 	}
@@ -429,7 +431,7 @@ func (p *DobbyProxy) dialUDPRoute(metadata *M.Metadata, route string, px proxy.P
 		return p.udpIdleTimeout.Add(1)
 	}, &p.flows)
 	owned.mu.Lock()
-	accepted := !owned.closed && p.flows.track(owned)
+	accepted := !owned.closed && p.flows.trackPath(owned, epoch)
 	owned.mu.Unlock()
 	if !accepted {
 		closeErr := owned.Close()

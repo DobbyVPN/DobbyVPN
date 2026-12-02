@@ -44,19 +44,20 @@ const (
 type FailureCode string
 
 const (
-	FailureInvalidArgument FailureCode = "INVALID_ARGUMENT"
-	FailureNotFound        FailureCode = "NOT_FOUND"
-	FailureConflict        FailureCode = "CONFLICT"
-	FailureNotConfigured   FailureCode = "NOT_CONFIGURED"
-	FailureStaleGeneration FailureCode = "STALE_GENERATION"
-	FailureUnsupported     FailureCode = "UNSUPPORTED"
-	FailureMalformedConfig FailureCode = "MALFORMED_CONFIG"
-	FailureProbe           FailureCode = "PROBE_FAILED"
-	FailurePlatform        FailureCode = "PLATFORM_FAILED"
-	FailureRuntime         FailureCode = "RUNTIME_FAILED"
-	FailureCanceled        FailureCode = "CANCELED"
-	FailureInternal        FailureCode = "INTERNAL"
-	FailureCleanup         FailureCode = "CLEANUP_FAILED"
+	FailureInvalidArgument    FailureCode = "INVALID_ARGUMENT"
+	FailureNotFound           FailureCode = "NOT_FOUND"
+	FailureConflict           FailureCode = "CONFLICT"
+	FailureNotConfigured      FailureCode = "NOT_CONFIGURED"
+	FailureStaleGeneration    FailureCode = "STALE_GENERATION"
+	FailureUnsupported        FailureCode = "UNSUPPORTED"
+	FailureMalformedConfig    FailureCode = "MALFORMED_CONFIG"
+	FailureProbe              FailureCode = "PROBE_FAILED"
+	FailurePlatform           FailureCode = "PLATFORM_FAILED"
+	FailureNetworkUnavailable FailureCode = "NETWORK_UNAVAILABLE"
+	FailureRuntime            FailureCode = "RUNTIME_FAILED"
+	FailureCanceled           FailureCode = "CANCELED"
+	FailureInternal           FailureCode = "INTERNAL"
+	FailureCleanup            FailureCode = "CLEANUP_FAILED"
 )
 
 // Error carries a stable caller-facing classification and message.
@@ -161,8 +162,9 @@ type pendingStart struct {
 }
 
 type StartResult struct {
-	Generation uint64
-	Sequence   uint64
+	ActivationID uint64
+	Generation   uint64
+	Sequence     uint64
 }
 
 type StopResult struct {
@@ -181,6 +183,7 @@ type StateChange struct {
 }
 
 type SnapshotResult struct {
+	ActivationID        uint64
 	OfflineAcceptedAt   string
 	SessionID           string
 	Sequence            uint64
@@ -378,6 +381,7 @@ type session struct {
 	stopRequested         bool
 	startOriginGeneration uint64
 
+	activationID uint64 // Stable across automatic attempts; changes on accepted selection.
 	id           string
 	state        State
 	generation   uint64
@@ -390,6 +394,8 @@ type session struct {
 	configureRequest           uint64
 	restoreEpoch               uint64
 	restorePrepared            bool
+	mobileRestoreCancel        context.CancelFunc
+	mobileRestoreWake          chan struct{}
 	serviceRestorePending      bool
 	activeInventory            profileInventory
 	pending                    *pendingStart
@@ -561,6 +567,7 @@ func (m *Manager) configure(ctx context.Context, sessionID string, expectedSeque
 		if restoreEpoch == nil {
 			s.offlineRefreshPending = false
 			s.restoreEpoch++
+			s.cancelMobileRestoreLocked()
 		}
 		s.configureRequest++
 	}
@@ -815,6 +822,7 @@ func (m *Manager) start(requestCtx context.Context, sessionID string, expectedSe
 		return StartResult{}, err
 	}
 	s.acceptStartLocked(restoreEpoch)
+	s.activationID++
 	// On macOS the user can retry an unsuccessful first activation with
 	// ordinary internet restored. Retained and restored networks stay guarded.
 	_, rollback := m.protection.(FirstStartProtection)
@@ -856,7 +864,7 @@ func (m *Manager) start(requestCtx context.Context, sessionID string, expectedSe
 	s.publicIP = &PublicIP{Before: PublicIPMeasurement{State: before}}
 	s.state = StateProbing
 	m.appendLocked(s)
-	result = StartResult{Generation: generation, Sequence: s.sequence}
+	result = StartResult{ActivationID: s.activationID, Generation: generation, Sequence: s.sequence}
 	s.mu.Unlock()
 	go m.runStart(ctx, s, attempt, generation, target) // #nosec G118 -- generation work intentionally outlives the initiating request and owns its cancel function.
 	return result, nil
@@ -866,6 +874,7 @@ func (m *Manager) start(requestCtx context.Context, sessionID string, expectedSe
 func (s *session) acceptStartLocked(restoreEpoch *uint64) {
 	s.restorePrepared = false
 	if restoreEpoch == nil {
+		s.cancelMobileRestoreLocked()
 		s.restoreEpoch++
 	}
 }
@@ -893,11 +902,13 @@ func (m *Manager) retryLocked(requestCtx context.Context, s *session, target Sta
 		return StartResult{}, err
 	}
 	m.resetAutoRetryLocked(s)
+	s.switchOriginGeneration = 0
+	s.activationID++
 	// A user Retry starts a fresh record; the automatic retry below keeps the
 	// record of the connection it continues.
 	s.publicIP = &PublicIP{Before: PublicIPMeasurement{State: PublicIPMeasuring}}
 	generation := m.restartFailedLocked(s)
-	return StartResult{Generation: generation, Sequence: s.sequence}, nil
+	return StartResult{ActivationID: s.activationID, Generation: generation, Sequence: s.sequence}, nil
 }
 
 // restartFailedLocked starts a new attempt for the saved selection on the
@@ -917,13 +928,15 @@ func (m *Manager) replaceLocked(ctx context.Context, s *session, target StartTar
 	if err := m.saveActivationLocked(ctx, s.loaded, target); err != nil {
 		return StartResult{}, err
 	}
+	m.resetAutoRetryLocked(s)
+	s.activationID++
 	s.pending = &pendingStart{target: target, inventory: s.loaded}
 	s.switchOriginGeneration = s.generation
 	s.state = StateStopping
 	s.cleanupBudget.begin()
 	s.cancel()
 	m.appendLocked(s)
-	return StartResult{Generation: s.generation, Sequence: s.sequence}, nil
+	return StartResult{ActivationID: s.activationID, Generation: s.generation, Sequence: s.sequence}, nil
 }
 
 func retryableCleanup(s *session) bool {
@@ -942,7 +955,7 @@ func (m *Manager) acknowledgeStoppedLocked(s *session, generation uint64) (StopR
 	// generation is fully cleaned, stop is an idempotent acknowledgement;
 	// it must not turn a clean terminal state into a misleading stale-stop
 	// failure. Cleanup failures remain errors and still block restart.
-	if s.generation == generation && s.cleanupDone && !s.cleanupFailed && (s.state != StateConfigured || s.restorePrepared || s.retainedProtection) {
+	if s.generation == generation && s.cleanupDone && !s.cleanupFailed && (s.state != StateConfigured || s.restorePrepared || s.retainedProtection || s.mobileRestoreCancel != nil) {
 		if s.recovering || s.recoveryOriginGeneration != 0 {
 			s.recovering, s.restartAfterCleanup, s.recoveryOriginGeneration = false, false, 0
 			m.appendLocked(s)
@@ -953,13 +966,25 @@ func (m *Manager) acknowledgeStoppedLocked(s *session, generation uint64) (StopR
 	return StopResult{}, err
 }
 
-func (m *Manager) Stop(ctx context.Context, sessionID string, generation uint64) (result StopResult, err error) {
+func (m *Manager) Stop(ctx context.Context, sessionID string, generation uint64) (StopResult, error) {
+	return m.StopActivation(ctx, sessionID, generation, 0)
+}
+
+// StopActivation checks activation ownership and stops its current attempt under
+// the same lock. Zero keeps the legacy generation-only Stop contract.
+func (m *Manager) StopActivation(ctx context.Context, sessionID string, generation, activationID uint64) (result StopResult, err error) {
 	s, err := m.get(sessionID)
 	if err != nil {
 		return StopResult{}, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if activationID != 0 {
+		if s.activationID != activationID {
+			return StopResult{}, failure(FailureConflict, "activation was replaced")
+		}
+		generation = s.generation
+	}
 	if !acceptsStop(s, generation) {
 		return StopResult{}, failure(FailureStaleGeneration, "generation is not active for this session")
 	}
@@ -968,6 +993,7 @@ func (m *Manager) Stop(ctx context.Context, sessionID string, generation uint64)
 	}
 	log.StageMark("cancel", "stop-requested", s.attemptID, "")
 	s.restoreEpoch++
+	s.cancelMobileRestoreLocked()
 	m.resetAutoRetryLocked(s)
 	s.cancelProtectedFetchLocked()
 	s.offlineRefreshPending = false
@@ -1044,7 +1070,7 @@ func (m *Manager) Stop(ctx context.Context, sessionID string, generation uint64)
 
 // stopGenerationInactive is evaluated while holding the session mutex.
 func stopGenerationInactive(s *session, generation uint64) bool {
-	if s.protectionSetup != nil || s.protectionCleanupPending {
+	if s.protectionSetup != nil || s.protectionCleanupPending || s.mobileRestoreCancel != nil {
 		return false
 	}
 	if s.state != StateIdle && s.state != StateConfigured && s.state != StateFailed {
@@ -1132,7 +1158,16 @@ func (m *Manager) prepareHealthRecoveryLocked(s *session, generation uint64, cau
 // NetworkEvent reports a system wake or network-path change. When a connected
 // generation is monitored it triggers an immediate health check. An offline inventory can request
 // one fresh load through the current protected connection.
-func (m *Manager) NetworkEvent(_ context.Context, sessionID, reason string) error {
+func (m *Manager) NetworkEvent(ctx context.Context, sessionID, reason string) error {
+	return m.networkEvent(ctx, sessionID, 0, reason, false)
+}
+
+// NetworkEventForNetwork rejects lifecycle callbacks from retired native owners.
+func (m *Manager) NetworkEventForNetwork(ctx context.Context, sessionID string, generation uint64, reason string) error {
+	return m.networkEvent(ctx, sessionID, generation, reason, true)
+}
+
+func (m *Manager) networkEvent(_ context.Context, sessionID string, networkGeneration uint64, reason string, guarded bool) error {
 	s, err := m.get(sessionID)
 	if err != nil {
 		return err
@@ -1140,13 +1175,23 @@ func (m *Manager) NetworkEvent(_ context.Context, sessionID, reason string) erro
 	if len(reason) > 64 {
 		reason = reason[:64]
 	}
-	// A wake or path change may mean another network: endpoint answers kept
-	// for DNS failures must not carry over.
+	s.mu.Lock()
+	if guarded && (s.networkGeneration != networkGeneration || s.stopRequested || s.closing ||
+		(!s.vpnActive && s.mobileRestoreCancel == nil)) {
+		s.mu.Unlock()
+		return failure(FailureStaleGeneration, "network event belongs to a retired owner")
+	}
+	// Invalidation cannot wait for the runtime operation mutex.
 	if network, ok := m.runtime.(interface{ NetworkChanged() }); ok {
 		network.NetworkChanged()
 	}
-	s.mu.Lock()
 	state, generation := s.state, s.generation
+	if s.mobileRestoreWake != nil && !s.stopRequested && !s.closing {
+		select {
+		case s.mobileRestoreWake <- struct{}{}:
+		default:
+		}
+	}
 	if s.offlineRefreshPending && s.attemptCtx != nil && s.vpnActive && state == StateConnected && !s.stopRequested && !s.closing {
 		s.offlineRefreshPending = false
 		go m.refreshAfterOfflineRestore(s.attemptCtx, s.loaded.sourceURL, s.restoreEpoch, generation)
@@ -1379,6 +1424,10 @@ func (m *Manager) advanceWithLease(s *session, generation uint64, state State, p
 		s.lastFailure, s.lastFailureMessage = "", ""
 		s.recovering = false
 		s.recoveryOriginGeneration = 0
+		if s.offlineRefreshPending && s.attemptCtx != nil && s.vpnActive {
+			s.offlineRefreshPending = false
+			go m.refreshAfterOfflineRestore(s.attemptCtx, s.loaded.sourceURL, s.restoreEpoch, generation)
+		}
 	}
 	m.appendLocked(s)
 	s.mu.Unlock()
@@ -1635,7 +1684,7 @@ func snapshotLocked(s *session) SnapshotResult {
 		pending = &Selection{Digest: s.pending.inventory.digest, Mode: s.pending.target.Mode, Index: s.pending.target.Index}
 	}
 	return SnapshotResult{
-		SessionID: s.id, Sequence: s.sequence, Generation: s.generation, State: s.state,
+		SessionID: s.id, Sequence: s.sequence, ActivationID: s.activationID, Generation: s.generation, State: s.state,
 		VPNActive: s.vpnActive, NetworkGeneration: s.networkGeneration, CanRetry: canRetry(s),
 		Configured: s.loaded.digest != "", LogsUploadAvailable: s.logsEndpoint != "", Digest: s.loaded.digest, SourceKind: s.loaded.sourceKind, SourceURL: s.loaded.sourceURL, SourceError: s.sourceError,
 		ActiveDigest: s.activeInventory.digest, ActiveMode: s.activeTarget.Mode, ActiveIndex: s.activeTarget.Index, PendingTarget: pending, CanSwitch: canSwitch(s),
@@ -1660,6 +1709,9 @@ const primaryActionStop = "STOP"
 const logGeneration = "generation"
 
 func primaryActionLocked(s *session) string {
+	if s.mobileRestoreCancel != nil && !s.stopRequested {
+		return primaryActionStop
+	}
 	if canRetry(s) {
 		return "RETRY"
 	}

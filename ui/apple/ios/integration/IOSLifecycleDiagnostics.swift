@@ -5,13 +5,21 @@ public enum IOSFlowPressure: Int, Comparable {
 
     public static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
 
-    public static func effective(system: Self, availableBytes: UInt64) -> Self {
-        // Apple also returns zero when a process has no available-memory
-        // estimate. In that case retain the OS pressure signal.
-        guard availableBytes != 0 else { return system }
+    public static func effective(system: Self, availableBytes: UInt64,
+                                 footprintBytes: UInt64? = nil, previous: Self = .normal) -> Self {
+        let budgetBytes: UInt64 = 50_000_000
+        let footprintPressure: Self = footprintBytes.map {
+            $0 >= budgetBytes - 4 * 1024 * 1024 ? .critical :
+                ($0 >= budgetBytes - 8 * 1024 * 1024 ? .warning : .normal)
+        } ?? .normal
+        let baseline = max(system, footprintPressure)
+        // Zero can mean either an unavailable estimate or exhausted headroom.
+        // Keep a previous warning until a positive recovery margin is measured.
+        if availableBytes == 0 { return max(baseline, previous) }
         if availableBytes < 4 * 1024 * 1024 { return .critical }
-        if availableBytes < 8 * 1024 * 1024 { return max(system, .warning) }
-        return system
+        if availableBytes < 8 * 1024 * 1024 { return max(baseline, .warning) }
+        if availableBytes < 12 * 1024 * 1024 { return max(baseline, previous) }
+        return baseline
     }
 }
 

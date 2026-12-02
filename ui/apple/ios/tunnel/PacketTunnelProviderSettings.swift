@@ -15,7 +15,11 @@ extension PacketTunnelProvider {
     private func tunnelResult(fd: Int32? = nil, error: Error? = nil, pending: Bool) -> String {
         var result: [String: Any] = ["cleanup_pending": pending]
         if let fd { result["fd"] = fd }
-        if let error { result["error"] = diagnosticErrorDescription(error) }
+        if let error {
+            result["error"] = diagnosticErrorDescription(error)
+            let native = error as NSError
+            result["network_unavailable"] = native.domain == "DobbyVPN.DNS" && native.code == 4
+        }
         do {
             return String(decoding: try JSONSerialization.data(withJSONObject: result), as: UTF8.self)
         } catch {

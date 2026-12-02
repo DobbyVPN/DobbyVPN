@@ -340,13 +340,17 @@ static char *dobby_jstring_utf8(JNIEnv *env, jstring value) {
 	return copy;
 }
 
-static unsigned char *dobby_jbytearray_copy(JNIEnv *env, jbyteArray value, jint *length) {
+static unsigned char *dobby_jbytearray_copy(JNIEnv *env, jbyteArray value, jint *length, jint limit) {
 	if (length != NULL) *length = 0;
 	if (env == NULL || value == NULL) return NULL;
 	jsize size = (*env)->GetArrayLength(env, value);
-	if (size < 0) return NULL;
+	if (size < 0 || size > limit) {
+		if (length != NULL) *length = -1;
+		return NULL;
+	}
 	unsigned char *copy = NULL;
 	if (size > 0) {
+		if (length != NULL) *length = -1;
 		copy = (unsigned char *)malloc((size_t)size);
 		if (copy == NULL) return NULL;
 		(*env)->GetByteArrayRegion(env, value, 0, size, (jbyte *)copy);
@@ -372,6 +376,7 @@ import (
 	"unsafe"
 
 	"core/log"
+	"core/sessionapi"
 	"core/sessionapi/mobilebinding"
 )
 
@@ -497,17 +502,28 @@ func jniString(env *C.JNIEnv, value C.jstring) string {
 	return C.GoString(copy)
 }
 
-func jniBytes(env *C.JNIEnv, value C.jbyteArray) []byte {
+const invalidConfigurationCopy = `{"ok":false,"error":{"code":"INVALID_ARGUMENT","message":"configuration exceeds the size limit or could not be copied"}}`
+
+func jniBytes(env *C.JNIEnv, value C.jbyteArray) ([]byte, bool) {
 	var length C.jint
-	copy := C.dobby_jbytearray_copy(env, value, &length)
-	if copy == nil || length <= 0 {
+	copy := C.dobby_jbytearray_copy(env, value, &length, C.jint(sessionapi.MaxConfigurationBytes))
+	if length < 0 {
+		return nil, false
+	}
+	if copy == nil || length == 0 {
 		if copy != nil {
 			C.free(unsafe.Pointer(copy))
 		}
-		return nil
+		if length > 0 {
+			return nil, false
+		}
+		if value != 0 {
+			return []byte{}, true
+		}
+		return nil, true
 	}
 	defer C.free(unsafe.Pointer(copy))
-	return C.GoBytes(unsafe.Pointer(copy), C.int(length))
+	return C.GoBytes(unsafe.Pointer(copy), C.int(length)), true
 }
 
 func jniResult(env *C.JNIEnv, value string) C.jstring {
@@ -527,15 +543,23 @@ func Java_com_dobby_nativebridge_NativeGoSession_parseImportLink(
 func Java_com_dobby_nativebridge_NativeGoSession_configure(
 	env *C.JNIEnv, _ C.jclass, session C.jstring, sequence C.jlong, raw C.jbyteArray,
 ) C.jstring {
-	return jniResult(env, mobileSessions.Configure(jniString(env, session), int64(sequence), jniBytes(env, raw)))
+	source, ok := jniBytes(env, raw)
+	if !ok {
+		return jniResult(env, invalidConfigurationCopy)
+	}
+	return jniResult(env, mobileSessions.Configure(jniString(env, session), int64(sequence), source))
 }
 
 //export Java_com_dobby_nativebridge_NativeGoSession_start
 func Java_com_dobby_nativebridge_NativeGoSession_start(
 	env *C.JNIEnv, _ C.jclass, session C.jstring, sequence C.jlong, mode C.jstring, index C.jint, raw C.jbyteArray,
 ) C.jstring {
+	source, ok := jniBytes(env, raw)
+	if !ok {
+		return jniResult(env, invalidConfigurationCopy)
+	}
 	return jniResult(env, mobileSessions.StartWithSource(
-		jniString(env, session), int64(sequence), jniString(env, mode), int32(index), jniBytes(env, raw),
+		jniString(env, session), int64(sequence), jniString(env, mode), int32(index), source,
 	))
 }
 
@@ -593,4 +617,9 @@ func Java_com_dobby_nativebridge_NativeGoSession_appendServiceDiagnostic(env *C.
 		return jniResult(env, err.Error())
 	}
 	return jniResult(env, "")
+}
+
+//export Java_com_dobby_nativebridge_NativeGoSession_networkEvent
+func Java_com_dobby_nativebridge_NativeGoSession_networkEvent(env *C.JNIEnv, _ C.jclass, session C.jstring, generation C.jlong, reason C.jstring) {
+	mobileSessions.NetworkEventForNetwork(jniString(env, session), int64(generation), jniString(env, reason))
 }

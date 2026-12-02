@@ -368,6 +368,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             if protected, let sessionID {
                 resourceOwner = (sessionID, generation)
                 systemPressure = .normal
+                effectivePressure = .normal
                 let source = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: resourceQueue)
                 source.setEventHandler { [weak self] in
                     guard let self, self.resourceOwner?.session == sessionID,
@@ -404,17 +405,31 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         timer.resume()
     }
 
-    func retirePhysicalPathFlows(revision: UInt64) {
-        let attempt = DobbyvpnActiveFlowGeneration()
-        guard attempt > 0, let owner = resourceQueue.sync(execute: { resourceOwner }) else { return }
+    func notifyNetworkEvent(reason: String) {
+        guard let owner = resourceQueue.sync(execute: { resourceOwner }) else { return }
         commandQueue.async {
-            _ = DobbyvpnCloseFlowsForPath(owner.session, owner.generation, attempt, Int64(clamping: revision))
+            DobbyvpnNetworkEvent(owner.session, owner.generation, reason)
         }
     }
 
+    func retirePhysicalPathFlows(revision: UInt64) {
+        let attempt = DobbyvpnActiveFlowGeneration()
+        if attempt > 0, let owner = resourceQueue.sync(execute: { resourceOwner }) {
+            // Go captures obsolete handles and advances admission before returning;
+            // only their closure runs asynchronously.
+            _ = DobbyvpnCloseFlowsForPath(owner.session, owner.generation, attempt, Int64(clamping: revision))
+        }
+        notifyNetworkEvent(reason: "path")
+    }
+
+    private var effectivePressure: IOSFlowPressure = .normal
+
     private func sampleResourcePeak() {
         guard var record = resourceRecord, record.protected, let owner = resourceOwner else { return }
-        let pressure = IOSFlowPressure.effective(system: systemPressure, availableBytes: UInt64(os_proc_available_memory()))
+        let footprint = physicalFootprint().0
+        let pressure = IOSFlowPressure.effective(system: systemPressure, availableBytes: UInt64(os_proc_available_memory()),
+                                                 footprintBytes: footprint, previous: effectivePressure)
+        effectivePressure = pressure
         _ = DobbyvpnSetFlowPressure(owner.session, owner.generation, pressure.rawValue)
         let resources = DobbyvpnResourceDiagnostics()
         let idle = resources.contains(" activeTCP=0 ") && resources.contains(" activeUDP=0 ")
@@ -423,7 +438,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             resourceInterval = interval
             resourceTimer?.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(50))
         }
-        if let bytes = physicalFootprint().0, bytes > record.peakBytes {
+        if let bytes = footprint, bytes > record.peakBytes {
             record.peakBytes = bytes
             record.peakResources = resources
         }
@@ -466,9 +481,14 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             // System Settings and On Demand supply no app-only control flag.
             // Go owns loading, selection, retries and the protected failure state.
             let reply = DobbyvpnRestoreSession()
-            guard let data = reply.data(using: .utf8),
-                  let result = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  result["ok"] as? Bool == true else {
+            let result = reply.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let failureCode = (result?["error"] as? [String: Any])?["code"] as? String
+            if failureCode == "CONFLICT" || failureCode == "CANCELED" {
+                // The accepted app command now owns provider lifecycle.
+                logs.writeLog(log: "[tunnel:\(tunnelId)] automatic startup superseded")
+                return
+            }
+            guard result?["ok"] as? Bool == true else {
                 logs.writeLog(level: "ERROR", log: "[tunnel:\(tunnelId)] automatic startup failed: \(reply)")
                 await teardownForStop(reason: "automatic startup failed", completionHandler: {})
                 throw sessionError(reply)
@@ -524,6 +544,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             self.resourceAsleep = false
             self.updateResourceTimer()
         }
+        notifyNetworkEvent(reason: "wake")
         logs.writeLog(log: "[tunnel:\(tunnelId)] wake()")
     }
 

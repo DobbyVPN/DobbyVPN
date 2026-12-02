@@ -7,6 +7,13 @@ private func isJSONBoolean(_ number: NSNumber) -> Bool {
     String(cString: number.objCType) == "c"
 }
 
+// Mirrors sessionapi.MaxConfigurationBytes, the shared bridge contract.
+public enum IOSProviderLimits {
+    public static let configurationBytes = 1 << 20
+    public static let requestIDBytes = 128
+    public static let envelopeBytes = 64 * 1024
+}
+
 public enum IOSProviderMessageError: String, Error, Equatable {
     case malformed = "SESSIONAPI_MALFORMED"
 }
@@ -31,7 +38,9 @@ public struct IOSConfigurationMailbox: Equatable {
     public let configuration: Data
 
     public init(requestID: String, configuration: Data) throws {
-        guard !requestID.isEmpty, !requestID.utf8.contains(Self.separator) else {
+        guard configuration.count <= IOSProviderLimits.configurationBytes,
+              requestID.utf8.count <= IOSProviderLimits.requestIDBytes,
+              !requestID.isEmpty, !requestID.utf8.contains(Self.separator) else {
             throw IOSProviderMessageError.malformed
         }
         self.requestID = requestID
@@ -47,7 +56,8 @@ public struct IOSConfigurationMailbox: Equatable {
     }
 
     public static func decode(_ data: Data) throws -> Self {
-        guard data.starts(with: Self.header) else {
+        guard data.count <= Self.header.count + IOSProviderLimits.requestIDBytes + 1 + IOSProviderLimits.configurationBytes,
+              data.starts(with: Self.header) else {
             throw IOSProviderMessageError.malformed
         }
         let content = data.dropFirst(Self.header.count)
@@ -55,7 +65,9 @@ public struct IOSConfigurationMailbox: Equatable {
             throw IOSProviderMessageError.malformed
         }
         let requestIDBytes = content[..<separatorIndex]
-        guard let requestID = String(data: requestIDBytes, encoding: .utf8), !requestID.isEmpty else {
+        guard requestIDBytes.count <= IOSProviderLimits.requestIDBytes,
+              content.distance(from: content.index(after: separatorIndex), to: content.endIndex) <= IOSProviderLimits.configurationBytes,
+              let requestID = String(data: requestIDBytes, encoding: .utf8), !requestID.isEmpty else {
             throw IOSProviderMessageError.malformed
         }
         let configurationStart = content.index(after: separatorIndex)
@@ -116,7 +128,9 @@ public struct IOSProviderCommand: Equatable {
         params: Data,
         attemptID: String? = nil
     ) throws {
-        guard !method.isEmpty, !requestID.isEmpty else {
+        guard !method.isEmpty, method.utf8.count <= 64, !requestID.isEmpty,
+              requestID.utf8.count <= IOSProviderLimits.requestIDBytes,
+              params.count <= IOSProviderLimits.envelopeBytes else {
             throw IOSProviderMessageError.malformed
         }
         if let attemptID {
@@ -159,6 +173,7 @@ public struct IOSProviderCommand: Equatable {
     }
 
     public static func decode(_ data: Data) throws -> Self {
+        guard data.count <= IOSProviderLimits.envelopeBytes else { throw IOSProviderMessageError.malformed }
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let version = try int64(object["version"]),
               version == Int64(Self.version),

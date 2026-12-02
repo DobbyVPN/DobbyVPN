@@ -9,6 +9,7 @@ import android.net.VpnService
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import com.dobby.presentation.PartialTunnelCleanup
+import com.dobby.presentation.ServiceInitialization
 import com.dobby.vpn.R
 import com.dobby.ui.decodeSessionSnapshot
 import java.util.concurrent.Executors
@@ -19,6 +20,7 @@ import org.json.JSONObject
 /** Android-only VPN boundary for the Go-owned session manager. */
 class DobbyVpnService : VpnService() {
     companion object {
+        const val ACTION_RESTORE_ENABLED = "com.dobby.vpn.action.RESTORE_ENABLED"
         const val ACTION_PREPARE = "com.dobby.vpn.action.PREPARE"
         private const val ACTION_RETRY = "com.dobby.vpn.action.RETRY"
         private const val ACTION_DISCONNECT = "com.dobby.vpn.action.DISCONNECT"
@@ -27,6 +29,7 @@ class DobbyVpnService : VpnService() {
         private const val TAG = "DobbyVpnService"
     }
 
+    private val initialization = ServiceInitialization(this)
     @Volatile private var retiring = false
     @Volatile private var shuttingDown = false
     private var rejectedOwner = false
@@ -35,8 +38,10 @@ class DobbyVpnService : VpnService() {
     private var goStopConfirmed = false
     @Volatile private var restorationRunning = false
     private var operationFailure: Throwable? = null
+    private var networkUnavailable = false
     // The notification follows Go's state changes. Snapshot reads and the
     // notification actions run here, off the service lock and Go's callback.
+    private val initializer = Executors.newSingleThreadExecutor()
     private val notifier = Executors.newSingleThreadScheduledExecutor()
     private var notificationPending = false
     @Volatile private var shownState = "CONNECTING"
@@ -68,26 +73,46 @@ class DobbyVpnService : VpnService() {
             return
         }
         try {
-            NativeGoSession.attach(this)
-            NativeVpnBridge.attach(this)
-            attached = true
+            // Promotion must precede loading Go, storage access, and diagnostics.
+            ensureForeground()
+            foregroundReady = true
         } catch (failure: Throwable) {
             retiring = true
-            recordFailure("vpn.service.attach_failed", failure)
+            Log.e(TAG, "VPN foreground promotion failed", failure)
             NativeVpnBridge.serviceFailed(this, failure)
             stopSelf()
             return
         }
-        NativeVpnBridge.recordServiceDiagnostic(this, "vpn.service.attached", "service=${System.identityHashCode(this)}")
-        Log.i(TAG, "VPN service created")
+        initializer.execute {
+            try {
+                NativeGoSession.attach(applicationContext)
+                val published = initialization.complete {
+                    NativeVpnBridge.attach(this)
+                    attached = true
+                }
+                if (!published) {
+                    NativeVpnBridge.detach(this)
+                    return@execute
+                }
+                NativeVpnBridge.serviceReady(this)
+                NativeVpnBridge.recordServiceDiagnostic(this, "vpn.service.attached", "service=${System.identityHashCode(this)}")
+            } catch (failure: Throwable) {
+                retiring = true
+                recordFailure("vpn.service.attach_failed", failure)
+                NativeVpnBridge.serviceFailed(this, failure)
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+        }
     }
 
     @Synchronized
-    internal fun isReadyForTunnel(): Boolean = attached && foregroundReady && !retiring && !shuttingDown
+    internal fun isReadyForTunnel(): Boolean = initialization.isReady() && foregroundReady && !retiring && !shuttingDown
 
     internal fun isRetiring(): Boolean = retiring
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (rejectedOwner || retiring) return START_NOT_STICKY
         try {
             ensureForeground()
             foregroundReady = true
@@ -99,52 +124,93 @@ class DobbyVpnService : VpnService() {
             stopSelf(startId)
             return START_NOT_STICKY
         }
-        if (!isReadyForTunnel()) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf(startId)
-            return START_NOT_STICKY
+        initializer.execute {
+            if (isReadyForTunnel()) handleStart(intent, startId)
         }
+        return START_STICKY
+    }
+
+    private fun handleStart(intent: Intent?, startId: Int) {
         if (intent?.action == ACTION_RETRY || intent?.action == ACTION_DISCONNECT) {
             val action = intent.action
-            onNotifier { runNotificationAction(action == ACTION_RETRY) }
-            return START_STICKY
+            onNotifier { if (!retiring) runNotificationAction(action == ACTION_RETRY) }
+            return
         }
         // PREPARE belongs to an app command; Go already has that selection.
         // Android's always-on start has the VpnService action. A null intent
         // restores a killed sticky service only if the user had left it on.
-        if ((intent == null || intent.action == VpnService.SERVICE_INTERFACE) && !restorationRunning) {
-            restorationRunning = true
-            val onlyPreviouslyEnabled = intent == null
+        if (intent == null || intent.action == VpnService.SERVICE_INTERFACE || intent.action == ACTION_RESTORE_ENABLED) {
+            val accepted = synchronized(this) {
+                if (retiring || shuttingDown || restorationRunning) false else {
+                    restorationRunning = true
+                    true
+                }
+            }
+            if (!accepted) return
+            val onlyPreviouslyEnabled = intent == null || intent.action == ACTION_RESTORE_ENABLED
+            if (prepare(this) != null) {
+                restorationRunning = false
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf(startId)
+                return
+            }
             Thread({
-                try {
-                    val reply = JSONObject(NativeGoSession.restore(onlyPreviouslyEnabled))
-                    check(reply.optBoolean("ok")) { reply.toString() }
-                    NativeVpnBridge.recordServiceDiagnostic(this, "vpn.service.restored", reply.toString())
-                    if (reply.getJSONObject("result").optLong("generation") == 0L) {
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        stopSelf(startId)
-                    }
-                } catch (failure: Throwable) {
-                    recordFailure("vpn.service.restore_failed", failure)
-                    synchronized(this) {
-                        if (vpnInterface == null && underlyingNetwork == null) {
-                            stopForeground(STOP_FOREGROUND_REMOVE)
-                            stopSelf(startId)
+                val connectivity = getSystemService(android.net.ConnectivityManager::class.java)
+                val callback = object : android.net.ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: android.net.Network) {
+                        onNotifier {
+                            if (!retiring && restorationRunning) {
+                                val reply = JSONObject(NativeGoSession.snapshot(""))
+                                if (reply.optBoolean("ok")) {
+                                    val snapshot = reply.getJSONObject("result")
+                                    NativeGoSession.networkEvent(snapshot.getString("session_id"),
+                                        snapshot.optLong("network_generation"), "connectivity")
+                                }
+                            }
                         }
                     }
+                }
+                var registered = false
+                try {
+                    val request = android.net.NetworkRequest.Builder()
+                        .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
+                    connectivity.registerNetworkCallback(request, callback)
+                    registered = true
+                    val reply = JSONObject(NativeGoSession.restore(onlyPreviouslyEnabled))
+                    val code = reply.optJSONObject("error")?.optString("code")
+                    if (code == "CONFLICT" || code == "CANCELED") return@Thread
+                    check(reply.optBoolean("ok")) { reply.toString() }
+                    NativeVpnBridge.recordServiceDiagnostic(this, "vpn.service.restored", reply.toString())
+                    if (reply.getJSONObject("result").optLong("generation") == 0L) finishRestoreWithoutNetwork()
+                } catch (failure: Throwable) {
+                    recordFailure("vpn.service.restore_failed", failure)
+                    finishRestoreWithoutNetwork()
                 } finally {
+                    if (registered) connectivity.unregisterNetworkCallback(callback)
                     synchronized(this) { restorationRunning = false }
+                    finishRestoreWithoutNetwork()
                 }
             }, "dobby-vpn-restore").start()
         }
-        return START_STICKY
+    }
+
+    @Synchronized
+    private fun finishRestoreWithoutNetwork() {
+        if (vpnInterface == null && underlyingNetwork == null && !retiring) {
+            // Keep the initialized service reusable: a manual Start may already
+            // have been accepted. Acquisition promotes again before creating TUN.
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        }
     }
 
     @Synchronized
     fun acquireTunnel(sessionID: String, generation: Long, dnsServersJSON: String): String {
         operationFailure = null
+        networkUnavailable = false
         val fd = if (isReadyForTunnel()) acquireDescriptor(sessionID, generation, dnsServersJSON) else -1
         return JSONObject().put("fd", fd).put("cleanup_pending", vpnInterface != null || underlyingNetwork != null)
+            .put("network_unavailable", networkUnavailable)
             .apply { if (fd < 0) put("error", operationFailure?.stackTraceToString() ?: "VPN service is stopping") }
             .toString()
     }
@@ -182,10 +248,12 @@ class DobbyVpnService : VpnService() {
                 cancelDns = { underlyingNetwork?.cancelQueries() },
                 stopNetwork = { underlyingNetwork?.stop(); underlyingNetwork = null },
             )
-            val owner = UnderlyingNetworkOwner(this) { message, failure ->
-                NativeVpnBridge.recordServiceDiagnostic(
-                    this, "vpn.underlying_network", message, failure = failure)
-            }
+            val owner = UnderlyingNetworkOwner(this,
+                diagnostic = { message, failure ->
+                    NativeVpnBridge.recordServiceDiagnostic(this, "vpn.underlying_network", message, failure = failure)
+                },
+                changed = { queueNetworkEvent(sessionID, generation) },
+            )
             underlyingNetwork = owner
             val physical = owner.start()
             val builder = Builder()
@@ -199,6 +267,7 @@ class DobbyVpnService : VpnService() {
             dnsServers.forEach { builder.addDnsServer(it) }
             builder.establish()
         } catch (failure: Throwable) {
+            networkUnavailable = failure is PhysicalNetworkUnavailable
             Log.e(TAG, "VPN interface establish failed", failure)
             recordFailure("vpn.service.establish_failed", failure)
             return -1
@@ -246,6 +315,28 @@ class DobbyVpnService : VpnService() {
         lastClosedFd = -1
         lastCloseSucceeded = null
         return detached
+    }
+
+    private val networkEventLock = Any()
+    private var networkEventPending = false
+    private var pendingNetworkOwner: Pair<String, Long>? = null
+
+    private fun queueNetworkEvent(sessionID: String, generation: Long) {
+        synchronized(networkEventLock) {
+            pendingNetworkOwner = sessionID to generation
+            if (networkEventPending) return
+            networkEventPending = true
+        }
+        onNotifier {
+            val event = synchronized(networkEventLock) {
+                networkEventPending = false
+                pendingNetworkOwner.also { pendingNetworkOwner = null }
+            } ?: return@onNotifier
+            val current = synchronized(this) {
+                !retiring && !shuttingDown && activeSession == event.first && activeGeneration == event.second
+            }
+            if (current) NativeGoSession.networkEvent(event.first, event.second, "path")
+        }
     }
 
     private fun parseDnsServers(dnsServersJSON: String): List<String> {
@@ -338,8 +429,10 @@ class DobbyVpnService : VpnService() {
             // service instance. Queuing stopSelf here races an immediate Start
             // and can destroy the service after it accepts the new network.
             // Android still owns termination of the now-background service.
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            foregroundReady = false
+            if (!restorationRunning) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                foregroundReady = false
+            }
         }
     }
 
@@ -350,16 +443,19 @@ class DobbyVpnService : VpnService() {
 
     override fun onDestroy() {
         shutdownOwner()
+        initializer.shutdown()
         notifier.shutdown()
         super.onDestroy()
     }
 
     private fun shutdownOwner() {
+        initialization.retire()
         val alreadyReleased = synchronized(this) {
-            if (rejectedOwner || !attached || shuttingDown) return
+            if (rejectedOwner || shuttingDown) return
             retiring = true
+            if (!attached) return
             shuttingDown = true
-            goStopConfirmed && vpnInterface == null && underlyingNetwork == null
+            goStopConfirmed && vpnInterface == null && underlyingNetwork == null && !restorationRunning
         }
         val owner = "service=${System.identityHashCode(this)}"
         if (alreadyReleased) {
