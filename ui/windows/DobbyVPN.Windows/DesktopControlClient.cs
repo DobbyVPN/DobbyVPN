@@ -26,16 +26,16 @@ internal sealed class DesktopControlClient(NativeDiagnostics diagnostics)
         try
         {
             await using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
-            if (method == "Configure") diagnostics.RecordInfo("subscription.configure-pipe-connect-start", "Started connecting the Configure named pipe", new { method, parameters });
+            if (method == "Configure") diagnostics.RecordInfo("subscription.configure-pipe-connect-start", "Started connecting the Configure named pipe", new { request_id = operation.Id, method });
             await pipe.ConnectAsync(3000, timeout.Token);
-            if (method == "Configure") diagnostics.RecordInfo("subscription.configure-pipe-connect-end", "Connected the Configure named pipe", new { method, parameters });
+            if (method == "Configure") diagnostics.RecordInfo("subscription.configure-pipe-connect-end", "Connected the Configure named pipe", new { request_id = operation.Id, method });
             await using var writer = new StreamWriter(pipe, new UTF8Encoding(false), 1024, leaveOpen: true) { AutoFlush = true };
             using var reader = new StreamReader(pipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
             var request = operation.Encode();
             await writer.WriteLineAsync(request.AsMemory(), timeout.Token);
-            if (method == "Configure") diagnostics.RecordInfo("subscription.configure-pipe-request-written", "Wrote the Configure request to the Go backend", new { method, parameters });
+            if (method == "Configure") diagnostics.RecordInfo("subscription.configure-pipe-request-written", "Wrote the Configure request to the Go backend", new { request_id = operation.Id, method });
             var line = await reader.ReadLineAsync(timeout.Token);
-            if (method == "Configure") diagnostics.RecordInfo("subscription.configure-pipe-response-read", "Read the Configure response from the Go backend", new { method, parameters, succeeded = line is not null });
+            if (method == "Configure") diagnostics.RecordInfo("subscription.configure-pipe-response-read", "Read the Configure response from the Go backend", new { request_id = operation.Id, method, succeeded = line is not null });
             if (line is null) throw new IOException("Go backend closed the control connection without a response.");
             using var response = JsonDocument.Parse(line);
             if (!response.RootElement.GetProperty("ok").GetBoolean())

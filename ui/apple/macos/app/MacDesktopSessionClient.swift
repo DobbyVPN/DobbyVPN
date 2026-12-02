@@ -98,7 +98,7 @@ final class MacDesktopSessionClient: DobbySessionClient, @unchecked Sendable {
             do {
                 try appendDiagnostic(message, event: event, level: level, fields: fields)
             } catch {
-                FileHandle.standardError.write(Data("UI control diagnostic write failed: \(String(reflecting: error))\n".utf8))
+                FileHandle.standardError.write(Data("UI control diagnostic write failed\n".utf8))
             }
         }
         if sampled { record("control.command.begin", "INFO", "Started desktop control command") }
@@ -135,28 +135,30 @@ final class MacDesktopSessionClient: DobbySessionClient, @unchecked Sendable {
         } catch {
             record("control.command.failure", "ERROR", "Desktop control response inspection failed", error: String(reflecting: error))
         }
-        recordConfigureResponse(method, parameters: parameters, succeeded: succeeded)
+        recordConfigureResponse(method, requestID: requestID, succeeded: succeeded)
         return response
     }
 
     private func recordConfigureResponse(
-        _ method: String, parameters: [String: Any], succeeded: Bool
+        _ method: String, requestID: String, succeeded: Bool
     ) {
-        guard method == "Configure", let source = parameters["source"] as? String else { return }
+        guard method == "Configure" else { return }
         do {
             try appendDiagnostic(
                 "Read the Configure response from the Go backend",
                 event: "subscription.configure-pipe-response-read",
                 level: "INFO",
                 fields: [
-                    "parameters": ["source": source],
+                    "method": method,
+                    "request_id": requestID,
+                    "source_kind": "URL",
                     "succeeded": succeeded,
                     "response_read_monotonic_uptime": ProcessInfo.processInfo.systemUptime,
                 ]
             )
         } catch {
             FileHandle.standardError.write(Data(
-                "UI Configure response diagnostic write failed: \(String(reflecting: error))\n".utf8
+                "UI Configure response diagnostic write failed\n".utf8
             ))
         }
     }

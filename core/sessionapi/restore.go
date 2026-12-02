@@ -270,7 +270,7 @@ func (m *Manager) prepareRestoreProtection(ctx context.Context, s *session, sequ
 		s.cleanupBudget.finish()
 		s.protectionCleanupPending = cleanupErr != nil
 		if cleanupErr != nil {
-			s.lastFailure, s.lastFailureMessage = FailureCleanup, cleanupErr.Error()
+			s.lastFailure, s.lastFailureMessage = FailureCleanup, PublicFailureMessage(cleanupErr)
 		}
 	} else {
 		s.retainedProtection = err == nil

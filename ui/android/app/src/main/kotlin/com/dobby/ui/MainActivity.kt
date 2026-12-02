@@ -31,6 +31,7 @@ import androidx.lifecycle.ViewModelProvider
 import com.dobby.nativebridge.LogUploader
 import com.dobby.nativebridge.NativeGoSession
 import com.dobby.nativebridge.NativeVpnBridge
+import com.dobby.presentation.DiagnosticRedaction
 import com.dobby.presentation.ConsentRecovery
 import com.dobby.presentation.LoadTrigger
 import com.dobby.presentation.PendingConsent
@@ -752,7 +753,7 @@ internal class SessionController(
         private set
 
     private fun errorsWith(sessionFailure: String) =
-        listOf(state.loadError, state.error, sessionFailure, state.logsError, state.uploadError).filter(String::isNotEmpty).distinct()
+        listOf(state.loadError, state.error, sessionFailure, state.logsError, state.uploadError).filter(String::isNotEmpty).map(DiagnosticRedaction::redact).distinct()
 
     val rawErrors: List<String> get() = errorsWith(state.session.failure)
 
@@ -873,7 +874,7 @@ internal class SessionController(
             return
         }
         NativeVpnBridge.recordDiagnostic(activity, "subscription.load_started",
-            "Loading subscription revision=${request.revision} source=${request.source}")
+            "Loading subscription revision=${request.revision}")
         state = state.copy(loading = true)
         loadWorker.execute {
             val outcome = runCatching {
@@ -891,7 +892,7 @@ internal class SessionController(
             }
             val failure = outcome.exceptionOrNull()
             val currentAtCompletion = !closed && request.revision == sourceLoads.revision
-            val message = "Subscription revision=${request.revision} source=${request.source} " +
+            val message = "Subscription revision=${request.revision} " +
                 "current=$currentAtCompletion closed=$closed succeeded=${outcome.isSuccess}"
             NativeVpnBridge.recordDiagnostic(
                 activity.applicationContext, "subscription.load_completed", message, failure = failure)
@@ -905,9 +906,9 @@ internal class SessionController(
                             val accepted = state.session.sourceUrl
                             val sameSource = state.session.configured && accepted.isNotEmpty() && accepted == request.source
                             val owner = if (state.session.configured && !sameSource && accepted.isNotEmpty())
-                                " Showing profiles from $accepted." else ""
+                                " Showing profiles from the previously accepted subscription." else ""
                             val detail = failure?.message ?: "Subscription could not be loaded"
-                            state.copy(sourceDirty = !sameSource, loadError = "Could not load ${request.source}: $detail.$owner")
+                            state.copy(sourceDirty = !sameSource, loadError = "Could not load the subscription: ${DiagnosticRedaction.redact(detail)}.$owner")
                         }
                     }
                     worker.execute { refreshSnapshot() }
@@ -1071,6 +1072,7 @@ internal class SessionController(
     }
 
     fun copyToClipboard(text: String) {
+        val text = DiagnosticRedaction.redact(text)
         clipboard.setPrimaryClip(android.content.ClipData.newPlainText("DobbyVPN error", text))
     }
 

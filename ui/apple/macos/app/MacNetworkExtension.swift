@@ -1,4 +1,5 @@
 import Foundation
+import DobbyDiagnosticFiles
 import Network
 import NetworkExtension
 import Security
@@ -14,7 +15,7 @@ private func recordPreference(_ message: String, fields: [String: Any] = [:], le
         try preferenceDiagnostics.appendDiagnostic(message, event: "macos.network-extension",
                                                     level: level, source: "macos-preferences", fields: fields)
     } catch {
-        NSLog("DobbyVPN preference diagnostic write failed: %@", String(reflecting: error))
+        NSLog("DobbyVPN preference diagnostic write failed")
     }
 }
 
@@ -99,7 +100,7 @@ enum MacNetworkExtension {
                     "operation": args.first ?? "", "domain": error.domain, "code": error.code,
                     "error": error.localizedDescription,
                 ], level: "ERROR")
-                FileHandle.standardError.write(Data("\(error.domain) \(error.code) \(error.localizedDescription)\n".utf8))
+                FileHandle.standardError.write(Data("Network Extension operation failed code=\(error.code): \(DiagnosticRedaction.text(error.localizedDescription))\n".utf8))
                 exit(EXIT_FAILURE)
             }
         }

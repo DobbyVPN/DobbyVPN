@@ -129,7 +129,7 @@ func (l DefaultConfigLoader) loadURL(ctx context.Context, source string) (Loaded
 		trace.record("body completed", map[string]any{"bytes_received": drainedBytes, "read_error": errorText(drainErr), "close_error": errorText(closeErr), configLogContextError: errorText(requestCtx.Err()), "error_response": true})
 		return LoadedConfig{}, failureWithCause(
 			FailureInvalidArgument,
-			"configuration URL returned a non-success response",
+			fmt.Sprintf("configuration URL returned HTTP %d", response.StatusCode),
 			errors.Join(fmt.Errorf("configuration URL returned HTTP %d", response.StatusCode), drainErr, closeErr),
 		)
 	}

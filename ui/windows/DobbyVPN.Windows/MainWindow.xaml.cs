@@ -742,7 +742,7 @@ public sealed partial class MainWindow : Window
         {
             var failure = !ShowActiveFailure && _snapshot?.LastFailure is { } value ? $"{value.Message} ({value.Code})" : "";
             return new[] { _importError, _loadError, _errors.Operation, _errors.Snapshot, failure, _logsError, _clearLogsError, _exportError }
-                .Where(text => text.Length > 0).Distinct().ToList();
+                .Where(text => text.Length > 0).Select(DiagnosticRedaction.Text).Distinct().ToList();
         }
     }
 
@@ -755,13 +755,13 @@ public sealed partial class MainWindow : Window
     {
         var currentErrors = Errors;
         if (_snapshot?.LastFailure is { } retainedFailure)
-            currentErrors.Add($"{retainedFailure.Message} ({retainedFailure.Code})");
+            currentErrors.Add(DiagnosticRedaction.Text($"{retainedFailure.Message} ({retainedFailure.Code})"));
         _dismissedErrors.IntersectWith(currentErrors);
         var detail = ShownError;
         var visible = detail.Length > 0;
         var observeDetail = visible && detail != _lastObservedErrorDetail;
         if (!visible) _lastObservedErrorDetail = "";
-        var loadFailure = visible && detail == _loadError;
+        var loadFailure = visible && detail == DiagnosticRedaction.Text(_loadError);
         ErrorTitle.Text = loadFailure ? "Couldn't load the subscription" : "Something went wrong";
         AutomationProperties.SetName(ErrorCard, ErrorTitle.Text);
         ErrorHint.Visibility = loadFailure ? Visibility.Visible : Visibility.Collapsed;
@@ -989,7 +989,6 @@ public sealed partial class MainWindow : Window
             "Edited the subscription source",
             new
             {
-                source,
                 input_kind = kind.ToString(),
                 revision,
                 duplicate_suppressed = edit.DuplicateSuppressed,
@@ -999,7 +998,6 @@ public sealed partial class MainWindow : Window
                 sequence = _snapshot?.Sequence,
                 source_dirty = _subscriptionLoad.SourceDirty,
                 is_loading = _subscriptionLoad.IsLoading,
-                accepted_source = _acceptedInThisWindow,
                 source_initialized = _sourceInitialized,
                 editor_focus_state = SourceEditor.FocusState.ToString(),
                 busy = Busy
@@ -1205,7 +1203,6 @@ public sealed partial class MainWindow : Window
             {
                 request_revision = request.Revision,
                 latest_revision = _subscriptionLoad.Revision,
-                source,
                 is_current = _subscriptionLoad.IsCurrent(request),
                 session_id = _snapshot?.SessionId,
                 sequence = _snapshot?.Sequence
@@ -1219,7 +1216,6 @@ public sealed partial class MainWindow : Window
                 "Started the preflight Snapshot before Configure",
                 new
                 {
-                    source,
                     request_revision = request.Revision,
                     latest_revision = _subscriptionLoad.Revision,
                     session_id = snapshotBeforeConfigure?.SessionId
@@ -1231,7 +1227,6 @@ public sealed partial class MainWindow : Window
                 "Completed the preflight Snapshot before Configure",
                 new
                 {
-                    source,
                     request_revision = request.Revision,
                     latest_revision = _subscriptionLoad.Revision,
                     session_id = current.SessionId,
@@ -1242,7 +1237,6 @@ public sealed partial class MainWindow : Window
                 "Submitting a subscription URL to the Go backend",
                 new
                 {
-                    source,
                     request_revision = request.Revision,
                     latest_revision = _subscriptionLoad.Revision,
                     session_id = current.SessionId,
@@ -1261,7 +1255,6 @@ public sealed partial class MainWindow : Window
                     {
                         request_revision = request.Revision,
                         latest_revision = _subscriptionLoad.Revision,
-                        source,
                         is_current = _subscriptionLoad.IsCurrent(request),
                         sequence = _acceptedSequence
                     });
@@ -1275,7 +1268,6 @@ public sealed partial class MainWindow : Window
                     {
                         request_revision = request.Revision,
                         latest_revision = _subscriptionLoad.Revision,
-                        source,
                         is_current = _subscriptionLoad.IsCurrent(request),
                         sequence = current.Sequence
                     });
@@ -1292,7 +1284,6 @@ public sealed partial class MainWindow : Window
                     is_current = _subscriptionLoad.IsCurrent(request),
                     request_revision = request.Revision,
                     latest_revision = _subscriptionLoad.Revision,
-                    source
                 });
             if (_subscriptionLoad.IsCurrent(request))
             {
@@ -1300,8 +1291,8 @@ public sealed partial class MainWindow : Window
                 bool sameSource = _snapshot?.Configured == true && accepted.Length > 0 && request.Source == accepted;
                 if (sameSource) _subscriptionLoad.MarkAccepted(request);
                 var owner = _snapshot?.Configured == true && !sameSource && accepted.Length > 0
-                    ? $" Showing profiles from {accepted}." : "";
-                _loadError = $"Could not load {request.Source}: {error.Message}.{owner}";
+                    ? " Showing profiles from the previously accepted subscription." : "";
+                _loadError = $"Could not load the subscription: {DiagnosticRedaction.Text(error.Message)}.{owner}";
                 RecordError(error.ToString());
             }
         }
@@ -1322,9 +1313,7 @@ public sealed partial class MainWindow : Window
                     {
                         request_revision = request.Revision,
                         latest_revision = _subscriptionLoad.Revision,
-                        source,
                         next_revision = next?.Revision,
-                        next_source = next?.Source,
                         source_dirty = _subscriptionLoad.SourceDirty,
                         is_loading = _subscriptionLoad.IsLoading
                     });

@@ -1,3 +1,6 @@
+#if canImport(DobbyDiagnosticFiles)
+import DobbyDiagnosticFiles
+#endif
 import Combine
 import Foundation
 
@@ -320,8 +323,8 @@ public final class DobbySessionViewModel: ObservableObject {
                         let sameSource = self.snapshot.configured && !accepted.isEmpty && accepted == source
                         if sameSource { self.sourceIsDirty = false }
                         let owner = self.snapshot.configured && !sameSource && !accepted.isEmpty
-                            ? " Showing profiles from \(accepted)." : ""
-                        self.loadError = "Could not load \(source): \(failure.localizedDescription).\(owner)"
+                            ? " Showing profiles from the previously accepted subscription." : ""
+                        self.loadError = "Could not load the subscription: \(DiagnosticRedaction.text(failure.localizedDescription)).\(owner)"
                     }
                 }
                 self.refreshSnapshot()
