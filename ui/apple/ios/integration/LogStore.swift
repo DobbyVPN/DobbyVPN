@@ -10,6 +10,22 @@ public final class DobbyLogStore {
     private let enabled: Bool
     public init(path: URL, enabled: Bool = true) { self.path = path; self.enabled = enabled }
 
+    /// One lifecycle stage record with the same field vocabulary the Go stage
+    /// records use. The Go raw-capture monitor owns rotation of this
+    /// destination, so this writer never rotates. Failure is reported and
+    /// returned, never swallowed.
+    @discardableResult
+    public func writeStage(
+        operation: String, stage: String, role: String, phase: String,
+        attemptID: String? = nil, fields: [String: Any] = [:],
+        result: String? = nil, elapsedMs: Int? = nil
+    ) -> Bool {
+        guard enabled else { return false }
+        return DiagnosticFiles.stage(operation: operation, stage: stage, role: role, phase: phase,
+                                    result: result, elapsedMs: elapsedMs, attemptID: attemptID,
+                                    extraFields: fields, to: path, rotating: false)
+    }
+
     @discardableResult
     public func writeLog(level: String = "INFO", log: String) -> Bool {
         guard enabled else {
