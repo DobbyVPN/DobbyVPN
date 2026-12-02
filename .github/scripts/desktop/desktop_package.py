@@ -487,7 +487,6 @@ TOOLCHAIN_PROBES = {
         "go": ["go", "version"],
         "dotnet": ["dotnet", "--version"],
         "dotnet_sdks": ["dotnet", "--list-sdks"],
-        "wix": ["wix", "--version"],
         "mingw": ["gcc", "-dumpmachine"],
     },
     "linux": {
@@ -534,7 +533,9 @@ def _build_flags(platform: str, configuration: str, source_sha: str, version: st
     return flags
 
 
-def _toolchain_document(platform: str, environment: dict[str, str]) -> dict[str, str]:
+def _toolchain_document(
+    platform: str, environment: dict[str, str], wix_version: str | None = None,
+) -> dict[str, str]:
     probes = TOOLCHAIN_PROBES[platform]
     captured: dict[str, str] = {}
     developer_dir = environment.get("DEVELOPER_DIR")
@@ -557,6 +558,11 @@ def _toolchain_document(platform: str, environment: dict[str, str]) -> dict[str,
     if platform == "macos":
         captured["macos_minimum"] = MACOS_MINIMUM_SYSTEM_VERSION
     elif platform == "windows":
+        # WiX lives only in the package build's temporary tool path, so the
+        # MSI build reports the version it ran instead of a late PATH probe.
+        if not wix_version:
+            raise DesktopPlatformError("toolchain probe produced no output: wix")
+        captured["wix"] = wix_version
         project = ROOT / "ui" / "windows" / "DobbyVPN.Windows" / "DobbyVPN.Windows.csproj"
         match = WINDOWS_APP_SDK_PATTERN.search(project.read_text(encoding="utf-8"))
         if match is None:
@@ -584,6 +590,7 @@ def collect_symbols(
     *, platform: str, architecture: str, service_directory: Path,
     frontend_directory: Path | None, output_dir: Path, version: str,
     source_sha: str, source_tree: str, package: Path, debug: bool, environment: dict[str, str],
+    wix_version: str | None = None,
 ) -> Path:
     """Produce this platform's symbol bundle beside the package."""
     return symbol_manifest.collect_desktop_symbols(
@@ -596,7 +603,7 @@ def collect_symbols(
         source_sha=source_sha,
         source_tree=source_tree,
         package=package,
-        toolchain=_toolchain_document(platform, environment),
+        toolchain=_toolchain_document(platform, environment, wix_version),
         build_flags=_build_flags(platform, "Debug" if debug else "Release", source_sha, version),
         diagnostics=_diagnostics_document(),
         third_party=_third_party_document(platform),
@@ -734,6 +741,7 @@ def _build(args: argparse.Namespace) -> int:
         # and the dSYMs captured above.
         _strip_macos_debug_sections(service_directory / "DobbyVPNMacApp", environment)
 
+    wix_version: str | None = None
     with tempfile.TemporaryDirectory(prefix="dobbyvpn-desktop-package-") as temporary:
         work = Path(temporary)
         build_environment = (
@@ -762,7 +770,7 @@ def _build(args: argparse.Namespace) -> int:
             target = output / "dobbyVPN-linux.deb"
         elif platform == "windows":
             archive = archives / f"dobby-vpn-{version}-windows-amd64.zip"
-            produced = _build_windows_msi(archive, service_directory, version, source_sha, work, build_environment, args.debug)
+            produced, wix_version = _build_windows_msi(archive, service_directory, version, source_sha, work, build_environment, args.debug)
             target = output / "dobbyVPN-windows-amd64.msi"
         else:
             archive_arch = "aarch64" if architecture == "arm64" else architecture
@@ -790,6 +798,7 @@ def _build(args: argparse.Namespace) -> int:
             package=target,
             debug=args.debug,
             environment=environment,
+            wix_version=wix_version,
         )
     except symbol_manifest.SymbolManifestError as error:
         _fail(f"symbol bundle: {error}")
@@ -974,7 +983,7 @@ def _build_windows_msi(
     work: Path,
     environment: dict[str, str],
     debug: bool = False,
-) -> Path:
+) -> tuple[Path, str]:
     env = environment.copy()
     # build.bat reads DOBBYVPN_DEBUG: set it for debug, never inherit it for release.
     if debug:
@@ -999,6 +1008,10 @@ def _build_windows_msi(
         env=env,
     )
     env["PATH"] = str(wix_tools) + os.pathsep + env.get("PATH", "")
+    probe = _run("WiX version", [str(wix_tools / "wix.exe"), "--version"], cwd=installer, env=env, capture=True)
+    wix_lines = [line.strip() for line in (probe.stdout or b"").decode("utf-8", "replace").splitlines() if line.strip()]
+    if not wix_lines:
+        raise DesktopPlatformError("toolchain probe produced no output: wix")
     _run(
         "install WiX Util extension",
         [str(wix_tools / "wix.exe"), "extension", "add", f"WixToolset.Util.wixext/{WIX_VERSION}"],
@@ -1039,7 +1052,7 @@ def _build_windows_msi(
     finally:
         if log_path.exists():
             _emit_file("Windows MSI build log", log_path)
-    return package
+    return package, wix_lines[0]
 
 
 def _verify_msi(package: Path, version: str, env: dict[str, str], debug: bool = False) -> None:
