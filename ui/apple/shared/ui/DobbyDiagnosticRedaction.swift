@@ -38,8 +38,11 @@ enum DobbyDiagnosticRedaction {
     }
 
     private static func expression(_ pattern: String) -> NSRegularExpression {
-        // Every pattern is a constant mirrored from the existing redactor.
-        try! NSRegularExpression(pattern: pattern)
+        do {
+            return try NSRegularExpression(pattern: pattern)
+        } catch {
+            preconditionFailure("Invalid diagnostic redaction pattern")
+        }
     }
 
     private static func replacing(
