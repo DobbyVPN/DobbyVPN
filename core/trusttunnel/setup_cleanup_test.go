@@ -28,15 +28,15 @@ func TestEndpointTCPSetupExpiresWhileForwarderLives(t *testing.T) {
 	f := &endpointForwarder{ctx: ctx, cancel: cancel, tcp: tcp, udp: udp, address: "192.0.2.1:443",
 		connections: make(map[*endpointConn]struct{}), peers: make(map[string]*endpointConn),
 		setupContext: func(parent context.Context) (context.Context, context.CancelFunc) {
-			ctx, cancel := context.WithCancel(parent)
+			setupCtx, setupCancel := context.WithCancel(parent)
 			go func() {
 				select {
 				case <-expire:
-					cancel()
-				case <-ctx.Done():
+					setupCancel()
+				case <-setupCtx.Done():
 				}
 			}()
-			return ctx, cancel
+			return setupCtx, setupCancel
 		},
 		dialTCP: func(ctx context.Context, _ *dnscache.Cache, _, _ string) (net.Conn, error) {
 			started <- ctx
@@ -48,7 +48,7 @@ func TestEndpointTCPSetupExpiresWhileForwarderLives(t *testing.T) {
 	f.workers.Add(1)
 	go f.acceptTCP()
 	defer f.Close()
-	local, err := net.Dial("tcp", f.localAddress())
+	local, err := (&net.Dialer{}).DialContext(ctx, "tcp", f.localAddress())
 	if err != nil {
 		t.Fatal(err)
 	}

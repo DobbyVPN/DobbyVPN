@@ -14,6 +14,7 @@ import (
 
 	"core/common"
 	"core/dnscache"
+
 	"golang.getoutline.org/sdk/transport"
 	"golang.org/x/net/proxy"
 )
@@ -89,7 +90,7 @@ func TestSuccessfulSetupSurvivesFormerBudget(t *testing.T) {
 }
 
 func TestCancelledSOCKSClientHeldWebSocketExpires(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,20 +98,20 @@ func TestCancelledSOCKSClientHeldWebSocketExpires(t *testing.T) {
 	request := make(chan struct{})
 	peerDone := make(chan error, 1)
 	go func() {
-		conn, err := listener.Accept()
-		if err != nil {
-			peerDone <- err
+		conn, acceptErr := listener.Accept()
+		if acceptErr != nil {
+			peerDone <- acceptErr
 			return
 		}
 		defer conn.Close()
 		reader := bufio.NewReader(conn)
-		if _, err = http.ReadRequest(reader); err != nil {
-			peerDone <- err
+		if _, readErr := http.ReadRequest(reader); readErr != nil {
+			peerDone <- readErr
 			return
 		}
 		close(request)
-		_, err = reader.ReadByte()
-		peerDone <- err
+		_, readErr := reader.ReadByte()
+		peerDone <- readErr
 	}()
 	cache := dnscache.New()
 	defer cache.Close()

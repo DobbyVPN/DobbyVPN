@@ -15,6 +15,7 @@ import (
 	"core/iprange"
 	"core/protocol"
 	"core/sessionapi"
+
 	M "github.com/xjasonlyu/tun2socks/v2/metadata"
 )
 
@@ -35,7 +36,7 @@ func TestProtocolEndpointsDoNotAuthorizeApplicationBypass(t *testing.T) {
 		for generation := uint64(1); generation <= 2; generation++ {
 			profile := sessionapi.RuntimeProfile{Config: protocol.Config{TrustTunnel: map[string]any{"endpoint": true}}}
 			if excluded {
-				var ranges []iprange.Range
+				ranges := make([]iprange.Range, 0, len(current))
 				for _, host := range current {
 					address := netip.MustParseAddr(host)
 					ranges = append(ranges, iprange.Range{First: address, Last: address})

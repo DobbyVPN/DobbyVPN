@@ -13,8 +13,8 @@ func TestCleanupJoinsAcrossDeadlinesAndConcurrentCallers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var c Cleanup
 		var calls atomic.Int32
-		held := make(chan struct{})
-		cleanup := func() error { calls.Add(1); <-held; return nil }
+		held := make(chan error)
+		cleanup := func() error { calls.Add(1); return <-held }
 		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 		defer cancel()
 		if err := c.CloseContext(ctx, cleanup); !errors.Is(err, context.DeadlineExceeded) {
