@@ -81,14 +81,6 @@ val releaseVersionCode: Int = nonBlankGradleProperty("android.injected.version.c
     .orElse(nonBlankGradleProperty("versionCode")).map(String::toInt).get()
     ?: error("versionCode is required for the Android manifest")
 val sourceCommit = providers.gradleProperty("projectRepositoryCommit").getOrElse("N/A")
-val requestedLocalBuild = providers.environmentVariable("DOBBYVPN_BUILD_LOCAL").orElse("0").get()
-val requestedTestSeams = providers.environmentVariable("DOBBYVPN_BUILD_TEST_SEAMS").orElse("0").get()
-check(requestedLocalBuild in setOf("0", "1")) { "DOBBYVPN_BUILD_LOCAL must be 0 or 1" }
-check(requestedTestSeams in setOf("0", "1")) { "DOBBYVPN_BUILD_TEST_SEAMS must be 0 or 1" }
-val testSeamsBuild = requestedTestSeams == "1"
-check(!testSeamsBuild || requestedLocalBuild == "1") {
-    "the Android test-seams tag is allowed only for an explicit local build"
-}
 val copyLicenseAssets by tasks.registering(GeneratedSourceSync::class) {
     from(repoRoot) {
         include("LICENSE", "THIRD_PARTY_NOTICES", "LICENSES/**")
@@ -213,7 +205,6 @@ val backendTasks = listOf("release", "debug").flatMap { variant ->
             inputs.property("ndkVersion", pinnedAndroidNdkVersion)
             inputs.file(ndkHome.map { File(it, "source.properties") })
                 .withPropertyName("ndkRevision")
-            inputs.property("testSeamsBuild", testSeamsBuild)
             outputs.file(layout.buildDirectory.file("generated/go-libs/$variant/$androidAbi/libdobby_vpn.so"))
             doFirst {
                 check(ndkHome.get().isNotBlank()) {
@@ -250,9 +241,7 @@ val backendTasks = listOf("release", "debug").flatMap { variant ->
                 goCache.mkdirs()
                 goTemp.mkdirs()
                 val goBuild = mutableListOf(goBinary.get(), "build", "-buildmode=c-shared")
-                if (!testSeamsBuild) {
-                    goBuild.add("-tags=android,accessibility,static")
-                }
+                goBuild.add("-tags=android,accessibility,static")
                 goBuild.add("-trimpath")
                 if (variant == "debug") {
                     goBuild.add("-gcflags=all=-N -l")
@@ -278,14 +267,7 @@ val backendTasks = listOf("release", "debug").flatMap { variant ->
                 environment("GO111MODULE", "on")
                 environment("GOENV", "off")
                 environment("GOTOOLCHAIN", "local")
-                environment(
-                    "GOFLAGS",
-                    if (testSeamsBuild) {
-                        "-trimpath -buildvcs=false -tags=android,accessibility,static,dobbyvpn_test_seams"
-                    } else {
-                        "-trimpath -buildvcs=false"
-                    },
-                )
+                environment("GOFLAGS", "-trimpath -buildvcs=false")
                 environment("GOCACHE", goCache.absolutePath)
                 environment("GOTMPDIR", goTemp.absolutePath)
                 // Gradle inherits the caller's environment. Clear every

@@ -18,7 +18,6 @@ symbols_output=''
 source_repository='DobbyVPN/DobbyVPN'
 local_build=0
 single_build=0
-test_seams=0
 trusted_archive_source=0
 release_provenance_requested=0
 gradle_archive=''
@@ -45,7 +44,6 @@ while (($#)); do
     --go-binary) go_binary=$2; shift 2 ;;
     --local) local_build=1; shift ;;
     --single-build) single_build=1; shift ;;
-    --test-seams) test_seams=1; shift ;;
     --trusted-archive-source) trusted_archive_source=1; shift ;;
     --source-repository) source_repository=$2; release_provenance_requested=1; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -63,10 +61,6 @@ source_root=$(cd -- "$source_root" && pwd -P)
   echo 'source tree must be a full lowercase Git tree identity' >&2
   exit 2
 }
-if [[ "$test_seams" == 1 && ( "$local_build" != 1 || -n "$source_sha" || -n "$source_tree" || "$trusted_archive_source" == 1 || "$release_provenance_requested" == 1 ) ]]; then
-  echo '--test-seams requires --local and cannot use source identities, archived/trusted source, or Release provenance outputs' >&2
-  exit 2
-fi
 if [[ "$local_build" == 1 && ( -n "$source_tree" || "$trusted_archive_source" == 1 ) ]]; then
   echo '--local cannot be combined with an archived source tree' >&2
   exit 2
@@ -212,10 +206,6 @@ go_path=${GOPATH:-}
 }
 unset GOROOT
 export GOPATH="$go_path" GOFLAGS='-trimpath -buildvcs=false' GOTOOLCHAIN='local'
-# Gradle owns the Go backend Exec tasks and overrides their environment. Pass
-# this explicit mode from the driver so only --local --test-seams adds the Go
-# build tag; inherited values cannot opt Release builds into test code.
-export DOBBYVPN_BUILD_LOCAL="$local_build" DOBBYVPN_BUILD_TEST_SEAMS="$test_seams"
 expected_go_version="go$(tr -d '[:space:]' < "$source_root/.go-version")"
 go_version=$("$go_bin" env GOVERSION | tee_stderr)
 [[ "$go_version" == "$expected_go_version" ]] || { echo 'Go version does not match .go-version' >&2; exit 2; }

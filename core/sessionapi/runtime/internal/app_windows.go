@@ -58,7 +58,6 @@ func (app *App) Run(ctx context.Context, initResult chan<- error) (runErr error)
 		signalInit(initResult, err)
 		return err
 	}
-	app.UplinkInterface = physical.Name
 	protected_dialer.SetPhysicalInterfaces(ipv4, ipv6)
 	ownedEngine, err = tunnel.StartOwnedEngine(platform_engine.EngineConfig{FD: -1, UplinkIface: physical.Name})
 	app.Engine = ownedEngine

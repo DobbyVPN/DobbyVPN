@@ -1012,7 +1012,6 @@ def build_service(
     debug: bool = False,
     output_path: Path | None = None,
     runtime_dir: Path | None = None,
-    recovery_stop_marker: Path | None = None,
 ) -> Path:
     target_arch = arch or default_service_arch(target_platform)
     go = go_executable or prepare_toolchain(target_platform, skip_deps)
@@ -1065,11 +1064,6 @@ def build_service(
                 f" -linkmode=external -extldflags "
                 f"'-mmacosx-version-min={MACOS_MINIMUM_SYSTEM_VERSION} -lc++'"
             )
-        if recovery_stop_marker is not None:
-            if "dobbyvpn_test_seams" not in build_tags:
-                fail("a recovery Stop marker requires the test-seams build tag")
-            assignment = f"core/sessionapi/runtime.TestRecoveryStopMarker={recovery_stop_marker}"
-            ldflags += f" -X {_quote_go_ldflags_token(assignment)}"
         if target_platform == "linux":
             bridge_search_path = f"-L{GO_MODULE_DIR}"
             runtime_search_path = f"-L{linux_libcxx_runtime}"
@@ -1128,17 +1122,6 @@ def go_build_identity(debug: bool) -> str:
     configuration = "Debug" if debug else "Release"
     return (f"-buildid= -X core/buildinfo.Version={read_version()}"
             f" -X core/buildinfo.Commit={commit} -X core/buildinfo.Configuration={configuration}")
-
-
-def _quote_go_ldflags_token(value: str) -> str:
-    """Quote one token for Go's quoted.Split parser used by -ldflags."""
-    if not any(character.isspace() for character in value):
-        return value
-    if "'" not in value:
-        return f"'{value}'"
-    if '"' not in value:
-        return f'"{value}"'
-    fail("Go linker values cannot contain both quote types when they include whitespace")
 
 
 def read_version() -> str:

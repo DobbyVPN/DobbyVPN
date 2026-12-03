@@ -357,7 +357,7 @@ func (c *truncatedDNSConn) SetWriteDeadline(t time.Time) error { return nil }
 
 // Open implements protocol.ProtocolDevice. The SOCKS5 server is already started
 // by NewOutlineDevice, so this is a no-op.
-func (d *OutlineDevice) Open(routingTableID int, uplinkIface string) error {
+func (d *OutlineDevice) Open() error {
 	if d == nil {
 		return errors.New("outline device is not initialized")
 	}

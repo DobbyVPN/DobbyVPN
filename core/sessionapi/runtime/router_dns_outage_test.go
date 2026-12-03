@@ -49,9 +49,9 @@ func (r *hangingRouterDNS) resolve(ctx context.Context, host string) ([]net.IPAd
 // server address it reached.
 type outlineServerDevice struct{ conn net.Conn }
 
-func (d *outlineServerDevice) Open(int, string) error { return nil }
-func (d *outlineServerDevice) GetProxyAddr() string   { return "127.0.0.1:1" }
-func (d *outlineServerDevice) Close() error           { return d.conn.Close() }
+func (d *outlineServerDevice) Open() error          { return nil }
+func (d *outlineServerDevice) GetProxyAddr() string { return "127.0.0.1:1" }
+func (d *outlineServerDevice) Close() error         { return d.conn.Close() }
 func (d *outlineServerDevice) UpstreamIPs() []net.IP {
 	return []net.IP{d.conn.RemoteAddr().(*net.TCPAddr).IP}
 }
@@ -78,7 +78,6 @@ func (idleCore) Attach(context.Context, uint64, string, *dnscache.Cache, *tunnel
 	return nil
 }
 func (idleCore) Detach(context.Context, uint64) error { return nil }
-func (idleCore) ProtocolParameters() (int, string)    { return 0, "" }
 
 // The router's DNS stops answering for a minute -> the VPN still connects to
 // its server, and an ExcludeIPs host is not routed to a remembered old address.

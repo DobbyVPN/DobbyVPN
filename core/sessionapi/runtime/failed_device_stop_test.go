@@ -36,7 +36,6 @@ func (*protectionCore) Attach(context.Context, uint64, string, *dnscache.Cache, 
 	return nil
 }
 func (*protectionCore) Detach(context.Context, uint64) error { return nil }
-func (*protectionCore) ProtocolParameters() (int, string)    { return 0, "" }
 
 func waitSnapshot(t *testing.T, m *sessionapi.Manager, id string, done func(sessionapi.SnapshotResult) bool) sessionapi.SnapshotResult {
 	t.Helper()
