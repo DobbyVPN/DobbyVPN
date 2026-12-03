@@ -235,7 +235,9 @@ func dropServicePermissionErrors(err error, paths map[string]bool) (bool, error)
 }
 
 func reportLogsFailure(err error, backend string) int {
-	if runtime.GOOS == "linux" {
+	var remote *controljson.CallError
+	permissionDenied := errors.As(err, &remote) && remote.Code == controljson.PermissionDeniedCode
+	if runtime.GOOS == "linux" && !permissionDenied {
 		if hint := permissionHint(err, backend); hint != "" {
 			fmt.Fprintln(os.Stderr, hint)
 		}

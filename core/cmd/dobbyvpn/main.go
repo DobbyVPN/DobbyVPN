@@ -37,6 +37,8 @@ const (
 	exitConnect = 3
 	// exitRuntime: the operation failed (including a timeout).
 	exitRuntime = 4
+	// exitPermission: the service rejected the caller's authorization.
+	exitPermission = 5
 	// exitConflict: the accepted configuration or session generation changed.
 	exitConflict             = 8
 	stderrLabel              = "stderr"
@@ -731,12 +733,18 @@ func reportFailure(err error) int {
 	}
 	var remote *controljson.CallError
 	if errors.As(err, &remote) {
-		if remote.Code == string(sessionapi.FailureConflict) || remote.Code == string(sessionapi.FailureInvalidArgument) {
+		rejectedExit := exitRuntime
+		switch remote.Code {
+		case string(sessionapi.FailureConflict):
+			rejectedExit = exitConflict
+		case string(sessionapi.FailureInvalidArgument):
+			rejectedExit = exitArgs
+		case controljson.PermissionDeniedCode:
+			rejectedExit = exitPermission
+		}
+		if rejectedExit != exitRuntime {
 			fmt.Fprintf(os.Stderr, "dobby-cli: operation rejected failureCode=%s failureMessage=%q\n", remote.Code, remote.Message)
-			if remote.Code == string(sessionapi.FailureConflict) {
-				return exitConflict
-			}
-			return exitArgs
+			return rejectedExit
 		}
 	}
 	if applicationlog.IsInitialized() {
@@ -767,5 +775,6 @@ func usage(message string) int {
 func printHelp() {
 	fmt.Println("dobby-cli configure <file-or-https-url|-> | start (--auto | --profile <index>) [--session-id <id> --config-digest <digest>] | stop [--session-id <id> --generation <number>] | snapshot | logs [--follow] | logs export <new-file> | logs upload | logs clear | external-ip")
 	fmt.Println("configure -: read the HTTPS subscription URL or TOML profile from stdin (keeps the URL out of the process list).")
-	fmt.Println("Exit codes: 0 success; 2 invalid command line or rejected configuration source; 3 Dobby VPN service unavailable; 4 operation failed; 8 conflict (state changed, take a new snapshot).")
+	fmt.Println("Installed-user-pinned services: run dobby-cli as the user Dobby VPN was installed for, without sudo or another account.")
+	fmt.Println("Exit codes: 0 success; 2 invalid command line or rejected configuration source; 3 Dobby VPN service unavailable; 4 operation failed; 5 permission denied; 8 conflict (state changed, take a new snapshot).")
 }

@@ -22,7 +22,16 @@ import (
 
 var errWrongLocalConnection = errors.New("control plane accepted a non-Unix connection")
 
-var errPeerUIDNotInstalled = errors.New("control peer UID is not the installed user")
+type peerUIDMismatchError struct {
+	peerUID, expectedUID int
+}
+
+func (e *peerUIDMismatchError) Error() string {
+	if e.peerUID == 0 {
+		return fmt.Sprintf("run dobby-cli as the user Dobby VPN was installed for (uid %d), not root (uid 0); do not use sudo or another account", e.expectedUID)
+	}
+	return fmt.Sprintf("run dobby-cli as the user Dobby VPN was installed for (uid %d), not uid %d; do not use sudo or another account", e.expectedUID, e.peerUID)
+}
 
 // configuredPeerUID reports the peer UID pinned by the service environment.
 func configuredPeerUID() (uid int, pinned bool, err error) {
@@ -78,13 +87,13 @@ func authorizePeer(uid int) error {
 	}
 	if pinned {
 		if uid != expected {
-			return errPeerUIDNotInstalled
+			return &peerUIDMismatchError{peerUID: uid, expectedUID: expected}
 		}
 		return nil
 	}
-	if currentUID() != 0 {
-		if uid != currentUID() {
-			return fmt.Errorf("control peer UID is not the service user")
+	if serviceUID := currentUID(); serviceUID != 0 {
+		if uid != serviceUID {
+			return &peerUIDMismatchError{peerUID: uid, expectedUID: serviceUID}
 		}
 		return nil
 	}
@@ -198,12 +207,23 @@ func DialDesktopControl(ctx context.Context) (net.Conn, error) {
 	return (&net.Dialer{}).DialContext(ctx, "unix", path)
 }
 
-func AuthenticateLocalPeer(conn net.Conn) error {
-	uid, err := peerUID(conn)
+func AuthenticateLocalPeer(conn net.Conn) (map[string]any, error) {
+	uid, pid, err := peerCredentials(conn)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return authorizePeer(uid)
+	if err := authorizePeer(uid); err != nil {
+		fields := map[string]any{"peer_uid": uid}
+		if pid >= 0 {
+			fields["peer_pid"] = pid
+		}
+		var mismatch *peerUIDMismatchError
+		if errors.As(err, &mismatch) {
+			fields["expected_uid"] = mismatch.expectedUID
+		}
+		return fields, err
+	}
+	return nil, nil
 }
 
 // listenOwnerUID is the chown target for the control socket, or -1 for the

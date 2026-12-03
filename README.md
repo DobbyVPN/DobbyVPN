@@ -276,6 +276,7 @@ ends that generation. Session commands always emit JSON.
 | 2 | Wrong command line or options, or a rejected configuration source. |
 | 3 | The Dobby VPN service is unavailable: it is stopped, not installed, or access to it was denied. The message names the check to run, and JSON commands print the failure code `SERVICE_UNAVAILABLE`. |
 | 4 | The operation failed, including timeouts and failures reported by the service. |
+| 5 | The service rejected the caller's authorization (`PERMISSION_DENIED`). For installed-user-pinned services, run as the user Dobby VPN was installed for, without sudo or another account. Unpinned headless Linux services still allow root. |
 | 8 | Conflict: the accepted configuration or the session generation changed; take a new `snapshot` and retry. |
 
 The command line is checked before anything is written or connected, so a typo
