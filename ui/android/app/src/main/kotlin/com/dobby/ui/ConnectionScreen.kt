@@ -72,6 +72,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -103,6 +104,7 @@ import androidx.core.view.ViewCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.dobby.presentation.shownError
+import com.dobby.vpn.R
 import kotlinx.coroutines.flow.first
 
 internal val Paper = Color(0xFFD9D2C9)
@@ -715,6 +717,8 @@ private fun ErrorDialog(controller: SessionController) {
     LaunchedEffect(controller.rawErrors, controller.state.session.sessionId) { controller.forgetClearedErrors() }
     val detail = shownError(errors, controller.dismissedErrors) ?: return
     val loadFailed = detail == controller.state.loadError
+    val noNetwork = !loadFailed && detail == controller.state.session.failure &&
+        controller.state.session.failureCode == "NO_NETWORK"
     val protectedFailure = controller.isProtectedFailure
     val showStop = controller.state.session.primaryAction == "STOP" && controller.state.session.vpnActive
     val close = { controller.dismissError(detail) }
@@ -733,7 +737,11 @@ private fun ErrorDialog(controller: SessionController) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 SockIcon(holey = true, width = 26.dp)
                 Text(
-                    if (loadFailed) "Couldn't load the subscription" else "Something went wrong",
+                    when {
+                        loadFailed -> "Couldn't load the subscription"
+                        noNetwork -> stringResource(R.string.connection_error_no_network_title)
+                        else -> "Something went wrong"
+                    },
                     color = Ink,
                     fontSize = 18.sp,
                     lineHeight = 22.sp,
@@ -749,7 +757,15 @@ private fun ErrorDialog(controller: SessionController) {
                     modifier = Modifier.padding(top = 8.dp),
                 )
             }
-            Row(
+            if (noNetwork) {
+                Text(
+                    stringResource(R.string.connection_error_no_network_message),
+                    color = Muted,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+            } else Row(
                 Modifier.weight(1f, fill = false).padding(top = 10.dp)
                     .heightIn(max = 240.dp)
                     .fillMaxWidth()
