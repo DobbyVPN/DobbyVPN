@@ -64,7 +64,7 @@ func (c *proxyLegConn) noticeError(direction string, err error) {
 		return
 	}
 	class := common.StreamErrorClass(err)
-	if class == "fin" || class == "closed" {
+	if class == common.StreamClassFin || class == common.StreamClassClosed {
 		return
 	}
 	if !c.first.CompareAndSwap(false, true) {
@@ -86,7 +86,7 @@ func (c *proxyLegConn) noticeError(direction string, err error) {
 // records already cover, so the dependency's own line can stay at debug.
 func routineStreamEnd(err error) bool {
 	switch common.StreamErrorClass(err) {
-	case "fin", "rst", "timeout", "closed":
+	case common.StreamClassFin, common.StreamClassRST, common.StreamClassTimeout, common.StreamClassClosed:
 		return true
 	}
 	return false
@@ -96,7 +96,7 @@ func routineStreamEnd(err error) bool {
 // closed sockets are routine; timeouts are not.
 func routineUDPFailure(err error) bool {
 	switch common.StreamErrorClass(err) {
-	case "rst", "closed":
+	case common.StreamClassRST, common.StreamClassClosed:
 		return true
 	}
 	return false

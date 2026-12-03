@@ -38,6 +38,8 @@ func classifyXrayMessage(severity xrayLog.Severity, content string) xrayLog.Seve
 				return xrayLog.Severity_Warning
 			}
 			return xrayLog.Severity_Debug
+		case xrayLog.Severity_Debug, xrayLog.Severity_Unknown:
+			return severity
 		default:
 			return severity
 		}

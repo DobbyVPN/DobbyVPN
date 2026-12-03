@@ -68,6 +68,12 @@ const (
 	udpAssociationIdleTimeout = 10 * time.Second
 	flowProtocolTCP           = "tcp"
 	flowProtocolUDP           = "udp"
+	routeVPN                  = "VPN"
+	routeDirect               = "DIRECT"
+	initiatorApp              = "app"
+	initiatorEngine           = "engine"
+	initiatorUpstream         = "upstream"
+	initiatorUnknown          = "unknown"
 )
 
 type DobbyProxy struct {
@@ -114,7 +120,7 @@ func logicalFamily(metadata *M.Metadata) string {
 	if ip.Is6() {
 		return "ipv6"
 	}
-	return "unknown"
+	return initiatorUnknown
 }
 
 func (t *trafficCounter) observeRead(n int, err error, started time.Time, identity flowIdentity) {
@@ -164,15 +170,29 @@ const (
 )
 
 // terminalClasses maps an upstream observation to its compact terminal code.
-var terminalClasses = []string{"fin", "rst", "timeout", "closed", "error"}
+var terminalClasses = []string{common.StreamClassFin, common.StreamClassRST, common.StreamClassTimeout, common.StreamClassClosed, common.StreamClassError}
+
+const (
+	terminalClassFin = iota
+	terminalClassRST
+	terminalClassTimeout
+	terminalClassClosed
+	terminalClassError
+)
 
 func terminalUpstreamCode(class string) uint32 {
-	for index, candidate := range terminalClasses {
-		if candidate == class {
-			return terminalUpstream + uint32(index)
-		}
+	switch class {
+	case common.StreamClassFin:
+		return terminalUpstream + terminalClassFin
+	case common.StreamClassRST:
+		return terminalUpstream + terminalClassRST
+	case common.StreamClassTimeout:
+		return terminalUpstream + terminalClassTimeout
+	case common.StreamClassClosed:
+		return terminalUpstream + terminalClassClosed
+	default:
+		return terminalUpstream + terminalClassError
 	}
-	return terminalUpstream + uint32(len(terminalClasses)-1)
 }
 
 // noteTerminal records the first meaningful stream ending without allocating
@@ -183,7 +203,7 @@ func (c *trackedConn) noteTerminal(err error) {
 		return
 	}
 	class := common.StreamErrorClass(err)
-	if class == "closed" {
+	if class == common.StreamClassClosed {
 		return
 	}
 	c.noteUpstreamEnd(class)
@@ -193,7 +213,7 @@ func (c *trackedConn) noteUpstreamEnd(class string) {
 	next := terminalUpstreamCode(class)
 	for {
 		current := c.terminal.Load()
-		if current >= terminalUpstream || (current == terminalAppFin && class == "fin") {
+		if current >= terminalUpstream || (current == terminalAppFin && class == common.StreamClassFin) {
 			return
 		}
 		if c.terminal.CompareAndSwap(current, next) {
@@ -206,21 +226,21 @@ func (c *trackedConn) noteAppFin() {
 	c.terminal.CompareAndSwap(terminalNone, terminalAppFin)
 }
 
-func (c *trackedConn) ending() (string, string) {
+func (c *trackedConn) ending() (initiator, class string) {
 	if current := c.terminal.Load(); current >= terminalUpstream {
-		return "upstream", terminalClasses[current-terminalUpstream]
+		return initiatorUpstream, terminalClasses[current-terminalUpstream]
 	} else if current == terminalAppFin {
-		return "app", "fin"
+		return initiatorApp, common.StreamClassFin
 	}
 	if c.owner != nil && c.owner.isSealed() {
-		return "engine", "closed"
+		return initiatorEngine, common.StreamClassClosed
 	}
 	// No read, write or half-close observation explains this close.
-	return "unknown", "closed"
+	return initiatorUnknown, common.StreamClassClosed
 }
 
 func (c *trackedConn) leg() string {
-	if c.route == "DIRECT" {
+	if c.route == routeDirect {
 		return "direct"
 	}
 	return "local_socks"
@@ -275,7 +295,7 @@ func (c *trackedConn) Close() error {
 		logf(Category, "[Router] TCP closed %s lifetime=%s %s initiator=%s class=%s leg=%s activeTCP=%d", c.identity(), time.Since(c.started), c.traffic.summary(), initiator, class, c.leg(), active)
 	}
 	switch class {
-	case "rst", "timeout", "error":
+	case common.StreamClassRST, common.StreamClassTimeout, common.StreamClassError:
 		if ok, exhaustedNow := c.notice.Take(); ok {
 			record(log.Infof)
 		} else {
@@ -468,9 +488,9 @@ func (p *DobbyProxy) DialContext(ctx context.Context, metadata *M.Metadata) (net
 	dest := metadata.DestinationAddress()
 	attempt := p.tcpDialAttempt.Add(1)
 
-	route, px := "VPN", p.vpn
+	route, px := routeVPN, p.vpn
 	if p.bypass.IsBypass(metadata) {
-		route, px = "DIRECT", p.direct
+		route, px = routeDirect, p.direct
 	}
 	log.Debugf(Category, "[Router] TCP dial begin %s stats={%s}", flowIdentity{p.generation, attempt, flowProtocolTCP, logicalFamily(metadata), route, dest}, p.flowStats())
 	return p.dialTCPRoute(ctx, metadata, route, px, attempt, dest, start)
@@ -490,31 +510,7 @@ func (p *DobbyProxy) dialTCPRoute(ctx context.Context, metadata *M.Metadata, rou
 	conn, err := px.DialContext(ctx, metadata)
 	if err != nil {
 		release()
-		class := "dial"
-		var dialErr *socksDialError
-		if errors.As(err, &dialErr) {
-			class = dialErr.stage
-		}
-		routine := p.flows.isSealed() || ctx.Err() != nil || errors.Is(err, net.ErrClosed)
-		initiator := "unknown"
-		if routine {
-			initiator = "engine"
-		}
-		record := func(logf func(string, string, ...any)) {
-			logf(Category, "[Router] TCP dial error %s elapsed=%s stats={%s} class=%s initiator=%s bytesUp=0 bytesDown=0 err=%v",
-				flowIdentity{p.generation, attempt, flowProtocolTCP, logicalFamily(metadata), route, dest},
-				time.Since(start), p.flowStats(), class, initiator, err)
-		}
-		if routine {
-			record(log.Debugf)
-		} else if ok, exhaustedNow := p.notice.Take(); ok {
-			record(log.Infof)
-		} else {
-			record(log.Debugf)
-			if exhaustedNow {
-				log.Infof(Category, "[Router] stream diagnostics suppressed after %d records generation=%d", streamNoticeLimit, p.generation)
-			}
-		}
+		p.recordDialError(ctx, err, flowIdentity{p.generation, attempt, flowProtocolTCP, logicalFamily(metadata), route, dest}, time.Since(start))
 		return nil, err
 	}
 	log.Debugf(Category, "[Router] TCP dial OK %s elapsed=%s local=%s remote=%s stats={%s}", flowIdentity{p.generation, attempt, flowProtocolTCP, logicalFamily(metadata), route, dest}, time.Since(start), conn.LocalAddr(), conn.RemoteAddr(), p.flowStats())
@@ -528,14 +524,44 @@ func (p *DobbyProxy) dialTCPRoute(ctx context.Context, metadata *M.Metadata, rou
 	return tracked, nil
 }
 
+// recordDialError classifies a failed local SOCKS establishment. Routine
+// cancellations stay at debug; other failures use the generation budget.
+func (p *DobbyProxy) recordDialError(ctx context.Context, err error, identity flowIdentity, elapsed time.Duration) {
+	class := "dial"
+	var dialErr *socksDialError
+	if errors.As(err, &dialErr) {
+		class = dialErr.stage
+	}
+	routine := p.flows.isSealed() || ctx.Err() != nil || errors.Is(err, net.ErrClosed)
+	initiator := initiatorUnknown
+	if routine {
+		initiator = initiatorEngine
+	}
+	message := fmt.Sprintf("[Router] TCP dial error %s elapsed=%s stats={%s} class=%s initiator=%s bytesUp=0 bytesDown=0 err=%v",
+		identity, elapsed, p.flowStats(), class, initiator, err)
+	if routine {
+		log.Debugf(Category, "%s", message)
+		return
+	}
+	ok, exhaustedNow := p.notice.Take()
+	if ok {
+		log.Infof(Category, "%s", message)
+	} else {
+		log.Debugf(Category, "%s", message)
+	}
+	if exhaustedNow {
+		log.Infof(Category, "[Router] stream diagnostics suppressed after %d records generation=%d", streamNoticeLimit, p.generation)
+	}
+}
+
 func (p *DobbyProxy) DialUDP(metadata *M.Metadata) (net.PacketConn, error) {
 	start := time.Now()
 	dest := metadata.DestinationAddress()
 	attempt := p.udpDialAttempt.Add(1)
 
-	route, px := "VPN", p.vpn
+	route, px := routeVPN, p.vpn
 	if p.bypass.IsBypass(metadata) {
-		route, px = "DIRECT", p.direct
+		route, px = routeDirect, p.direct
 	}
 	log.Debugf(Category, "[Router] UDP dial begin %s stats={%s}", flowIdentity{p.generation, attempt, flowProtocolUDP, logicalFamily(metadata), route, dest}, p.flowStats())
 	return p.dialUDPRoute(metadata, route, px, attempt, dest, start)

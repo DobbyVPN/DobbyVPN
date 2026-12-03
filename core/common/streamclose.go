@@ -12,6 +12,16 @@ import (
 // resetTexts are the platform error wordings a reset or aborted write can
 // carry when it is not an errors.Is match. They stay in one place so every
 // stream diagnostic classifies the same way.
+// Stream error classes are fixed tokens: callers add dial and handshake at
+// their own sites, and no record echoes the underlying error text.
+const (
+	StreamClassFin     = "fin"
+	StreamClassRST     = "rst"
+	StreamClassTimeout = "timeout"
+	StreamClassClosed  = "closed"
+	StreamClassError   = "error"
+)
+
 var resetTexts = []string{
 	"connection reset by peer",
 	"forcibly closed by the remote host",
@@ -24,21 +34,21 @@ var resetTexts = []string{
 // addresses or text.
 func StreamErrorClass(err error) string {
 	if err == nil {
-		return "closed"
+		return StreamClassClosed
 	}
 	if errors.Is(err, io.EOF) {
-		return "fin"
+		return StreamClassFin
 	}
 	if errors.Is(err, net.ErrClosed) {
-		return "closed"
+		return StreamClassClosed
 	}
 	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
-		return "rst"
+		return StreamClassRST
 	}
 	text := strings.ToLower(err.Error())
 	for _, wording := range resetTexts {
 		if strings.Contains(text, wording) {
-			return "rst"
+			return StreamClassRST
 		}
 	}
 	// The Timeout method is tested directly rather than through net.Error:
@@ -46,9 +56,9 @@ func StreamErrorClass(err error) string {
 	// Temporary.
 	var timeout interface{ Timeout() bool }
 	if errors.As(err, &timeout) && timeout.Timeout() {
-		return "timeout"
+		return StreamClassTimeout
 	}
-	return "error"
+	return StreamClassError
 }
 
 // NoticeBudget bounds how many noteworthy diagnostic records one engine
@@ -66,7 +76,7 @@ func NewNoticeBudget(limit int64) *NoticeBudget {
 
 // Take reports whether the caller may log at its noteworthy level and whether
 // this call is the one that exhausted the budget. A nil budget is unlimited.
-func (b *NoticeBudget) Take() (ok bool, exhaustedNow bool) {
+func (b *NoticeBudget) Take() (ok, exhaustedNow bool) {
 	if b == nil {
 		return true, false
 	}
