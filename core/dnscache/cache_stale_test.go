@@ -553,7 +553,7 @@ func TestBackgroundQueryIsBoundToCurrentRevision(t *testing.T) {
 	old := cache.revision
 	cache.mu.RUnlock()
 	cache.NetworkChanged()
-	if r := cache.startRefresh(cache.resolver, "network-a", "endpoint.example", old); r != nil {
+	if r, _ := cache.startRefresh(cache.resolver, "network-a", "endpoint.example", old); r != nil {
 		t.Fatal("a query of a replaced revision must not be registered")
 	}
 	if _, ok := cache.ofRevision([]net.IPAddr{{IP: net.ParseIP("192.0.2.1")}}, old); ok {
