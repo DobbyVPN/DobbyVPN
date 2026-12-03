@@ -21,28 +21,7 @@ var perConnectionPrefixes = []string{
 // reasons must survive the bridge threshold.
 func isStreamEndMessage(content string) bool {
 	body := strings.ToLower(content)
-	if strings.Contains(body, "connection ends") || strings.Contains(body, "failed to process outbound traffic") {
-		return true
-	}
-	// Some transport failures arrive without the handler's wrapping text.
-	for _, failure := range []string{
-		"connection reset by peer",
-		"forcibly closed by the remote host",
-		"rst_stream",
-		"broken pipe",
-		"aborted by the software",
-		"i/o timeout",
-		"connection refused",
-		"no route to host",
-		"network is unreachable",
-		"handshake failure",
-		"handshake error",
-	} {
-		if strings.Contains(body, failure) {
-			return true
-		}
-	}
-	return false
+	return strings.Contains(body, "connection ends") || strings.Contains(body, "failed to process outbound traffic")
 }
 
 // classifyXrayMessage returns the severity Xray's message should be logged at.

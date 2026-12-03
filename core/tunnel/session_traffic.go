@@ -55,10 +55,16 @@ func (s *sessionTraffic) run(ticks <-chan time.Time) {
 		case <-s.done:
 			return
 		case <-ticks:
-			log.Infof(Category, "[Router] session traffic session=%s network_generation=%d bytesUp=%d bytesDown=%d",
-				s.session, s.networkGeneration, s.up.Load(), s.down.Load())
+			s.periodic()
 		}
 	}
+}
+
+// periodic writes the current totals so a tick and a direct observation share
+// one format.
+func (s *sessionTraffic) periodic() {
+	log.Infof(Category, "[Router] session traffic session=%s network_generation=%d bytesUp=%d bytesDown=%d",
+		s.session, s.networkGeneration, s.up.Load(), s.down.Load())
 }
 
 // finish stops the periodic records, joins the ticker, and writes the one
