@@ -140,8 +140,11 @@ On Linux and other desktop platforms, use `dobby-cli logs` to view diagnostics,
 `dobby-cli logs clear` hides earlier entries in the CLI view without removing
 retained diagnostics from exports. `DOBBY_CLI_LOG_PATH` selects the CLI log
 and its saved view boundary. Diagnostics use two destinations, each with current and previous
-generations (at most four retained files in total), rotating after 150 MB while preserving complete records. Product
-logs and exports remain unsanitized.
+generations (at most four retained files in total), rotating after 150 MB while preserving complete records.
+Android diagnostic messages redact network identifiers. The first startup with
+the historical-log privacy fix removes older diagnostic history and cached share
+archives once; later restarts preserve newly recorded history. This does not
+remove log copies already saved outside the app. Treat exported diagnostics as private.
 
 When enabled by your provider, Upload in the log menu sends a complete compressed
 snapshot and shows a support reference after the server confirms it. You can

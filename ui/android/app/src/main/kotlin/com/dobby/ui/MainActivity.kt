@@ -277,7 +277,7 @@ class MainActivity : ComponentActivity() {
             if (retainedLogViewModel.exportFile == null && !retainedLogViewModel.exportPreparing) {
                 savedInstanceState?.getString(EXPORT_NAME)?.let { name ->
                     val restored = NativeVpnBridge.ownedLogExport(this, name)
-                    if (restored != null) {
+                    if (restored != null && restored.isFile) {
                         retainedLogViewModel.exportFile = restored
                         retainedLogViewModel.exportLaunched = savedInstanceState?.getBoolean(EXPORT_LAUNCHED) == true
                         retainedLogViewModel.exportReturned = savedInstanceState?.getBoolean(EXPORT_RETURNED) == true
