@@ -57,7 +57,6 @@ func (app *App) Run(ctx context.Context, initResult chan<- error) (runErr error)
 	if err != nil {
 		return fail(err)
 	}
-	app.UplinkInterface = iface.Name
 	if _, _, captureErr := dnscache.CaptureLinuxLink(ctx, index); captureErr != nil {
 		return fail(captureErr)
 	}

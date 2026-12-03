@@ -68,5 +68,3 @@ func (c *packetFlowCore) Disconnect(ctx context.Context) error {
 	protected_dialer.ResetDefaultRoute()
 	return nil
 }
-
-func (*packetFlowCore) ProtocolParameters() (int, string) { return 0, "" }

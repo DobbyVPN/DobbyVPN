@@ -234,4 +234,3 @@ func (c *nativeRuntime) Attach(ctx context.Context, generation uint64, address s
 func (c *nativeRuntime) Detach(ctx context.Context, generation uint64) error {
 	return c.engine.Detach(ctx, generation)
 }
-func (c *nativeRuntime) ProtocolParameters() (int, string) { return 0, "" }

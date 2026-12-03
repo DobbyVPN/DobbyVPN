@@ -96,7 +96,7 @@ func allocateLocalSocksPort() (int, error) {
 
 var instanceOwner sync.Mutex
 
-func (d *XrayDevice) Open(routingTableID int, uplinkIface string) error {
+func (d *XrayDevice) Open() error {
 	if d == nil {
 		return errors.New("xray device is not initialized")
 	}
@@ -126,7 +126,7 @@ func (d *XrayDevice) Open(routingTableID int, uplinkIface string) error {
 	}
 	internal.SetupXrayLogging(loglevel)
 
-	xrayConfig, err := internal.GenerateXrayConfig(d.config, "127.0.0.1", d.svrPort, routingTableID, uplinkIface, d.socksUser, d.socksPass, d.dnsCache)
+	xrayConfig, err := internal.GenerateXrayConfig(d.config, d.svrPort, d.socksUser, d.socksPass, d.dnsCache)
 	if err != nil {
 		return fmt.Errorf("failed to generate xray config: %w", err)
 	}

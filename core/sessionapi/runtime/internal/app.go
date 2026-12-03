@@ -44,9 +44,8 @@ type App struct {
 	cleanupErr     error
 	cleanupContext context.Context
 
-	Engine          *tunnel.Engine
-	UplinkInterface string
-	DNSCache        *dnscache.Cache
+	Engine   *tunnel.Engine
+	DNSCache *dnscache.Cache
 	// Guard receives the shared configuration and per-attempt resolved hosts.
 	Guard interface {
 		SetExcluded(context.Context, *iprange.Set, *iprange.Set) error

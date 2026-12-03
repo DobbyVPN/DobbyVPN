@@ -117,7 +117,6 @@ func (testNetworkCore) Attach(context.Context, uint64, string, *dnscache.Cache, 
 	return nil
 }
 func (testNetworkCore) Detach(context.Context, uint64) error { return nil }
-func (testNetworkCore) ProtocolParameters() (int, string)    { return 0, "" }
 
 // socksDial opens an app connection through the Outline device's local SOCKS
 // endpoint ("user:password@127.0.0.1:port").

@@ -62,7 +62,6 @@ type sessionCore interface {
 	Disconnect(context.Context) error
 	Attach(context.Context, uint64, string, *dnscache.Cache, *tunnel.BypassPolicy) error
 	Detach(context.Context, uint64) error
-	ProtocolParameters() (int, string)
 }
 
 // connectCanceler is implemented by native runtimes whose Connect operation
@@ -136,7 +135,6 @@ func New(options Options) sessionapi.Runtime {
 	if r.options.HealthFailureThreshold <= 0 {
 		r.options.HealthFailureThreshold = defaultHealthFailureThreshold()
 	}
-	configureTestSeams(&r.options)
 	return r
 }
 
@@ -357,8 +355,7 @@ func (r *runtime) Start(ctx context.Context, ref sessionapi.SessionRef, profile 
 	core := r.network.core
 	lease.push(func(ctx context.Context) error { return core.Detach(ctx, ref.Generation) })
 	lease.setOnDone(r.releaseActive)
-	healthInterval, healthFailureThreshold := testHealthMonitorTiming(r.options.HealthInterval, r.options.HealthFailureThreshold)
-	lease.startHealthMonitor(ctx, ref, lease.proxyAddr, r.options.ConnectedHealth, healthInterval, healthFailureThreshold)
+	lease.startHealthMonitor(ctx, ref, lease.proxyAddr, r.options.ConnectedHealth, r.options.HealthInterval, r.options.HealthFailureThreshold)
 	return lease, nil
 }
 
@@ -444,8 +441,7 @@ func (r *runtime) startLocked(ctx context.Context, ref sessionapi.SessionRef, pr
 	if owned.proxyAddr == "" {
 		return fail(errors.New("protocol device returned an empty SOCKS endpoint"))
 	}
-	mark, iface := n.core.ProtocolParameters()
-	if err := device.Open(mark, iface); err != nil {
+	if err := device.Open(); err != nil {
 		return fail(fmt.Errorf("open protocol: %w", err))
 	}
 	if err := ctx.Err(); err != nil {

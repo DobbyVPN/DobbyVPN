@@ -192,7 +192,7 @@ func numericEndpointIPs(addresses []any) ([]net.IP, error) {
 	return ips, nil
 }
 
-func (d *TrustTunnelDevice) Open(routingTableID int, uplinkIface string) error {
+func (d *TrustTunnelDevice) Open() error {
 	if d == nil {
 		return errors.New("trusttunnel device is not initialized")
 	}
@@ -233,24 +233,9 @@ func (d *TrustTunnelDevice) Open(routingTableID int, uplinkIface string) error {
 	}
 	endpoint["addresses"] = localAddresses
 
-	routingIface, ok := parsedConfig["routing"]
-	if !ok {
-		routingIface = make(map[string]interface{})
-		parsedConfig["routing"] = routingIface
-	}
-	routingMap, ok := routingIface.(map[string]interface{})
-	if !ok {
-		return errors.New("invalid routing section in config")
-	}
-
-	routingMap["routing_table_id"] = routingTableID
-	if uplinkIface != "" {
-		routingMap["uplink_interface"] = uplinkIface
-	}
-
 	buf := new(bytes.Buffer)
 	if err := toml.NewEncoder(buf).Encode(parsedConfig); err != nil {
-		return fmt.Errorf("failed to re-encode config with routing: %w", err)
+		return fmt.Errorf("failed to re-encode config: %w", err)
 	}
 	finalConfig := buf.String()
 
