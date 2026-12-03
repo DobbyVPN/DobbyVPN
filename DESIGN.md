@@ -1,433 +1,463 @@
 # DobbyVPN Design
 
-This document is the reference for what DobbyVPN is meant to do. Audits,
-reviews and contributions are checked against it. It states product intent,
-architecture boundaries, lifecycle and privacy invariants, and the behaviors
-that are intentional ("by design"). The [README](README.md) is the user
-manual and describes the same behaviors in user terms; the code is the
-implementation. When the three disagree, treat the difference as a defect in
-whichever one is wrong, and fix the code or the documentation in the same change.
+This is the implementation-backed design reference for audits and changes.
+The [README](README.md) covers setup, supported OS versions and configuration
+examples; [log upload](docs/log-upload.md) defines the upload protocol.
+Code anchors below identify the implementation to check when behavior changes.
+Platform behavior described here is based on source inspection, not a promise
+that every OS path has been exercised at runtime.
 
-Terms: **MUST** / **MUST NOT** are invariants; a violation is a bug.
-**By design** marks behavior that is intentional and should not be filed as a bug.
+## 1. Product and trust boundaries
 
-## 1. Product
+DobbyVPN turns provider-supplied TOML into a system VPN on Windows, macOS,
+Linux, Android and iOS, using Outline/Shadowsocks, Xray and TrustTunnel engines.
+Users load an HTTPS subscription and choose Auto connect or a profile.
+The provider controls protocol settings, exclusions and the upload destination.
 
-### What DobbyVPN is
+- This is a client, not a server, subscription panel or billing service.
+  Expiry, renewal and revocation belong to the provider (#400).
+- Share links (`vless://`, `ss://`), base64 lists, JSON, YAML and Clash bodies
+  are rejected rather than converted. Subscription metadata headers are ignored.
+- There is no user-editable per-app split tunnel. `[Telemetry]` is rejected;
+  diagnostic upload is an explicit user action (Section 7.4).
+- The provider/exit server is trusted. The client does not provide anonymity
+  from that provider or protection from a compromised OS, root or administrator.
 
-- A **client** that turns provider-supplied configuration into a system VPN on
-  Windows, macOS, Linux, Android and iOS.
-- A **shell over existing protocol engines** (Outline/Shadowsocks, Xray,
-  TrustTunnel), with its own configuration format (TOML subscriptions).
-- Built for **restrictive and censored networks**: connections fail closed,
-  recover automatically, and keep working across network changes.
-- Configured by the **service provider**. Users enter one HTTPS subscription
-  URL (or a `dobbyvpn://import` link) and choose Auto connect or a profile.
-  Routing policy, bypass lists and upload endpoints come from the provider.
+| Boundary | Actual guarantee and limits |
+|---|---|
+| Local network / censor | Ordinary application traffic uses the protocol transport. Direct-routing exceptions and bootstrap traffic are specified in Section 2.2. |
+| Network failure | Retained protection prevents ordinary connectivity during recovery, subject to the platform mechanisms and exceptions in Sections 4–5. |
+| Screen, copied errors, exported diagnostics | Visibility differs by surface; there is no universal secrecy guarantee. See Section 7.1–7.2. |
+| Local accounts / processes | Desktop clients share a machine-wide session; authorization is an account boundary, not application identity. See Section 6. |
 
-### What DobbyVPN is not
+## 2. Architecture and packet policy
 
-- Not a server, panel or subscription/billing service. Expiry, renewal and key
-  revocation belong to the provider (#400).
-- Not a general "Xray client": it does not import share links (`vless://`,
-  `ss://`), base64 lists, JSON, YAML or Clash formats, and does not read
-  `subscription-userinfo` / `profile-update-interval` headers.
-- Not an anonymity tool. It hides traffic from the local network and on-path
-  observers. It does not hide traffic from the VPN provider.
-- Not a per-app or user-editable split-tunnel tool. Bypass policy is the
-  provider's `[ExcludeIPs]` (#330).
-- Not a DPI-evasion research platform (GoodbyeDPI-style techniques #96, DPI
-  pre-checks #108 are not planned). Evasion comes from the protocols.
-- No remote telemetry. `[Telemetry]` blocks are rejected.
+### 2.1 Shared core and native policy
 
-### Threat model
+`core/sessionapi.Manager` owns configuration, selection, session state, retry
+and recovery. Desktop clients use JSON over the local control channel; mobile
+uses `core/sessionapi/mobilebinding` through `core/ffi`. Native shells own UI,
+consent, OS VPN APIs, storage adapters, diagnostic transfer and OS lifecycle
+policy. They also implement consequential platform policy (Section 5), rather
+than being interchangeable wrappers.
 
-| Adversary | In scope | Expectation |
-|---|---|---|
-| On-path network observer / censor (ISP, Wi-Fi, national firewall) | Yes | Sees only the protocol transport to the VPN server. Application traffic and application DNS stay in the tunnel. No plaintext fallback. |
-| Network failure or interference mid-session | Yes | Fail closed: traffic is blocked, not leaked, until recovery or explicit Stop. |
-| Someone who sees the screen, a screenshot, a copied error or shared logs | Yes | Must not obtain the subscription URL, credentials, server hostnames or IPs, or visited destinations. |
-| Other local unprivileged users/processes | Partly | Desktop control is authenticated per connection (Section 5.4). The local SOCKS endpoint is authenticated. |
-| VPN provider / exit server | No | Trusted by definition; it supplies the configuration. |
-| Compromised OS, root/admin, malicious kernel extension | No | Out of scope. |
+Go interprets profiles and exclusions. `ActivationStore` stores Go-owned
+restore bytes through platform adapters. `Snapshot` is authoritative; mobile
+callbacks carry advisory session ID, **network generation**, state and failure
+code (`mobilebinding/platform_mobile.go:publishStateChanges`). Android uses
+these notifications for ownership and foreground-service behavior.
 
-## 2. Architecture
+Protocol-attempt generation (`SessionRef`) fences runtime callbacks. Network
+generation identifies the retained VPN attachment across protocol attempts;
+it must not be substituted for an attempt generation. Late events must not
+mutate a replacement owner.
 
-### 2.1 Core and platform boundary
+### 2.2 Packet path, bypass and DNS
 
-**Go owns the product.** The Go core (`core/`) owns configuration parsing,
-session state, profile selection, health checks, recovery, retry policy, routing
-policy, DNS policy, redaction and log retention. Native code is a **thin shell**:
-UI, OS permission/consent, OS VPN APIs, and storage adapters.
-
-- `core/sessionapi` is the transport-neutral session API. Every platform reaches
-  the same `Manager` (desktop over the control socket/pipe, mobile through the
-  in-process binding in `sessionapi/mobilebinding`).
-- Native code MUST NOT parse profiles, choose a protocol, interpret
-  `[ExcludeIPs]`, or implement its own retry or recovery policy.
-  `ExcludeSet`/`ExcludeHosts` are interpreted once by Go per accepted
-  configuration.
-- Mobile restore state (`ActivationStore`) is written by Go; native storage only
-  stores bytes.
-- Clients read `Snapshot` for authoritative state. State-change callbacks carry
-  no content; they only tell the client to read `Snapshot` again.
-
-### 2.2 Platform shells
-
-| Platform | UI | Where Go runs | OS VPN mechanism | Fail-closed enforcement |
-|---|---|---|---|---|
-| Windows | WinUI 3 (Windows App SDK) app + `dobby-cli` | Background Windows service; named-pipe control | Wintun adapter | Persistent WFP filters (`routing/windows_guard_windows.go`) |
-| macOS | SwiftUI/AppKit app + `dobby-cli` | `com.dobby.vpnservice` launchd service (Unix socket control) plus a Packet Tunnel system extension | `NEPacketTunnelProvider`, `includeAllNetworks = true` | **DobbyVPN Protection** packet-filter system extension |
-| Linux | `dobby-cli` only (no GUI) | `dobbyvpn.service` (systemd), `/run/dobbyvpn/control.sock` | TUN device + policy routing | Persistent nftables `inet` table (`routing/filter_linux.go`) |
-| Android | Jetpack Compose app | In-process via JNI (`ffi/android`) inside `VpnService` | `VpnService`; system Always-on / Block connections without VPN supported | OS VPN routing; optional system lockdown |
-| iOS | SwiftUI app | Inside the `NEPacketTunnelProvider` extension (`ffi/ios`) | Packet Tunnel; Connect on demand supported | OS VPN routing |
-
-Desktop installs one background service per machine. The window and `dobby-cli`
-are both clients of that service and share one session, one configuration and
-one set of approvals.
-
-### 2.3 Packet path
-
-```
-apps → OS TUN → gVisor netstack (tun2socks) → switching proxy
-     → authenticated local SOCKS of the active protocol device
-     → protocol engine (Outline SDK | Xray-core | TrustTunnel) → protected socket → physical network
+```text
+apps → OS TUN → gVisor / tun2socks → destination policy
+                                  ├─ bypass match → direct physical socket
+                                  └─ switching proxy → authenticated local SOCKS
+                                     → protocol engine → protected physical socket
 ```
 
-- The packet stack (`core/tunnel`) is **owned by the session, not by a protocol**.
-  It and the VPN interface, routes and DNS persist while protocols are switched
-  or retried.
-- tun2socks is process-global. Exactly one owner handle exists. A second start
-  is rejected; it never replaces the current owner.
-- While no protocol attempt is ready, TCP waits under the stack's dial context
-  and UDP is dropped. Nothing is sent outside the tunnel.
-- Protocol dials to non-loopback addresses go through the protected dialer
-  (`tunnel/protected_dialer`). A socket-protection failure aborts that dial.
+The stack, VPN interface, routes and DNS belong to the session, not a protocol.
+They persist across protocol switches/retries. tun2socks is process-global:
+a second owner is rejected rather than replacing the existing handle.
+Non-loopback engine dials use `tunnel/protected_dialer`; protection failure
+aborts the dial.
 
-### 2.4 Protocols
+`core/tunnel/bypass_policy.go:BypassPolicy.IsBypass` matches destination IPs
+against configured `[ExcludeIPs]`, resolved exclusion hosts and numeric protocol
+upstream IPs. **Application traffic targeting an upstream IP also bypasses**;
+the rule is not limited to engine transport sockets. Matching TCP/UDP is sent
+directly by `core/tunnel/tunnel.go`. On macOS, destination port 53 is exempt
+from bypass matching, keeping application DNS on the tunnel even for an
+excluded resolver. This port exception must not be generalized to other OSes.
 
-| Section | Engine | Notes |
+For the proxy path, while no attempt is ready, TCP waits under the stack's dial
+context and UDP is dropped. There is no automatic direct fallback on this path.
+VPN DNS uses `9.9.9.9` and `1.1.1.1`, which also answer AAAA queries
+(`core/common/dns.go`). Gateway bootstrap uses physical-network DNS. A failed
+lookup may reuse a remembered answer from the same network under the bounded
+stale-answer policy in `core/dnscache`; network changes discard these answers.
+Subscription fetches and public-IP lookups have their own network paths
+(Sections 3.2 and 4.1), so the protocol transport is not the only external contact.
+
+Exclusions apply to outgoing connections. On Linux and macOS, inbound
+connections from excluded networks remain blocked while connected; connecting
+can cut SSH/RDP from such a LAN (#399, #455, #525).
+`DOBBYVPN_LINUX_MANAGEMENT_PEERS` permits the physical TCP return path for
+connections initiated by listed exact peer IPs. Host-initiated connections
+still follow VPN policy. Linux separately preserves DHCP, IPv6 neighbour
+discovery and MLD; established application flows have no general exemption.
+
+### 2.3 Protocol adapters and dependencies
+
+| Profile | Engine and adapter behavior |
+|---|---|
+| `[[Outline]]` | Outline SDK: Shadowsocks, optional WebSocket and `DisguisePrefix`. `Cloak = true` is rejected as `UNSUPPORTED`. |
+| `[[Xray]]` | Xray-core: only `outbounds`, `dns`, `policy`, `log` pass through. The first outbound carries traffic and cannot be `freedom`; the adapter supplies its own local inbound. |
+| `[[TrustTunnel]]` | `go-go-tunnel` wrapper: endpoint certificate verification is mandatory; `skip_verification` must be false and belongs only under `endpoint`. |
+
+TrustTunnel replaces `listener.socks` with a loopback listener and random
+credentials, and reaches the endpoint through a protected local forwarder
+(`core/trusttunnel/trusttunnel_device.go`, `endpoint_forwarder.go`). Native
+start acceptance does not directly observe that listener's readiness;
+through-proxy readiness is checked by the runtime.
+
+`core/go.mod` explicitly replaces `golang.getoutline.org/sdk` and its `/x`
+module with `DobbyVPN/outline-sdk-fork` modules, and `trusttunnel-go` with
+`DobbyVPN/go-go-tunnel`. A blanket claim that engines are never forked would
+be inaccurate. Dependency changes must be reviewed against the actual module
+replacements and adapter contracts. Rate limits or stream resets alone do not
+establish upstream fault: attributing a failure requires causal evidence,
+including whether client behavior provoked it.
+
+## 3. Configuration, persistence and cache
+
+### 3.1 Acceptance and inventory
+
+Sources are HTTPS URLs, CLI files and inline TOML. Fetch redirects must remain
+HTTPS. Ordered protocol sections, root `logs_endpoint` and `[ExcludeIPs]` are
+supported; unknown root sections/keys are rejected. Limits are in Section 8.
+`core/sessionapi/config.go`, `config_loader.go` and `config_diagnostics.go`
+define acceptance; the README carries syntax examples.
+
+- Acceptance publishes an immutable ordered inventory atomically. Failed loads
+  preserve the previous accepted inventory.
+- The digest is **SHA-256 of raw subscription bytes**, not normalized TOML.
+  Whitespace or provider reserialization can change identity without changing
+  settings. `Start` requires profile index and digest; stale identity produces
+  `CONFLICT` (CLI exit 8).
+- Loaded and active inventories can differ. Configure preserves a connected
+  transport; an ordinary manual Start may finish using its captured inventory.
+  The automatic-retry cancellation rule is in Section 4.3.
+- Loading/importing does not itself select or start a protocol. On iOS it can
+  start the control-only VPN extension (Section 5.1).
+- Accepted URL and body persist through `AcceptedStore`. File/inline bodies
+  remain in memory; protection intent can persist separately (Section 4.4).
+- Invalid exclusion addresses, `/0`, and lists covering at least half of IPv4
+  or half of global IPv6 `2000::/3` are filtered out. Unresolvable exclusion
+  hosts are ignored, keeping that traffic in the VPN. Count warnings describe
+  these drops. Malformed TOML and unknown exclusion keys still reject the load.
+- Unknown Outline fields have a warning cap **per Outline profile**, plus an
+  omitted-count summary; other warning types are additional. Error messages may
+  include provider descriptions (Section 7.1).
+
+Import confirmation uses a generic warning that the log upload address will
+be replaced; it does not identify a destination and appears even if the new
+subscription has no `logs_endpoint` (native import dialogs).
+
+### 3.2 Offline restore and refresh
+
+Cache fallback is restore-only, for classified unreachable-origin failures
+(`api.go:configure`, `config_loader.go`, `restore_retry.go:isUnreachableLoad`).
+Eligible failures include same-origin DNS/socket reachability errors and
+timeouts (including TLS handshake timeouts), or a same-origin response-body
+deadline. HTTP status errors, certificate rejection, parsing errors, cleanup
+failures and ordinary manual loads do not authorize fallback.
+`accepted_config.go:readAccepted` checks schema, timestamp presence, HTTPS
+source, body size and digest; fallback requires exact saved-source matching.
+There is **no maximum cache age**. The digest verifies local consistency,
+not provider authenticity; security relies on protected filesystem/Keychain
+storage and the original HTTPS acceptance.
+
+An offline-restored inventory schedules one refresh only when a **later
+`NetworkEvent` arrives while already connected** (`api.go:NetworkEvent`).
+Connecting alone does not trigger it. `restore_retry.go:refreshAfterOfflineRestore`
+uses the ordinary configuration loader/HTTP client, not an explicit SOCKS
+transport. The path depends on platform routing; provider sockets on iOS bypass
+the tunnel, so this refresh is direct there. A failed refresh is logged and
+is not automatically rearmed by that pending flag. Epoch, generation, source
+and current state fence acceptance of its result.
+
+## 4. Shared connection lifecycle
+
+### 4.1 Commands, state and observations
+
+States are `IDLE`, `CONFIGURED`, `PROBING`, `PREPARING`, `CONNECTED`, `STOPPING`
+and `FAILED`. User commands are Configure, Start, Stop and Snapshot, with
+network, import and diagnostic helpers. Restore is an OS/service entry point.
+Snapshots also expose `recovering`, `pending_target`, `next_retry_at_unix_ms`,
+`public_ip`, `logs_upload_available` and `network_generation`
+(`core/sessionapi/wire/response.go`). Errors have stable failure codes.
+
+Auto connect tries profiles in subscription order, accepting the first ready
+one. Explicit selection uses only that profile, including health recovery.
+Switching stops the old protocol before starting the new one; a failed switch
+does not reconnect the old profile. Existing application connections may need
+to reconnect after transport failure or switching.
+
+Before initial activation, an ordinary HTTP client queries public-IP services
+directly, outside the VPN; this synchronous step can delay Start by its timeout.
+During a profile switch it observes the egress still active at that moment,
+not necessarily the physical egress. The after lookup explicitly uses the
+connected SOCKS endpoint, including on iOS. Targets are
+`https://api.ipify.org` then `https://ifconfig.me/ip`.
+Results are informational and never disconnect the VPN. Actual addresses are
+visible in snapshots, native UIs and CLI output, including `external-ip`;
+measurement logs retain outcomes rather than the addresses
+(`core/sessionapi/publicip.go`, `core/publicip`, `core/cmd/dobbyvpn/main.go`).
+
+### 4.2 Readiness and health recovery
+
+Readiness and connected-health requests go through the protocol's SOCKS path.
+The hard-coded targets in `core/probe/probe.go:httpProbeURLs` are:
+
+- `https://www.google.com/generate_204`
+- `https://www.cloudflare.com/cdn-cgi/trace`
+- `https://about.google`
+
+A quorum of successful HTTP responses is required; exact acceptance, attempts,
+timing and failure thresholds are in Section 8. Reachability of these external
+services can determine connection failure/failover even when other tunnel
+traffic works. TrustTunnel additionally waits for native transport readiness
+(`core/sessionapi/runtime/lifecycle.go`).
+
+A connected-health failure re-runs selection for Auto connect and can choose a
+different profile. Explicit selection retries the same profile. The immediate
+health-recovery allowance resets after a stable connected interval; exhaustion
+ends in FAILED. This allowance is distinct from delayed protected-failure retries.
+
+Wake/path notifications are coalesced, preferring wake, and request an immediate
+check of a monitored connected generation. Platform path invalidation may close
+flows owned by the old attempt; an older notification cannot close newer flows.
+
+### 4.3 Protected failure and automatic retry
+
+Only `PROBE_FAILED` and `RUNTIME_FAILED` are auto-retryable, and **none of the
+joined causes may be unfixable** (`core/sessionapi/auto_retry.go`). `NO_NETWORK`,
+`PLATFORM_FAILED`, `CANCELED`, cleanup and configuration failures never enter
+this automatic retry policy. Android currently originates `NO_NETWORK` when
+Start finds no physical network; restoring connectivity alone does not retry it.
+
+A retryable failure with the network retained leaves FAILED under protection.
+Snapshot publishes the next retry time; Retry attempts immediately, and Stop
+cancels the chain. Stop accepts generations belonging to the current retry
+chain so a stale display cannot lose the user's stop request. Delays and the
+healthy reset interval are in Section 8.
+
+Accepting a raw-byte digest different from the active inventory cancels
+scheduled retries and a running **automatic** attempt in PROBING/PREPARING,
+then resets the chain (`api.go:acceptConfigurationLocked`). It does not cancel
+an ordinary user-started attempt. Replacing configuration during a protected
+failure can therefore leave traffic blocked with no retry pending until the
+user starts again or stops. A replaced captured inventory cannot arm a retry.
+
+### 4.4 Restore, ownership and teardown
+
+Go persists selection intent on accepted Start/Stop. Health recovery and OS
+teardown do not change it. Desktop startup exposes control before background
+restore, honors a saved Stop, and retries classified unreachable-source loads
+within the startup window. Configure, Start or Stop supersedes pending restore.
+OS/user mobile activation may request the saved selection independently of the
+service-restart enabled bit (`core/sessionapi/restore.go`, `restore_retry.go`).
+
+Restoring an explicit profile requires the exact saved digest: a changed body
+cannot silently select a different profile at the saved index. File/inline
+configurations cannot reconnect after process loss. Desktop `ProtectionOnly`
+restore reinstates protection and returns guidance to reapply configuration or
+Stop; ordinary connectivity can remain blocked indefinitely without either.
+
+Desktop guards can outlive a service crash/exit and are reconciled on restart.
+Explicit Stop releases protection, even if a protocol never started. First
+activation that fails all candidates before any successful connection rolls
+back a newly installed guard; retained/restored networks remain guarded.
+Reboot persistence differs by platform (Section 5.2).
+
+`routing.Plan` records acquired leases and releases them LIFO and idempotently;
+it releases only its own resources. Session ownership is tracked in the
+`api.go` ledger. Cleanup has a deadline measured from the first stop request.
+`CLEANUP_FAILED` retains ownership records and blocks a new attempt until
+resolved. Stop must not wait on hung lookups. A replacement mobile attachment
+can resume only after the previous owner's resources are released (`Manager.Resume`).
+
+## 5. Platform and OS lifecycle policy
+
+### 5.1 Mobile
+
+**iOS:** Go runs inside `NEPacketTunnelProvider`. Every provider command,
+including Snapshot and Configure, ensures the extension is running in
+`dobby_control_only` mode. Commands require an installed/authorized VPN profile;
+even configuring a subscription therefore needs VPN permission. iOS can show
+VPN connected while the Go session is IDLE. Control mode sets
+`includeAllNetworks = false` and `enforceRoutes = false`; it does not yet claim
+all traffic. Go's tunnel-acquisition callback applies active network settings
+(`ui/apple/ios/integration/VpnManagerImpl.swift`, `VPNPreferenceCoordinator.swift`,
+`PacketTunnelProvider.swift`).
+
+Every Start silently attempts to enable Connect On Demand with an always-connect
+rule for any interface. Only Stop disables it. Enable failure is logged without
+gating Start; disable failure is returned as `PLATFORM_FAILED` even after a Go
+Stop response. This native connection intent is part of the lifecycle contract.
+
+Swift combines OS memory-pressure events and `os_proc_available_memory` into
+`IOSFlowPressure`. Go pauses new TCP/UDP admission under pressure; critical
+pressure also closes idle flows (`core/tunnel/flow_pressure.go`). Active/pending
+TCP and UDP caps can refuse work even with a healthy transport; thresholds are
+in Section 8. Shared Keychain items use `AfterFirstUnlockThisDeviceOnly`
+(`SharedKeychainSecretStore.swift`): saved secrets cannot be relied on before
+the first unlock after reboot, including an early On Demand activation.
+
+**Android:** Go runs through JNI inside `VpnService`. The shell owns VPN consent,
+physical-network availability and foreground-service attachment; session policy
+remains in Go. OS Always-on and optional Block connections without VPN provide
+system lifecycle/lockdown behavior. Android installability on older releases
+is not a support guarantee; supported versions are in the README.
+
+### 5.2 Desktop
+
+| Platform | Service, VPN and protection | Reboot / installation edge |
 |---|---|---|
-| `[[Outline]]` | Outline SDK (`golang.getoutline.org/sdk`) | Shadowsocks, optional WebSocket transport and `DisguisePrefix`. |
-| `[[Xray]]` | `xray-core` | Only `outbounds`, `dns`, `policy`, `log` are passed through. The first outbound carries all traffic and MUST NOT be `freedom`. Transports (VLESS/Reality, gRPC, xhttp, Trojan, Hysteria2…) keep their Xray settings. |
-| `[[TrustTunnel]]` | TrustTunnel via the DobbyVPN-maintained Go wrapper `go-go-tunnel` | Certificate verification is mandatory: `skip_verification` must be `false` and is valid only in `[TrustTunnel.endpoint]`. |
+| Windows | One background service, Wintun and WFP guard (`routing/windows_guard_windows.go`). | The WFP fail-closed base filter is stored persistently and survives reboot until service reconciliation or Stop; transient permits are separate. |
+| Linux | systemd `dobbyvpn.service`, TUN/policy routing and nftables `inet` table (`routing/filter_linux.go`). | In-kernel nftables protection survives process loss but clears on reboot. Activation requires working systemd-resolved D-Bus calls; the DEB currently declares only `init-system-helpers`. |
+| macOS | launchd `com.dobby.vpnservice`, Packet Tunnel system extension (`includeAllNetworks = true`) and DobbyVPN Protection filter extension. | Both extensions require approval. Configure/Start wait for setup while Snapshot/Stop remain available. Legacy pf state and its `/var/run` token clear at reboot (`routing/pf_macos.go`); do not apply that legacy rule to the current filter extension. |
 
-**Cloak is removed.** An `[[Outline]]` profile with `Cloak = true` is rejected
-as `UNSUPPORTED` (`sessionapi/config.go`). New protocols (for example AmneziaWG,
-tracked in #90) are added only by explicit owner decision.
+The macOS root service changes VPN preferences by running the signed app as
+the installed GUI user via `launchctl asuser … sudo -u #uid … --network-extension`,
+keyed by `DOBBYVPN_CONTROL_PEER_UID`
+(`core/sessionapi/macosprovider/desktop_darwin.go`). Native extension and filter
+implementations live under `core/cmd/macos-provider` and
+`ui/apple/macos/protection`.
 
-### 2.5 Upstream dependency policy
+## 6. Local control and process trust
 
-- **Never modify upstream engine source.** Fixes, resource bounds and hardening
-  belong in DobbyVPN code and configuration around the engine (ownership
-  handles, deadlines, close paths, flow limits), not in a patched or vendored copy.
-- **Core engines are owner-gated.** Do not upgrade or replace Outline SDK, Xray,
-  TrustTunnel, tun2socks, gVisor, WireGuard/Wintun, sing/sing-shadowsocks,
-  uTLS/QUIC without an explicit owner decision.
-- Routine patch/minor security bumps of ordinary utility or indirect libraries
-  are allowed (example: `pion/dtls`, #625).
-- An upstream defect is documented and contained (bounded, logged, recovered),
-  not hidden. Example: VLESS gRPC stream resets (#342) stay an upstream/server
-  behavior.
+Desktop control is single-request JSON over a Unix socket or named pipe,
+authorized on each connection. All admitted clients control **one shared
+session and configuration**; authentication does not isolate users.
 
-## 3. Configuration and subscriptions
+- Default packaged Linux runs unpinned: `/run/dobbyvpn/control.sock` is mode
+  **0666**, and peer authorization admits root plus resolvable local accounts
+  with UID **1000–59999**. Those accounts can Start/Stop, replace configuration,
+  read the subscription URL and request upload credentials. The packaged unit
+  sets no `DOBBYVPN_CONTROL_PEER_UID`. Pinning changes this account policy
+  (`core/clientserver/controlplane/unix.go`, `unix_peer_linux.go`).
+- macOS pins the installed UID and rejects other accounts, including root;
+  Windows grants LocalSystem full pipe access and the installed user SID
+  read/write (`D:P(A;;GA;;;SY)(A;;GRGW;;;<installed user SID>)`), rejecting remote
+  pipe clients (`unix_peer_darwin.go`, `windows_pipe.go`). User CLI calls from
+  other accounts / sudo are refused with exit 5.
+- These checks do not verify application identity within an authorized account.
+  Local SOCKS endpoints separately require credentials.
 
-- **Sources:** HTTPS subscription URL (GUI and CLI), TOML file or inline TOML (CLI).
-  `http://` is rejected. Redirects MUST stay HTTPS. Body and inline size limit: 1 MiB.
-- **Format:** TOML only. Ordered `[[Outline]]`, `[[Xray]]`, `[[TrustTunnel]]`
-  sections; optional root `logs_endpoint` (before the first table) and optional
-  `[ExcludeIPs]`. Other root keys or sections are rejected. Foreign formats are
-  identified and reported, never converted.
-- **Errors** name the profile by its 1-based position and the field, never its
-  value. Settings that are accepted but have no effect produce service-log
-  warnings with the profile number and field name only, at most 20 per load.
-- **Inventory** is immutable once published: one digest, one ordered profile
-  list. `Start` names a profile by index *and* digest. If the configuration
-  changed, `Start` fails with `CONFLICT` (CLI exit 8) instead of starting a
-  different profile.
-- **Persistence:** the accepted URL and the last accepted body are kept by the
-  backend (`AcceptedStore`). Inline/file configuration stays in memory only.
-- **Loading a subscription never connects or disconnects.** A load while
-  connected keeps the current connection. `dobbyvpn://import` only fills and loads.
-- **`[ExcludeIPs]`:** applies to connections this device opens to the listed
-  destinations, for all profiles. A subscription is never rejected for its
-  address list. Entries that are invalid, `/0`, or together cover at least half of
-  IPv4 (or half of `2000::/3` for IPv6) are dropped. Hostnames that cannot be
-  resolved are ignored. Dropped traffic stays in the VPN. The warning reports
-  counts only.
+Authorized wire snapshots include `SourceURL`; `PrepareLogUpload` returns a
+ready-to-use Basic authorization header when endpoint userinfo is configured
+(`core/sessionapi/wire/response.go`, `log_upload.go`). The CLI's removal of
+`source_url` and addition of `source_url_set` occur **after receiving it** and
+are display-only. The control channel, not CLI formatting, is the trust boundary.
 
-## 4. Connection lifecycle
+## 7. Visibility and diagnostics
 
-### 4.1 States and control surface
+### 7.1 Separate display surfaces
 
-States: `IDLE → CONFIGURED → PROBING → PREPARING → CONNECTED → STOPPING`, plus `FAILED`.
-Control commands: `Configure`, `Start`, `Stop`, `Snapshot` (plus helpers:
-`NetworkEvent`, log read/flush/upload preparation, import-link parsing).
-`Restore` is an OS/service lifecycle entry point, not a user command.
+- **Editable URL:** Android `SubscriptionField` binds `BasicTextField` directly
+  to `state.source`, exposing the actual URL on screen
+  (`ui/android/app/src/main/kotlin/com/dobby/ui/ConnectionScreen.kt`). Safe labels
+  elsewhere do not hide an editor's contents.
+- **Provider labels:** descriptions are provider-controlled text. Some rejection
+  messages interpolate them without sanitization (`config_diagnostics.go:profileRef.label`);
+  Windows displays descriptions directly (`MainWindow.xaml.cs`). They can contain
+  identifiers and are not a safe-secret boundary.
+- **Errors and Copy:** native diagnostic redactors sanitize many dialog/copy
+  paths, but caller responses and mobile binding cause text retain detail
+  (`mobilebinding/binding.go`). Do not infer universal error sanitization.
+- **CLI:** snapshot URL omission is described in Section 6. Remote failures are
+  printed with raw remote messages by `core/cmd/dobbyvpn/main.go:writeJSONFailure`,
+  even though structured logged copies are redacted. This is a current visibility
+  gap. `configure -` reads from stdin to avoid shell-history/process-list exposure.
 
-- Every runtime callback carries a `SessionRef` (session + generation). Late
-  callbacks from an old generation MUST NOT affect a newer one.
-- `Stop` names a generation. A Stop for any generation of the current automatic
-  retry chain is accepted, so the user's Stop always wins over a retry.
-- Errors carry a stable `FailureCode` (`PROBE_FAILED`, `RUNTIME_FAILED`,
-  `NO_NETWORK`, `PLATFORM_FAILED`, `CLEANUP_FAILED`, …). UIs show messages
-  based on the code.
+### 7.2 Write-time redaction and exceptions
 
-### 4.2 Starting and switching
+Structured Go log records pass message and fields through `core/log/redact.go`
+before writing. URLs, hostname-shaped tokens, IPv4/IPv6 and MAC addresses are
+heuristically replaced; ports, counts, durations and protocols remain readable.
+Dotted tokens ending in `Error` or `Exception` are intentionally exempt, even
+if hostname-shaped. This is heuristic redaction, not proof that arbitrary
+provider text or secrets have been removed.
 
-- **Auto connect** tries profiles in subscription order and keeps the first
-  one whose tunnel passes readiness. **Explicit selection** uses only that
-  profile, also during recovery.
-- Switching profiles while connected stops the old protocol before starting the
-  new one. The VPN interface, routes and DNS stay up. If the new profile fails,
-  the old one is **not** reconnected automatically.
-- The public IP is measured before the tunnel takes over and again through the
-  tunnel's SOCKS endpoint after connecting (`api.ipify.org`, then `ifconfig.me`).
-  This is information only. It never triggers a disconnect (#122).
+Raw OS stderr, panics and native-library output redirected by
+`core/diagnostics/stderr.go` bypass this rule: descriptor redirection and
+`stderrWriter.Write` append bytes unchanged (`stderr_unix.go` uses `Dup2`).
+An exported diagnostic archive may therefore contain unredacted raw output.
 
-### 4.3 Health, recovery and retry
+There are four redaction implementations to keep in sync: Go `redact.go`,
+Android `DiagnosticRedaction.kt`, Apple `DobbyDiagnosticRedaction.swift` and
+Windows `DiagnosticRedaction.cs`. Android performs a one-time purge of older
+unredacted on-device diagnostic history after upgrade; exported copies cannot
+be recalled. Review changes against all four implementations and their callers.
 
-- Connected-health failure: `AUTO_SELECT` may fail over to another profile.
-  `PROFILE_INDEX` restarts the same profile.
-- Initial recovery allowance: up to three automatic recoveries. Another health
-  failure before five uninterrupted connected minutes ends in `FAILED`.
-  Five connected minutes reset the allowance.
-- **Protected failure:** a retryable failure (`PROBE_FAILED`, `RUNTIME_FAILED`)
-  leaves the session `FAILED` **with the tunnel kept**, so nothing leaks. It
-  retries after 5 s, 15 s, 30 s, 60 s, then every 2 min. 30 s of healthy
-  connection reset the schedule. `NextRetryAt` is in `Snapshot`. **Retry**
-  starts the next attempt now. **Stop** cancels retries and releases protection.
-- Failures that need the user or the system (bad configuration, missing
-  permission, platform failure, cleanup failure, cancel, internal error) are
-  not retried automatically.
-- A subscription replaced during an attempt cancels the attempt and arms no retry.
-- Existing application connections may need to reconnect after a transport
-  failure. That is by design.
+### 7.3 Retention and recorded evidence
 
-### 4.4 Network transitions and offline
+Two diagnostic destinations each retain current and previous generations, with
+whole-record rotation. Lifecycle and hang records use that same budget; Clear
+only hides earlier view entries, and exports still include retained history.
+`core/diagnostics/timeline.go` defines `lifecycle.stage` / `TIMELINE`, attempt
+correlation, process role, stage, result and elapsed time. Probe outcomes,
+network events and cleanup records provide additional evidence; their presence
+does not guarantee that every failure can be explained without reproduction.
 
-- OS wake and path-change notifications are combined into one `NetworkEvent`
-  ("wake" takes priority). A monitored connected generation runs a health check
-  immediately.
-- A network change discards remembered gateway DNS answers. Where the platform
-  reports a path change, flows owned by the attempt that was active on the old
-  path may be closed. An older notification never closes a newer attempt's flows.
-- Gateway hostnames resolve on the physical network's DNS. If that DNS fails,
-  a remembered answer from the same network may be reused for a limited time
-  (RFC 8767 style, `dnscache`).
-- **Offline connect:** with no physical network, the attempt fails with
-  `NO_NETWORK`. The UI shows "No network connection / restore your network and
-  try again" instead of a generic error. Android does this today (#635); other
-  shells should use the same code.
-- **Offline restore:** a restore can connect from the last accepted subscription
-  body. Once connected, it refreshes the inventory once through the tunnel.
+Slow engine Stop and Outline Close each arm a diagnostic capture after their
+slow-operation threshold (`tunnel/tunnel.go`, `outline/ownership.go`). Captures
+run independently of the stuck operation's locks and are bounded; they are
+ordinary log records, not extra dump files. Limits are in Section 8.
 
-### 4.5 Startup restore ownership
+### 7.4 Provider opt-in upload
 
-- **Go decides.** User intent (enabled/disabled, mode, index, digest, source) is
-  saved by Go on accepted Start/Stop only. Health recovery and OS teardown do
-  not change user intent.
-- **Desktop service restart** restores the last session only if the user had not
-  pressed Stop. The restore runs in the background after the control channel
-  is up. If the subscription is unreachable at boot, it is retried for a short
-  window. Failures appear in `Snapshot` and the log. The service keeps running.
-- **OS-initiated activation** (Android Always-on, iOS On Demand, OS/user toggle)
-  may request the last selection even after a service restart. iOS **Stop
-  disables On Demand**.
-- A restore of an explicitly selected profile requires the exact saved digest.
-  A changed subscription MUST NOT silently connect a different profile with the
-  same index.
-- An explicit Start replaces any pending automatic restore.
+`logs_endpoint` must be HTTPS without query/fragment. Upload is manual, with no
+automatic retry or analysis service. Go fences preparation by session/digest
+and returns immutable parameters; **the client creates/transfers the archive**.
+The four transfer implementations are CLI `core/cmd/dobbyvpn/logs.go`, Android
+`LogUploader.kt`, Apple `DobbyDiagnostics.swift` and Windows `LogUpload.cs`;
+protocol changes must keep them in sync.
 
-### 4.6 Fail-closed protection and teardown
+UUIDv7 names double as support references. Only `201 Created` succeeds;
+requests use `If-None-Match: *`, cancellation and a deadline. Oversized archives
+fail without truncation; manual Share/Save remains available. Credentials are
+separate from the reference, subject to the control-wire boundary in Section 6.
+See [the upload contract](docs/log-upload.md) for request details.
 
-- **Desktop protection is kernel/OS policy that can outlive the service process**
-  (Linux nftables, Windows WFP, macOS Protection filter). Go user intent decides
-  when it may be released. Only **Stop** releases it. A crash or exit leaves it
-  in force; the next service start reconciles it.
-- A first activation that fails on every candidate before any successful
-  connection rolls back a newly installed desktop guard, so a bad first setup
-  does not leave the machine offline. Retained or restored networks stay
-  guarded.
-- Stop releases protection even after a protocol device failed to start
-  (`releaseProtectionLocked`, #600).
-- Routing resources are held in a `routing.Plan`. Each resource is recorded as
-  a lease as soon as it is installed. Release runs LIFO, is idempotent, and
-  releases only what this plan acquired. There is no process-global "cleanup
-  everything".
-- **Cleanup is bounded** (`CleanupTimeout` from the first stop request). A failed
-  cleanup returns `CLEANUP_FAILED`, keeps ownership records, and **blocks the
-  next attempt** until it is resolved. Stop MUST NOT wait on hung lookups
-  (#604).
-- Mobile: a new VPN service attachment resumes only after the previous one's
-  resources are confirmed released (`Manager.Resume`).
-- macOS: system-extension approval is a required one-time step. Until approval,
-  `Configure`/`Start` wait for it. `Snapshot`/`Stop` stay available, and the UI
-  links to System Settings (#603).
+## 8. Constants and thresholds
 
-### 4.7 ExcludeIPs and inbound traffic
+Values are production defaults unless identified as an acceptance rule.
+Paths are relative to `core/` except the Swift memory-pressure anchor.
 
-- ExcludeIPs bypasses the VPN for **outgoing** connections. On some platforms
-  the traffic enters the TUN before the runtime sends it outside the proxy. That
-  is by design.
-- **Inbound connections from excluded networks are blocked while connected** on
-  Linux and macOS (#399/#455, #525). Example: SSH/RDP to this machine from a
-  LAN listed in ExcludeIPs. A connect can therefore cut a remote admin session.
-- Linux escape hatch for remotely managed hosts: `DOBBYVPN_LINUX_MANAGEMENT_PEERS`
-  (exact IPs in a systemd drop-in) keeps the physical return path only for TCP
-  connections those peers start. Connections started by the host still follow the VPN.
-- Linux keeps DHCP, IPv6 neighbour discovery and MLD on the physical link.
-  Already-established application flows get no exemption.
-
-## 5. Security, privacy and diagnostics
-
-### 5.1 Secrets never shown
-
-- The subscription URL, its userinfo/query, profile passwords/UUIDs/keys, and
-  `logs_endpoint` credentials MUST NOT appear in UI text, error dialogs, Copy
-  output, notifications, CLI output or logs.
-- UIs show a **safe subscription label**, not the link. Error dialogs and Copy
-  redact nested network identifiers. HTTP status, DNS/TLS failure type and failure
-  code stay visible (#648).
-- CLI `snapshot` omits the URL and reports `source_url_set` (Boolean) (#649).
-  `dobby-cli configure -` reads the URL from stdin, so it stays out of the
-  process list and shell history.
-
-### 5.2 Log redaction (write-time)
-
-- All diagnostics go through the redaction rule in `core/log/redact.go`
-  (Android's record writer uses the same rule). URLs, hostnames, IPv4/IPv6
-  (including compressed and bracketed forms) and MAC addresses become
-  `[redacted]` in the message and structured fields **before the record is
-  written**.
-- Ports, protocols, counts, durations, phases, stage results and error type
-  names (`…Error`, `…Exception`) stay readable.
-- Values returned to callers and sent on the control wire keep full detail.
-  Only logged copies are redacted.
-- On Android, the first start after upgrading from an unredacted build removes
-  older on-device diagnostic history once (#652). Copies already exported
-  cannot be removed.
-- Endpoint and bypass logging uses counts and hashes, never names or addresses.
-
-### 5.3 Retention and diagnostics budget
-
-- **At most four retained log files per platform**: two destinations, each with
-  a current and a previous generation, rotating at 150,000,000 bytes and keeping
-  records whole. Lifecycle-stage records and hang captures are ordinary records
-  inside this budget. They never create extra files.
-- A hang capture is one bounded goroutine snapshot (`HangCaptureMaxBytes`).
-  It is collected independently of the locks that may be stuck.
-- Every start attempt gets a random correlation ID. Stage records show the
-  process role, stage, result and monotonic elapsed time, so a stuck
-  Stop can be explained from the export.
-- Diagnostics MUST capture enough to explain a failure without a repro: the
-  version and commit at startup, `FailureCode` and cause chain, stage timeline,
-  probe outcome per endpoint, network events, cleanup results, and public-IP
-  before/after state.
-- **Clear** hides earlier entries in the view. It does not delete retained
-  diagnostics, and exports still include them.
-
-### 5.4 Local control and process trust
-
-- Desktop control is a single-request JSON protocol over a Unix socket or named
-  pipe, authenticated per connection by peer credentials.
-- macOS and Windows services are **pinned to the installed user**. Other
-  accounts and `sudo` get `PERMISSION_DENIED` (CLI exit 5).
-- Linux allows root and regular local accounts, so a headless host works
-  without a desktop session.
-- The tunnel's local SOCKS endpoint requires credentials.
-
-### 5.5 Log upload (provider opt-in)
-
-- Upload is available only when the subscription has `logs_endpoint` (HTTPS,
-  no query or fragment). There is no automatic upload, no automatic retry and
-  no analysis service.
-- The archive name is a UUIDv7 and is also the support reference. Only HTTP
-  `201 Created` counts as success. Requests use `If-None-Match: *`, a 150 MB
-  archive cap, cancel support and a 15-minute deadline. Logs are never cut to
-  fit; manual Share/Save remains available.
-- Upload credentials are never stored with the reference or shown. See
-  [docs/log-upload.md](docs/log-upload.md).
-
-## 6. UX principles
-
-- **One path:** paste or import a subscription → Auto connect or pick a profile
-  → connected. No other settings are required.
-- **Never silently unprotected:** failures keep protection and show **Retry**
-  and **Stop**. Being connected is shown only after readiness passes.
-- **Quiet feedback:** a compact status indicator (Android: the sock icon in the
-  status bar, with notification updates combined during recovery), and errors
-  that name the cause category (no network, unreachable server, bad
-  subscription, approval needed).
-- **Same behavior everywhere:** lifecycle, retry timing and error codes come
-  from Go, so all platforms behave the same. Platform differences are limited
-  to OS mechanisms (Section 2.2).
-- **Logs are for support, readable by humans:** timestamps, emphasized
-  warnings/errors, scroll-to-hold, return-to-bottom-to-follow.
-
-## 7. Do / Don't
-
-**Do**
-
-- Put session, retry, routing and parsing logic in Go. Keep native shells thin.
-- Fail closed. If unsure, keep the guard and expose Stop.
-- Fence everything by generation and digest. Make every release idempotent and owned.
-- Redact at write time. Show labels, not links. Log counts, not lists.
-- Bound everything that waits or grows: cleanup deadlines, upload deadline,
-  probe quorum, warning counts, hang capture size, log rotation.
-- Contain upstream engine defects in DobbyVPN code. Document the residual behavior.
-- Update this file, the README and the code in the same change when behavior changes.
-
-**Don't**
-
-- Don't fork, patch or casually upgrade core engines.
-- Don't add plaintext or direct-route fallbacks "to keep the user online".
-- Don't parse subscriptions, ExcludeIPs or profiles in Kotlin/Swift/C#.
-- Don't release desktop protection on crash, exit, network loss or failed
-  reconnect. Only Stop (or first-activation rollback) does that.
-- Don't add retention files, dump directories or telemetry outside the
-  four-file budget.
-- Don't print subscription URLs, credentials, hostnames or destination
-  addresses anywhere a user can see or share them.
-- Don't adapt product behavior to a particular test environment. Lab problems
-  are fixed in the lab.
-
-## 8. By-design register
-
-These behaviors are intentional. Re-filing them as bugs is not useful unless
-the report shows they differ from what is described here.
-
-| # | Behavior | Rationale / decision |
+| Mechanism | Value | Code anchor |
 |---|---|---|
-| D1 | Connecting blocks inbound connections from ExcludeIPs networks (SSH/RDP cut) on Linux and macOS | ExcludeIPs is outbound-only (#399, #455, #525). Linux admins use `DOBBYVPN_LINUX_MANAGEMENT_PEERS`. |
-| D2 | Linux/Windows/macOS guard stays active after the service crashes or exits | Fail closed. Only Stop releases it. The service reconciles it on restart. |
-| D3 | `FAILED` with the tunnel kept blocks traffic until retry succeeds or Stop | Protected failure: no leak during outages. |
-| D4 | A failed profile switch does not return to the previous profile | Explicit user choice wins. The user can pick another profile. |
-| D5 | Explicit profile selection does not fail over to other profiles | Only Auto connect fails over. |
-| D6 | Existing app connections may reset on a transport failure or protocol switch | Flows belong to the old transport. The interface stays up. |
-| D7 | Loading or importing a subscription does not connect, disconnect or switch | Configuration and connection are separate user actions. |
-| D8 | No automatic subscription refresh, expiry date or billing display | Provider responsibility (#400). An offline restore refreshes once after connecting. |
-| D9 | Share links, base64, JSON, YAML and Clash bodies are rejected, not converted | DobbyVPN has its own TOML format. |
-| D10 | Cloak profiles are rejected as `UNSUPPORTED` | Removed protocol. |
-| D11 | No user-editable bypass or per-app split tunnel | Routing is provider policy (#330). |
-| D12 | VPN DNS is fixed to `9.9.9.9` and `1.1.1.1` (IPv4 resolvers, which also answer AAAA) | Uniform, predictable policy (#645). Configurable DNS is a separate, deferred feature. |
-| D13 | Too-broad ExcludeIPs entries (`/0`, ≥ half of the address space) are dropped silently except for a count warning | Prevents provider mistakes from turning the VPN off. |
-| D14 | Logs redact hostnames/IPs/URLs, including type-like names that happen to match hostnames | Privacy has priority over readability of free text. |
-| D15 | Logs keep timings, ports, protocols and error chains, and sharing shows no extra warning prompt | Logs go to a trusted operator. Removing content or adding prompts beyond identifier redaction is rejected (#329). |
-| D16 | Clear does not delete diagnostics, and exports include cleared entries | Support needs the full history. |
-| D17 | Upload is manual, provider opt-in, without auto-retry, and over 150 MB fails without cutting the logs | Section 5.5, docs/log-upload.md. |
-| D18 | Public-IP before/after is display only | Not a health signal (#122). |
-| D19 | Health checks can end a connection and fail over | Recovery algorithm retained (#121 not planned). |
-| D20 | macOS requires approving two system extensions once. Connect waits until they are approved | OS requirement for packet tunnel and packet filter. |
-| D21 | `dobby-cli` on macOS/Windows refuses `sudo` and other users (exit 5) | Service is pinned to the installed user. |
-| D22 | Android 8–14 can install but are not supported | Supported versions are listed in the README. |
-| D23 | Third-party rate limiting or server-side stream resets seen through the tunnel are not client defects | Examples: #505 (CDN HTTP 429), #342 (upstream gRPC resets). |
+| Configuration body/inline limit | 1 MiB | `sessionapi/config.go:maxConfigBytes` |
+| Configuration fetch deadline | 20 s | `sessionapi/config_loader.go:configFetchTimeout` |
+| HTTPS redirect limit | 10; reject when `len(via) >= 10` | `sessionapi/config_loader.go:setConfigRedirectPolicy` |
+| Unknown Outline field warnings | 20 per profile, then summary; other warnings additional | `sessionapi/config_diagnostics.go:unknownOutlineFieldWarnings` |
+| Probe quorum / accepted HTTP status | 2 of 3; 200–399 | `probe/probe.go:httpProbeMinSuccesses`, `probeEndpoint` |
+| Initial readiness | 6 tries, 5 s each, 200 ms between | `sessionapi/runtime/lifecycle.go:New` |
+| Connected checks | 10 s spacing; 3 consecutive failures | `sessionapi/runtime/lifecycle.go:New`, `defaultHealthFailureThreshold` |
+| Immediate recovery allowance / reset | 3 / 5 connected minutes | `sessionapi/api.go:autoRecoveryLimit`, `autoRecoveryStable` |
+| Delayed retry / healthy reset | 5, 15, 30, 60, 120 s; repeat 120 s / 30 s healthy | `sessionapi/auto_retry.go:autoRetryDelays`, `autoRetryProvenHealthy` |
+| Cleanup budget | 30 s from first stop/rollback | `sessionapi/shutdown.go:CleanupTimeout` |
+| Startup unreachable-source retry | 10 s interval, 2 min window | `sessionapi/restore_retry.go:restoreRetryInterval`, `restoreRetryWindow` |
+| Public-IP before / after deadline | 3 s / 10 s | `sessionapi/publicip.go:publicIPBeforeTimeout`, `publicIPAfterTimeout` |
+| Offline cache maximum age | None | `sessionapi/accepted_config.go:readAccepted` |
+| iOS TCP active / pending; UDP associations | 64 / 64; 64 | `tunnel/platform_engine/tcp_reject.go:iosActiveTCPLimit`, `iosPendingTCPLimit`; `tunnel/flow_pressure.go:iosUDPAssociationLimit` |
+| iOS available-memory pressure | Warning below 8 MiB; critical below 4 MiB; zero keeps OS signal | `ui/apple/ios/integration/IOSLifecycleDiagnostics.swift:IOSFlowPressure.effective` |
+| iOS pending TCP admission wait | 10 s | `tunnel/platform_engine/tcp_reject.go:iosTCPWait` |
+| Critical-pressure idle reclamation | 5 s idle | `tunnel/flow_pressure.go:pressureIdlePeriod` |
+| Retained log generations / rotation | At most 4 files; 150,000,000-byte rotation trigger (whole records may exceed it) | `diagnostics/files.go:Threshold`; `log/logger.go` |
+| Slow Stop/Close capture / size | 3 s; 1 MiB collector cap, engine record further capped at 64 KiB | `tunnel/tunnel.go:Engine.Stop`, `outline/ownership.go:Close`, `diagnostics/capture.go:HangCaptureMaxBytes` |
+| Upload size / deadline | 150,000,000 bytes / 15 min | `sessionapi/log_upload.go:LogUploadMaxBytes`; four transfer implementations in Section 7.4 |
 
-## 9. Changing this document
+## 9. Review navigation
 
-- A behavior change that contradicts a MUST, a Don't or a register entry needs
-  an explicit owner decision, recorded in the issue/PR, and an update to this file
-  in the same PR.
-- Add a register entry when an issue is closed as "not planned / by design",
-  with the issue number.
-- Keep statements checkable: name the package, file or code they rely on.
+Use the canonical sections above when classifying a report as intentional;
+exceptions and visibility gaps are part of the contract, not blanket exemptions
+from bug investigation. Change this document with implementation changes and
+reconcile user-facing claims in the README in the same review.
+
+| Review topic | Canonical statement |
+|---|---|
+| Direct routing, DNS, inbound administration | [Packet policy](#22-packet-path-bypass-and-dns) |
+| Configuration identity and offline acceptance | [Configuration and cache](#3-configuration-persistence-and-cache) |
+| Switching, failover and protected failure | [Shared lifecycle](#4-shared-connection-lifecycle) |
+| Restore, crash and cleanup ownership | [Restore and teardown](#44-restore-ownership-and-teardown) |
+| Native activation, resource limits and reboot | [Platform policy](#5-platform-and-os-lifecycle-policy) |
+| Authorized local access and wire secrets | [Local control](#6-local-control-and-process-trust) |
+| Display, raw output, retention and sharing | [Visibility and diagnostics](#7-visibility-and-diagnostics) |
