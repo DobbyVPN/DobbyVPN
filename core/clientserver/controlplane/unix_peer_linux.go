@@ -10,7 +10,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func peerCredentials(conn net.Conn) (uid int, pid int, err error) {
+func peerCredentials(conn net.Conn) (uid, pid int, err error) {
 	unixConn, ok := conn.(*net.UnixConn)
 	if !ok {
 		return 0, -1, errWrongLocalConnection

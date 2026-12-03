@@ -50,22 +50,7 @@ func Serve(listener net.Listener, handler Handler, authorize AuthorizeConn) erro
 			return err
 		}
 		go func() {
-			var requestErr error
-			if authorize != nil {
-				fields, authErr := authorize(conn)
-				if authErr != nil {
-					if fields == nil {
-						fields = make(map[string]any)
-					}
-					fields["error"] = authErr.Error()
-					log.Warn("CONTROL", "desktop JSON client rejected", fields)
-					requestErr = rejectConn(conn, authErr.Error())
-				} else {
-					requestErr = handler.ServeConn(conn)
-				}
-			} else {
-				requestErr = handler.ServeConn(conn)
-			}
+			requestErr := serveConn(conn, handler, authorize)
 			if err := requestErr; err != nil {
 				fields := map[string]any{"error": err.Error()}
 				if routineDisconnect(err) {
@@ -76,6 +61,22 @@ func Serve(listener net.Listener, handler Handler, authorize AuthorizeConn) erro
 			}
 		}()
 	}
+}
+
+func serveConn(conn net.Conn, handler Handler, authorize AuthorizeConn) error {
+	if authorize == nil {
+		return handler.ServeConn(conn)
+	}
+	fields, err := authorize(conn)
+	if err == nil {
+		return handler.ServeConn(conn)
+	}
+	if fields == nil {
+		fields = make(map[string]any)
+	}
+	fields["error"] = err.Error()
+	log.Warn("CONTROL", "desktop JSON client rejected", fields)
+	return rejectConn(conn, err.Error())
 }
 
 // rejectConn consumes one bounded frame before closing so a legitimate client
