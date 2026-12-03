@@ -21,6 +21,7 @@ PUBLISH_RESULT_ARTIFACT = "publish-result"
 ASSET_NAMES = (
     "DobbyVPN-v{version}-android-provenance.json",
     "DobbyVPN-v{version}-sign.apk",
+    "dobbyVPN-android.apk",
     "DobbyVPN-v{version}-unsign.apk",
     "version.txt",
     "dobbyVPN-linux.deb",
