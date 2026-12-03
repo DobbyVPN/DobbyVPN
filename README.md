@@ -49,6 +49,10 @@ runtime directory `/run/dobbyvpn/control.sock` and works without a desktop
 session. `DOBBYVPN_CONTROL_SOCKET` can still select an alternative Unix
 socket when needed.
 
+CLI snapshot results omit the subscription URL and report `source_url_set`
+as a Boolean instead. This indicates whether an accepted URL is retained,
+including while disconnected; it does not indicate an active VPN connection.
+
 Linux DEB installation starts the service when system policy permits. Upgrades
 preserve disabled and masked services. The first upgrade from the older 1.5.4
 package may re-enable a disabled, unmasked service because that package did

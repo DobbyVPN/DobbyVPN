@@ -182,7 +182,19 @@ func parseServiceCommand(args []string) (run serviceCommand, usageMessage string
 	}
 }
 
+// cliSnapshot keeps source-editor data in the shared application snapshot,
+// but treats CLI stdout as a diagnostic/public output boundary.
+type cliSnapshot struct {
+	wire.Snapshot
+	SourceURLSet bool `json:"source_url_set"`
+}
+
 func writeJSONResult(result any) int {
+	if snapshot, ok := result.(wire.Snapshot); ok {
+		sourceURLSet := snapshot.SourceURL != ""
+		snapshot.SourceURL = ""
+		result = cliSnapshot{Snapshot: snapshot, SourceURLSet: sourceURLSet}
+	}
 	if err := json.NewEncoder(os.Stdout).Encode(wire.Response[any]{OK: true, Result: result}); err != nil {
 		return reportFailure(fmt.Errorf("encode CLI response: %w", err))
 	}
