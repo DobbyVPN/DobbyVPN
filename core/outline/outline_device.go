@@ -143,17 +143,22 @@ type socksLogger struct {
 	device *OutlineDevice
 }
 
-func (d *OutlineDevice) recordProxyLegDial(addr string, err error) {
-	ok, exhaustedNow := d.legNotice.Take()
-	record := log.Warnf
-	if !ok {
-		record = log.Debugf
+// recordProxyLegDial reports a failed dial through the proxy leg. A dial the
+// device itself ended (context cancelled or connection closed) stays at debug
+// and outside the budget, matching the tunnel's routine dial handling.
+func (d *OutlineDevice) recordProxyLegDial(ctx context.Context, addr string, err error) {
+	record := log.Debugf
+	if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, net.ErrClosed) {
+		ok, exhaustedNow := d.legNotice.Take()
+		if ok {
+			record = log.Warnf
+		}
+		if exhaustedNow {
+			log.Warnf(Category, "[SOCKS5 TCP] proxy leg diagnostics suppressed after %d records", proxyLegNoticeLimit)
+		}
 	}
 	record(Category, "[SOCKS5 TCP] proxy leg end dst=%s class=dial direction=dial bytesUp=0 bytesDown=0 initiator=unknown leg=proxy reason=%s err=%v",
 		addr, common.StreamErrorClass(err), err)
-	if exhaustedNow {
-		log.Warnf(Category, "[SOCKS5 TCP] proxy leg diagnostics suppressed after %d records", proxyLegNoticeLimit)
-	}
 }
 
 func (l socksLogger) Errorf(format string, args ...interface{}) {
@@ -220,7 +225,7 @@ func (d *OutlineDevice) handleDial(ctx context.Context, network, addr string) (n
 			// The protected dialer logs each actual transport endpoint. A
 			// composable transport does not have one immutable server address.
 			writeLog(Category, "[SOCKS5 TCP] dial ended dst=%s elapsed=%s ctxErr=%v cause=%s err=%v", addr, time.Since(start), ctx.Err(), contextCause(ctx), err)
-			d.recordProxyLegDial(addr, err)
+			d.recordProxyLegDial(ctx, addr, err)
 			return nil, fmt.Errorf("StreamDialer failed for %s: %w", addr, err)
 		}
 
