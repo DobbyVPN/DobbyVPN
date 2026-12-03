@@ -145,7 +145,16 @@ class DobbyVpnService : VpnService() {
         operationFailure = null
         val fd = if (isReadyForTunnel()) acquireDescriptor(sessionID, generation, dnsServersJSON) else -1
         return JSONObject().put("fd", fd).put("cleanup_pending", vpnInterface != null || underlyingNetwork != null)
-            .apply { if (fd < 0) put("error", operationFailure?.stackTraceToString() ?: "VPN service is stopping") }
+            .apply {
+                if (fd < 0) {
+                    if (operationFailure is NoPhysicalNetworkException) {
+                        put("error_code", "NO_NETWORK")
+                        put("error", "No physical network is available")
+                    } else {
+                        put("error", operationFailure?.stackTraceToString() ?: "VPN service is stopping")
+                    }
+                }
+            }
             .toString()
     }
 

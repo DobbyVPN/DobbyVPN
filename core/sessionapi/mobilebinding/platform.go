@@ -58,6 +58,7 @@ func (p *platformAdapter) PrepareTunnel(_ context.Context, ref sessionapi.Sessio
 type NativeTunnelResult struct {
 	FD             *int32 `json:"fd,omitempty"`
 	Error          string `json:"error,omitempty"`
+	ErrorCode      string `json:"error_code,omitempty"`
 	CleanupPending bool   `json:"cleanup_pending"`
 }
 
@@ -67,6 +68,9 @@ func decodeTunnelResult(raw string) (NativeTunnelResult, error) {
 		return result, fmt.Errorf("invalid native tunnel result %q: %w", raw, err)
 	}
 	if result.Error != "" {
+		if result.ErrorCode == string(sessionapi.FailureNoNetwork) {
+			return result, &sessionapi.Error{Code: sessionapi.FailureNoNetwork, Message: result.Error}
+		}
 		return result, errors.New(result.Error)
 	}
 	return result, nil

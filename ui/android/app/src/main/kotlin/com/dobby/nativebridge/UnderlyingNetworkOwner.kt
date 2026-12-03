@@ -18,6 +18,8 @@ import java.util.concurrent.TimeUnit
 import org.json.JSONArray
 import org.json.JSONObject
 
+internal class NoPhysicalNetworkException : IllegalStateException("No physical network is available")
+
 /** Captures the physical Network before VPN DNS is installed and retains its
  * native DNS cache, Private DNS and DNS64 behavior across protocol attempts. */
 internal class UnderlyingNetworkOwner(
@@ -137,7 +139,7 @@ internal class UnderlyingNetworkOwner(
     private fun context(): Context {
         check(registered) { "Underlying network owner is stopped" }
         refresh(network?.takeIf(::eligible) ?: selectPhysicalNetwork())
-        return Context(checkNotNull(network) { "No physical network is available" }, revision.toString())
+        return Context(network ?: throw NoPhysicalNetworkException(), revision.toString())
     }
 
     fun snapshot(): String = synchronized(lock) {
