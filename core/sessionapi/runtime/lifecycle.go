@@ -174,10 +174,14 @@ type networkOwner struct {
 	lease lease
 }
 
-// Stop also ends the cache's background DNS queries, which would otherwise
-// keep using the stopped session's resolver until their timeout.
+// Stop also ends the cache's background DNS queries and waits for them, within
+// the cleanup budget, before the network and its protection are released: the
+// DNS work the protection authorized never outlives it.
 func (n *networkOwner) Stop(ctx context.Context) error {
 	n.cache.Close()
+	if err := n.cache.Wait(ctx); err != nil {
+		return err
+	}
 	return n.lease.Stop(ctx)
 }
 
