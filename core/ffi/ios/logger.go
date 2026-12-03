@@ -13,8 +13,6 @@ import (
 var loggerInitMu sync.Mutex
 var loggerReady bool
 
-func InitLogger(path string) bool { return InitLoggerError(path) == "" }
-
 // InitLoggerError exposes startup failures before the diagnostic sink exists.
 func InitLoggerError(path string) (result string) {
 	result = "logger initialization panicked; see process diagnostics"

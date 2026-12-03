@@ -15,10 +15,6 @@ var (
 	loggerReady  bool
 )
 
-func InitLogger(path string) bool {
-	return initializeLogger(path) == ""
-}
-
 func initializeLogger(path string) string {
 	loggerInitMu.Lock()
 	defer loggerInitMu.Unlock()

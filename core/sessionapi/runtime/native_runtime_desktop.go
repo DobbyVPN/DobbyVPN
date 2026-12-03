@@ -252,15 +252,6 @@ func (c *nativeRuntime) terminalRunError(generation uint64) error {
 	return c.runErr
 }
 
-func (c *nativeRuntime) stateValue() lifecycleState {
-	if c == nil {
-		return stateFailed
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.state
-}
-
 func (c *nativeRuntime) generationValue() uint64 {
 	if c == nil {
 		return 0

@@ -438,9 +438,6 @@ func Warn(category, message string, arguments map[string]any) {
 func Error(category, message string, arguments map[string]any) {
 	write(slog.LevelError, category, message, arguments)
 }
-func Trace(category, message string, arguments map[string]any) {
-	write(slog.LevelDebug-4, category, message, arguments)
-}
 func Infof(category, format string, args ...any) { Info(category, fmt.Sprintf(format, args...), nil) }
 func Debugf(category, format string, args ...any) {
 	if minimumLevel <= slog.LevelDebug {
@@ -449,11 +446,6 @@ func Debugf(category, format string, args ...any) {
 }
 func Warnf(category, format string, args ...any)  { Warn(category, fmt.Sprintf(format, args...), nil) }
 func Errorf(category, format string, args ...any) { Error(category, fmt.Sprintf(format, args...), nil) }
-func Tracef(category, format string, args ...any) {
-	if minimumLevel <= slog.LevelDebug-4 {
-		Trace(category, fmt.Sprintf(format, args...), nil)
-	}
-}
 
 func newJSONLineHandler(writer io.Writer) slog.Handler {
 	return slog.NewJSONHandler(writer, &slog.HandlerOptions{

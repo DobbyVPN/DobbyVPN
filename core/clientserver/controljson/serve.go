@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	"core/errtree"
 	"core/log"
 )
 
@@ -19,25 +20,9 @@ type AuthorizeConn func(net.Conn) (map[string]any, error)
 // routineDisconnect requires every leaf of a joined error to describe a
 // normal peer shutdown. A routine error must not mask a separate failure.
 func routineDisconnect(err error) bool {
-	if err == nil {
-		return false
-	}
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		children := joined.Unwrap()
-		if len(children) == 0 {
-			return false
-		}
-		for _, child := range children {
-			if !routineDisconnect(child) {
-				return false
-			}
-		}
-		return true
-	}
-	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
-		return routineDisconnect(wrapped.Unwrap())
-	}
-	return errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) || isPlatformRoutineDisconnect(err)
+	return errtree.All(err, func(leaf error) bool {
+		return errors.Is(leaf, io.EOF) || errors.Is(leaf, net.ErrClosed) || errors.Is(leaf, syscall.EPIPE) || errors.Is(leaf, syscall.ECONNRESET) || isPlatformRoutineDisconnect(leaf)
+	})
 }
 
 func Serve(listener net.Listener, handler Handler, authorize AuthorizeConn) error {

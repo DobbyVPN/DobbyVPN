@@ -66,8 +66,6 @@ func comEach(collection *ole.IDispatch, visit func(*ole.IDispatch) error) error 
 	}
 }
 
-const windowsIPv6Range = "0000:0000:0000:0000:0000:0000:0000:0000-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
-
 func withFirewallRules(operation func(*ole.IDispatch) error) error {
 	return withCOM("HNetCfg.FwPolicy2", func(policy *ole.IDispatch) error {
 		rules, err := oleutil.GetProperty(policy, "Rules")

@@ -19,6 +19,7 @@ import (
 	"core/buildinfo"
 	"core/clientserver/controljson"
 	"core/diagnostics"
+	"core/errtree"
 	applicationlog "core/log"
 	"core/sessionapi"
 
@@ -163,21 +164,10 @@ func permissionHint(err error, backend string) string {
 
 // deniedPath reports whether any joined error is a permission denial on one of paths.
 func deniedPath(err error, paths map[string]bool) bool {
-	var pathErr *fs.PathError
-	if errors.As(err, &pathErr) && errors.Is(pathErr.Err, fs.ErrPermission) && paths[pathErr.Path] {
-		return true
-	}
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		for _, inner := range joined.Unwrap() {
-			if deniedPath(inner, paths) {
-				return true
-			}
-		}
-	}
-	if wrapped := errors.Unwrap(err); wrapped != nil {
-		return deniedPath(wrapped, paths)
-	}
-	return false
+	return errtree.Any(err, func(node error) bool {
+		pathErr, ok := node.(*fs.PathError) //nolint:errorlint // every node is inspected; errors.As would rescan subtrees
+		return ok && errors.Is(pathErr.Err, fs.ErrPermission) && paths[pathErr.Path]
+	})
 }
 
 // withoutServicePermissionErrors drops exactly the capture failures a
