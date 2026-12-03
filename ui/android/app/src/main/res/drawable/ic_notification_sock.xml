@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Status-bar icon of the VPN notification: the app's sock as a white silhouette
+  on transparent, as Android requires for a notification small icon. Same sock
+  path as the Windows SockIcon; the two stripes are transparent
+  gaps. The 55-unit viewport leaves about 2 dp of padding around it at 24 dp.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="55"
+    android:viewportHeight="55">
+    <group
+        android:translateX="10.4"
+        android:translateY="1.7">
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:fillType="evenOdd"
+            android:pathData="M17,3 H29 Q30.5,3 30.5,4.5 V27 Q32,36 26,40 L14,46.5 Q8,49 4.8,44.5 Q2.2,39.5 7.5,36 L13,32.5 Q15.5,30.8 15.5,27.5 V4.5 Q15.5,3 17,3 Z M15.5,7.5 H30.5 V9.5 H15.5 Z M15.5,11.5 H30.5 V13.5 H15.5 Z" />
+    </group>
+</vector>
