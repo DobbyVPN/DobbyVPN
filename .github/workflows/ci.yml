@@ -149,6 +149,23 @@ jobs:
       - name: Build Go product packages
         run: ${{ matrix.python }} .github/scripts/source_checks.py go-build
 
+      - name: Test Windows control pipe authentication
+        if: runner.os == 'Windows'
+        working-directory: core
+        env:
+          CGO_ENABLED: '0'
+        run: go test ./clientserver/controlplane ./clientserver/controljson
+
+      - name: Install .NET for Windows control client tests
+        if: runner.os == 'Windows'
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Test Windows control client authentication
+        if: runner.os == 'Windows'
+        run: dotnet run --project ui/windows/tests/ControlPipeSecurity
+
   windows_ui_restore:
     name: Windows UI NuGet restore
     needs: ci_scope

@@ -53,7 +53,7 @@ func WindowsInstallationSourceStore() (sessionapi.SourceStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open installed service registration: %w", err)
 	}
-	defer key.Close()
+	defer func() { _ = key.Close() }()
 	environment, _, err := key.GetStringsValue("Environment")
 	if err != nil {
 		return nil, fmt.Errorf("read installed service environment: %w", err)
@@ -66,7 +66,7 @@ func registeredProfileHome(sid string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("open installed profile %s: %w", sid, err)
 	}
-	defer key.Close()
+	defer func() { _ = key.Close() }()
 	home, kind, err := key.GetStringValue("ProfileImagePath")
 	if err == nil && kind == registry.EXPAND_SZ {
 		home, err = registry.ExpandString(home)
