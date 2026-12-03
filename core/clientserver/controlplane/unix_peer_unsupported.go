@@ -8,7 +8,7 @@ import (
 	"os"
 )
 
-func peerUID(net.Conn) (int, error) { return 0, errWrongLocalConnection }
+func peerCredentials(net.Conn) (int, int, error) { return 0, -1, errWrongLocalConnection }
 
 var currentUID = os.Getuid
 
@@ -22,7 +22,7 @@ func authorizePrivilegedPeer(uid int) error {
 		return err
 	}
 	if uid != expected {
-		return errPeerUIDNotInstalled
+		return &peerUIDMismatchError{peerUID: uid, expectedUID: expected}
 	}
 	return nil
 }

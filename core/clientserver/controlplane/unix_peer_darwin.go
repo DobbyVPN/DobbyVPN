@@ -9,16 +9,15 @@ import (
 	"os"
 )
 
-func peerUID(conn net.Conn) (int, error) {
+func peerCredentials(conn net.Conn) (uid int, pid int, err error) {
 	unixConn, ok := conn.(*net.UnixConn)
 	if !ok {
-		return 0, errWrongLocalConnection
+		return 0, -1, errWrongLocalConnection
 	}
-	var uid int
 	var controlErr error
 	raw, err := unixConn.SyscallConn()
 	if err != nil {
-		return 0, err
+		return 0, -1, err
 	}
 	err = raw.Control(func(fd uintptr) {
 		cred, err := unix.GetsockoptXucred(int(fd), unix.SOL_LOCAL, unix.LOCAL_PEERCRED)
@@ -29,12 +28,12 @@ func peerUID(conn net.Conn) (int, error) {
 		uid = int(cred.Uid)
 	})
 	if err != nil {
-		return 0, err
+		return 0, -1, err
 	}
 	if controlErr != nil {
-		return 0, controlErr
+		return 0, -1, controlErr
 	}
-	return uid, nil
+	return uid, -1, nil
 }
 
 var currentUID = os.Getuid
@@ -50,7 +49,7 @@ func authorizePrivilegedPeer(uid int) error {
 		return err
 	}
 	if uid != expected {
-		return errPeerUIDNotInstalled
+		return &peerUIDMismatchError{peerUID: uid, expectedUID: expected}
 	}
 	return nil
 }
