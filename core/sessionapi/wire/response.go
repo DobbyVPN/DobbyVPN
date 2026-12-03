@@ -37,8 +37,9 @@ type Configuration struct {
 	Profiles   []Profile `json:"profiles"`
 }
 type Generation struct {
-	Generation uint64 `json:"generation"`
-	Sequence   uint64 `json:"sequence"`
+	ActivationID uint64 `json:"activation_id,omitempty"`
+	Generation   uint64 `json:"generation"`
+	Sequence     uint64 `json:"sequence"`
 }
 type Selection struct {
 	Digest string `json:"digest"`
@@ -47,6 +48,7 @@ type Selection struct {
 }
 
 type Snapshot struct {
+	ActivationID        uint64     `json:"activation_id,omitempty"`
 	OfflineAcceptedAt   string     `json:"offline_accepted_at,omitempty"`
 	ProtocolVersion     int        `json:"protocol_version"`
 	ServiceVersion      string     `json:"service_version"`
@@ -125,7 +127,7 @@ func SnapshotFrom(in sessionapi.SnapshotResult) Snapshot {
 	out := Snapshot{
 		ProtocolVersion: ProtocolVersion, ServiceVersion: buildinfo.Version,
 		ActiveDigest: in.ActiveDigest, ActiveMode: string(in.ActiveMode), ActiveIndex: in.ActiveIndex, CanSwitch: in.CanSwitch,
-		SessionID: in.SessionID, Sequence: in.Sequence, Generation: in.Generation,
+		SessionID: in.SessionID, Sequence: in.Sequence, ActivationID: in.ActivationID, Generation: in.Generation,
 		NetworkGeneration: in.NetworkGeneration, VPNActive: in.VPNActive, CanRetry: in.CanRetry,
 		State: string(in.State), Configured: in.Configured, LogsUploadAvailable: in.LogsUploadAvailable, Digest: in.Digest,
 		SourceKind: string(in.SourceKind), SourceURL: in.SourceURL, SourceError: in.SourceError,

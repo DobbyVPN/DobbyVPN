@@ -116,3 +116,8 @@ func RestoreSession() string { return mobileSessions.Restore(false) }
 
 // ParseImportLink interprets activation in the containing app without starting its provider.
 func ParseImportLink(value string) string { return mobilebinding.ParseImportLink(value) }
+
+// NetworkEvent forwards only events for the provider's retained network.
+func NetworkEvent(sessionID string, generation int64, reason string) {
+	mobileSessions.NetworkEventForNetwork(sessionID, generation, reason)
+}

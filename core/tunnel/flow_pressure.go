@@ -106,9 +106,16 @@ func (e *Engine) closeFlowsForPath(session string, generation, attempt, revision
 	target := e.proxy
 	e.physicalRevision = revision
 	platform_engine.CancelPendingTCPAdmissions()
-	target.flows.cancelPendingTCP()
-	connections := target.flows.connectionSnapshot()
+	connections, cancel := target.flows.advancePath()
 	e.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	go closePathConnections(connections, generation, attempt, revision)
+	return true
+}
+
+func closePathConnections(connections []io.Closer, generation, attempt, revision uint64) {
 	closed := 0
 	for _, conn := range connections {
 		if err := conn.Close(); err == nil {
@@ -118,7 +125,6 @@ func (e *Engine) closeFlowsForPath(session string, generation, attempt, revision
 	log.Info(Category, "physical path flows invalidated", map[string]any{
 		networkGenerationField: generation, "generation": attempt, "path_revision": revision, "closed_flows": closed,
 	})
-	return true
 }
 
 func (e *Engine) ownsProviderNetwork(session string, generation uint64) bool {

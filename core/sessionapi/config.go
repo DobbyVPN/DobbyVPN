@@ -54,7 +54,9 @@ const (
 	configSectionOutline     = "Outline"
 	configSectionXray        = "Xray"
 	configSectionTrustTunnel = "TrustTunnel"
-	maxConfigBytes           = 1 << 20
+	// MaxConfigurationBytes bounds sources before native or Go payload copies.
+	MaxConfigurationBytes = 1 << 20
+	maxConfigBytes        = MaxConfigurationBytes
 )
 
 // ExcludeIPs sends the listed addresses outside the VPN. A per-country list

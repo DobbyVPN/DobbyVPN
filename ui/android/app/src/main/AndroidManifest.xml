@@ -31,6 +31,11 @@
                 <data android:scheme="dobbyvpn" />
             </intent-filter>
         </activity>
+        <receiver android:name="com.dobby.nativebridge.PackageReplacedReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
         <service
             android:name="com.dobby.nativebridge.DobbyVpnService"
             android:exported="true"

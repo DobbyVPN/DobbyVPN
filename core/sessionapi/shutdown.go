@@ -60,6 +60,7 @@ func (m *Manager) StopAndWait(ctx context.Context) error {
 	s := m.session
 	s.mu.Lock()
 	s.closing, s.stopRequested = true, true
+	s.cancelMobileRestoreLocked()
 	m.resetAutoRetryLocked(s)
 	if setup := s.protectionSetup; setup != nil {
 		setup.cancel()

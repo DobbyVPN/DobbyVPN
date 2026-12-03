@@ -58,9 +58,11 @@ func (m *Manager) measurePublicIPBefore(ctx context.Context, s *session) {
 func (m *Manager) startPublicIPAfter(ctx context.Context, s *session, lease RuntimeLease) {
 	s.mu.Lock()
 	rec, generation := s.publicIP, s.generation
-	if rec != nil {
+	if rec != nil && publicIPAttemptActive(s) && ctx.Err() == nil {
 		rec.After = PublicIPMeasurement{State: PublicIPMeasuring}
 		m.appendLocked(s)
+	} else {
+		rec = nil
 	}
 	s.mu.Unlock()
 	if rec == nil {
@@ -106,7 +108,7 @@ func (m *Manager) settlePublicIP(s *session, rec *PublicIP, phase string, genera
 	if rec == nil || s.publicIP != rec {
 		return
 	}
-	if phase == "after" && s.generation != generation {
+	if phase == "after" && (s.generation != generation || !publicIPAttemptActive(s)) {
 		return
 	}
 	target := &rec.Before
@@ -128,4 +130,10 @@ func snapshotPublicIP(s *session) *PublicIP {
 	}
 	publicIP := *s.publicIP
 	return &publicIP
+}
+
+// Called with the session lock held, including before publishing measuring.
+func publicIPAttemptActive(s *session) bool {
+	return s.state == StateConnected && !s.stopRequested && !s.closing &&
+		s.attemptCtx != nil && s.attemptCtx.Err() == nil
 }

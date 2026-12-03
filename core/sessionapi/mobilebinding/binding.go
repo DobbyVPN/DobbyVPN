@@ -75,6 +75,17 @@ func (b *Binding) NetworkEvent(ctx context.Context, sessionID, reason string) er
 	return b.manager.NetworkEvent(ctx, sessionID, reason)
 }
 
+// NetworkEventForNetwork is the native lifecycle boundary, fenced by the
+// retained network rather than a protocol candidate's changing generation.
+func (b *Binding) NetworkEventForNetwork(sessionID string, generation int64, reason string) {
+	owner, ok := b.manager.(interface {
+		NetworkEventForNetwork(context.Context, string, uint64, string) error
+	})
+	if ok && generation >= 0 {
+		_ = owner.NetworkEventForNetwork(context.Background(), sessionID, uint64(generation), reason)
+	}
+}
+
 // StopAndWait is reserved for OS lifecycle callbacks.
 func (b *Binding) StopAndWait(ctx context.Context) error {
 	defer func() { _ = log.Flush() }()
@@ -114,16 +125,16 @@ func (b *Binding) Resume() error {
 // Restore is used only by the OS service/provider lifecycle.
 func (b *Binding) Restore(onlyPreviouslyEnabled bool) string {
 	owner, ok := b.manager.(interface {
-		Restore(context.Context, bool) (sessionapi.StartResult, error)
+		RestoreMobile(context.Context, bool) (sessionapi.StartResult, error)
 	})
 	if !ok {
 		return failed(&sessionapi.Error{Code: sessionapi.FailureUnsupported, Message: "automatic startup owner is unavailable"})
 	}
-	result, err := owner.Restore(context.Background(), onlyPreviouslyEnabled)
+	result, err := owner.RestoreMobile(context.Background(), onlyPreviouslyEnabled)
 	if err != nil {
 		return failed(err)
 	}
-	return success(wire.Generation{Generation: result.Generation, Sequence: result.Sequence})
+	return success(wire.Generation{ActivationID: result.ActivationID, Generation: result.Generation, Sequence: result.Sequence})
 }
 
 // PrepareServiceRestore is used only by the desktop service at startup. It
@@ -191,6 +202,9 @@ func (b *Binding) Configure(sessionID string, expectedSequence int64, rawConfig 
 }
 
 func (b *Binding) ConfigureContext(ctx context.Context, sessionID string, expectedSequence int64, rawConfig []byte) string {
+	if err := validateConfigurationSize(rawConfig); err != nil {
+		return failed(err)
+	}
 	sequence, err := nonNegative(expectedSequence, "configuration sequence")
 	if err != nil {
 		return failed(err)
@@ -236,6 +250,9 @@ func (b *Binding) StartSelection(sessionID string, expectedSequence int64, mode 
 }
 
 func (b *Binding) startContext(ctx context.Context, sessionID string, expectedSequence int64, mode string, index int32, rawConfig []byte, replaceCurrent bool, digest string) string {
+	if err := validateConfigurationSize(rawConfig); err != nil {
+		return failed(err)
+	}
 	sequence, err := nonNegative(expectedSequence, "start sequence")
 	if err != nil {
 		return failed(err)
@@ -249,7 +266,7 @@ func (b *Binding) startContext(ctx context.Context, sessionID string, expectedSe
 	if err != nil {
 		return failed(err)
 	}
-	return success(wire.Generation{Generation: result.Generation, Sequence: result.Sequence})
+	return success(wire.Generation{ActivationID: result.ActivationID, Generation: result.Generation, Sequence: result.Sequence})
 }
 
 // Stop stops only the requested generation. Repeating a completed stop is
@@ -357,6 +374,7 @@ func (b *Binding) CallJSONWithConfiguration(
 		SessionID        string  `json:"session_id"`
 		Link             string  `json:"link"`
 		ExpectedSequence int64   `json:"expected_sequence"`
+		ActivationID     uint64  `json:"activation_id"`
 		Generation       int64   `json:"generation"`
 		Source           *string `json:"source"`
 		Mode             string  `json:"mode"`
@@ -397,17 +415,22 @@ func (b *Binding) CallJSONWithConfiguration(
 		}
 		return b.ConfigureContext(ctx, value.SessionID, value.ExpectedSequence, []byte(*value.Source))
 	case "Start":
-		if hasConfiguration {
-			if rawConfiguration == nil {
-				rawConfiguration = []byte{}
-			}
-			return b.startContext(ctx, value.SessionID, value.ExpectedSequence, value.Mode, value.Index, rawConfiguration, value.ReplaceCurrent, value.Digest)
-		}
-		if value.Source != nil {
-			return b.startContext(ctx, value.SessionID, value.ExpectedSequence, value.Mode, value.Index, []byte(*value.Source), value.ReplaceCurrent, value.Digest)
-		}
-		return b.startContext(ctx, value.SessionID, value.ExpectedSequence, value.Mode, value.Index, nil, value.ReplaceCurrent, value.Digest)
+		source := startConfiguration(value.Source, rawConfiguration, hasConfiguration)
+		return b.startContext(ctx, value.SessionID, value.ExpectedSequence, value.Mode, value.Index, source, value.ReplaceCurrent, value.Digest)
 	case "Stop":
+		if value.ActivationID != 0 {
+			owner, ok := b.manager.(interface {
+				StopActivation(context.Context, string, uint64, uint64) (sessionapi.StopResult, error)
+			})
+			if !ok || value.Generation <= 0 {
+				return failed(&sessionapi.Error{Code: sessionapi.FailureInvalidArgument, Message: "activation stop is unavailable or generation is invalid"})
+			}
+			result, err := owner.StopActivation(ctx, value.SessionID, uint64(value.Generation), value.ActivationID)
+			if err != nil {
+				return failed(err)
+			}
+			return success(wire.Generation{Generation: result.Generation, Sequence: result.Sequence})
+		}
 		return b.StopContext(ctx, value.SessionID, value.Generation)
 	case "NetworkEvent":
 		if err := b.NetworkEvent(ctx, value.SessionID, value.Reason); err != nil {
@@ -419,9 +442,31 @@ func (b *Binding) CallJSONWithConfiguration(
 	}
 }
 
+// A supplied empty source must stay non-nil so Start validates it rather than
+// reusing the current configuration. The secret mailbox takes precedence.
+func startConfiguration(source *string, raw []byte, supplied bool) []byte {
+	if supplied {
+		if raw == nil {
+			return []byte{}
+		}
+		return raw
+	}
+	if source != nil {
+		return []byte(*source)
+	}
+	return nil
+}
+
 func nonNegative(value int64, name string) (uint64, error) {
 	if value < 0 {
 		return 0, &sessionapi.Error{Code: sessionapi.FailureInvalidArgument, Message: name + " must be non-negative"}
 	}
 	return uint64(value), nil
+}
+
+func validateConfigurationSize(raw []byte) error {
+	if len(raw) > sessionapi.MaxConfigurationBytes {
+		return &sessionapi.Error{Code: sessionapi.FailureInvalidArgument, Message: "configuration exceeds the 1 MiB size limit"}
+	}
+	return nil
 }

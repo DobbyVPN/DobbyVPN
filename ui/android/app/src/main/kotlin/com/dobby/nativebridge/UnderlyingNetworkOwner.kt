@@ -18,11 +18,14 @@ import java.util.concurrent.TimeUnit
 import org.json.JSONArray
 import org.json.JSONObject
 
+internal class PhysicalNetworkUnavailable : IllegalStateException("No physical network is available")
+
 /** Captures the physical Network before VPN DNS is installed and retains its
  * native DNS cache, Private DNS and DNS64 behavior across protocol attempts. */
 internal class UnderlyingNetworkOwner(
     private val service: VpnService,
     private val diagnostic: (String, Throwable?) -> Unit,
+    private val changed: () -> Unit = {},
 ) {
     private val manager = service.getSystemService(ConnectivityManager::class.java)
     private val lock = Any()
@@ -118,6 +121,7 @@ internal class UnderlyingNetworkOwner(
             signature = next
             network = replacement
             diagnostic("underlying network revision=$revision vpn_established=$vpnEstablished context=$signature", null)
+            changed() // The service only queues work here; JNI runs outside this lock.
         }
     }
 
@@ -137,7 +141,7 @@ internal class UnderlyingNetworkOwner(
     private fun context(): Context {
         check(registered) { "Underlying network owner is stopped" }
         refresh(network?.takeIf(::eligible) ?: selectPhysicalNetwork())
-        return Context(checkNotNull(network) { "No physical network is available" }, revision.toString())
+        return Context((network ?: throw PhysicalNetworkUnavailable()), revision.toString())
     }
 
     fun snapshot(): String = synchronized(lock) {

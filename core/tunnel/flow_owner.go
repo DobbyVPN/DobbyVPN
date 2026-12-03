@@ -16,6 +16,7 @@ import (
 // callers must close any later successful dial before ending that operation.
 type flowOwner struct {
 	mu          sync.Mutex
+	pathEpoch   uint64
 	closed      bool
 	connections map[io.Closer]error
 	pending     int
@@ -37,17 +38,17 @@ func (o *flowOwner) done() <-chan struct{} {
 	return o.retired
 }
 
-func (o *flowOwner) beginDial() error {
+func (o *flowOwner) beginPathDial() (uint64, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.closed {
-		return net.ErrClosed
+		return 0, net.ErrClosed
 	}
 	if o.pending == 0 {
 		o.settled = make(chan struct{})
 	}
 	o.pending++
-	return nil
+	return o.pathEpoch, nil
 }
 
 // pendingTCPContext links a caller's dial to the engine generation. The raw
@@ -59,7 +60,7 @@ func (o *flowOwner) pendingTCPContext(parent context.Context) (dialCtx context.C
 	}
 	generation, cancelGeneration, closed := o.tcpContext, o.cancelTCP, o.closed
 	o.mu.Unlock()
-	// Stop may seal the owner between beginDial and context registration.
+	// Stop may seal the owner between beginPathDial and context registration.
 	if closed {
 		cancelGeneration()
 	}
@@ -86,20 +87,14 @@ func (o *flowOwner) endDial() {
 	}
 }
 
-func (o *flowOwner) cancelPendingTCP() {
-	o.mu.Lock()
-	cancel := o.cancelTCP
-	o.tcpContext, o.cancelTCP = nil, nil
-	o.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-}
-
-func (o *flowOwner) track(conn io.Closer) bool {
+func (o *flowOwner) trackPath(conn io.Closer, epoch uint64) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.closed {
+	return o.trackLocked(conn, epoch)
+}
+
+func (o *flowOwner) trackLocked(conn io.Closer, epoch uint64) bool {
+	if o.closed || epoch != o.pathEpoch {
 		return false
 	}
 	if o.connections == nil {
@@ -188,4 +183,19 @@ func (o *flowOwner) wait(ctx context.Context) error {
 		log.Debugf(Category, "[Router] route flows closed pendingDials=0")
 	}
 	return err
+}
+
+// Advance admission and capture old handles atomically. Closing is deliberately
+// outside the lock: wrappers unregister themselves and can finish later.
+func (o *flowOwner) advancePath() ([]io.Closer, context.CancelFunc) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.pathEpoch++
+	connections := make([]io.Closer, 0, len(o.connections))
+	for conn := range o.connections {
+		connections = append(connections, conn)
+	}
+	cancel := o.cancelTCP
+	o.tcpContext, o.cancelTCP = nil, nil
+	return connections, cancel
 }

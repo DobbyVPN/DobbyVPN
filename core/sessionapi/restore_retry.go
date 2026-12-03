@@ -57,12 +57,18 @@ func (m *Manager) PrepareRestoreAtServiceStart() func(context.Context) error {
 	s := m.session
 	s.mu.Lock()
 	epoch := s.restoreEpoch
-	s.serviceRestorePending = true
+	if !s.serviceRestorePending {
+		s.serviceRestorePending = true
+		m.appendLocked(s)
+	}
 	s.mu.Unlock()
 	return func(ctx context.Context) error {
 		defer func() {
 			s.mu.Lock()
-			s.serviceRestorePending = false
+			if s.serviceRestorePending {
+				s.serviceRestorePending = false
+				m.appendLocked(s)
+			}
 			s.mu.Unlock()
 		}()
 		_, err := m.restoreWithRetries(ctx, epoch, realRestoreClock)

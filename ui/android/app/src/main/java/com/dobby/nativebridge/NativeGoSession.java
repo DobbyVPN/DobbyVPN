@@ -108,5 +108,7 @@ public final class NativeGoSession {
 
     public static native String snapshot(String sessionId);
 
+    static native void networkEvent(String sessionId, long networkGeneration, String reason);
+
     public static native String prepareLogUpload(String sessionId, String digest);
 }
