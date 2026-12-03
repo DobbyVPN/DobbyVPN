@@ -53,6 +53,7 @@ const (
 	FailureMalformedConfig FailureCode = "MALFORMED_CONFIG"
 	FailureProbe           FailureCode = "PROBE_FAILED"
 	FailurePlatform        FailureCode = "PLATFORM_FAILED"
+	FailureNoNetwork       FailureCode = "NO_NETWORK"
 	FailureRuntime         FailureCode = "RUNTIME_FAILED"
 	FailureCanceled        FailureCode = "CANCELED"
 	FailureInternal        FailureCode = "INTERNAL"

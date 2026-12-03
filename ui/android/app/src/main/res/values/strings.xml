@@ -1,5 +1,7 @@
 <resources>
     <string name="app_name">Dobby VPN</string>
+    <string name="connection_error_no_network_title">No network connection</string>
+    <string name="connection_error_no_network_message">Restore your network and try again.</string>
     <!-- VPN service notification -->
     <string name="vpn_notification_connected">Connected</string>
     <string name="vpn_notification_connecting">Connecting…</string>

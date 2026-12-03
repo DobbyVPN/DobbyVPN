@@ -690,6 +690,7 @@ internal data class SessionData(
     val recovering: Boolean = false,
     val cleanupComplete: Boolean = true,
     val failure: String = "",
+    val failureCode: String = "",
     val sourceError: String = "",
     val offlineAcceptedAt: String = "",
     val publicIPPresent: Boolean = false,
