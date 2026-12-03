@@ -13,7 +13,7 @@ import (
 	xrayLog "github.com/xtls/xray-core/common/log"
 )
 
-// xrayStreamNoticeLimit bounds how many promoted stream endings one bridge
+// xrayStreamNoticeLimit bounds how many promoted stream endings one Xray start
 // reports before they drop to debug, so a cancellation storm cannot flood the
 // retained log. Genuine Xray warnings and errors are not counted.
 const xrayStreamNoticeLimit = 20
@@ -30,6 +30,7 @@ func SetupXrayLogging(logLevel xrayLog.Severity) {
 	defer xrayLogBridgeMu.Unlock()
 
 	if registeredXrayBridge != nil {
+		registeredXrayBridge.streamNotice.Store(coreCommon.NewNoticeBudget(xrayStreamNoticeLimit))
 		registeredXrayBridge.logLevel.Store(int32(logLevel))
 		appLog.Infof(common.Category, "Updated xray logging level=%s", XrayLogLevelName(logLevel))
 		return
@@ -37,6 +38,7 @@ func SetupXrayLogging(logLevel xrayLog.Severity) {
 
 	appLog.Infof(common.Category, "Start xray's logging setup level=%s", XrayLogLevelName(logLevel))
 	registeredXrayBridge = &xrayLogBridge{}
+	registeredXrayBridge.streamNotice.Store(coreCommon.NewNoticeBudget(xrayStreamNoticeLimit))
 	registeredXrayBridge.logLevel.Store(int32(logLevel))
 	xrayLog.RegisterHandler(registeredXrayBridge)
 	registerXrayConsoleLogCreatorLocked()
@@ -58,19 +60,21 @@ func registerXrayConsoleLogCreatorLocked() {
 }
 
 type xrayLogBridge struct {
-	logLevel         atomic.Int32
-	streamNoticeOnce sync.Once
-	streamNotice     *coreCommon.NoticeBudget
+	logLevel     atomic.Int32
+	streamNotice atomic.Pointer[coreCommon.NoticeBudget]
 }
 
 // takePromotedStreamEnd charges one info stream ending raised to warning to
-// this bridge's budget and reports whether it may still be logged as a
+// this Xray start's budget and reports whether it may still be logged as a
 // warning.
 func (l *xrayLogBridge) takePromotedStreamEnd() bool {
-	l.streamNoticeOnce.Do(func() {
-		l.streamNotice = coreCommon.NewNoticeBudget(xrayStreamNoticeLimit)
-	})
-	ok, exhaustedNow := l.streamNotice.Take()
+	budget := l.streamNotice.Load()
+	if budget == nil {
+		// Directly constructed bridges also get a concurrency-safe budget.
+		l.streamNotice.CompareAndSwap(nil, coreCommon.NewNoticeBudget(xrayStreamNoticeLimit))
+		budget = l.streamNotice.Load()
+	}
+	ok, exhaustedNow := budget.Take()
 	if exhaustedNow {
 		appLog.Warnf("Xray-Core", "stream ending diagnostics suppressed after %d records", xrayStreamNoticeLimit)
 	}
@@ -86,7 +90,7 @@ func (l *xrayLogBridge) Handle(msg xrayLog.Message) {
 	case *xrayLog.GeneralMessage:
 		text := fmt.Sprint(msg.Content)
 		severity := classifyXrayMessage(msg.Severity, text)
-		// A stream ending raised from info to warning is bounded per bridge;
+		// A stream ending raised from info to warning is bounded per Xray start;
 		// once the budget is spent it drops back to debug.
 		if msg.Severity == xrayLog.Severity_Info && severity == xrayLog.Severity_Warning &&
 			!l.takePromotedStreamEnd() {
