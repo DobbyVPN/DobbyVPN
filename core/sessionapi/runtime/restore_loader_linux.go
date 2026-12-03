@@ -28,7 +28,7 @@ func openRestoreDialer(ctx context.Context) (restoreDial, func() error, error) {
 		}
 		cache := dnscache.New()
 		cache.SetResolverSource(func(ctx context.Context) (string, dnscache.Resolver, error) {
-			return dnscache.CaptureLinuxBootstrap(ctx, index, ownedRoutingTableID, routing.OpenLinuxResolverQuery)
+			return dnscache.CaptureLinuxBootstrap(ctx, index, ownedRoutingTableID)
 		})
 		dialer := dnscache.LinuxPhysicalDialer(iface.Name, ownedRoutingTableID)
 		return dialRestoreOrigin(ctx, network, address, cache, dialer.DialContext)

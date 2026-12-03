@@ -20,6 +20,7 @@ import (
 	"golang.getoutline.org/sdk/transport"
 
 	"core/auth"
+	"core/common"
 	"core/dnscache"
 	"core/log"
 	"core/tunnel/protected_dialer"
@@ -40,6 +41,8 @@ var socksCopyBuffers = bufferpool.NewPool(32 * 1024)
 type OutlineDevice struct {
 	mu            sync.Mutex
 	closeMu       sync.Mutex
+	cleanup       common.Cleanup
+	setupContext  func(context.Context) (context.Context, context.CancelFunc)
 	connections   map[*ownedConn]struct{}
 	workers       sync.WaitGroup
 	activeWorkers atomic.Int64
@@ -180,6 +183,14 @@ func (l socksLogger) Errorf(format string, args ...interface{}) {
 func (d *OutlineDevice) handleDial(ctx context.Context, network, addr string) (net.Conn, error) {
 	ctx, cancel := d.dialContext(ctx)
 	defer cancel()
+	d.mu.Lock()
+	setup := d.setupContext
+	d.mu.Unlock()
+	if setup == nil {
+		setup = common.SetupContext
+	}
+	ctx, finishSetup := setup(ctx)
+	defer finishSetup()
 
 	start := time.Now()
 
