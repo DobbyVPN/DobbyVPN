@@ -156,9 +156,11 @@ const (
 	streamNoticeBytes = 1 << 20 // a clean stream this large is worth a note
 	streamNoticeLimit = 20      // noteworthy records one generation may emit
 
-	terminalNone uint32 = iota
-	terminalAppFin
-	terminalUpstream // followed by an index into terminalClasses
+	// Explicit values: the zero value must mean "no observation", even though
+	// this const block also holds the non-zero notice sizes.
+	terminalNone     uint32 = 0
+	terminalAppFin   uint32 = 1
+	terminalUpstream uint32 = 2 // followed by an index into terminalClasses
 )
 
 // terminalClasses maps an upstream observation to its compact terminal code.
