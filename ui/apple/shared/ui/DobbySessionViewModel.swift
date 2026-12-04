@@ -175,7 +175,7 @@ public final class DobbySessionViewModel: ObservableObject {
         !busy && !snapshot.sessionID.isEmpty && protectedRetryState
     }
 
-    private var networkCanBeStopped: Bool {
+    var networkCanBeStopped: Bool {
         snapshot.vpnActive || snapshot.primaryAction == "STOP"
     }
 
