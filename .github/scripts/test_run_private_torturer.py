@@ -42,6 +42,10 @@ class PrivateLauncherTests(unittest.TestCase):
                             "SSH_AUTH_SOCK": "synthetic-agent", "GITHUB_TOKEN": SYNTHETIC,
                             "HETZNER_API_TOKEN": SYNTHETIC, "HETZNER_SSH_KEY": SYNTHETIC,
                             **{key: str(self.summary) for key in launcher.COMMAND_FILES}}
+        # These repositories have no remote main unless a test explicitly
+        # creates it. The outer workflow event must not change the fixture.
+        for key in ("GITHUB_EVENT_NAME", "GITHUB_REF"):
+            self.environment.pop(key, None)
 
     def invoke(self, script, *, environment=None, timeout=15):
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -55,7 +59,7 @@ class PrivateLauncherTests(unittest.TestCase):
         self.assertRegex(lines[0], r"^::stop-commands::[0-9a-f]{64}$")
         self.assertEqual(lines[-1], "::" + lines[0].split("::")[-1] + "::")
         self.assertEqual(len(lines), 3)
-        self.assertRegex(lines[1], r"^\[torturer\] python-tests: (PASS \([0-9.]+s\)|FAIL \(exit=[0-9-]+, [0-9.]+s, reason=[A-Z_]+\)(?: tests=[A-Za-z0-9_./,-]+)?)$")
+        self.assertRegex(lines[1], r"^\[torturer\] python-tests: (PASS \([0-9.]+s\)|FAIL \(exit=[0-9-]+, [0-9.]+s, reason=[A-Z_]+\)(?: tests=[A-Za-z0-9_./,-]+)?(?: scenario=functional\.[a-z0-9-]+)?(?: stage=[a-z0-9-]+)?)$")
         return code, stdout.getvalue()
 
     def test_failure_identifiers_escape_without_adjacent_or_same_record_diagnostics(self):
@@ -116,6 +120,62 @@ class PrivateLauncherTests(unittest.TestCase):
         stream = Mock()
         stream.seek.side_effect = OSError("private file error")
         self.assertEqual(launcher.failing_tests(stream), ())
+
+    def test_only_failed_scenario_and_innermost_known_stage_escape(self):
+        records = [
+            {"kind": "dobbyvpn.local_vm.progress", "event": "phase-finish", "phase": "prepare", "status": "succeeded"},
+            {"kind": "dobbyvpn.functional.progress", "event": "scenario-finish", "outcome": "passed", "scenario": "functional.configure"},
+            {"kind": "dobbyvpn.functional.progress", "event": "scenario-finish", "outcome": "failed", "scenario": "functional.core-connection", "error": "synthetic-secret-value /secret/path ::error::injected"},
+            {"kind": "dobbyvpn.local_vm.progress", "event": "phase-finish", "phase": "command", "command_label": "service-ready-pipe", "status": "failed", "error": "synthetic-secret-value"},
+            {"kind": "dobbyvpn.local_vm.progress", "event": "phase-finish", "phase": "service-start", "status": "failed"},
+            {"kind": "dobbyvpn.local_vm.progress", "event": "phase-finish", "phase": "run", "status": "failed"},
+        ]
+        payload = "\n".join(json.dumps(record) for record in records)
+        code, output = self.invoke(f"print({payload!r}); raise SystemExit(1)")
+        self.assertEqual(code, 1)
+        self.assertIn(" scenario=functional.core-connection stage=service-ready-pipe\n", output)
+        for value in ("synthetic-secret-value", "/secret/path", "::error::", "functional.configure"):
+            self.assertNotIn(value, output)
+        self.assertNotIn(" scenario=", self.invoke(f"print({payload!r})")[1])
+        self.assertNotIn(" stage=", self.invoke(f"print({payload!r})")[1])
+
+    def test_context_rejects_malformed_codes_forged_records_and_oversized_lines(self):
+        records = []
+        for value in ("/secret/path", "C:/secret/path", "functional.foo ::error::secret", "functional.foo\nsecret",
+                      "functional.fooλ", "functional." + "x" * 81, "synthetic-secret-value", None, [], {}):
+            records.extend((
+                json.dumps({"kind": "dobbyvpn.functional.progress", "event": "scenario-finish", "outcome": "error", "scenario": value}),
+                json.dumps({"kind": "dobbyvpn.local_vm.progress", "event": "phase-finish", "status": "failed", "phase": value}),
+            ))
+        records.extend((
+            '{"kind":"dobbyvpn.functional.progress","event":"scenario-finish","outcome":[],"scenario":"functional.configure"}',
+            '{"kind":"dobbyvpn.local_vm.progress","event":"phase-finish","status":[],"phase":"run"}',
+            '{"kind":"dobbyvpn.functional.progress","event":"scenario-finish","outcome":"failed","scenario":"functional.configure"} ::error::secret',
+            'LocalVMError: /secret/path: service-start',
+            'stage=synthetic-secret-value scenario=functional.configure',
+            'x' * (16 * 1024 + 1) + '{"kind":"dobbyvpn.local_vm.progress","event":"phase-finish","status":"failed","phase":"run"}',
+        ))
+        payload = "\n".join(records)
+        code, output = self.invoke(f"print({payload!r}); raise SystemExit(1)")
+        self.assertEqual(code, 1)
+        self.assertNotIn(" scenario=", output)
+        self.assertNotIn(" stage=", output)
+        stream = Mock()
+        stream.seek.side_effect = OSError("private file error")
+        self.assertEqual(launcher.failure_context(stream), (None, None))
+
+    def test_legacy_local_vm_errors_publish_only_allowlisted_stage(self):
+        payload = "torturer_runner.local_vm_runtime.LocalVMError: service-start: synthetic-secret-value /secret/path ::error::injected"
+        code, output = self.invoke(f"print({payload!r}); raise SystemExit(1)")
+        self.assertEqual(code, 1)
+        self.assertIn(" stage=service-start\n", output)
+        self.assertNotIn("synthetic-secret-value", output)
+        self.assertNotIn("/secret/path", output)
+
+    def test_failure_context_survives_private_log_tail(self):
+        payload = (json.dumps({"kind": "dobbyvpn.functional.progress", "event": "scenario-finish", "outcome": "error", "scenario": "functional.start-stop-start"})
+                   + "\n" + "private diagnostic\n" * 10000)
+        self.assertEqual(launcher.failure_context(io.BytesIO(payload.encode())), ("functional.start-stop-start", None))
 
     def test_compiler_traceback_secrets_and_workflow_commands_never_escape(self):
         payload = 'compiler private_file.go:42: private_source_snippet\nTraceback (most recent call last):\nsynthetic-secret-value\n::error::injected\n::set-output name=leak::private'
@@ -249,7 +309,11 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
     @unittest.skipIf(os.name == "nt", "POSIX cancellation signal")
     def test_cancellation_retires_the_child_and_emits_only_fixed_failure(self):
         pid_file = self.root / "child.pid"
-        child = f"import os,time; from pathlib import Path; print('private cancellation marker'); Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(30)"
+        # Publish only a complete PID: existence can race with write_text's
+        # open/truncate before its first write on a busy runner.
+        child = (f"import os,time; from pathlib import Path; print('private cancellation marker'); "
+                 f"path=Path({str(pid_file)!r}); ready=path.with_suffix('.ready'); "
+                 "ready.write_text(str(os.getpid())); ready.replace(path); time.sleep(30)")
         process = subprocess.Popen([sys.executable, str(Path(launcher.__file__)),
             "--product-root", str(self.product), "--torturer-root", str(self.private), "--label", "python-tests",
             "--", sys.executable, "-c", child], env=self.environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -438,6 +502,18 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
         child = launcher.child_environment(self.environment, "hetzner-up", self.runner)
         self.assertEqual(child["HETZNER_API_TOKEN"], SYNTHETIC)
         self.assertNotIn("TORTURER_READ_KEY", child)
+
+
+class MainPushEnvironmentTests(unittest.TestCase):
+    @unittest.skipIf(os.environ.get("_DOBBY_LAUNCHER_MAIN_PUSH_CHILD") == "1", "already inside the main-push suite")
+    def test_entire_suite_with_inherited_main_push_environment(self):
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve())],
+            env={**os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",
+                 "_DOBBY_LAUNCHER_MAIN_PUSH_CHILD": "1"},
+            capture_output=True, timeout=180,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout.decode(errors="replace") + result.stderr.decode(errors="replace"))
 
 
 if __name__ == "__main__":

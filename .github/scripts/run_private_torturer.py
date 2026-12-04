@@ -74,6 +74,61 @@ LABELS = (
 )
 COMMAND_FILES = ("GITHUB_STEP_SUMMARY", "GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_PATH")
 COMMAND_DEADLINE_ENV = "DOBBYVPN_COMMAND_DEADLINE_MONOTONIC"
+FAILURE_STAGES = frozenset({
+    "mini-bootstrap", "prepare", "run", "cleanup", "candidate-build", "candidate-build-and-test-pair",
+    "desktop-package-build-install", "desktop-package-build", "desktop-package-install",
+    "desktop-source-isolate", "desktop-source-restore", "build-control-user-sid",
+    "network-interface", "release-stop-service", "service-start", "hosted-scm-start",
+    "service-identity", "service-ready-pipe", "functional", "functional-suite",
+    "android-package-install", "adapter-reset", "finalization", "scenario-cleanup",
+})
+
+
+def diagnostic_lines(stream):
+    """Read bounded ASCII records from the retained descriptor, never a pathname."""
+    stream.seek(0)
+    while raw := stream.readline(16 * 1024 + 1):
+        if len(raw) > 16 * 1024:
+            while not raw.endswith(b"\n"):
+                raw = stream.readline(16 * 1024 + 1)
+                if not raw:
+                    break
+            continue
+        try:
+            yield raw.decode("ascii").rstrip("\r\n")
+        except UnicodeDecodeError:
+            continue
+
+
+def failure_context(stream) -> tuple[str | None, str | None]:
+    """Select failed scenario/stage codes without publishing diagnostic text."""
+    scenario = stage = None
+    try:
+        for line in diagnostic_lines(stream):
+            try:
+                record = json.loads(line)
+            except (ValueError, RecursionError):
+                record = None
+            if isinstance(record, dict):
+                kind, event = record.get("kind"), record.get("event")
+                if kind == "dobbyvpn.functional.progress" and event == "scenario-finish" and record.get("outcome") in ("failed", "error", "unavailable"):
+                    value = record.get("scenario")
+                    if scenario is None and isinstance(value, str) and re.fullmatch(r"functional\.[a-z0-9-]{1,80}", value):
+                        scenario = value
+                if kind == "dobbyvpn.local_vm.progress" and event == "phase-finish" and record.get("status") in ("failed", "interrupted"):
+                    value = record.get("command_label") if record.get("phase") == "command" else record.get("phase")
+                    # Nested failures finish before their parents: retain the
+                    # first specific stage rather than the enclosing run.
+                    if stage is None and isinstance(value, str) and value in FAILURE_STAGES:
+                        stage = value
+            elif stage is None:
+                # Legacy LocalVMError messages have no structured progress.
+                match = re.fullmatch(r"(?:torturer_runner\.local_vm_runtime\.)?LocalVMError: ([a-z0-9-]+):[^\r\n]*", line)
+                if match and match[1] in FAILURE_STAGES:
+                    stage = match[1]
+    except OSError:
+        pass
+    return scenario, stage
 
 
 def failing_tests(stream) -> tuple[str, ...]:
@@ -90,23 +145,7 @@ def failing_tests(stream) -> tuple[str, ...]:
         r"Test Case '-\[[A-Za-z0-9_.]+ (\S+)\]' failed \([0-9.]+ seconds\)\.",
     )
     try:
-        stream.seek(0)
-        while len(names) < 8:
-            raw = stream.readline(16 * 1024 + 1)
-            if not raw:
-                break
-            if len(raw) > 16 * 1024:
-                # Discard the whole oversized line, including apparent records
-                # in its suffix, without allocating an unbounded buffer.
-                while not raw.endswith(b"\n"):
-                    raw = stream.readline(16 * 1024 + 1)
-                    if not raw:
-                        break
-                continue
-            try:
-                line = raw.decode("ascii").rstrip("\r\n")
-            except UnicodeDecodeError:
-                continue
+        for line in diagnostic_lines(stream):
             name = None
             if line.startswith("{"):
                 try:
@@ -124,6 +163,8 @@ def failing_tests(stream) -> tuple[str, ...]:
             if (isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_./-]{1,96}", name)
                     and name.startswith(("Test", "test_")) and name not in names):
                 names.append(name)
+                if len(names) == 8:
+                    break
     except OSError:
         pass
     return tuple(names)
@@ -387,6 +428,7 @@ def main(argv: list[str] | None = None) -> int:
     token = secrets.token_hex(32)
     print(f"::stop-commands::{token}", flush=True)
     tests: tuple[str, ...] = ()
+    scenario = stage = None
     previous = {}
     def interrupted(signum, _frame):
         raise InterruptedError(signum)
@@ -449,6 +491,7 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 if code:
                     tests = failing_tests(log)
+                    scenario, stage = failure_context(log)
     except subprocess.TimeoutExpired:
         code = 124
         reason = "COMMAND_TIMEOUT"
@@ -465,6 +508,10 @@ def main(argv: list[str] | None = None) -> int:
         status = f"PASS ({elapsed:.1f}s)" if code == 0 else f"FAIL (exit={code}, {elapsed:.1f}s, reason={reason})"
         if code and tests:
             status += " tests=" + ",".join(tests)
+        if code and scenario:
+            status += " scenario=" + scenario
+        if code and stage:
+            status += " stage=" + stage
         print(f"[torturer] {args.label}: {status}", flush=True)
         print(f"::{token}::", flush=True)
     return code if 0 <= code <= 255 else 1
