@@ -454,6 +454,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--product-root", type=Path, default=Path.cwd())
     parser.add_argument("--torturer-root", type=Path, required=True)
     parser.add_argument("--label", choices=LABELS, required=True)
+    parser.add_argument("--diagnostics-dir", type=Path,
+                        help="retain unfiltered candidate/mini output beneath the runner temp directory")
     parser.add_argument("--timeout-seconds", type=int, default=1800)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
@@ -476,7 +478,21 @@ def main(argv: list[str] | None = None) -> int:
         runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
         if any(runner_temp.is_relative_to(root) for root in (product, torturer)):
             raise ValueError("runner diagnostics must be outside the checkouts")
-        log_dir = Path(tempfile.mkdtemp(prefix="torturer-logs-", dir=runner_temp))
+        log_parent, log_prefix = runner_temp, "torturer-logs-"
+        if args.diagnostics_dir is not None:
+            # Fixture lifecycle children receive cloud/SSH credentials. Only
+            # credential-stripped candidate/mini children may enter a bundle.
+            if args.label not in {"candidate", "mini"} or args.diagnostics_dir.is_symlink():
+                raise ValueError("candidate/mini diagnostics directory required")
+            log_parent = args.diagnostics_dir.resolve()
+            if not log_parent.is_relative_to(runner_temp):
+                raise ValueError("diagnostics must be inside runner temp")
+            log_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            restrict(log_parent)
+            # A separate file per invocation preserves prepare/device/cleanup
+            # output as well as the failed run, even on timeout/cancellation.
+            log_prefix = f"launcher-{args.label}-"
+        log_dir = Path(tempfile.mkdtemp(prefix=log_prefix, dir=log_parent))
         restrict(log_dir)
         # Ownership fixtures run peer-user helpers beneath the child temp root.
         # Keep their parents traversable, independently of private diagnostics.

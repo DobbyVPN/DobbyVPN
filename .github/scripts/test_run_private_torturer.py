@@ -41,26 +41,95 @@ class PrivateLauncherTests(unittest.TestCase):
         self.environment = {**os.environ, "RUNNER_TEMP": str(self.runner),
                             "SSH_AUTH_SOCK": "synthetic-agent", "GITHUB_TOKEN": SYNTHETIC,
                             "HETZNER_API_TOKEN": SYNTHETIC, "HETZNER_SSH_KEY": SYNTHETIC,
+                            "TORTURER_READ_KEY": SYNTHETIC,
                             **{key: str(self.summary) for key in launcher.COMMAND_FILES}}
         # These repositories have no remote main unless a test explicitly
         # creates it. The outer workflow event must not change the fixture.
         for key in ("GITHUB_EVENT_NAME", "GITHUB_REF"):
             self.environment.pop(key, None)
 
-    def invoke(self, script, *, environment=None, timeout=15):
+    def invoke(self, script, *, environment=None, timeout=15, label="python-tests", diagnostics=None):
         stdout, stderr = io.StringIO(), io.StringIO()
+        arguments = ["--product-root", str(self.product), "--torturer-root", str(self.private),
+                     "--label", label, "--timeout-seconds", str(timeout)]
+        if diagnostics is not None:
+            arguments.extend(["--diagnostics-dir", str(diagnostics)])
         with patch.dict(os.environ, self.environment if environment is None else environment, clear=True), redirect_stdout(stdout), redirect_stderr(stderr):
-            code = launcher.main(["--product-root", str(self.product), "--torturer-root", str(self.private),
-                                  "--label", "python-tests", "--timeout-seconds", str(timeout), "--",
-                                  sys.executable, "-c", script])
+            code = launcher.main([*arguments, "--", sys.executable, "-c", script])
         self.assertEqual(stderr.getvalue(), "")
         self.assertEqual(self.summary.read_text(), "original summary\n")
         lines = stdout.getvalue().splitlines()
         self.assertRegex(lines[0], r"^::stop-commands::[0-9a-f]{64}$")
         self.assertEqual(lines[-1], "::" + lines[0].split("::")[-1] + "::")
         self.assertEqual(len(lines), 3)
-        self.assertRegex(lines[1], r"^\[torturer\] python-tests: (PASS \([0-9.]+s\)|FAIL \(exit=[0-9-]+, [0-9.]+s, reason=[A-Z_]+\)(?: scenario=functional\.[a-z0-9-]+)?(?: stage=[a-z0-9-]+)?(?: substep=[a-z0-9_-]+)?(?: protocol=[A-Z_]+)?(?: routing_phase=[a-z]+)?)$")
+        self.assertRegex(lines[1], rf"^\[torturer\] {re.escape(label)}: (PASS \([0-9.]+s\)|FAIL \(exit=[0-9-]+, [0-9.]+s, reason=[A-Z_]+\)(?: scenario=functional\.[a-z0-9-]+)?(?: stage=[a-z0-9-]+)?(?: substep=[a-z0-9_-]+)?(?: protocol=[A-Z_]+)?(?: routing_phase=[a-z]+)?)$")
         return code, stdout.getvalue()
+
+    def test_bundle_retains_complete_output_and_each_candidate_invocation(self):
+        directory = self.runner / "torturer-mini"
+        # Larger than the status parser's tail, with non-UTF8 bytes, both
+        # streams, and an exception chain/notes that must reach the artifact.
+        payload = b"stdout-start\x00\xff\n" + b"x" * (256 * 1024) + b"\nstdout-end\n"
+        script = '''import os
+os.write(1, b'stdout-start\\x00\\xff\\n' + b'x' * (256 * 1024) + b'\\nstdout-end\\n')
+os.write(2, b'stderr-evidence\\n')
+try:
+    raise ValueError('original failure')
+except ValueError as cause:
+    error = RuntimeError('process-loss failure')
+    error.add_note('routing_observation={"verified": false, "errors": ["probe error"]}')
+    raise error from cause
+'''
+        # Device preparation and cleanup share a label; neither may overwrite
+        # earlier output. A successful preparation also needs retaining.
+        self.assertEqual(self.invoke("print('prepare evidence')", label="candidate", diagnostics=directory)[0], 0)
+        self.assertEqual(self.invoke(script, label="mini", diagnostics=directory)[0], 1)
+        self.assertEqual(self.invoke("print('cleanup evidence'); raise SystemExit(7)",
+                                     label="candidate", diagnostics=directory)[0], 7)
+        logs = list(directory.glob("launcher-*/raw.log"))
+        self.assertEqual(len(logs), 3)
+        mini, = directory.glob("launcher-mini-*/raw.log")
+        data = mini.read_bytes()
+        self.assertTrue(data.startswith(payload))
+        for expected in (b"stderr-evidence", b"original failure", b"process-loss failure",
+                         b"direct cause", b'routing_observation={"verified": false', b"probe error"):
+            self.assertIn(expected, data)
+        candidates = [log.read_text() for log in directory.glob("launcher-candidate-*/raw.log")]
+        self.assertCountEqual(candidates, ["prepare evidence\n", "cleanup evidence\n"])
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+            for log in logs:
+                self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+
+    def test_bundle_contains_partial_output_after_timeout(self):
+        directory = self.runner / "torturer-mini"
+        code, _ = self.invoke("import os,time; os.write(2, b'before timeout\\n'); time.sleep(30)",
+                              label="mini", diagnostics=directory, timeout=1)
+        self.assertEqual(code, 124)
+        log, = directory.glob("launcher-mini-*/raw.log")
+        self.assertEqual(log.read_bytes(), b"before timeout\n")
+
+    def test_bundle_child_environment_dump_has_no_workflow_credentials(self):
+        directory = self.runner / "torturer-mini"
+        for label in ("candidate", "mini"):
+            self.assertEqual(self.invoke("import os,json; print(json.dumps(dict(os.environ)))",
+                                         label=label, diagnostics=directory)[0], 0)
+        for log in directory.glob("launcher-*/raw.log"):
+            data = json.loads(log.read_text())
+            for credential in ("HETZNER_API_TOKEN", "HETZNER_SSH_KEY", "TORTURER_READ_KEY",
+                               "SSH_AUTH_SOCK", "GITHUB_TOKEN"):
+                self.assertTrue(credential not in data, f"credential environment key leaked: {credential}")
+            self.assertTrue(SYNTHETIC not in data.values(), "synthetic credential value leaked")
+
+    def test_bundle_rejects_credential_bearing_labels_and_paths_outside_runner_temp(self):
+        marker = self.root / "executed"
+        for label, directory in (("hetzner-fetch", self.runner / "torturer-mini"),
+                                 ("mini", self.root / "outside")):
+            with self.subTest(label=label):
+                self.assertEqual(self.invoke(f"from pathlib import Path; Path({str(marker)!r}).touch()",
+                                             label=label, diagnostics=directory)[0], 2)
+                self.assertFalse(marker.exists())
+                self.assertFalse(directory.exists())
 
     def test_private_test_names_and_adjacent_diagnostics_never_escape(self):
         payload = '\n'.join((
