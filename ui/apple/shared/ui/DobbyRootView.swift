@@ -856,25 +856,18 @@ struct SockIcon: View {
             if holey {
                 context.fill(sock, with: .color(.paper))
                 context.stroke(sock, with: .color(.ink), style: StrokeStyle(lineWidth: 2.5, lineCap: .round, dash: [3.2, 2.8]))
-                var hole = context
-                hole.translateBy(x: 10.5, y: 41)
-                hole.rotate(by: .degrees(-25))
-                hole.fill(Path(ellipseIn: CGRect(x: -3.6, y: -2.9, width: 7.2, height: 5.8)), with: .color(.ink))
+                context.fill(Self.hole, with: .color(.ink))
                 context.stroke(Self.rays, with: .color(.ink), style: StrokeStyle(lineWidth: 1.2, lineCap: .round))
             } else {
                 context.fill(sock, with: .color(.surface))
                 context.stroke(sock, with: .color(.ink), lineWidth: 2.5)
-                var stripes = Path()
-                for y in [8.5, 12.5] {
-                    stripes.move(to: CGPoint(x: 15.5, y: y))
-                    stripes.addLine(to: CGPoint(x: 30.5, y: y))
-                }
-                context.stroke(stripes, with: .color(.ink), lineWidth: 2)
+                context.stroke(Self.stripes, with: .color(.ink), lineWidth: 2)
             }
         }
     }
 
-    private static let sock: Path = {
+    // The shapes are shared with the macOS menu bar icon.
+    static let sock: Path = {
         var path = Path()
         path.move(to: CGPoint(x: 17, y: 3))
         path.addLine(to: CGPoint(x: 29, y: 3))
@@ -892,7 +885,19 @@ struct SockIcon: View {
         return path
     }()
 
-    private static let rays: Path = {
+    static let stripes: Path = {
+        var path = Path()
+        for y in [8.5, 12.5] {
+            path.move(to: CGPoint(x: 15.5, y: y))
+            path.addLine(to: CGPoint(x: 30.5, y: y))
+        }
+        return path
+    }()
+
+    static let hole = Path(ellipseIn: CGRect(x: -3.6, y: -2.9, width: 7.2, height: 5.8))
+        .applying(CGAffineTransform(translationX: 10.5, y: 41).rotated(by: -25 * .pi / 180))
+
+    static let rays: Path = {
         let rays: [[CGFloat]] = [
             [5.6, 39.6, -1.5, -0.7], [6.4, 43.8, -1.2, 1.1], [9.8, 45.5, -0.3, 1.6], [13.6, 44.6, 1, 1.3],
             [15.6, 41.2, 1.6, 0.2], [14, 37.6, 1.1, -1.3], [10.2, 36.6, -0.2, -1.6], [7, 37.2, -1, -1.2],
