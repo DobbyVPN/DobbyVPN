@@ -29,12 +29,6 @@ func (m *Manager) PrepareLogUpload(_ context.Context, sessionID, digest string, 
 	if sessionID == "" || digest == "" {
 		return LogUploadPreparation{}, failure(FailureInvalidArgument, "session ID and configuration digest are required")
 	}
-	if archiveBytes <= 0 {
-		return LogUploadPreparation{}, failure(FailureInvalidArgument, "diagnostics archive is empty")
-	}
-	if archiveBytes > LogUploadMaxBytes {
-		return LogUploadPreparation{}, failure(FailureInvalidArgument, "diagnostics archive exceeds upload size limit")
-	}
 	s, err := m.get(sessionID)
 	if err != nil {
 		return LogUploadPreparation{}, err
@@ -49,6 +43,12 @@ func (m *Manager) PrepareLogUpload(_ context.Context, sessionID, digest string, 
 	}
 	if err := validateLogsEndpoint(s.logsEndpoint); err != nil {
 		return LogUploadPreparation{}, failure(FailureInternal, "accepted log endpoint is invalid")
+	}
+	if archiveBytes <= 0 {
+		return LogUploadPreparation{}, failure(FailureInvalidArgument, "diagnostics archive is empty")
+	}
+	if archiveBytes > LogUploadMaxBytes {
+		return LogUploadPreparation{}, failure(FailureInvalidArgument, "diagnostics archive exceeds upload size limit")
 	}
 	endpoint, err := url.Parse(s.logsEndpoint)
 	if err != nil {
