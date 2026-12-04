@@ -116,22 +116,23 @@ open class DobbyTileService : TileService() {
     /**
      * The main button's start: prepare the VPN service, then send Start built from a snapshot read
      * right before it, so a session or subscription that changed meanwhile is rejected by the core.
-     * The check that the app is not in use and the Start happen under one lock that the app takes
-     * to become busy. If the app is in use or the core refuses the Start, the tile opens the app.
+     * The app-in-use check comes after that snapshot, as the last step before Start. It takes the app's
+     * short lock only to read a consistent state; no core call runs under it. If the app becomes busy
+     * after the check, the core's sequence and digest checks decide, as between the main button and
+     * the tile. If the app is in use or the core refuses the Start, the tile opens the app.
      */
     private fun start() {
         NativeVpnBridge.prepareForSelection(applicationContext, "source=quick_tile") { result ->
             if (result != NativeVpnBridge.PreparationResult.Ready) { openApp(); return@prepareForSelection }
             worker.execute {
                 val outcome = runCatching {
-                    AppInUse.claim {
-                        val request = QuickTile.startFrom(snapshot(), AppInUse.now())
-                            ?: return@claim "the app is in use or the session cannot start now"
-                        refused(NativeGoSession.startSelection(
-                            request.sessionId, request.expectedSequence, request.mode, request.index,
-                            request.digest, request.replaceCurrent,
-                        ))
-                    }
+                    val fresh = snapshot()
+                    val request = QuickTile.startFrom(fresh, AppInUse.now())
+                    if (request == null) "the app is in use or the session cannot start now"
+                    else refused(NativeGoSession.startSelection(
+                        request.sessionId, request.expectedSequence, request.mode, request.index,
+                        request.digest, request.replaceCurrent,
+                    ))
                 }
                 val reason = outcome.exceptionOrNull()?.toString() ?: outcome.getOrNull()
                 if (reason != null) {

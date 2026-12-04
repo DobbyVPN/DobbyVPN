@@ -888,7 +888,9 @@ internal class SessionController(
 
     private fun startSourceLoad(request: SubscriptionRequest) {
         if (!backendAvailable) {
-            state = state.copy(loading = false, loadError = backendUnavailableMessage.ifBlank { "Go backend is unavailable" })
+            AppInUse.claim {
+                state = state.copy(loading = false, loadError = backendUnavailableMessage.ifBlank { "Go backend is unavailable" })
+            }
             return
         }
         NativeVpnBridge.recordDiagnostic(activity, "subscription.load_started",
@@ -916,20 +918,23 @@ internal class SessionController(
                 activity.applicationContext, "subscription.load_completed", message, failure = failure)
             post {
                 sourceLoads.complete(request, succeeded = outcome.isSuccess) { current ->
-                    state = state.copy(loading = false)
-                    if (current && outcome.isSuccess) acceptedSequence = maxOf(acceptedSequence, outcome.getOrThrow())
-                    if (current) {
-                        state = if (outcome.isSuccess) state.copy(sourceDirty = false, loadError = "")
-                        else {
-                            val accepted = state.session.sourceUrl
-                            val sameSource = state.session.configured && accepted.isNotEmpty() && accepted == request.source
-                            state.copy(
-                                sourceDirty = !sameSource,
-                                loadError = subscriptionLoadError(
-                                    failure?.message,
-                                    showingSavedProfiles = state.session.configured && !sameSource && accepted.isNotEmpty(),
-                                ),
-                            )
+                    // One step for the tile: loading ends together with the error or unapplied URL it leaves.
+                    AppInUse.claim {
+                        state = state.copy(loading = false)
+                        if (current && outcome.isSuccess) acceptedSequence = maxOf(acceptedSequence, outcome.getOrThrow())
+                        if (current) {
+                            state = if (outcome.isSuccess) state.copy(sourceDirty = false, loadError = "")
+                            else {
+                                val accepted = state.session.sourceUrl
+                                val sameSource = state.session.configured && accepted.isNotEmpty() && accepted == request.source
+                                state.copy(
+                                    sourceDirty = !sameSource,
+                                    loadError = subscriptionLoadError(
+                                        failure?.message,
+                                        showingSavedProfiles = state.session.configured && !sameSource && accepted.isNotEmpty(),
+                                    ),
+                                )
+                            }
                         }
                     }
                     worker.execute { refreshSnapshot() }

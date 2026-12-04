@@ -68,9 +68,10 @@ object QuickTile {
  * load error, or waits for the VPN consent. Those states exist only in the app, so the tile leaves
  * starting to the app while this is true. The app's controller registers the check.
  *
- * One lock makes the tile's check and its Start one step: the app becomes busy (its screen opens, a
- * load, an edit or a consent request begins) only under [claim], and the tile holds [claim] from
- * reading [now] until the core has answered its Start. So the app cannot become busy in between.
+ * The app changes these states under [claim], a short lock, and [now] reads them under it, so the
+ * tile never sees a half-done change (a load that ended but whose error is not set yet). Nothing
+ * calls the core under this lock: the main thread takes it. Between the tile's check and its Start
+ * the core's sequence and digest checks decide, as they do between the main button and the tile.
  */
 object AppInUse {
     private val gate = Any()
