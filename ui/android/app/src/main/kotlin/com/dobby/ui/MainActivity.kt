@@ -797,7 +797,9 @@ internal class SessionController(
     private var uploader: LogUploader? = null
     @Volatile private var visible = false
     @Volatile private var latest = SessionData()
+    // The tile reads this with consentRecovery.pending under AppInUse's short lock, so it is written under it too.
     private var permissionTarget: PendingPermissionAction? = null
+        set(value) = AppInUse.claim { field = value }
     private val selectionAdmission = SelectionAdmission<PendingPermissionAction>()
     private val loadWorker = Executors.newSingleThreadExecutor()
     private val sourceLoads = SubscriptionLoadCoordinator(
@@ -1128,17 +1130,15 @@ internal class SessionController(
         dismissedErrors = emptySet()
         val current = latest
         state = state.copy(busy = true, error = "")
-        AppInUse.claim {
-            permissionTarget = PendingPermissionAction(
-                current,
-                SelectionData(
-                    digest = current.digest,
-                    mode = if (index == null) "AUTO_SELECT" else "PROFILE_INDEX",
-                    index = index ?: 0,
-                ),
-                PermissionTarget(current.sessionId, current.digest, current.generation, sourceLoads.revision),
-            )
-        }
+        permissionTarget = PendingPermissionAction(
+            current,
+            SelectionData(
+                digest = current.digest,
+                mode = if (index == null) "AUTO_SELECT" else "PROFILE_INDEX",
+                index = index ?: 0,
+            ),
+            PermissionTarget(current.sessionId, current.digest, current.generation, sourceLoads.revision),
+        )
         preparePermission()
     }
 
@@ -1155,14 +1155,12 @@ internal class SessionController(
         }
         dismissedErrors = emptySet()
         state = state.copy(busy = true, error = "")
-        AppInUse.claim {
-            permissionTarget = PendingPermissionAction(
-                session = current,
-                selection = SelectionData(current.activeDigest, current.activeMode, current.activeIndex),
-                fence = PermissionTarget(current.sessionId, current.digest, current.generation, sourceLoads.revision),
-                retry = true,
-            )
-        }
+        permissionTarget = PendingPermissionAction(
+            session = current,
+            selection = SelectionData(current.activeDigest, current.activeMode, current.activeIndex),
+            fence = PermissionTarget(current.sessionId, current.digest, current.generation, sourceLoads.revision),
+            retry = true,
+        )
         preparePermission()
     }
 
@@ -1265,8 +1263,11 @@ internal class SessionController(
 
     private fun continuePermission(granted: Boolean) {
         val target = permissionTarget ?: return
-        if (granted) consentRecovery.hold(pendingOf(target))
-        permissionTarget = null
+        // One step for the tile: the pending consent takes over before the permission target is cleared.
+        AppInUse.claim {
+            if (granted) consentRecovery.hold(pendingOf(target))
+            permissionTarget = null
+        }
         if (!granted) { consentRecovery.handoffComplete(); selectionAdmission.invalidate(target); report("VPN permission was not granted"); return }
         val selected = target.session
         val current = latest
