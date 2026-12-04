@@ -27,7 +27,7 @@ import org.json.JSONObject
  * Like the notification's Disconnect and Retry, it acts on the Go session without the Activity.
  * It is bound only while the shade shows it and holds nothing after that.
  */
-class DobbyTileService : TileService() {
+open class DobbyTileService : TileService() {
     private val main = Handler(Looper.getMainLooper())
 
     override fun onStartListening() {
@@ -77,7 +77,7 @@ class DobbyTileService : TileService() {
         return decodeSessionSnapshot(JSONObject(envelope), envelope)
     }
 
-    private fun tap() {
+    internal fun tap() {
         worker.execute {
             val outcome = runCatching {
                 val session = snapshot()
@@ -125,7 +125,7 @@ class DobbyTileService : TileService() {
         }
     }
 
-    private fun openApp() {
+    internal open fun openApp() {
         val intent = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startActivityAndCollapse(PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
