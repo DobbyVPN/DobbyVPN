@@ -41,7 +41,7 @@ func (m *Manager) PrepareLogUpload(_ context.Context, sessionID, digest string, 
 	if s.logsEndpoint == "" {
 		return LogUploadPreparation{}, failure(FailureConflict, "log upload is unavailable")
 	}
-	if err := validateLogsEndpoint(s.logsEndpoint); err != nil {
+	if err = validateLogsEndpoint(s.logsEndpoint); err != nil {
 		return LogUploadPreparation{}, failure(FailureInternal, "accepted log endpoint is invalid")
 	}
 	if archiveBytes <= 0 {
