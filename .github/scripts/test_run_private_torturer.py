@@ -2,6 +2,7 @@
 from contextlib import redirect_stdout, redirect_stderr
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -54,8 +55,67 @@ class PrivateLauncherTests(unittest.TestCase):
         self.assertRegex(lines[0], r"^::stop-commands::[0-9a-f]{64}$")
         self.assertEqual(lines[-1], "::" + lines[0].split("::")[-1] + "::")
         self.assertEqual(len(lines), 3)
-        self.assertRegex(lines[1], r"^\[torturer\] python-tests: (PASS \([0-9.]+s\)|FAIL \(exit=[0-9-]+, [0-9.]+s, reason=[A-Z_]+\))$")
+        self.assertRegex(lines[1], r"^\[torturer\] python-tests: (PASS \([0-9.]+s\)|FAIL \(exit=[0-9-]+, [0-9.]+s, reason=[A-Z_]+\)(?: tests=[A-Za-z0-9_./,-]+)?)$")
         return code, stdout.getvalue()
+
+    def test_failure_identifiers_escape_without_adjacent_or_same_record_diagnostics(self):
+        payload = '\n'.join((
+            json.dumps({"Action": "fail", "Test": "TestFoo", "Package": "/secret/path",
+                        "Output": "synthetic-secret-value ::error::injected"}),
+            "    --- FAIL: TestBar/sub-case_1.2 (0.01s)",
+            "FAIL: test_python (__main__.Suite.test_python)",
+            "Test Case 'TestSwift/test_case' failed (0.002 seconds).",
+            "Test Case '-[Suite.Class test_objc]' failed (0.003 seconds).",
+            "synthetic-secret-value", "/secret/path:42: private_source_snippet",
+            "::error::injected", "Traceback (most recent call last):",
+        ))
+        code, output = self.invoke(f"print({payload!r}); raise SystemExit(1)")
+        self.assertEqual(code, 1)
+        self.assertIn("tests=TestFoo,TestBar/sub-case_1.2,test_python,TestSwift/test_case,test_objc\n", output)
+        for secret in ("synthetic-secret-value", "/secret/path", "private_source_snippet", "::error::", "Traceback", "Suite.Class"):
+            self.assertNotIn(secret, output)
+        self.assertEqual(self.invoke(f"print({payload!r})")[0], 0)
+        self.assertNotIn("tests=", self.invoke(f"print({payload!r})")[1])
+
+    def test_malformed_failure_names_and_same_line_commands_are_never_reported(self):
+        invalid = ("synthetic-secret-value", "/secret/path", "C:/secret/path", "not_a_test",
+                   "TestFoo: secret", "TestFoo error message", "TestFoo,TestSecret", "TestFoo\n::error::secret",
+                   "TestFoo::error::secret", "TestFoo\x1b[31m", "TestFooλ", "Test" + "x" * 93,
+                   "", None, 42, ["TestSecret"])
+        records = [json.dumps({"Action": "fail", "Test": name}) for name in invalid]
+        records.extend((
+            '--- FAIL: TestGo (0.00s) ::error::synthetic-secret-value',
+            'FAIL: test_python (__main__.Suite.test_python) ::error::synthetic-secret-value',
+            "Test Case 'TestSwift' failed (0.001 seconds). ::error::synthetic-secret-value",
+            '{"Action":"fail","Test":"TestJSON"} ::error::synthetic-secret-value',
+            'private/path.go:42: --- FAIL: TestEmbedded (0.00s)',
+            '::error::--- FAIL: TestEmbedded (0.00s)',
+            json.dumps({"Action": "output", "Test": "TestOutput", "Output": "--- FAIL: TestForged (0.00s)"}),
+            json.dumps({"Action": "pass", "Test": "TestPassed"}),
+            json.dumps({"Action": "fail", "Package": "/secret/path"}),
+            '{broken json}', '[' * 1000,
+        ))
+        payload = '\n'.join(records)
+        code, output = self.invoke(f"print({payload!r}); raise SystemExit(1)")
+        self.assertEqual(code, 1)
+        self.assertNotIn("tests=", output)
+        for secret in ("Test", "test_python", "synthetic-secret-value", "/secret/path", "::error::"):
+            self.assertNotIn(secret, output)
+
+    def test_failure_identifiers_are_unique_bounded_and_found_before_the_log_tail(self):
+        records = ['--- FAIL: TestFirst (0.00s)', '{"Action":"fail","Test":"TestFirst"}']
+        records.extend(json.dumps({"Action": "fail", "Test": f"TestCase{i}"}) for i in range(12))
+        stream = io.BytesIO(('\n'.join(records) + '\n' + 'private diagnostics\n' * 10000).encode())
+        stream.seek(0, os.SEEK_END)
+        self.assertEqual(launcher.failing_tests(stream), ("TestFirst", *(f"TestCase{i}" for i in range(7))))
+
+    def test_failure_parser_discards_oversized_lines_and_handles_read_failure(self):
+        stream = io.BytesIO(b'x' * (16 * 1024 + 1) + b'--- FAIL: TestSuffix (0.00s)\n'
+                            b'--- FAIL: TestValid (0.00s)\n')
+        self.assertEqual(launcher.failing_tests(stream), ("TestValid",))
+        stream = Mock()
+        stream.seek.side_effect = OSError("private file error")
+        self.assertEqual(launcher.failing_tests(stream), ())
 
     def test_compiler_traceback_secrets_and_workflow_commands_never_escape(self):
         payload = 'compiler private_file.go:42: private_source_snippet\nTraceback (most recent call last):\nsynthetic-secret-value\n::error::injected\n::set-output name=leak::private'
@@ -131,10 +191,12 @@ path, = Path(os.environ['TMPDIR']).parent.glob('torturer-logs-*/raw.log')
 path.unlink()
 os.mkfifo(path)
 print('JAVA_HOME is not set: private path', flush=True)
+print('--- FAIL: TestRetainedDescriptor (0.00s)', flush=True)
 raise SystemExit(1)
 ''')
         self.assertEqual(code, 1)
         self.assertIn("reason=MISSING_JAVA", output)
+        self.assertIn("tests=TestRetainedDescriptor", output)
 
     def test_child_deadline_is_bounded_and_preserves_a_shorter_job_budget(self):
         for remaining in (5, 600):

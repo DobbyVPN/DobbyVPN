@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import json
 import math
 import os
 from pathlib import Path
@@ -73,6 +74,59 @@ LABELS = (
 )
 COMMAND_FILES = ("GITHUB_STEP_SUMMARY", "GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_PATH")
 COMMAND_DEADLINE_ENV = "DOBBYVPN_COMMAND_DEADLINE_MONOTONIC"
+
+
+def failing_tests(stream) -> tuple[str, ...]:
+    """Publish only validated identifiers, never surrounding private diagnostics.
+
+    Read the retained descriptor from the start: compiler output after a failed
+    package can bury its events. Bound line storage and the public result.
+    """
+    names: list[str] = []
+    patterns = (
+        r"[ \t]*--- FAIL: (\S+) \([0-9.]+s\)",
+        r"FAIL: (\S+)(?: \([A-Za-z0-9_.]+\))?",
+        r"Test Case '(\S+)' failed \([0-9.]+ seconds\)\.",
+        r"Test Case '-\[[A-Za-z0-9_.]+ (\S+)\]' failed \([0-9.]+ seconds\)\.",
+    )
+    try:
+        stream.seek(0)
+        while len(names) < 8:
+            raw = stream.readline(16 * 1024 + 1)
+            if not raw:
+                break
+            if len(raw) > 16 * 1024:
+                # Discard the whole oversized line, including apparent records
+                # in its suffix, without allocating an unbounded buffer.
+                while not raw.endswith(b"\n"):
+                    raw = stream.readline(16 * 1024 + 1)
+                    if not raw:
+                        break
+                continue
+            try:
+                line = raw.decode("ascii").rstrip("\r\n")
+            except UnicodeDecodeError:
+                continue
+            name = None
+            if line.startswith("{"):
+                try:
+                    event = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(event, dict) and event.get("Action") == "fail":
+                    name = event.get("Test")
+            else:
+                for pattern in patterns:
+                    match = re.fullmatch(pattern, line)
+                    if match:
+                        name = match[1]
+                        break
+            if (isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_./-]{1,96}", name)
+                    and name.startswith(("Test", "test_")) and name not in names):
+                names.append(name)
+    except OSError:
+        pass
+    return tuple(names)
 
 
 def failure_reason(stream) -> str:
@@ -332,6 +386,7 @@ def main(argv: list[str] | None = None) -> int:
     reason = "CHECKOUT_VERIFICATION"
     token = secrets.token_hex(32)
     print(f"::stop-commands::{token}", flush=True)
+    tests: tuple[str, ...] = ()
     previous = {}
     def interrupted(signum, _frame):
         raise InterruptedError(signum)
@@ -387,9 +442,13 @@ def main(argv: list[str] | None = None) -> int:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(command, 0)
-            code = execute(command, torturer, environment, log, remaining)
-            if code:
-                reason = failure_reason(log)
+            try:
+                code = execute(command, torturer, environment, log, remaining)
+                if code:
+                    reason = failure_reason(log)
+            finally:
+                if code:
+                    tests = failing_tests(log)
     except subprocess.TimeoutExpired:
         code = 124
         reason = "COMMAND_TIMEOUT"
@@ -404,6 +463,8 @@ def main(argv: list[str] | None = None) -> int:
             signal.signal(sig, handler)
         elapsed = time.monotonic() - started
         status = f"PASS ({elapsed:.1f}s)" if code == 0 else f"FAIL (exit={code}, {elapsed:.1f}s, reason={reason})"
+        if code and tests:
+            status += " tests=" + ",".join(tests)
         print(f"[torturer] {args.label}: {status}", flush=True)
         print(f"::{token}::", flush=True)
     return code if 0 <= code <= 255 else 1
