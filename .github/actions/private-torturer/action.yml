@@ -1,0 +1,40 @@
+name: Check out pinned private checks
+description: Fetch an immutable test revision with a nonpersistent read-only deploy key.
+inputs:
+  read-key:
+    description: Read-only test repository deploy key
+    required: true
+  launcher-sha256:
+    description: Approved private launcher SHA-256
+    required: true
+runs:
+  using: composite
+  steps:
+    - id: pin
+      shell: bash
+      env:
+        READ_KEY: ${{ inputs.read-key }}
+        LAUNCHER_SHA256: ${{ inputs.launcher-sha256 }}
+      run: |
+        set -euo pipefail
+        python=python3
+        if [ "$RUNNER_OS" = Windows ]; then python=python; fi
+        "$python" -I - <<'PY'
+        import hashlib, os
+        from pathlib import Path
+        source = Path('.github/scripts/run_private_torturer.py')
+        if source.is_symlink() or hashlib.sha256(source.read_bytes().replace(b"\r\n", b"\n")).hexdigest() != os.environ['LAUNCHER_SHA256']:
+            raise SystemExit('untrusted CI helper bootstrap rejected')
+        PY
+        test -n "$READ_KEY"
+        revision="$(cat .github/torturer-revision)"
+        [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+        echo "revision=$revision" >> "$GITHUB_OUTPUT"
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: DobbyVPN/Torturer
+        ref: ${{ steps.pin.outputs.revision }}
+        path: torturer
+        fetch-depth: 0
+        ssh-key: ${{ inputs.read-key }}
+        persist-credentials: false
