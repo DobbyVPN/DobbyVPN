@@ -110,14 +110,18 @@ public final class DobbyMenuBar: NSObject, NSMenuDelegate {
         refreshItems()
     }
 
-    /// While the menu is open it follows a session that connects or stops. The model's own poll
-    /// pauses while a menu tracks, so this one runs in the common modes.
+    /// While the menu is open it follows a session that connects or stops and the system approval.
+    /// The model's and the approval monitor's own polls pause while a menu tracks, so this one runs in the common modes.
     public func menuWillOpen(_ menu: NSMenu) {
-        let poll = Timer(timeInterval: 0.75, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.model.refreshSnapshot() }
-        }
+        let poll = Timer(timeInterval: 0.75, target: self, selector: #selector(pollWhileOpen), userInfo: nil, repeats: true)
         RunLoop.main.add(poll, forMode: .common)
         openMenuPoll = poll
+    }
+
+    @objc private func pollWhileOpen() {
+        approval.refresh()
+        refreshItems()
+        model.refreshSnapshot()
     }
 
     /// After closing, the items keep what the user saw, so the chosen title can be checked.
