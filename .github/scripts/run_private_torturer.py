@@ -89,7 +89,7 @@ FAILURE_SCENARIOS = frozenset({
 })
 FAILURE_CODES = frozenset({
     "ASSERTION_FAILED", "CAPABILITY_UNAVAILABLE", "SCENARIO_TIMEOUT", "PLATFORM_DEADLINE_EXCEEDED",
-    "COMMAND_TIMEOUT", "COMMAND_START_FAILED", "CONFIGURE_REJECTED", "CONNECT_FAILED", "CONNECT_TIMEOUT",
+    "COMMAND_TIMEOUT", "COMMAND_START_FAILED", "COMMAND_INVALID", "CONFIGURE_REJECTED", "CONNECT_FAILED", "CONNECT_TIMEOUT",
     "CONNECTION_INVENTORY_REJECTED", "CONNECTION_INVENTORY_INVALID", "CONNECTION_NOT_SELECTED",
     "CONFIGURATION_NOT_ACCEPTED", "STATUS_FAILED", "DISCONNECT_FAILED", "DISCONNECT_TIMEOUT",
     "RECONNECT_CONNECT_FAILED", "RECONNECT_NOT_ESTABLISHED", "RECONNECT_TIMEOUT",
@@ -209,6 +209,16 @@ def failure_reason(stream) -> str:
         data = stream.read(128 * 1024)
     except OSError:
         return "COMMAND_EXECUTION"
+    # Argument validation fails before a child can emit a functional failure
+    # code. Recognize only the exact LocalVMError and an allowlisted stage;
+    # neither the exception text nor a captured identifier is published.
+    for line in data.splitlines():
+        match = re.fullmatch(
+            rb"(?:torturer_runner\.local_vm_runtime\.)?LocalVMError: ([a-z0-9-]+): invalid command",
+            line,
+        )
+        if match and match[1].decode("ascii") in FAILURE_STAGES:
+            return "COMMAND_INVALID"
     signatures = (
         (b"A compatible .NET SDK was not found", "DOTNET_SDK_MISMATCH"),
         (b"requires an inherited platform deadline", "MISSING_COMMAND_DEADLINE"),
