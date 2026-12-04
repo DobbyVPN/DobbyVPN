@@ -158,14 +158,24 @@ func (c *ownedConn) Close() error {
 	if c.closed {
 		return nil
 	}
-	if err := c.Conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
-		return err
+	err := c.Conn.Close()
+	if errors.Is(err, net.ErrClosed) {
+		err = nil
+	}
+	// A transport can report a failure after it has already released the
+	// socket: TLS returns an error when close_notify cannot reach a peer that
+	// is gone. One immediate retry tells this apart from a close that really
+	// failed, because a released transport answers nil or net.ErrClosed.
+	if err != nil {
+		if retryErr := c.Conn.Close(); retryErr != nil && !errors.Is(retryErr, net.ErrClosed) {
+			return err
+		}
 	}
 	c.closed = true
 	c.owner.mu.Lock()
 	delete(c.owner.connections, c)
 	c.owner.mu.Unlock()
-	return nil
+	return err
 }
 
 func (c *ownedConn) CloseWrite() error {
