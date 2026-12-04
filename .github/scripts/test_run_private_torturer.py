@@ -1,0 +1,305 @@
+"""Exercise the private launcher boundary with real child processes and Git checkouts."""
+from contextlib import redirect_stdout, redirect_stderr
+import importlib.util
+import io
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+SYNTHETIC = "test-credential"
+
+spec = importlib.util.spec_from_file_location("run_private_torturer", Path(__file__).with_name("run_private_torturer.py"))
+launcher = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(launcher)
+
+
+class PrivateLauncherTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.product, self.private, self.runner = (self.root / name for name in ("product", "private", "runner"))
+        self.runner.mkdir()
+        for root in (self.product, self.private):
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=fixture",
+                            "commit", "-q", "--allow-empty", "-m", "test"], check=True)
+        pin = subprocess.check_output(["git", "-C", str(self.private), "rev-parse", "HEAD"]).decode().strip()
+        (self.product / ".github").mkdir()
+        (self.product / ".github/torturer-revision").write_text(pin + "\n")
+        self.summary = self.root / "summary"
+        self.summary.write_text("original summary\n")
+        self.environment = {**os.environ, "RUNNER_TEMP": str(self.runner),
+                            "SSH_AUTH_SOCK": "synthetic-agent", "GITHUB_TOKEN": SYNTHETIC,
+                            "HETZNER_API_TOKEN": SYNTHETIC, "HETZNER_SSH_KEY": SYNTHETIC,
+                            **{key: str(self.summary) for key in launcher.COMMAND_FILES}}
+
+    def invoke(self, script, *, environment=None, timeout=15):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, self.environment if environment is None else environment, clear=True), redirect_stdout(stdout), redirect_stderr(stderr):
+            code = launcher.main(["--product-root", str(self.product), "--torturer-root", str(self.private),
+                                  "--label", "python-tests", "--timeout-seconds", str(timeout), "--",
+                                  sys.executable, "-c", script])
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(self.summary.read_text(), "original summary\n")
+        lines = stdout.getvalue().splitlines()
+        self.assertRegex(lines[0], r"^::stop-commands::[0-9a-f]{64}$")
+        self.assertEqual(lines[-1], "::" + lines[0].split("::")[-1] + "::")
+        self.assertEqual(len(lines), 3)
+        self.assertRegex(lines[1], r"^\[torturer\] python-tests: (PASS \([0-9.]+s\)|FAIL \(exit=[0-9-]+, [0-9.]+s\))$")
+        return code, stdout.getvalue()
+
+    def test_compiler_traceback_secrets_and_workflow_commands_never_escape(self):
+        payload = 'compiler private_file.go:42: private_source_snippet\nTraceback (most recent call last):\nsynthetic-secret-value\n::error::injected\n::set-output name=leak::private'
+        script = f'''import os,sys
+print({payload!r})
+print({payload!r},file=sys.stderr)
+for name in {launcher.COMMAND_FILES!r}:
+    with open(os.environ[name], 'w') as stream: stream.write({payload!r})
+raise SystemExit(7)
+'''
+        code, output = self.invoke(script)
+        self.assertEqual(code, 7)
+        self.assertNotIn("private_source_snippet", output)
+        self.assertNotIn("synthetic-secret-value", output)
+        logs = list(self.runner.glob("torturer-*/private.log"))
+        self.assertEqual(len(logs), 1)
+        self.assertEqual(stat.S_IMODE(logs[0].stat().st_mode), 0o600)
+        self.assertIn(payload, logs[0].read_text())
+
+    def test_success_and_credential_removal(self):
+        for root in (self.product, self.private):
+            subprocess.run(["git", "-C", str(root), "config", "http.https://github.com/.extraheader", "AUTHORIZATION: synthetic"], check=True)
+        code, _ = self.invoke('''import os, subprocess
+for name in ('TORTURER_READ_KEY','SSH_AUTH_SOCK','GITHUB_TOKEN','HETZNER_API_TOKEN','HETZNER_SSH_KEY'):
+    assert name not in os.environ, name
+assert os.environ['GIT_CONFIG_GLOBAL'] == os.devnull
+assert subprocess.run(['git','config','--local','--get-regexp','extraheader'], capture_output=True).returncode == 1
+''')
+        self.assertEqual(code, 0)
+
+    def test_missing_checkout_or_pin_and_mismatched_pin_fail_closed(self):
+        marker = self.root / "executed"
+        script = f"from pathlib import Path; Path({str(marker)!r}).touch()"
+        for case in ("pin", "mismatch", "checkout"):
+            with self.subTest(case=case):
+                env = self.environment.copy()
+                pin = self.product / ".github/torturer-revision"
+                original = pin.read_text()
+                if case == "pin": pin.unlink()
+                if case == "mismatch": pin.write_text("f" * 40)
+                if case == "checkout": (self.private / ".git").rename(self.private / "saved-git")
+                self.assertEqual(self.invoke(script, environment=env)[0], 2)
+                self.assertFalse(marker.exists())
+                pin.write_text(original)
+                if case == "checkout": (self.private / "saved-git").rename(self.private / ".git")
+
+    def test_timeout_and_start_failure_are_sanitized(self):
+        self.assertEqual(self.invoke("import time; print('private timeout'); time.sleep(10)", timeout=1)[0], 124)
+        with patch.object(launcher.subprocess, "Popen", side_effect=OSError("secret start failure")):
+            self.assertEqual(self.invoke("pass")[0], 2)
+
+    @unittest.skipIf(os.name == "nt", "POSIX cancellation signal")
+    def test_cancellation_retires_the_child_and_emits_only_fixed_failure(self):
+        pid_file = self.root / "child.pid"
+        child = f"import os,time; from pathlib import Path; print('private cancellation marker'); Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(30)"
+        process = subprocess.Popen([sys.executable, str(Path(launcher.__file__)),
+            "--product-root", str(self.product), "--torturer-root", str(self.private), "--label", "python-tests",
+            "--", sys.executable, "-c", child], env=self.environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            deadline = time.monotonic() + 5
+            while not pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertTrue(pid_file.exists())
+            child_pid = int(pid_file.read_text())
+            process.terminate()
+            output, error = process.communicate(timeout=10)
+            self.assertEqual(process.returncode, 130)
+            self.assertIn(b"FAIL (exit=130,", output)
+            self.assertNotIn(b"private cancellation marker", output + error)
+            self.assertEqual(error, b"")
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+    def test_workspace_temp_is_rejected(self):
+        env = {**self.environment, "RUNNER_TEMP": str(self.private)}
+        self.assertEqual(self.invoke("raise AssertionError('must not execute')", environment=env)[0], 2)
+
+    def test_windows_private_directories_and_logs_use_verified_sid_dacl(self):
+        with patch.object(launcher, "WINDOWS", True), patch.object(launcher.subprocess, "run") as run:
+            launcher.restrict(self.runner)
+        command = run.call_args.args[0]
+        self.assertIn("SetAccessRuleProtection($true, $false)", command[-1])
+        self.assertIn("$rules.Count -ne $allowed.Count", command[-1])
+        self.assertIn("'S-1-5-18'", command[-1])
+        self.assertIn("'S-1-5-32-544'", command[-1])
+        self.assertIn("GetCurrent().User", command[-1])
+        self.assertEqual(run.call_args.kwargs["env"]["DOBBY_PRIVATE_PATH"], str(self.runner.resolve()))
+        self.assertTrue(run.call_args.kwargs["check"])
+
+    def test_main_pin_must_be_merged_but_prs_and_branch_dispatches_may_test_paired_commits(self):
+        merged = (self.product / ".github/torturer-revision").read_text().strip()
+        subprocess.run(["git", "-C", str(self.private), "update-ref", "refs/remotes/origin/main", merged], check=True)
+        for event, ref in (("push", "refs/heads/main"), ("workflow_dispatch", "refs/heads/main")):
+            with self.subTest(event=event, merged=True):
+                self.assertEqual(self.invoke("pass", environment={**self.environment,
+                    "GITHUB_EVENT_NAME": event, "GITHUB_REF": ref})[0], 0)
+        subprocess.run(["git", "-C", str(self.private), "-c", "user.name=Test", "-c", "user.email=fixture",
+                        "commit", "-q", "--allow-empty", "-m", "paired change"], check=True)
+        pin = subprocess.check_output(["git", "-C", str(self.private), "rev-parse", "HEAD"]).decode().strip()
+        (self.product / ".github/torturer-revision").write_text(pin + "\n")
+        for event, ref, expected in (("push", "refs/heads/main", 2), ("workflow_dispatch", "refs/heads/main", 2),
+                                     ("pull_request", "refs/pull/1/merge", 0),
+                                     ("workflow_dispatch", "refs/heads/paired", 0)):
+            with self.subTest(event=event, ref=ref, merged=False):
+                self.assertEqual(self.invoke("pass", environment={**self.environment,
+                    "GITHUB_EVENT_NAME": event, "GITHUB_REF": ref})[0], expected)
+        # Once main advances to include the pin, an older pinned ancestor is valid too.
+        subprocess.run(["git", "-C", str(self.private), "update-ref", "refs/remotes/origin/main", pin], check=True)
+        subprocess.run(["git", "-C", str(self.private), "checkout", "-q", merged], check=True)
+        (self.product / ".github/torturer-revision").write_text(merged + "\n")
+        self.assertEqual(self.invoke("pass", environment={**self.environment,
+            "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main"})[0], 0)
+        subprocess.run(["git", "-C", str(self.private), "update-ref", "-d", "refs/remotes/origin/main"], check=True)
+        self.assertEqual(self.invoke("pass", environment={**self.environment,
+            "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main"})[0], 2)
+
+    def test_existing_cache_verifies_only_root_without_rewriting_acl(self):
+        for invocation in range(2):
+            with patch.object(launcher, "restrict", wraps=launcher.restrict) as restrict:
+                self.assertEqual(self.invoke("pass")[0], 0)
+            calls = [call for call in restrict.call_args_list if call.args[0] == self.runner / "torturer-go-cache"]
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0].kwargs, {} if invocation == 0 else {"verify_only": True})
+        with patch.object(launcher, "WINDOWS", True), patch.object(launcher.subprocess, "run") as run:
+            launcher.restrict(self.runner, verify_only=True)
+        script = run.call_args.args[0][-1]
+        self.assertIn("Get-Acl", script)
+        self.assertIn("AreAccessRulesProtected", script)
+        self.assertIn("GetOwner", script)
+        self.assertNotIn("Set-Acl", script)
+        self.assertNotIn("Get-ChildItem", script)
+
+    def test_windows_job_contains_child_before_execution_and_closes_after_normal_exit(self):
+        events = []
+        job, process = Mock(), Mock()
+        process.wait.side_effect = lambda **kwargs: events.append("wait") or 0
+        job.assign_and_resume.side_effect = lambda child: events.append("assign-resume")
+        job.close.side_effect = lambda: events.append("close")
+        with patch.object(launcher, "WINDOWS", True), patch.object(launcher, "WindowsJob", return_value=job), \
+             patch.object(launcher.subprocess, "Popen", return_value=process) as popen:
+            self.assertEqual(launcher.execute(["python"], self.private, {}, None, 1), 0)
+        self.assertEqual(events, ["assign-resume", "wait", "close", "wait"])
+        self.assertEqual(popen.call_args.kwargs["creationflags"] & 0x4, 0x4)
+        job.assign_and_resume.assert_called_once_with(process)
+        job.close.assert_called_once()
+
+    def test_windows_job_setup_failure_kills_suspended_child_and_closes_job(self):
+        job, process = Mock(), Mock()
+        process.poll.return_value = None
+        job.assign_and_resume.side_effect = OSError("job assignment failed")
+        with patch.object(launcher, "WINDOWS", True), patch.object(launcher, "WindowsJob", return_value=job), \
+             patch.object(launcher.subprocess, "Popen", return_value=process), self.assertRaises(OSError):
+            launcher.execute(["python"], self.private, {}, None, 1)
+        job.close.assert_called_once()
+        process.kill.assert_called_once()
+        process.wait.assert_called_once()
+
+    def test_windows_native_job_owns_descendants_until_empty_and_uses_pointer_sized_handles(self):
+        kernel = Mock()
+        job_handle, snapshot, thread = (2**40 + value for value in (1, 2, 3))
+        kernel.CreateJobObjectW.return_value = job_handle
+        kernel.CreateToolhelp32Snapshot.return_value = snapshot
+        kernel.OpenThread.return_value = thread
+        kernel.ResumeThread.return_value = 1
+        kernel.Thread32Next.return_value = 0
+        def enumerate_thread(handle, entry):
+            entry._obj.th32OwnerProcessID = 42
+            entry._obj.th32ThreadID = 99
+            return 1
+        kernel.Thread32First.side_effect = enumerate_thread
+        limits_seen = []
+        def configure(handle, kind, limits, size):
+            limits_seen.append(limits._obj.BasicLimitInformation.LimitFlags)
+            return 1
+        kernel.SetInformationJobObject.side_effect = configure
+        active = iter((1, 0))
+        def accounting(handle, kind, info, size, returned):
+            info._obj.ActiveProcesses = next(active)
+            return 1
+        kernel.QueryInformationJobObject.side_effect = accounting
+        with patch.object(launcher.ctypes, "WinDLL", return_value=kernel, create=True), \
+             patch.object(launcher.ctypes, "get_last_error", return_value=18, create=True):
+            job = launcher.WindowsJob()
+            job.assign_and_resume(Mock(pid=42, _handle=2**40 + 4))
+            job.close()
+            job.close()  # Closing twice must not target a recycled native handle.
+        self.assertEqual(limits_seen, [0x2000])
+        self.assertIs(kernel.CreateJobObjectW.restype, launcher.ctypes.c_void_p)
+        self.assertEqual(kernel.AssignProcessToJobObject.argtypes, [launcher.ctypes.c_void_p] * 2)
+        names = [call[0] for call in kernel.mock_calls]
+        self.assertLess(names.index('AssignProcessToJobObject'), names.index('ResumeThread'))
+        self.assertLess(names.index('TerminateJobObject'), names.index('QueryInformationJobObject'))
+        self.assertEqual(kernel.QueryInformationJobObject.call_count, 2)
+        self.assertEqual(kernel.CloseHandle.call_args_list, [unittest.mock.call(snapshot),
+            unittest.mock.call(thread), unittest.mock.call(job_handle)])
+
+    def test_windows_job_configuration_failure_closes_native_handle(self):
+        kernel = Mock()
+        kernel.CreateJobObjectW.return_value = 2**40
+        kernel.SetInformationJobObject.return_value = 0
+        with patch.object(launcher.ctypes, "WinDLL", return_value=kernel, create=True), self.assertRaises(OSError):
+            launcher.WindowsJob()
+        kernel.CloseHandle.assert_called_once_with(2**40)
+
+    def test_windows_job_timeout_still_closes_job_and_reaps_parent(self):
+        job, process = Mock(), Mock()
+        process.wait.side_effect = [subprocess.TimeoutExpired('python', 1), 0]
+        with patch.object(launcher, "WINDOWS", True), patch.object(launcher, "WindowsJob", return_value=job), \
+             patch.object(launcher.subprocess, "Popen", return_value=process), self.assertRaises(subprocess.TimeoutExpired):
+            launcher.execute(["python"], self.private, {}, None, 1)
+        job.close.assert_called_once()
+        self.assertEqual(process.wait.call_count, 2)
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows Job Objects")
+    def test_windows_job_reaps_grandchild_after_parent_exits_normally(self):
+        pid_file = self.root / "grandchild.pid"
+        grandchild = "import time; time.sleep(60)"
+        script = f"import subprocess,sys; from pathlib import Path; child=subprocess.Popen([sys.executable,'-c',{grandchild!r}]); Path({str(pid_file)!r}).write_text(str(child.pid))"
+        self.assertEqual(self.invoke(script)[0], 0)
+        kernel = launcher.ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [launcher.ctypes.c_uint32, launcher.ctypes.c_int, launcher.ctypes.c_uint32]
+        kernel.OpenProcess.restype = launcher.ctypes.c_void_p
+        kernel.WaitForSingleObject.argtypes = [launcher.ctypes.c_void_p, launcher.ctypes.c_uint32]
+        kernel.CloseHandle.argtypes = [launcher.ctypes.c_void_p]
+        handle = kernel.OpenProcess(0x00100000, False, int(pid_file.read_text()))
+        if handle:
+            try:
+                self.assertEqual(kernel.WaitForSingleObject(handle, 1000), 0)
+            finally:
+                kernel.CloseHandle(handle)
+        else:
+            self.assertEqual(launcher.ctypes.get_last_error(), 87)
+
+    def test_cloud_credentials_only_reach_fixture_lifecycle(self):
+        child = launcher.child_environment(self.environment, "mini", self.runner)
+        self.assertNotIn("HETZNER_API_TOKEN", child)
+        child = launcher.child_environment(self.environment, "hetzner-up", self.runner)
+        self.assertEqual(child["HETZNER_API_TOKEN"], SYNTHETIC)
+        self.assertNotIn("TORTURER_READ_KEY", child)
+
+
+if __name__ == "__main__":
+    unittest.main()

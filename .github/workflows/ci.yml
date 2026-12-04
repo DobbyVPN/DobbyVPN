@@ -33,12 +33,10 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-      actions: read
     outputs:
       scope: ${{ steps.classify.outputs.scope || 'full' }}
       reason: ${{ steps.classify.outputs.reason || 'classification-unavailable' }}
-      reused_run_id: ${{ steps.classify.outputs.reused_run_id || '' }}
-      # Whether ui/windows/**, global.json or the Windows project's lock file changed; true whenever that cannot be told.
+      # Whether Windows application compilation is selected; uncertainty selects it too.
       windows_ui: ${{ steps.classify.outputs.windows_ui || 'true' }}
     steps:
       - name: Check out trusted CI helpers
@@ -47,7 +45,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.sha }}
-          fetch-depth: ${{ github.event_name == 'push' && '0' || '1' }}
+          fetch-depth: 1
           persist-credentials: false
 
       - name: Classify changed paths
@@ -60,33 +58,8 @@ jobs:
           EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           EVENT_CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
           REPOSITORY: ${{ github.repository }}
-          EVENT_BEFORE_SHA: ${{ github.event.before }}
-          SOURCE_SHA: ${{ github.sha }}
-          CURRENT_RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
-            reuse_output="$RUNNER_TEMP/ci-reuse-output"
-            if python3 .github/scripts/ci_reuse.py \
-              --repository "$REPOSITORY" \
-              --source-sha "$SOURCE_SHA" \
-              --current-run-id "$CURRENT_RUN_ID" > "$reuse_output" && grep -qx 'scope=reused' "$reuse_output"; then
-              cat "$reuse_output" >> "$GITHUB_OUTPUT"
-            else
-              classifier_output="$RUNNER_TEMP/ci-push-scope-output"
-              if python3 .github/scripts/ci_push_scope.py \
-                --before "$EVENT_BEFORE_SHA" --after "$SOURCE_SHA" > "$classifier_output"; then
-                cat "$classifier_output" >> "$GITHUB_OUTPUT"
-              else
-                cat "$classifier_output" >&2 || true
-                echo "scope=full" >> "$GITHUB_OUTPUT"
-                echo "reason=push-classification-failed" >> "$GITHUB_OUTPUT"
-                echo "reused_run_id=" >> "$GITHUB_OUTPUT"
-                echo "windows_ui=true" >> "$GITHUB_OUTPUT"
-              fi
-            fi
-            exit 0
-          fi
           if [ "$EVENT_NAME" != "pull_request" ]; then
             echo "scope=full" >> "$GITHUB_OUTPUT"
             echo "reason=non-pull-request-event" >> "$GITHUB_OUTPUT"
@@ -114,7 +87,7 @@ jobs:
   go_build:
     name: Go source build (${{ matrix.name }})
     needs: ci_scope
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') && needs.ci_scope.outputs.scope != 'reused' && needs.ci_scope.outputs.scope == 'full' }}
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') && needs.ci_scope.outputs.scope == 'full' }}
     strategy:
       fail-fast: false
       matrix:
@@ -149,13 +122,13 @@ jobs:
       - name: Build Go product packages
         run: ${{ matrix.python }} .github/scripts/source_checks.py go-build
 
-  windows_ui_restore:
-    name: Windows UI NuGet restore
+  windows_ui_build:
+    name: Windows application build
     needs: ci_scope
-    # Runs only when ui/windows/** (the project's packages.lock.json included) or global.json changed; the manual 'ci' run
-    # and every classification that cannot be established select it too (see the windows_ui output of ci_scope).
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') && needs.ci_scope.outputs.scope != 'reused' && needs.ci_scope.outputs.windows_ui == 'true' }}
-    runs-on: ubuntu-24.04
+    # Windows sources, SDK pins and CI orchestration changes select compilation.
+    # Pushes to main and manual full CI always compile the application.
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') && needs.ci_scope.outputs.windows_ui == 'true' }}
+    runs-on: windows-2022
     timeout-minutes: 15
     permissions:
       contents: read
@@ -172,14 +145,14 @@ jobs:
 
       # No NuGet cache: the packages are about 570 MB to download and 1.9 GB unpacked, which costs more to save and restore than to fetch.
       # Resolves every package and framework pack of the Windows project (the project enforces its lock file), so a
-      # missing or wrongly versioned package fails here instead of in the Windows package build. It does not compile.
-      - name: Restore the Windows UI project
-        run: dotnet restore ui/windows/DobbyVPN.Windows/DobbyVPN.Windows.csproj -r win-x64 -p:Platform=x64 -p:EnableWindowsTargeting=true
+      # missing or wrongly versioned package fails here instead of in the Windows package build. Compiles the complete WinUI application.
+      - name: Compile the Windows application
+        run: dotnet build ui/windows/DobbyVPN.Windows/DobbyVPN.Windows.csproj -c Release -r win-x64 -p:Platform=x64 -p:EnableWindowsTargeting=true
 
   android_lint:
     name: Android lint
     needs: ci_scope
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') && needs.ci_scope.outputs.scope != 'reused' && (needs.ci_scope.outputs.scope == 'full' || needs.ci_scope.outputs.scope == 'android') }}
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') && (needs.ci_scope.outputs.scope == 'full' || needs.ci_scope.outputs.scope == 'android') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -234,7 +207,7 @@ jobs:
   lint_go:
     name: Go source analysis
     needs: ci_scope
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') && needs.ci_scope.outputs.scope != 'reused' && (needs.ci_scope.outputs.scope == 'full' || needs.ci_scope.outputs.scope == 'android' || needs.ci_scope.outputs.scope == 'apple') }}
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') && (needs.ci_scope.outputs.scope == 'full' || needs.ci_scope.outputs.scope == 'android' || needs.ci_scope.outputs.scope == 'apple') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -255,7 +228,7 @@ jobs:
   duplicate_report:
     name: Duplicate code report
     needs: ci_scope
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') && needs.ci_scope.outputs.scope != 'reused' && (needs.ci_scope.outputs.scope == 'full' || needs.ci_scope.outputs.scope == 'android' || needs.ci_scope.outputs.scope == 'apple') }}
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') && (needs.ci_scope.outputs.scope == 'full' || needs.ci_scope.outputs.scope == 'android' || needs.ci_scope.outputs.scope == 'apple') }}
     continue-on-error: true
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -285,7 +258,7 @@ jobs:
   security:
     name: Git history secret scan
     needs: ci_scope
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') && needs.ci_scope.outputs.scope != 'reused' }}
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -326,7 +299,7 @@ jobs:
   actionlint:
     name: GitHub workflow validation
     needs: ci_scope
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') && needs.ci_scope.outputs.scope != 'reused' }}
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -347,7 +320,7 @@ jobs:
   android_build:
     name: Android product build and native library checks
     needs: ci_scope
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci' || inputs.platform == 'debug-packages' || inputs.platform == 'fdroid-preflight') && needs.ci_scope.outputs.scope != 'light' && needs.ci_scope.outputs.scope != 'release' && needs.ci_scope.outputs.scope != 'apple' && needs.ci_scope.outputs.scope != 'reused' }}
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci' || inputs.platform == 'debug-packages' || inputs.platform == 'fdroid-preflight') && needs.ci_scope.outputs.scope != 'light' && needs.ci_scope.outputs.scope != 'release' && needs.ci_scope.outputs.scope != 'apple' }}
     permissions:
       contents: read
       actions: read
@@ -358,7 +331,7 @@ jobs:
   apple_checks:
     name: Apple development checks
     needs: ci_scope
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') && needs.ci_scope.outputs.scope != 'reused' && (needs.ci_scope.outputs.scope == 'full' || needs.ci_scope.outputs.scope == 'apple') }}
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') && (needs.ci_scope.outputs.scope == 'full' || needs.ci_scope.outputs.scope == 'apple') }}
     runs-on: macos-15
     timeout-minutes: 85
     steps:
@@ -495,7 +468,7 @@ jobs:
     needs:
       - ci_scope
       - go_build
-      - windows_ui_restore
+      - windows_ui_build
       - android_lint
       - lint_go
       - apple_checks
@@ -508,11 +481,10 @@ jobs:
         env:
           CI_SCOPE: ${{ needs.ci_scope.outputs.scope || 'full' }}
           CI_SCOPE_REASON: ${{ needs.ci_scope.outputs.reason || 'classification-unavailable' }}
-          REUSED_RUN_ID: ${{ needs.ci_scope.outputs.reused_run_id || '' }}
           CI_SCOPE_RESULT: ${{ needs.ci_scope.result }}
           GO_BUILD_RESULT: ${{ needs.go_build.result }}
           WINDOWS_UI: ${{ needs.ci_scope.outputs.windows_ui || 'true' }}
-          WINDOWS_UI_RESTORE_RESULT: ${{ needs.windows_ui_restore.result }}
+          WINDOWS_UI_BUILD_RESULT: ${{ needs.windows_ui_build.result }}
           ANDROID_LINT_RESULT: ${{ needs.android_lint.result }}
           LINT_GO_RESULT: ${{ needs.lint_go.result }}
           APPLE_RESULT: ${{ needs.apple_checks.result }}
@@ -523,11 +495,6 @@ jobs:
           set -euo pipefail
           echo "CI scope: $CI_SCOPE ($CI_SCOPE_REASON)"
           test "$CI_SCOPE_RESULT" = success
-          if [ "$CI_SCOPE" = reused ]; then
-            test -n "$REUSED_RUN_ID"
-            echo "Full CI reused from verified workflow run $REUSED_RUN_ID."
-            exit 0
-          fi
           require_result() {
             local job="$1" expected="$2" actual="$3"
             if [ "$actual" != "$expected" ]; then
@@ -540,9 +507,9 @@ jobs:
             require_result 'GitHub workflow validation' success "$ACTIONLINT_RESULT"
             # Conditional on the changed paths, in every scope: required when they changed, skipped when they did not.
             if [ "$WINDOWS_UI" = true ]; then
-              require_result 'Windows UI NuGet restore' success "$WINDOWS_UI_RESTORE_RESULT"
+              require_result 'Windows application build' success "$WINDOWS_UI_BUILD_RESULT"
             else
-              require_result 'Windows UI NuGet restore' skipped "$WINDOWS_UI_RESTORE_RESULT"
+              require_result 'Windows application build' skipped "$WINDOWS_UI_BUILD_RESULT"
             fi
           }
           require_unselected_platform_jobs() {

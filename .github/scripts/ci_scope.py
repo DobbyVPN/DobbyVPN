@@ -11,6 +11,8 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 
+TORTURER_CORE_SCOPE_VERSION = 1
+
 PAGE_SIZE = 100
 MAX_PULL_REQUEST_FILES = 3000
 API_TIMEOUT_SECONDS = 15
@@ -202,8 +204,9 @@ def _allowed_markdown(path: str) -> bool:
 
 
 def _path_scope(path: str) -> str:
-    candidate = PurePosixPath(path)
-    if _allowed_markdown(path) or (candidate.parent.as_posix() == ".github/workflows" and candidate.suffix in {".yml", ".yaml"}):
+    if path.startswith((".github/workflows/", ".github/scripts/")) or path == ".github/torturer-revision":
+        return "shared"
+    if _allowed_markdown(path):
         return "docs"
     if path.startswith(RELEASE_PREFIXES):
         return "release"
@@ -229,7 +232,7 @@ def windows_ui_changed(paths: Iterable[object]) -> bool:
     for path in paths:
         if not isinstance(path, str) or not path:
             return True
-        if path == "global.json" or path.startswith("ui/windows/"):
+        if path in {"global.json", ".github/torturer-revision"} or path.startswith(("ui/windows/", ".github/workflows/", ".github/scripts/")):
             return True
     return False
 
@@ -269,7 +272,7 @@ def classify_paths(paths: Iterable[str]) -> tuple[str, str]:
         return "full", "shared-or-mixed-paths"
     scope = scopes.pop()
     if scope == "docs":
-        return "light", "markdown-or-workflow-only"
+        return "light", "markdown-only"
     return scope, f"{scope}-only"
 
 
@@ -320,7 +323,7 @@ def select_pull_request_selection(
     expected_changed_files: int,
     opener: Callable | None = None,
 ) -> tuple[str, str, bool]:
-    """The scope, its reason and whether the Windows UI restore is needed; an uncertain file list selects all of them."""
+    """The scope, its reason and whether the Windows application build is needed; an uncertain file list selects all of them."""
     try:
         files = pull_request_files(
             repository,
