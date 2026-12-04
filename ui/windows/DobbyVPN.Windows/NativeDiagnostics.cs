@@ -96,6 +96,7 @@ internal sealed class NativeDiagnostics(string backendPath, string uiPath)
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(uiPath)!);
+            object? safeFields = fields is null ? null : JsonSerializer.SerializeToElement(fields);
             var line = JsonSerializer.Serialize(new
             {
                 schema = "dobby.log/v1", timestamp = DateTimeOffset.UtcNow,
