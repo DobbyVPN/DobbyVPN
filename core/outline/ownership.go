@@ -194,7 +194,16 @@ func (c *ownedConn) unreleased(err error) error {
 	return err
 }
 
+// CloseWrite shares Close's lock: the SOCKS relay half-closes the target from
+// one goroutine while another closes it, and transports such as the WebSocket
+// stream are not safe for those two calls at once. After Close there is
+// nothing left to half-close.
 func (c *ownedConn) CloseWrite() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
 	if writer, ok := c.Conn.(interface{ CloseWrite() error }); ok {
 		return writer.CloseWrite()
 	}
