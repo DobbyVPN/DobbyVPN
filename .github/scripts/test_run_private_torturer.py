@@ -200,6 +200,29 @@ class PrivateLauncherTests(unittest.TestCase):
         self.assertNotIn("synthetic-secret-value", output)
         self.assertNotIn("/secret/path", output)
 
+    def test_invalid_local_vm_command_reports_fixed_reason_and_stage(self):
+        for prefix in ("", "torturer_runner.local_vm_runtime."):
+            with self.subTest(prefix=prefix):
+                payload = ("synthetic-secret-value /secret/path ::error::injected\n"
+                           + prefix + "LocalVMError: service-start: invalid command")
+                code, output = self.invoke(f"print({payload!r}); raise SystemExit(1)")
+                self.assertEqual(code, 1)
+                self.assertIn("reason=COMMAND_INVALID) stage=service-start\n", output)
+                for private in ("synthetic-secret-value", "/secret/path", "::error::", "LocalVMError"):
+                    self.assertNotIn(private, output)
+
+    def test_invalid_command_reason_requires_exact_exception_and_allowlisted_stage(self):
+        for payload in (
+            "LocalVMError: private-stage: invalid command",
+            "OtherError: service-start: invalid command",
+            "prefix LocalVMError: service-start: invalid command",
+            "LocalVMError: service-start: invalid command /secret/path ::error::injected",
+            "LocalVMError: service-start: COMMAND_INVALID",
+            "LocalVMError: service-start: invalid command\x1b[31m",
+        ):
+            with self.subTest(payload=payload):
+                self.assertEqual(launcher.failure_reason(io.BytesIO(payload.encode())), "COMMAND_EXECUTION")
+
     def test_failure_context_survives_private_log_tail(self):
         payload = (json.dumps({"kind": "dobbyvpn.functional.progress", "event": "scenario-finish", "outcome": "error", "scenario": "functional.start-stop-start"})
                    + "\n" + "private diagnostic\n" * 10000)
