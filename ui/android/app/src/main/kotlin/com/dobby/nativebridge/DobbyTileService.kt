@@ -17,7 +17,7 @@ import com.dobby.ui.MainActivity
 import com.dobby.ui.SessionData
 import com.dobby.ui.decodeSessionSnapshot
 import com.dobby.vpn.R
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import org.json.JSONObject
@@ -139,8 +139,7 @@ open class DobbyTileService : TileService() {
         @Volatile private var listening: DobbyTileService? = null
 
         // One short-lived thread: it ends when idle, so the tile keeps nothing running.
-        private val worker = (Executors.newSingleThreadExecutor() as ThreadPoolExecutor).apply {
-            setKeepAliveTime(5, TimeUnit.SECONDS)
+        private val worker = ThreadPoolExecutor(1, 1, 5, TimeUnit.SECONDS, LinkedBlockingQueue()).apply {
             allowCoreThreadTimeOut(true)
         }
 
