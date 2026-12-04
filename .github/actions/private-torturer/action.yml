@@ -15,6 +15,7 @@ runs:
       env:
         READ_KEY: ${{ inputs.read-key }}
         LAUNCHER_SHA256: ${{ inputs.launcher-sha256 }}
+        TORTURER_BOOTSTRAP_SHA256: 4fc35e3dfcda2d6f88429ab248e75ca567d9bb07ce170dfaaece47f22e52dd1d
       run: |
         set -euo pipefail
         python=python3
@@ -23,7 +24,8 @@ runs:
         import hashlib, os
         from pathlib import Path
         source = Path('.github/scripts/run_private_torturer.py')
-        if source.is_symlink() or hashlib.sha256(source.read_bytes().replace(b"\r\n", b"\n")).hexdigest() != os.environ['LAUNCHER_SHA256']:
+        approved = os.environ['TORTURER_BOOTSTRAP_SHA256']
+        if os.environ['LAUNCHER_SHA256'] != approved or source.is_symlink() or hashlib.sha256(source.read_bytes().replace(b"\r\n", b"\n")).hexdigest() != approved:
             raise SystemExit('untrusted CI helper bootstrap rejected')
         PY
         test -n "$READ_KEY"
