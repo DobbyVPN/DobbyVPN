@@ -370,11 +370,13 @@ are display-only. The control channel, not CLI formatting, is the trust boundary
 ### 7.2 Write-time redaction and exceptions
 
 Structured Go log records pass message and fields through `core/log/redact.go`
-before writing. URLs, hostname-shaped tokens, IPv4/IPv6 and MAC addresses are
-heuristically replaced; ports, counts, durations and protocols remain readable.
-Dotted tokens ending in `Error` or `Exception` are intentionally exempt, even
-if hostname-shaped. This is heuristic redaction, not proof that arbitrary
-provider text or secrets have been removed.
+before writing. The Windows and macOS GUI writers apply the same text rules to
+their message and recursively to string field values before persistence; record
+metadata and property keys stay readable. URLs, hostname-shaped tokens,
+IPv4/IPv6 and MAC addresses are heuristically replaced; ports, counts, durations
+and protocols remain readable. Dotted tokens ending in `Error` or `Exception`
+are intentionally exempt, even if hostname-shaped. This is heuristic redaction,
+not proof that arbitrary provider text or secrets have been removed.
 
 Raw OS stderr, panics and native-library output redirected by
 `core/diagnostics/stderr.go` bypass this rule: descriptor redirection and
@@ -383,9 +385,13 @@ An exported diagnostic archive may therefore contain unredacted raw output.
 
 There are four redaction implementations to keep in sync: Go `redact.go`,
 Android `DiagnosticRedaction.kt`, Apple `DobbyDiagnosticRedaction.swift` and
-Windows `DiagnosticRedaction.cs`. Android performs a one-time purge of older
-unredacted on-device diagnostic history after upgrade; exported copies cannot
-be recalled. Review changes against all four implementations and their callers.
+Windows `DiagnosticRedaction.cs`. The Go diagnostic owner alone migrates legacy
+`.dobbyvpn/app_logs.txt` and stderr history into the retained destination; the
+Windows and macOS GUI writers only append and rotate under the shared
+destination lock. Android performs a one-time purge of older unredacted
+on-device diagnostic history after upgrade; existing desktop history and
+exported copies cannot be recalled. Review changes against all four
+implementations and their callers.
 
 ### 7.3 Retention and recorded evidence
 

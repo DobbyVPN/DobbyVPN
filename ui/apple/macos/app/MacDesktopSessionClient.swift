@@ -43,7 +43,7 @@ final class MacDesktopSessionClient: DobbySystemApprovalProviding, @unchecked Se
     func appendDiagnostic(_ message: String, event: String, level: String, source: String = "native-ui",
                           fields: [String: Any]) throws {
         try DiagnosticFiles.append(message, event: event, level: level, source: source, to: uiDiagnosticPath,
-                                   fields: fields, legacyDesktop: true, legacyExcludedPaths: [backendLogPath])
+                                   fields: fields)
     }
 
     var version: String {
@@ -122,7 +122,7 @@ final class MacDesktopSessionClient: DobbySystemApprovalProviding, @unchecked Se
                   let response = String(data: data, encoding: .utf8) else {
                 return #"{"ok":false,"error":{"code":"PLATFORM_FAILED","message":"Platform operation failed"}}"#
             }
-            recordConfigureResponse(method, parameters: parameters, succeeded: false)
+            recordConfigureResponse(method, succeeded: false)
             return response
         }
         var succeeded = false
@@ -141,21 +141,18 @@ final class MacDesktopSessionClient: DobbySystemApprovalProviding, @unchecked Se
         } catch {
             record("control.command.failure", "ERROR", "Desktop control response inspection failed", error: String(reflecting: error))
         }
-        recordConfigureResponse(method, parameters: parameters, succeeded: succeeded)
+        recordConfigureResponse(method, succeeded: succeeded)
         return response
     }
 
-    private func recordConfigureResponse(
-        _ method: String, parameters: [String: Any], succeeded: Bool
-    ) {
-        guard method == "Configure", let source = parameters["source"] as? String else { return }
+    private func recordConfigureResponse(_ method: String, succeeded: Bool) {
+        guard method == "Configure" else { return }
         do {
             try appendDiagnostic(
                 "Read the Configure response from the Go backend",
                 event: "subscription.configure-pipe-response-read",
                 level: "INFO",
                 fields: [
-                    "parameters": ["source": source],
                     "succeeded": succeeded,
                     "response_read_monotonic_uptime": ProcessInfo.processInfo.systemUptime,
                 ]
