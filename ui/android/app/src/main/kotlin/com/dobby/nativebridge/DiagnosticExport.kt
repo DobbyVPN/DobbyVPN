@@ -1,13 +1,19 @@
 package com.dobby.nativebridge
 
+import android.os.Build
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
+import java.time.Instant
 import java.util.zip.GZIPOutputStream
-import org.json.JSONObject
+
+/** Header shared by every Android diagnostic archive, matching the other clients. */
+internal fun diagnosticExportHeader(version: String, sourceCommit: String, nativeUnavailable: Boolean): String =
+    "DobbyVPN $version\nSource commit: $sourceCommit\nPlatform: Android ${Build.VERSION.RELEASE}\n" +
+        "Captured: ${Instant.now()}\nNative diagnostics unavailable: $nativeUnavailable\n\n"
 
 /** Export exact retained bytes with bounded memory and explicit collection errors. */
-internal fun writeDiagnosticArchive(destination: OutputStream, paths: List<File>, metadata: JSONObject, checkCancellation: () -> Unit = {}, requireComplete: Boolean = false) {
+internal fun writeDiagnosticArchive(destination: OutputStream, paths: List<File>, header: String, checkCancellation: () -> Unit = {}, requireComplete: Boolean = false) {
     val inputs = mutableListOf<DiagnosticFiles.Input>()
     val errors = mutableListOf<String>()
     var original: Throwable? = null
@@ -18,10 +24,10 @@ internal fun writeDiagnosticArchive(destination: OutputStream, paths: List<File>
             catch (failure: Exception) { errors.add("${file.path}: ${failure.stackTraceToString()}") }
         }
         GZIPOutputStream(destination, 65_536).use { output ->
-            output.write("$metadata\n".toByteArray(Charsets.UTF_8))
+            output.write(header.toByteArray(Charsets.UTF_8))
             val buffer = ByteArray(65_536)
             for ((file, input, length) in inputs) {
-                output.write("${JSONObject().put("diagnostic_file", file.name)}\n".toByteArray(Charsets.UTF_8))
+                output.write("\n--- ${file.name} ---\n".toByteArray(Charsets.UTF_8))
                 var remaining = length
                 while (remaining > 0) {
                     checkCancellation()
@@ -36,15 +42,15 @@ internal fun writeDiagnosticArchive(destination: OutputStream, paths: List<File>
                     output.write(buffer, 0, count)
                     remaining -= count
                 }
-                output.write('\n'.code)
             }
             for ((file, input) in inputs) {
                 try { input.close() } catch (failure: Exception) { errors.add("${file.path}: ${failure.stackTraceToString()}") }
             }
             inputs.clear()
             if (requireComplete && errors.isNotEmpty()) throw IOException("Diagnostic collection failed: " + errors.joinToString("\n"))
-            val issues = JSONObject().put("collection_errors", errors.joinToString("\n"))
-            output.write("$issues\n".toByteArray(Charsets.UTF_8))
+            if (errors.isNotEmpty()) {
+                output.write("\nCollection errors\n${errors.joinToString("\n")}\n".toByteArray(Charsets.UTF_8))
+            }
         }
     } catch (failure: Throwable) {
         original = failure

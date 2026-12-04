@@ -234,28 +234,6 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         )
     }
 
-    func logInterfaces() {
-        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddrPtr) == 0 else {
-            let code = errno
-            logs.writeLog(level: "WARN",
-                log: "[Interfaces] getifaddrs failed errno=\(code) error=\(String(cString: strerror(code)))"
-            )
-            return
-        }
-        var ptr = ifaddrPtr
-        while ptr != nil {
-            if let name = ptr?.pointee.ifa_name {
-                let interfaceName = String(cString: name)
-                if interfaceName.starts(with: "utun") {
-                    logs.writeLog(log: "Active interface: \(interfaceName)")
-                }
-            }
-            ptr = ptr?.pointee.ifa_next
-        }
-        freeifaddrs(ifaddrPtr)
-    }
-
     func logInterfacesDetailed(label: String) {
         logs.writeLog(log: "[Interfaces] ========== INTERFACES: \(label) ==========")
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?

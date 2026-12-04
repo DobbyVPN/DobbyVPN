@@ -58,7 +58,7 @@ final class IOSSessionClient: DobbyDisconnectObserving, DobbyVPNSetupProviding, 
         // join; the reply's generation joins the Go engine records.
         let attempt = DiagnosticsAttempt.reset()
         let operation = method == "Stop" ? "cancel" : "connect"
-        let store = DobbyLogStore(path: IOSAppCompositionRoot.appLogPath())
+        let store = DobbyLogStore(path: IOSAppCompositionRoot.goLogFilePath())
         let started = DiagnosticFiles.monotonicNow()
         store.writeStage(operation: operation, stage: "command", role: "ios-app", phase: "begin",
                          attemptID: attempt, fields: ["command": method])

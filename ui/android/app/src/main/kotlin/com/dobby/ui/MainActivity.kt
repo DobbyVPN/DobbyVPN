@@ -1795,7 +1795,7 @@ internal class LiveLogView(context: android.content.Context) : android.widget.Sc
 
     fun update(entries: List<LogEntry>, clear: Int) {
         if (clear != lastClear) {
-            followState.clear()
+            followState.resume()
             lastClear = clear
             awaitingRestoredEntries = false
             restoredVisibleBoundaries = null

@@ -5,29 +5,35 @@ import (
 	"encoding/base64"
 	"net/url"
 
-	"core/log"
-
 	"github.com/google/uuid"
 )
 
-const LogUploadMaxBytes int64 = 150000000
+const (
+	LogUploadMaxBytes       int64 = 150000000
+	LogUploadTimeoutSeconds int64 = 900
+)
 
 type LogUploadPreparation struct {
-	Reference     string `json:"reference"`
-	Destination   string `json:"destination"`
-	Authorization string `json:"authorization"`
-	Provider      string `json:"provider"`
-	MaxBytes      int64  `json:"max_bytes"`
+	Reference      string `json:"reference"`
+	Destination    string `json:"destination"`
+	Authorization  string `json:"authorization"`
+	Provider       string `json:"provider"`
+	MaxBytes       int64  `json:"max_bytes"`
+	TimeoutSeconds int64  `json:"timeout_seconds"`
 }
 
 // PrepareLogUpload fences the accepted inventory and returns immutable upload
-// parameters. The caller owns archive creation and the network transfer.
-func (m *Manager) PrepareLogUpload(_ context.Context, sessionID, digest string) (LogUploadPreparation, error) {
+// parameters. The caller owns archive creation and the network transfer, so it
+// supplies the completed archive's exact size before this fenced preparation.
+func (m *Manager) PrepareLogUpload(_ context.Context, sessionID, digest string, archiveBytes int64) (LogUploadPreparation, error) {
 	if sessionID == "" || digest == "" {
 		return LogUploadPreparation{}, failure(FailureInvalidArgument, "session ID and configuration digest are required")
 	}
-	if err := log.Flush(); err != nil {
-		return LogUploadPreparation{}, failureWithCause(FailureInternal, "could not flush diagnostics", err)
+	if archiveBytes <= 0 {
+		return LogUploadPreparation{}, failure(FailureInvalidArgument, "diagnostics archive is empty")
+	}
+	if archiveBytes > LogUploadMaxBytes {
+		return LogUploadPreparation{}, failure(FailureInvalidArgument, "diagnostics archive exceeds upload size limit")
 	}
 	s, err := m.get(sessionID)
 	if err != nil {
@@ -40,6 +46,9 @@ func (m *Manager) PrepareLogUpload(_ context.Context, sessionID, digest string) 
 	}
 	if s.logsEndpoint == "" {
 		return LogUploadPreparation{}, failure(FailureConflict, "log upload is unavailable")
+	}
+	if err := validateLogsEndpoint(s.logsEndpoint); err != nil {
+		return LogUploadPreparation{}, failure(FailureInternal, "accepted log endpoint is invalid")
 	}
 	endpoint, err := url.Parse(s.logsEndpoint)
 	if err != nil {
@@ -57,5 +66,12 @@ func (m *Manager) PrepareLogUpload(_ context.Context, sessionID, digest string) 
 		return LogUploadPreparation{}, failureWithCause(FailureInternal, "could not allocate upload reference", err)
 	}
 	reference := id.String()
-	return LogUploadPreparation{Reference: reference, Destination: provider + reference + ".gz", Authorization: authorization, Provider: provider, MaxBytes: LogUploadMaxBytes}, nil
+	return LogUploadPreparation{
+		Reference:      reference,
+		Destination:    provider + reference + ".gz",
+		Authorization:  authorization,
+		Provider:       provider,
+		MaxBytes:       LogUploadMaxBytes,
+		TimeoutSeconds: LogUploadTimeoutSeconds,
+	}, nil
 }

@@ -416,8 +416,7 @@ public struct DobbyRootView: View {
                     .accessibilityIdentifier("logs.actions.viewport")
                     .onPreferenceChange(LogActionsHeight.self) { logActionsHeight = $0 }
                     DobbyLogView(entries: model.logEntries, clear: model.clearRevision, onSendLogs: sendLogs,
-                                 onShowMenu: { showingLogMenu.toggle() },
-                                 onMenuGestureObservation: model.recordLogMenuGesture, onClear: model.clearLogs)
+                                 onShowMenu: { showingLogMenu.toggle() }, onClear: model.clearLogs)
                         .accessibilityIdentifier("Connection logs")
                         .accessibilityFocused($logsFocused)
                         .frame(minHeight: pt(60), maxHeight: .infinity)
@@ -430,10 +429,7 @@ public struct DobbyRootView: View {
                 entries: model.logEntries, following: $followingLogs, clear: model.clearRevision,
                 interactive: !showingError, onSendLogs: sendLogs,
                 onUploadLogs: model.snapshot.logsUploadAvailable ? { model.startLogsUpload() } : nil,
-                onClear: { followingLogs = true; model.clearLogs() },
-                onReadingPositionRestored: model.recordMacLogRestore,
-                onReadingPositionCaptured: model.recordMacLogCapture,
-                onAccessibilityObservation: model.recordMacLogAccessibility
+                onClear: { followingLogs = true; model.clearLogs() }
             )
             .accessibilityIdentifier("Connection logs")
             .accessibilityFocused($logsFocused)

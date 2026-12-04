@@ -1424,7 +1424,7 @@ public sealed partial class MainWindow : Window
         public string Destination { get; init; } = "";
         public string Authorization { get; init; } = "";
         public string Provider { get; init; } = "";
-        [JsonPropertyName("max_bytes")] public long MaxBytes { get; init; }
+        [JsonPropertyName("timeout_seconds")] public long TimeoutSeconds { get; init; }
     }
 
     // Same file and JSON as dobby-cli (`<ui log>.upload`), so `dobby-cli logs` shows an upload made in the window.
@@ -1495,7 +1495,7 @@ public sealed partial class MainWindow : Window
         var confirmed = false;
         try
         {
-            var prepared = await _control.CallAsync<LogUploadPreparation>("PrepareLogUpload", new { session_id = snapshot.SessionId, digest = snapshot.Digest }, upload.Token);
+            await _control.CallAsync<JsonElement>("FlushDiagnostics", new { }, upload.Token);
             var directory = LogUploadDirectory;
             Directory.CreateDirectory(directory);
             using (var createGate = new Mutex(false, @"Local\DobbyVPN.LogUploadCleanup"))
@@ -1509,11 +1509,16 @@ public sealed partial class MainWindow : Window
                 }
                 finally { createGate.ReleaseMutex(); }
             }
-            temporary = Path.Combine(privateDirectory, prepared.Reference + ".gz");
+            temporary = Path.Combine(privateDirectory, "archive.gz");
             await using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true))
                 await _diagnostics.ExportAsync(output, ExportHeader, upload.Token, requireComplete: true);
             upload.Token.ThrowIfCancellationRequested();
-            await LogUpload.PutAsync(temporary, prepared.Destination, prepared.Authorization, prepared.MaxBytes, upload.Token);
+            // Preparation follows archive creation so it fences the exact bytes.
+            var archiveBytes = new FileInfo(temporary).Length;
+            var prepared = await _control.CallAsync<LogUploadPreparation>("PrepareLogUpload",
+                new { session_id = snapshot.SessionId, digest = snapshot.Digest, archive_bytes = archiveBytes }, upload.Token);
+            upload.Token.ThrowIfCancellationRequested();
+            await LogUpload.PutAsync(temporary, prepared.Destination, prepared.Authorization, prepared.TimeoutSeconds, upload.Token);
             confirmed = true;
             _lastLogReference = prepared.Reference;
             UploadStatusText.Text = "Uploaded: " + prepared.Reference;

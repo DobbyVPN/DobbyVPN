@@ -72,10 +72,12 @@ struct DobbyUploadPreparation: Decodable, Sendable {
     let authorization: String
     let provider: String
     let maxBytes: Int64
+    let timeoutSeconds: Int64
 
     private enum CodingKeys: String, CodingKey {
         case reference, destination, authorization, provider
         case maxBytes = "max_bytes"
+        case timeoutSeconds = "timeout_seconds"
     }
 }
 
@@ -148,14 +150,12 @@ var uploadSessionConfiguration: () -> URLSessionConfiguration = { .ephemeral }
 
 /// A file-backed, single-attempt upload. Tests can inject URLProtocol through configuration.
 func uploadDiagnostics(_ preparation: DobbyUploadPreparation, file: URL,
-                       configuration: URLSessionConfiguration = uploadSessionConfiguration(), timeout: TimeInterval = 900) async throws {
-    guard preparation.destination.scheme?.lowercased() == "https" else {
-        throw DobbyClientError.diagnostics("The upload destination must use HTTPS")
+                       configuration: URLSessionConfiguration = uploadSessionConfiguration()) async throws {
+    guard preparation.timeoutSeconds > 0 else {
+        throw DobbyClientError.diagnostics("The upload preparation returned an invalid transfer duration")
     }
+    let timeout = TimeInterval(preparation.timeoutSeconds)
     let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-    guard size > 0, Int64(size) <= preparation.maxBytes else {
-        throw DobbyClientError.diagnostics("The compressed logs exceed the upload size limit")
-    }
     configuration.timeoutIntervalForRequest = timeout
     configuration.timeoutIntervalForResource = timeout
     let session = URLSession(configuration: configuration, delegate: DobbyNoUploadRedirect(), delegateQueue: nil)

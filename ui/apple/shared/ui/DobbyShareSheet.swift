@@ -94,7 +94,6 @@ final class DobbyMacSharePresenter: NSObject, @preconcurrency NSSharingServicePi
 final class DobbyLogTextView: UITextView, UIGestureRecognizerDelegate {
     var onSendLogs: () -> Void = {}
     var onShowMenu: () -> Void = {}
-    var onMenuGestureObservation: (String) -> Void = { _ in }
     var onClear: () -> Void = {}
     var onAccessibilityScroll: () -> Void = {}
     var preservesReadingPosition = false
@@ -135,16 +134,10 @@ final class DobbyLogTextView: UITextView, UIGestureRecognizerDelegate {
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
         let nativeTap = other as? UITapGestureRecognizer
         let sameView = other.view === self
-        let descendant = other.view?.isDescendant(of: self) == true
-        let priority = nativeTap != nil && sameView
-        onMenuGestureObservation("phase=arbitration other=\(String(describing: type(of: other))) " +
-            "view=\(other.view.map { String(describing: type(of: $0)) } ?? "nil") " +
-            "taps=\(nativeTap?.numberOfTapsRequired ?? -1) same_view=\(sameView) descendant=\(descendant) priority=\(priority)")
-        return priority
+        return nativeTap != nil && sameView
     }
 
     @objc private func showLogsMenu(_ gesture: UITapGestureRecognizer) {
-        onMenuGestureObservation("phase=recognized state=\(gesture.state.rawValue) taps=\(gesture.numberOfTapsRequired)")
         onShowMenu()
     }
 
@@ -297,7 +290,6 @@ struct DobbyLogView: UIViewRepresentable {
     let clear: Int
     let onSendLogs: () -> Void
     var onShowMenu: () -> Void = {}
-    var onMenuGestureObservation: (String) -> Void = { _ in }
     let onClear: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -323,7 +315,6 @@ struct DobbyLogView: UIViewRepresentable {
         if let logView = view as? DobbyLogTextView {
             logView.onSendLogs = onSendLogs
             logView.onShowMenu = onShowMenu
-            logView.onMenuGestureObservation = onMenuGestureObservation
             logView.onClear = onClear
             logView.onAccessibilityScroll = { [weak coordinator, weak logView] in
                 guard let logView else { return }
@@ -485,9 +476,6 @@ struct DobbyLogView: NSViewRepresentable {
     let onSendLogs: () -> Void
     var onUploadLogs: (() -> Void)? = nil
     let onClear: () -> Void
-    var onReadingPositionRestored: (MacLogRestoreObservation) -> Void = { _ in }
-    var onReadingPositionCaptured: (MacLogReadingAnchor) -> Void = { _ in }
-    var onAccessibilityObservation: (MacLogAccessibilityObservation) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -555,7 +543,6 @@ struct DobbyLogView: NSViewRepresentable {
         let coordinator = context.coordinator
         view.onSendLogs = onSendLogs
         view.onUploadLogs = onUploadLogs
-        view.onAccessibilityObservation = onAccessibilityObservation
         view.onClear = { [weak coordinator] in
             coordinator?.resetForClear()
             onClear()
@@ -634,9 +621,7 @@ struct DobbyLogView: NSViewRepresentable {
                 viewportBottom: scroll.contentView.bounds.maxY,
                 contentHeight: scroll.documentView?.bounds.height ?? 0
             )
-            let anchor = atBottom ? nil : captureMacLogReadingAnchor(scroll)
-            if let anchor { parent.onReadingPositionCaptured(anchor) }
-            observeUserScroll(atBottom: atBottom, anchor: anchor)
+            observeUserScroll(atBottom: atBottom, anchor: atBottom ? nil : captureMacLogReadingAnchor(scroll))
         }
 
         func observeUserScroll(atBottom: Bool, anchor: MacLogReadingAnchor?) {
@@ -694,9 +679,7 @@ struct DobbyLogView: NSViewRepresentable {
                 guard let scroll, !self.updating, !self.interacting, !self.desiredFollowing,
                       self.gestureGeneration == scheduledGeneration,
                       let anchor = self.readingAnchor else { return }
-                if let observation = restoreMacLogReadingAnchor(anchor, in: scroll) {
-                    self.parent.onReadingPositionRestored(observation)
-                }
+                _ = restoreMacLogReadingAnchor(anchor, in: scroll)
             }
         }
 
@@ -739,41 +722,26 @@ func captureMacLogReadingAnchor(_ scroll: NSScrollView) -> MacLogReadingAnchor? 
         viewportY: line.minY + view.textContainerOrigin.y - scroll.contentView.bounds.minY)
 }
 
-struct MacLogRestoreObservation {
-    let anchor: MacLogReadingAnchor
-    let previousOrigin: CGPoint
-    let restoredOrigin: CGPoint
-    let viewportSize: CGSize
-    let contentSize: CGSize
-}
-
 @discardableResult
-func restoreMacLogReadingAnchor(_ anchor: MacLogReadingAnchor, in scroll: NSScrollView) -> MacLogRestoreObservation? {
+func restoreMacLogReadingAnchor(_ anchor: MacLogReadingAnchor, in scroll: NSScrollView) -> Bool {
     guard let view = scroll.documentView as? NSTextView, let storage = view.textStorage,
           let layout = view.layoutManager, let container = view.textContainer,
           let range = logRecordRange(anchor.recordID, in: storage),
-          anchor.characterOffset >= 0, anchor.characterOffset < range.length else { return nil }
+          anchor.characterOffset >= 0, anchor.characterOffset < range.length else { return false }
     layout.ensureLayout(for: container)
     let character = (storage.string as NSString).rangeOfComposedCharacterSequence(at: range.location + anchor.characterOffset).location
     let glyph = layout.glyphIndexForCharacter(at: character)
-    guard glyph < layout.numberOfGlyphs else { return nil }
+    guard glyph < layout.numberOfGlyphs else { return false }
     let line = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
     let maxY = max(0, view.bounds.height - scroll.contentView.bounds.height)
     let y = min(max(line.minY + view.textContainerOrigin.y - anchor.viewportY, 0), maxY)
-    guard abs(scroll.contentView.bounds.minY - y) > 0.5 else { return nil }
+    guard abs(scroll.contentView.bounds.minY - y) > 0.5 else { return false }
     let previous = scroll.contentView.bounds.origin
     scroll.contentView.scroll(to: NSPoint(x: previous.x, y: y))
     scroll.reflectScrolledClipView(scroll.contentView)
-    let restored = scroll.contentView.bounds.origin
-    guard abs(restored.y - previous.y) > 0.5 else { return nil }
-    return MacLogRestoreObservation(anchor: anchor, previousOrigin: previous, restoredOrigin: restored,
-                                    viewportSize: scroll.contentView.bounds.size, contentSize: view.bounds.size)
+    return abs(scroll.contentView.bounds.origin.y - previous.y) > 0.5
 }
 #endif
-
-func resetLogFollowingForClear(following: Binding<Bool>) {
-    following.wrappedValue = true
-}
 
 func shouldFollowLogUpdates(viewportBottom: CGFloat, contentHeight: CGFloat) -> Bool {
     viewportBottom >= contentHeight - 24
