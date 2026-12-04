@@ -178,6 +178,22 @@ func (c *ownedConn) Close() error {
 	return err
 }
 
+// unreleased returns a Close error only while the connection still holds its
+// table entry. A close the transport acknowledged on retry released ownership,
+// so Stop goes on to wait for workers; a close that really failed stays for a
+// later Stop to retry.
+func (c *ownedConn) unreleased(err error) error {
+	if err == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
+	return err
+}
+
 func (c *ownedConn) CloseWrite() error {
 	if writer, ok := c.Conn.(interface{ CloseWrite() error }); ok {
 		return writer.CloseWrite()
@@ -290,7 +306,7 @@ func (d *OutlineDevice) Close() error {
 		phaseStarted = time.Now()
 		log.Infof(Category, "Outline close phase=connection-close started index=%d count=%d type=%T activeWorkers=%d", i+1, len(connections), conn.Conn, d.activeWorkers.Load())
 		err := conn.Close()
-		result = errors.Join(result, err)
+		result = errors.Join(result, conn.unreleased(err))
 		log.Infof(Category, "Outline close phase=connection-close finished index=%d count=%d type=%T elapsed=%s activeWorkers=%d error=%v", i+1, len(connections), conn.Conn, time.Since(phaseStarted), d.activeWorkers.Load(), err)
 	}
 	if result != nil {
@@ -315,7 +331,7 @@ func (d *OutlineDevice) Close() error {
 		phaseStarted = time.Now()
 		log.Infof(Category, "Outline close phase=late-connection-close item started index=%d count=%d type=%T activeWorkers=%d", i+1, len(connections), conn.Conn, d.activeWorkers.Load())
 		err := conn.Close()
-		result = errors.Join(result, err)
+		result = errors.Join(result, conn.unreleased(err))
 		log.Infof(Category, "Outline close phase=late-connection-close item finished index=%d count=%d type=%T elapsed=%s activeWorkers=%d error=%v", i+1, len(connections), conn.Conn, time.Since(phaseStarted), d.activeWorkers.Load(), err)
 	}
 	setPhase("complete")
