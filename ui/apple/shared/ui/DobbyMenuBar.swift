@@ -52,6 +52,9 @@ public final class DobbyMenuBar: NSObject, NSMenuDelegate {
     private var statusItem: NSStatusItem?
     private var shownSock: DobbyMenuBarState.Sock?
     private var observation: AnyCancellable?
+    private var openMenuPoll: Timer?
+    private let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private lazy var actionItem = item("", #selector(performAction(_:)), id: "menubar.action")
 
     public init(model: DobbySessionViewModel) {
         self.model = model
@@ -59,6 +62,21 @@ public final class DobbyMenuBar: NSObject, NSMenuDelegate {
         super.init()
         menu.autoenablesItems = false
         menu.delegate = self
+        statusLine.isEnabled = false
+        statusLine.setAccessibilityIdentifier("menubar.status")
+        menu.addItem(statusLine)
+        menu.addItem(.separator())
+        menu.addItem(actionItem)
+        menu.addItem(item("Open DobbyVPN", #selector(openWindow), id: "menubar.open"))
+        menu.addItem(.separator())
+        menu.addItem(item("Quit DobbyVPN", #selector(quit), id: "menubar.quit"))
+        // The model announces a change before making it, so the icon and an open menu read it a turn later.
+        // The main queue also runs while a menu is open; RunLoop.main in its default mode does not.
+        observation = model.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in
+            guard let self else { return }
+            if self.openMenuPoll != nil { self.refreshItems() }
+            self.refreshIcon()
+        }
     }
 
     var state: DobbyMenuBarState { DobbyMenuBarState(model: model, approval: approval) }
@@ -69,8 +87,6 @@ public final class DobbyMenuBar: NSObject, NSMenuDelegate {
         item.menu = menu
         item.button?.setAccessibilityIdentifier("menubar.sock")
         statusItem = item
-        // The model announces a change before making it, so the icon reads it a run loop turn later.
-        observation = model.objectWillChange.receive(on: RunLoop.main).sink { [weak self] _ in self?.refreshIcon() }
         refreshIcon()
     }
 
@@ -91,23 +107,35 @@ public final class DobbyMenuBar: NSObject, NSMenuDelegate {
 
     public func menuNeedsUpdate(_ menu: NSMenu) {
         approval.refresh()
-        let state = self.state
-        menu.removeAllItems()
-        let status = NSMenuItem(title: state.statusLine, action: nil, keyEquivalent: "")
-        status.isEnabled = false
-        status.setAccessibilityIdentifier("menubar.status")
-        menu.addItem(status)
-        menu.addItem(.separator())
-        menu.addItem(item(state.actionTitle, #selector(performAction(_:)), id: "menubar.action", enabled: state.actionEnabled))
-        menu.addItem(item("Open DobbyVPN", #selector(openWindow), id: "menubar.open"))
-        menu.addItem(.separator())
-        menu.addItem(item("Quit DobbyVPN", #selector(quit), id: "menubar.quit"))
+        refreshItems()
     }
 
-    private func item(_ title: String, _ action: Selector, id: String, enabled: Bool = true) -> NSMenuItem {
+    /// While the menu is open it follows a session that connects or stops. The model's own poll
+    /// pauses while a menu tracks, so this one runs in the common modes.
+    public func menuWillOpen(_ menu: NSMenu) {
+        let poll = Timer(timeInterval: 0.75, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.model.refreshSnapshot() }
+        }
+        RunLoop.main.add(poll, forMode: .common)
+        openMenuPoll = poll
+    }
+
+    /// After closing, the items keep what the user saw, so the chosen title can be checked.
+    public func menuDidClose(_ menu: NSMenu) {
+        openMenuPoll?.invalidate()
+        openMenuPoll = nil
+    }
+
+    private func refreshItems() {
+        let state = self.state
+        if statusLine.title != state.statusLine { statusLine.title = state.statusLine }
+        if actionItem.title != state.actionTitle { actionItem.title = state.actionTitle }
+        if actionItem.isEnabled != state.actionEnabled { actionItem.isEnabled = state.actionEnabled }
+    }
+
+    private func item(_ title: String, _ action: Selector, id: String) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
         item.target = self
-        item.isEnabled = enabled
         item.setAccessibilityIdentifier(id)
         return item
     }
