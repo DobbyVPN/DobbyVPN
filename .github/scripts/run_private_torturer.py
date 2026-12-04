@@ -82,6 +82,38 @@ FAILURE_STAGES = frozenset({
     "service-identity", "service-ready-pipe", "functional", "functional-suite",
     "android-package-install", "adapter-reset", "finalization", "scenario-cleanup",
 })
+# These are public contract tokens, not patterns accepting private identifiers.
+FAILURE_SCENARIOS = frozenset({
+    "functional.configure", "functional.core-connection", "functional.start-stop-start",
+    "functional.product-process-loss",
+})
+FAILURE_CODES = frozenset({
+    "ASSERTION_FAILED", "CAPABILITY_UNAVAILABLE", "SCENARIO_TIMEOUT", "PLATFORM_DEADLINE_EXCEEDED",
+    "COMMAND_TIMEOUT", "COMMAND_START_FAILED", "CONFIGURE_REJECTED", "CONNECT_FAILED", "CONNECT_TIMEOUT",
+    "CONNECTION_INVENTORY_REJECTED", "CONNECTION_INVENTORY_INVALID", "CONNECTION_NOT_SELECTED",
+    "CONFIGURATION_NOT_ACCEPTED", "STATUS_FAILED", "DISCONNECT_FAILED", "DISCONNECT_TIMEOUT",
+    "RECONNECT_CONNECT_FAILED", "RECONNECT_NOT_ESTABLISHED", "RECONNECT_TIMEOUT",
+    "ROUTING_OBSERVATION_FAILED", "ROUTING_OBSERVATION_INVALID", "ROUTING_OBSERVATION_TIMEOUT",
+    "ROUTING_OBSERVATION_ROUTE_FAILED", "ROUTING_OBSERVATION_SNAPSHOT_FAILED",
+    "ROUTING_PROBE_RESOLUTION_FAILED", "ROUTING_PROBE_UNAVAILABLE", "ROUTING_PROBE_FAILED",
+    "EXTERNAL_IDENTITY_FAILED", "EXTERNAL_IDENTITY_INVALID", "STABILITY_TIMEOUT",
+    "STABILITY_ENDPOINT_CHANGED", "STABILITY_ENDPOINT_UNAVAILABLE", "MEASUREMENT_SERVICE_UNAVAILABLE",
+    "THROUGHPUT_FAILED", "THROUGHPUT_INVALID", "THROUGHPUT_TIMEOUT", "THROUGHPUT_UNAVAILABLE",
+    "THROUGHPUT_UPLOAD_UNAVAILABLE", "CLEANUP_STATUS_FAILED", "RESET_FAILED", "RESET_CLEANUP_UNVERIFIED",
+    "PROCESS_LOSS_CONNECT_FAILED", "PROCESS_LOSS_PROFILE_CHANGED", "PROCESS_LOSS_NOT_RECOVERED",
+    "PROCESS_LOSS_ROUTING_NOT_RECOVERED", "PROCESS_LOSS_TIMEOUT",
+    "SERVICE_PID_PROBE_FAILED", "SERVICE_PID_NOT_CANDIDATE", "SERVICE_RESTART_NOT_READY",
+})
+FAILURE_SUBSTEPS = frozenset({
+    "configure", "connect", "tunnel", "routing", "stability", "throughput", "disconnect", "cleanup",
+    "reconnect", "second-tunnel", "second-routing", "final-disconnect", "process_loss",
+})
+FAILURE_PROTOCOLS = frozenset({"OUTLINE", "XRAY", "TRUST_TUNNEL"})
+FAILURE_ROUTING_PHASES = frozenset({"direct", "blocked", "tunneled", "restored"})
+
+
+def allowed_token(value, allowed):
+    return value if isinstance(value, str) and value in allowed else None
 
 
 def diagnostic_lines(stream):
@@ -113,7 +145,7 @@ def failure_context(stream) -> tuple[str | None, str | None]:
                 kind, event = record.get("kind"), record.get("event")
                 if kind == "dobbyvpn.functional.progress" and event == "scenario-finish" and record.get("outcome") in ("failed", "error", "unavailable"):
                     value = record.get("scenario")
-                    if scenario is None and isinstance(value, str) and re.fullmatch(r"functional\.[a-z0-9-]{1,80}", value):
+                    if scenario is None and allowed_token(value, FAILURE_SCENARIOS):
                         scenario = value
                 if kind == "dobbyvpn.local_vm.progress" and event == "phase-finish" and record.get("status") in ("failed", "interrupted"):
                     value = record.get("command_label") if record.get("phase") == "command" else record.get("phase")
@@ -131,43 +163,36 @@ def failure_context(stream) -> tuple[str | None, str | None]:
     return scenario, stage
 
 
-def failing_tests(stream) -> tuple[str, ...]:
-    """Publish only validated identifiers, never surrounding private diagnostics.
+def failure_details(stream) -> dict[str, str]:
+    """Select one primary structured failure; never parse exception messages.
 
-    Read the retained descriptor from the start: compiler output after a failed
-    package can bury its events. Bound line storage and the public result.
+    Operation errors precede scenario cleanup and enclosing command failures.
+    Do not combine a primary error with tokens from a later cleanup failure.
     """
-    names: list[str] = []
-    patterns = (
-        r"[ \t]*--- FAIL: (\S+) \([0-9.]+s\)",
-        r"FAIL: (\S+)(?: \([A-Za-z0-9_.]+\))?",
-        r"Test Case '(\S+)' failed \([0-9.]+ seconds\)\.",
-        r"Test Case '-\[[A-Za-z0-9_.]+ (\S+)\]' failed \([0-9.]+ seconds\)\.",
-    )
     try:
         for line in diagnostic_lines(stream):
-            name = None
-            if line.startswith("{"):
-                try:
-                    event = json.loads(line)
-                except (ValueError, RecursionError):
-                    continue
-                if isinstance(event, dict) and event.get("Action") == "fail":
-                    name = event.get("Test")
+            try:
+                record = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(record, dict) or record.get("kind") != "dobbyvpn.functional.progress":
+                continue
+            event = record.get("event")
+            if event == "operation-error":
+                code = record.get("code")
+            elif event == "scenario-finish" and record.get("outcome") in ("failed", "error", "unavailable"):
+                code = record.get("failure_code")
             else:
-                for pattern in patterns:
-                    match = re.fullmatch(pattern, line)
-                    if match:
-                        name = match[1]
-                        break
-            if (isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_./-]{1,96}", name)
-                    and name.startswith(("Test", "test_")) and name not in names):
-                names.append(name)
-                if len(names) == 8:
-                    break
+                continue
+            fields = (("failure_code", code, FAILURE_CODES),
+                      ("substep", record.get("operation_id"), FAILURE_SUBSTEPS),
+                      ("protocol", record.get("protocol"), FAILURE_PROTOCOLS),
+                      ("routing_phase", record.get("routing_phase"), FAILURE_ROUTING_PHASES))
+            return {key: value for key, raw, allowed in fields
+                    if (value := allowed_token(raw, allowed)) is not None}
     except OSError:
         pass
-    return tuple(names)
+    return {}
 
 
 def failure_reason(stream) -> str:
@@ -427,8 +452,8 @@ def main(argv: list[str] | None = None) -> int:
     reason = "CHECKOUT_VERIFICATION"
     token = secrets.token_hex(32)
     print(f"::stop-commands::{token}", flush=True)
-    tests: tuple[str, ...] = ()
     scenario = stage = None
+    details = {}
     previous = {}
     def interrupted(signum, _frame):
         raise InterruptedError(signum)
@@ -487,10 +512,10 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 code = execute(command, torturer, environment, log, remaining)
                 if code:
-                    reason = failure_reason(log)
+                    details = failure_details(log)
+                    reason = details.get("failure_code") or failure_reason(log)
             finally:
                 if code:
-                    tests = failing_tests(log)
                     scenario, stage = failure_context(log)
     except subprocess.TimeoutExpired:
         code = 124
@@ -506,12 +531,14 @@ def main(argv: list[str] | None = None) -> int:
             signal.signal(sig, handler)
         elapsed = time.monotonic() - started
         status = f"PASS ({elapsed:.1f}s)" if code == 0 else f"FAIL (exit={code}, {elapsed:.1f}s, reason={reason})"
-        if code and tests:
-            status += " tests=" + ",".join(tests)
         if code and scenario:
             status += " scenario=" + scenario
         if code and stage:
             status += " stage=" + stage
+        if code:
+            for key in ("substep", "protocol", "routing_phase"):
+                if key in details:
+                    status += f" {key}={details[key]}"
         print(f"[torturer] {args.label}: {status}", flush=True)
         print(f"::{token}::", flush=True)
     return code if 0 <= code <= 255 else 1

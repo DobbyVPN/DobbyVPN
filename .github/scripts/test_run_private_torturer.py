@@ -59,10 +59,10 @@ class PrivateLauncherTests(unittest.TestCase):
         self.assertRegex(lines[0], r"^::stop-commands::[0-9a-f]{64}$")
         self.assertEqual(lines[-1], "::" + lines[0].split("::")[-1] + "::")
         self.assertEqual(len(lines), 3)
-        self.assertRegex(lines[1], r"^\[torturer\] python-tests: (PASS \([0-9.]+s\)|FAIL \(exit=[0-9-]+, [0-9.]+s, reason=[A-Z_]+\)(?: tests=[A-Za-z0-9_./,-]+)?(?: scenario=functional\.[a-z0-9-]+)?(?: stage=[a-z0-9-]+)?)$")
+        self.assertRegex(lines[1], r"^\[torturer\] python-tests: (PASS \([0-9.]+s\)|FAIL \(exit=[0-9-]+, [0-9.]+s, reason=[A-Z_]+\)(?: scenario=functional\.[a-z0-9-]+)?(?: stage=[a-z0-9-]+)?(?: substep=[a-z0-9_-]+)?(?: protocol=[A-Z_]+)?(?: routing_phase=[a-z]+)?)$")
         return code, stdout.getvalue()
 
-    def test_failure_identifiers_escape_without_adjacent_or_same_record_diagnostics(self):
+    def test_private_test_names_and_adjacent_diagnostics_never_escape(self):
         payload = '\n'.join((
             json.dumps({"Action": "fail", "Test": "TestFoo", "Package": "/secret/path",
                         "Output": "synthetic-secret-value ::error::injected"}),
@@ -75,7 +75,9 @@ class PrivateLauncherTests(unittest.TestCase):
         ))
         code, output = self.invoke(f"print({payload!r}); raise SystemExit(1)")
         self.assertEqual(code, 1)
-        self.assertIn("tests=TestFoo,TestBar/sub-case_1.2,test_python,TestSwift/test_case,test_objc\n", output)
+        self.assertNotIn("tests=", output)
+        self.assertNotIn("TestFoo", output)
+        self.assertNotIn("test_python", output)
         for secret in ("synthetic-secret-value", "/secret/path", "private_source_snippet", "::error::", "Traceback", "Suite.Class"):
             self.assertNotIn(secret, output)
         self.assertEqual(self.invoke(f"print({payload!r})")[0], 0)
@@ -106,21 +108,6 @@ class PrivateLauncherTests(unittest.TestCase):
         for secret in ("Test", "test_python", "synthetic-secret-value", "/secret/path", "::error::"):
             self.assertNotIn(secret, output)
 
-    def test_failure_identifiers_are_unique_bounded_and_found_before_the_log_tail(self):
-        records = ['--- FAIL: TestFirst (0.00s)', '{"Action":"fail","Test":"TestFirst"}']
-        records.extend(json.dumps({"Action": "fail", "Test": f"TestCase{i}"}) for i in range(12))
-        stream = io.BytesIO(('\n'.join(records) + '\n' + 'private diagnostics\n' * 10000).encode())
-        stream.seek(0, os.SEEK_END)
-        self.assertEqual(launcher.failing_tests(stream), ("TestFirst", *(f"TestCase{i}" for i in range(7))))
-
-    def test_failure_parser_discards_oversized_lines_and_handles_read_failure(self):
-        stream = io.BytesIO(b'x' * (16 * 1024 + 1) + b'--- FAIL: TestSuffix (0.00s)\n'
-                            b'--- FAIL: TestValid (0.00s)\n')
-        self.assertEqual(launcher.failing_tests(stream), ("TestValid",))
-        stream = Mock()
-        stream.seek.side_effect = OSError("private file error")
-        self.assertEqual(launcher.failing_tests(stream), ())
-
     def test_only_failed_scenario_and_innermost_known_stage_escape(self):
         records = [
             {"kind": "dobbyvpn.local_vm.progress", "event": "phase-finish", "phase": "prepare", "status": "succeeded"},
@@ -139,10 +126,51 @@ class PrivateLauncherTests(unittest.TestCase):
         self.assertNotIn(" scenario=", self.invoke(f"print({payload!r})")[1])
         self.assertNotIn(" stage=", self.invoke(f"print({payload!r})")[1])
 
+    def test_primary_operation_failure_exposes_only_fixed_contract_tokens(self):
+        record = {"kind": "dobbyvpn.functional.progress", "event": "operation-error",
+                  "scenario": "functional.core-connection", "operation_id": "connect",
+                  "code": "ROUTING_OBSERVATION_FAILED", "protocol": "OUTLINE", "routing_phase": "blocked",
+                  "error": "synthetic-secret-value /secret/path ::error::injected"}
+        later = {**record, "code": "CONNECT_FAILED", "routing_phase": "tunneled"}
+        payload = "\n".join(json.dumps(item) for item in (record, later))
+        code, output = self.invoke(f"print({payload!r}); raise SystemExit(1)")
+        self.assertEqual(code, 1)
+        self.assertIn("reason=ROUTING_OBSERVATION_FAILED)", output)
+        self.assertIn(" substep=connect protocol=OUTLINE routing_phase=blocked\n", output)
+        for secret in ("synthetic-secret-value", "/secret/path", "::error::", "CONNECT_FAILED", "tunneled"):
+            self.assertNotIn(secret, output)
+        self.assertNotIn("substep=", self.invoke(f"print({payload!r})")[1])
+
+    def test_failed_scenario_reports_structured_assertion_code_and_protocol(self):
+        record = {"kind": "dobbyvpn.functional.progress", "event": "scenario-finish",
+                  "outcome": "failed", "scenario": "functional.core-connection",
+                  "failure_code": "ASSERTION_FAILED", "protocol": "TRUST_TUNNEL"}
+        code, output = self.invoke(f"print({json.dumps(record)!r}); raise SystemExit(1)")
+        self.assertEqual(code, 1)
+        self.assertIn("reason=ASSERTION_FAILED)", output)
+        self.assertIn("scenario=functional.core-connection protocol=TRUST_TUNNEL", output)
+
+    def test_diagnostic_details_reject_even_well_formed_private_identifiers(self):
+        for invalid in ("PRIVATE_IDENTIFIER", "private-identifier", "OUTLINE suffix", "::error::secret",
+                        "192.0.2.1", "/secret/path", "tunneled\nsecret", "λ", None, [], {}, 42):
+            record = {"kind": "dobbyvpn.functional.progress", "event": "operation-error",
+                      "code": invalid, "operation_id": invalid, "protocol": invalid, "routing_phase": invalid}
+            with self.subTest(value=invalid):
+                self.assertEqual(launcher.failure_details(io.BytesIO(json.dumps(record).encode())), {})
+        # Neither an arbitrary exception message nor nested inner JSON is a
+        # structured contract event. Oversized records cannot smuggle a suffix.
+        payload = (b"ROUTING_OBSERVATION_FAILED /secret/path\n"
+                   b'{"failure_code":"CONNECT_FAILED"}\n' + b"x" * (16 * 1024 + 1) +
+                   b'{"kind":"dobbyvpn.functional.progress","event":"operation-error","code":"CONNECT_FAILED"}\n')
+        self.assertEqual(launcher.failure_details(io.BytesIO(payload)), {})
+        stream = Mock()
+        stream.seek.side_effect = OSError("private file error")
+        self.assertEqual(launcher.failure_details(stream), {})
+
     def test_context_rejects_malformed_codes_forged_records_and_oversized_lines(self):
         records = []
         for value in ("/secret/path", "C:/secret/path", "functional.foo ::error::secret", "functional.foo\nsecret",
-                      "functional.fooλ", "functional." + "x" * 81, "synthetic-secret-value", None, [], {}):
+                      "functional.private-identifier", "functional.fooλ", "functional." + "x" * 81, "synthetic-secret-value", None, [], {}):
             records.extend((
                 json.dumps({"kind": "dobbyvpn.functional.progress", "event": "scenario-finish", "outcome": "error", "scenario": value}),
                 json.dumps({"kind": "dobbyvpn.local_vm.progress", "event": "phase-finish", "status": "failed", "phase": value}),
@@ -256,7 +284,7 @@ raise SystemExit(1)
 ''')
         self.assertEqual(code, 1)
         self.assertIn("reason=MISSING_JAVA", output)
-        self.assertIn("tests=TestRetainedDescriptor", output)
+        self.assertNotIn("TestRetainedDescriptor", output)
 
     def test_child_deadline_is_bounded_and_preserves_a_shorter_job_budget(self):
         for remaining in (5, 600):
