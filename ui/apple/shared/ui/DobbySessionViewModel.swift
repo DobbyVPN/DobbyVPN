@@ -61,10 +61,6 @@ public final class DobbySessionViewModel: ObservableObject {
     @Published public private(set) var pendingImport: String?
     @Published var logEntries: [DobbyLogEntry] = []
     var lastLoggedLogSizeBuckets: String?
-    #if os(macOS)
-    private var lastMacLogCaptureDiagnosticUptime: TimeInterval?
-    var macLogCaptureDiagnosticNow: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
-    #endif
     @Published var clearRevision = 0
     @Published public private(set) var logsError = ""
     @Published public private(set) var exportingLogs = false
@@ -656,17 +652,25 @@ extension DobbySessionViewModel {
                 self.uploadStatus = ""
             }
             do {
-                let preparation = try await Task.detached {
-                    try DobbyResponse.result(from: client.call("PrepareLogUpload", parameters: ["session_id": sessionID, "digest": digest]), as: DobbyUploadPreparation.self)
-                }.value
                 let dir = try DobbyUploadDirectory()
                 directory = dir
-                let file = dir.url.appendingPathComponent(preparation.reference + ".gz")
+                let file = dir.url.appendingPathComponent("archive.gz")
                 let header = "DobbyVPN \(client.version)\nSource commit: \(client.sourceCommit)\nCaptured: \(ISO8601DateFormatter().string(from: Date()))\n\n" + writeError
+                // Preparation follows archive creation so the accepted size is
+                // the exact bytes. A failed flush aborts before capture.
                 let issues = try await Task.detached {
-                    try exportDiagnostics(paths: client.diagnosticPaths, to: file, header: header)
+                    do { try client.flushDiagnostics() }
+                    catch { throw DobbyClientError.diagnostics("Backend diagnostic flush failed: \(String(reflecting: error))") }
+                    return try exportDiagnostics(paths: client.diagnosticPaths, to: file, header: header)
                 }.value
                 guard issues.isEmpty else { throw DobbyClientError.diagnostics(issues) }
+                let size = try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber
+                let archiveBytes = size?.int64Value ?? 0
+                let preparation = try await Task.detached {
+                    try DobbyResponse.result(from: client.call("PrepareLogUpload", parameters: [
+                        "session_id": sessionID, "digest": digest, "archive_bytes": archiveBytes,
+                    ]), as: DobbyUploadPreparation.self)
+                }.value
                 try await uploadDiagnostics(preparation, file: file)
                 let result = DobbyUploadReference(reference: preparation.reference, completed: Date(), provider: preparation.provider)
                 self.finishUpload(result)
@@ -910,47 +914,3 @@ extension DobbySessionViewModel {
 }
 
 private struct ConfigurationReceipt: Decodable { let sequence: Int64 }
-
-#if os(macOS)
-private let macLogCaptureDiagnosticInterval: TimeInterval = 1
-
-extension DobbySessionViewModel {
-    func recordMacLogAccessibility(_ observation: MacLogAccessibilityObservation) {
-        recordDiagnostic(
-            "parent_role=\(observation.parentRole) visible_count=\(observation.visibleCount) " +
-            "first_id=\(observation.firstID) first_role=\(observation.firstRole) " +
-            "first_frame=\(NSStringFromRect(observation.firstFrame))",
-            event: "logs.accessibility-children", level: "DEBUG"
-        )
-    }
-
-    func recordMacLogCapture(_ anchor: MacLogReadingAnchor) {
-        let now = macLogCaptureDiagnosticNow()
-        if let last = lastMacLogCaptureDiagnosticUptime, now - last < macLogCaptureDiagnosticInterval { return }
-        lastMacLogCaptureDiagnosticUptime = now
-        recordDiagnostic(
-            "record_id=\(anchor.recordID) character_offset=\(anchor.characterOffset) " +
-            "anchor_viewport_y=\(anchor.viewportY)",
-            event: "logs.frozen-position-captured", level: "DEBUG"
-        )
-    }
-
-    func recordMacLogRestore(_ observation: MacLogRestoreObservation) {
-        recordDiagnostic(
-            "record_id=\(observation.anchor.recordID) character_offset=\(observation.anchor.characterOffset) " +
-            "anchor_viewport_y=\(observation.anchor.viewportY) " +
-            "previous_origin=\(observation.previousOrigin) restored_origin=\(observation.restoredOrigin) " +
-            "viewport_size=\(observation.viewportSize) content_size=\(observation.contentSize)",
-            event: "logs.frozen-position-restored", level: "DEBUG"
-        )
-    }
-}
-#endif
-
-#if os(iOS)
-extension DobbySessionViewModel {
-    func recordLogMenuGesture(_ observation: String) {
-        recordDiagnostic(observation, event: "ui.logs_menu_gesture", level: "DEBUG")
-    }
-}
-#endif

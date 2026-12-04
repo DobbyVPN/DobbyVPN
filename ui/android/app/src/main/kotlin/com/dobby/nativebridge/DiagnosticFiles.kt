@@ -6,21 +6,15 @@ import java.io.FileInputStream
 import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.IOException
-import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
 /** Each native stream has one process owner. Go owns its own independent files. */
 internal object DiagnosticFiles {
     const val THRESHOLD = 150_000_000L
-    private val initialized = mutableSetOf<String>()
 
     @Synchronized
     fun append(file: File, record: ByteArray) {
-        if (!initialized.contains(file.path)) {
-            migrate(file)
-            initialized.add(file.path)
-        }
         if (file.length() >= THRESHOLD) rotate(file)
         FileOutputStream(file, true).use { it.write(record) }
     }
@@ -28,88 +22,6 @@ internal object DiagnosticFiles {
     private fun previous(file: File) = File(file.path + ".previous")
     private fun rotate(file: File) {
         Files.move(file.toPath(), previous(file).toPath(), StandardCopyOption.REPLACE_EXISTING)
-    }
-
-    private fun migrate(file: File) {
-        val paths = listOf(previous(file), file)
-        if (paths.none { it.length() > THRESHOLD && hasRecordAfterThreshold(it) }) return
-        val stage = File.createTempFile(".diagnostic-migration-", ".jsonl", file.parentFile)
-        var output: FileOutputStream? = null
-        var original: Throwable? = null
-        try {
-            output = FileOutputStream(stage)
-            var size = 0L
-            var atStart = true
-            val buffer = ByteArray(65_536)
-            for (path in paths) {
-                if (!path.exists()) continue
-                path.inputStream().use { input ->
-                    var count = input.read(buffer)
-                    while (count >= 0) {
-                        var offset = 0
-                        while (offset < count) {
-                            if (atStart && size >= THRESHOLD) {
-                                output!!.close()
-                                output = null
-                                rotate(stage)
-                                output = FileOutputStream(stage)
-                                size = 0
-                            }
-                            var end = offset
-                            while (end < count && buffer[end] != 10.toByte()) end++
-                            atStart = end < count
-                            if (atStart) end++
-                            output!!.write(buffer, offset, end - offset)
-                            size += end - offset
-                            offset = end
-                        }
-                        count = input.read(buffer)
-                    }
-                }
-            }
-            output!!.close()
-            output = null
-            Files.deleteIfExists(previous(file).toPath())
-            if (previous(stage).exists()) Files.move(previous(stage).toPath(), previous(file).toPath())
-            Files.move(stage.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
-        } catch (failure: Throwable) {
-            original = failure
-            throw failure
-        } finally {
-            val cleanup = listOf<() -> Unit>(
-                { output?.close() },
-                { Files.deleteIfExists(stage.toPath()) },
-                { Files.deleteIfExists(previous(stage).toPath()) },
-            )
-            var cleanupFailure: Throwable? = null
-            for (operation in cleanup) {
-                try { operation() } catch (failure: Exception) {
-                    if (cleanupFailure == null) cleanupFailure = failure else cleanupFailure.addSuppressed(failure)
-                }
-            }
-            if (cleanupFailure != null) {
-                if (original != null) original.addSuppressed(cleanupFailure) else throw cleanupFailure
-            }
-        }
-    }
-
-    // A final whole record can overflow the rotation boundary. Keep its file
-    // identity on startup unless another record follows it.
-    private fun hasRecordAfterThreshold(file: File): Boolean {
-        val size = file.length()
-        if (size <= THRESHOLD) return false
-        RandomAccessFile(file, "r").use { input ->
-            input.seek(THRESHOLD - 1)
-            var remaining = size - THRESHOLD // Exclude the final byte, as an EOF newline is not a following record.
-            val buffer = ByteArray(65_536)
-            while (remaining > 0) {
-                val count = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
-                if (count < 0) return false
-                if ((0 until count).any { buffer[it] == 10.toByte() }) return true
-                remaining -= count
-            }
-        }
-        return false
     }
 
     data class Input(val file: File, val stream: FileInputStream, val length: Long)

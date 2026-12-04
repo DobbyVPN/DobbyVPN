@@ -22,15 +22,13 @@ public final class IOSSessionShell: NSObject {
         method: String, parameters: [String: Any],
         attemptID: String? = nil, setUpVPN: Bool = false
     ) -> String {
-        let hasStartSource = method == "Start" && parameters["source"] is String
-        let usesMailbox = method == "Configure" || hasStartSource
-        let providerMethod = hasStartSource ? "StartWithSource" : method
+        let usesMailbox = method == "Configure"
         if usesMailbox { configurationLock.lock() }
         defer {
             if usesMailbox { configurationLock.unlock() }
         }
 
-        let requestID = requestID(for: providerMethod)
+        let requestID = requestID(for: method)
         var forwardedParameters = parameters
         var hasConfigurationMailbox = false
 
@@ -62,13 +60,13 @@ public final class IOSSessionShell: NSObject {
             )
         } catch {
             logs.writeLog(level: "ERROR",
-                log: "iOS session command encoding failed method=\(providerMethod):\n\(diagnosticErrorDescription(error))"
+                log: "iOS session command encoding failed method=\(method):\n\(diagnosticErrorDescription(error))"
             )
             return failure("INVALID_ARGUMENT", message: "command parameters are invalid")
         }
 
         let result = executeResult(
-            method: providerMethod, requestID: requestID, params: params,
+            method: method, requestID: requestID, params: params,
             attemptID: attemptID, setUpVPN: setUpVPN
         )
         if hasConfigurationMailbox,

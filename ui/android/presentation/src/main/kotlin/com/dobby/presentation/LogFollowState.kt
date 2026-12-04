@@ -14,10 +14,6 @@ class LogFollowState(initiallyFollowing: Boolean = true) {
         return followsLatest
     }
 
-    fun clear() {
-        followsLatest = true
-    }
-
     fun resume() {
         followsLatest = true
     }

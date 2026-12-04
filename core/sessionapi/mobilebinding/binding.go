@@ -46,7 +46,7 @@ type managerAPI interface {
 	Start(context.Context, string, uint64, sessionapi.StartTarget) (sessionapi.StartResult, error)
 	Stop(context.Context, string, uint64) (sessionapi.StopResult, error)
 	Snapshot(context.Context, string) (sessionapi.SnapshotResult, error)
-	PrepareLogUpload(context.Context, string, string) (sessionapi.LogUploadPreparation, error)
+	PrepareLogUpload(context.Context, string, string, int64) (sessionapi.LogUploadPreparation, error)
 	NetworkEvent(context.Context, string, string) error
 }
 
@@ -217,25 +217,15 @@ func (b *Binding) Start(sessionID string, expectedSequence int64, mode string, i
 }
 
 func (b *Binding) StartContext(ctx context.Context, sessionID string, expectedSequence int64, mode string, index int32) string {
-	return b.StartWithSourceContext(ctx, sessionID, expectedSequence, mode, index, nil)
-}
-
-// StartWithSource accepts a changed configuration and starts it in one backend
-// operation. A nil source reuses the accepted configuration.
-func (b *Binding) StartWithSource(sessionID string, expectedSequence int64, mode string, index int32, rawConfig []byte) string {
-	return b.StartWithSourceContext(context.Background(), sessionID, expectedSequence, mode, index, rawConfig)
-}
-
-func (b *Binding) StartWithSourceContext(ctx context.Context, sessionID string, expectedSequence int64, mode string, index int32, rawConfig []byte) string {
-	return b.startContext(ctx, sessionID, expectedSequence, mode, index, rawConfig, false, "")
+	return b.startContext(ctx, sessionID, expectedSequence, mode, index, false, "")
 }
 
 // StartSelection requests a native profile switch, fenced to the loaded inventory.
 func (b *Binding) StartSelection(sessionID string, expectedSequence int64, mode string, index int32, digest string, replaceCurrent bool) string {
-	return b.startContext(context.Background(), sessionID, expectedSequence, mode, index, nil, replaceCurrent, digest)
+	return b.startContext(context.Background(), sessionID, expectedSequence, mode, index, replaceCurrent, digest)
 }
 
-func (b *Binding) startContext(ctx context.Context, sessionID string, expectedSequence int64, mode string, index int32, rawConfig []byte, replaceCurrent bool, digest string) string {
+func (b *Binding) startContext(ctx context.Context, sessionID string, expectedSequence int64, mode string, index int32, replaceCurrent bool, digest string) string {
 	sequence, err := nonNegative(expectedSequence, "start sequence")
 	if err != nil {
 		return failed(err)
@@ -244,7 +234,7 @@ func (b *Binding) startContext(ctx context.Context, sessionID string, expectedSe
 		return failed(&sessionapi.Error{Code: sessionapi.FailureInvalidArgument, Message: "profile index must be non-negative"})
 	}
 	result, err := b.manager.Start(ctx, sessionID, sequence, sessionapi.StartTarget{
-		Mode: sessionapi.StartMode(mode), Index: int(index), Source: bytes.Clone(rawConfig), ReplaceCurrent: replaceCurrent, Digest: digest,
+		Mode: sessionapi.StartMode(mode), Index: int(index), ReplaceCurrent: replaceCurrent, Digest: digest,
 	})
 	if err != nil {
 		return failed(err)
@@ -270,8 +260,8 @@ func (b *Binding) StopContext(ctx context.Context, sessionID string, generation 
 }
 
 // PrepareLogUpload returns fenced, immutable parameters for a native upload.
-func (b *Binding) PrepareLogUpload(sessionID, digest string) string {
-	result, err := b.manager.PrepareLogUpload(context.Background(), sessionID, digest)
+func (b *Binding) PrepareLogUpload(sessionID, digest string, archiveBytes int64) string {
+	result, err := b.manager.PrepareLogUpload(context.Background(), sessionID, digest, archiveBytes)
 	if err != nil {
 		return failed(err)
 	}
@@ -345,7 +335,7 @@ func (b *Binding) CallJSONWithOperation(ctx context.Context, operationID, method
 // desktop control. iOS supplies configuration bytes separately because its
 // NetworkExtension message channel must not carry profile secrets. The
 // request parameters remain the shared JSON command; iOS supplies a changed
-// Start or Configure source through the platform-owned secret mailbox.
+// Configure source through the platform-owned secret mailbox.
 func (b *Binding) CallJSONWithConfiguration(
 	ctx context.Context,
 	method string,
@@ -364,6 +354,7 @@ func (b *Binding) CallJSONWithConfiguration(
 		ReplaceCurrent   bool    `json:"replace_current"`
 		Digest           string  `json:"digest"`
 		Reason           string  `json:"reason"`
+		ArchiveBytes     int64   `json:"archive_bytes"`
 	}
 	if len(params) != 0 {
 		decoder := json.NewDecoder(bytes.NewReader(params))
@@ -381,7 +372,7 @@ func (b *Binding) CallJSONWithConfiguration(
 		}
 		return success(struct{}{})
 	case "PrepareLogUpload":
-		result, err := b.manager.PrepareLogUpload(ctx, value.SessionID, value.Digest)
+		result, err := b.manager.PrepareLogUpload(ctx, value.SessionID, value.Digest, value.ArchiveBytes)
 		if err != nil {
 			return failed(err)
 		}
@@ -397,16 +388,10 @@ func (b *Binding) CallJSONWithConfiguration(
 		}
 		return b.ConfigureContext(ctx, value.SessionID, value.ExpectedSequence, []byte(*value.Source))
 	case "Start":
-		if hasConfiguration {
-			if rawConfiguration == nil {
-				rawConfiguration = []byte{}
-			}
-			return b.startContext(ctx, value.SessionID, value.ExpectedSequence, value.Mode, value.Index, rawConfiguration, value.ReplaceCurrent, value.Digest)
+		if hasConfiguration || value.Source != nil {
+			return failed(&sessionapi.Error{Code: sessionapi.FailureInvalidArgument, Message: "configure the session before starting"})
 		}
-		if value.Source != nil {
-			return b.startContext(ctx, value.SessionID, value.ExpectedSequence, value.Mode, value.Index, []byte(*value.Source), value.ReplaceCurrent, value.Digest)
-		}
-		return b.startContext(ctx, value.SessionID, value.ExpectedSequence, value.Mode, value.Index, nil, value.ReplaceCurrent, value.Digest)
+		return b.startContext(ctx, value.SessionID, value.ExpectedSequence, value.Mode, value.Index, value.ReplaceCurrent, value.Digest)
 	case "Stop":
 		return b.StopContext(ctx, value.SessionID, value.Generation)
 	case "NetworkEvent":

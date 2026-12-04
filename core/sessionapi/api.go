@@ -128,8 +128,6 @@ type StartTarget struct {
 	Index          int
 	ReplaceCurrent bool
 	Digest         string
-	// Nil reuses the accepted configuration; non-nil replaces it before AUTO_SELECT startup.
-	Source []byte
 }
 
 // Selection identifies a target within one immutable configuration inventory.
@@ -761,21 +759,6 @@ func (m *Manager) start(requestCtx context.Context, sessionID string, expectedSe
 	if contextErr := requestCtx.Err(); contextErr != nil {
 		return StartResult{}, failureWithCause(FailureCanceled, "start was canceled before it was accepted", contextErr)
 	}
-	// A GUI submits its changed source with Start. Configuration is accepted
-	// before tunnel startup, so it remains available if this attempt fails.
-	// Clear Source before storing the target for health recovery.
-	source := target.Source
-	target.Source = nil
-	if source != nil {
-		if target.Mode != AutoSelect {
-			return StartResult{}, failure(FailureInvalidArgument, "a source can only be started with AUTO_SELECT")
-		}
-		configured, configureErr := m.Configure(requestCtx, sessionID, expectedSequence, source)
-		if configureErr != nil {
-			return StartResult{}, configureErr
-		}
-		expectedSequence = configured.Sequence
-	}
 	if setupErr := s.lockAfterProtectionSetup(requestCtx); setupErr != nil {
 		return StartResult{}, setupErr
 	}
@@ -792,7 +775,7 @@ func (m *Manager) start(requestCtx context.Context, sessionID string, expectedSe
 		return StartResult{}, failure(FailureNotConfigured, "configure a session before starting it")
 	}
 	if canRetry(s) {
-		result, err = m.retryLocked(requestCtx, s, target, source != nil)
+		result, err = m.retryLocked(requestCtx, s, target)
 		if err == nil {
 			s.acceptStartLocked(restoreEpoch)
 		}
@@ -884,8 +867,8 @@ func validateStartTarget(s *session, target StartTarget) error {
 	return nil
 }
 
-func (m *Manager) retryLocked(requestCtx context.Context, s *session, target StartTarget, suppliedSource bool) (StartResult, error) {
-	if suppliedSource || target.ReplaceCurrent || target.Mode != s.activeTarget.Mode ||
+func (m *Manager) retryLocked(requestCtx context.Context, s *session, target StartTarget) (StartResult, error) {
+	if target.ReplaceCurrent || target.Mode != s.activeTarget.Mode ||
 		(target.Mode == ProfileIndex && target.Index != s.activeTarget.Index) ||
 		(target.Digest != "" && target.Digest != s.activeInventory.digest) {
 		return StartResult{}, failure(FailureConflict, "retry requires the saved active selection")

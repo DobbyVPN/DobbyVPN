@@ -3,7 +3,6 @@
 package dobbyvpn
 
 import (
-	"path/filepath"
 	"sync"
 
 	"core/diagnostics"
@@ -21,7 +20,7 @@ func initializeLogger(path string) string {
 	if loggerReady {
 		return ""
 	}
-	if err := diagnostics.MigrateLegacy(path, []diagnostics.LegacySource{{Path: path + ".stderr", Label: "stderr"}, {Path: filepath.Join(filepath.Dir(path), "native_logs.jsonl"), Label: "android-native"}}); err != nil {
+	if err := diagnostics.MigrateLegacy(path, nil); err != nil {
 		return err.Error()
 	}
 	if err := diagnostics.CaptureStderr(path, path); err != nil {
