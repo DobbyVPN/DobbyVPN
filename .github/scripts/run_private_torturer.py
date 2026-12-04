@@ -67,7 +67,7 @@ def restrict(path: Path, *, verify_only: bool = False) -> None:
 
 
 LABELS = (
-    "go-tests", "go-native-runtime", "python-tests", "local-protocol",
+    "go-tests", "go-race", "go-native-runtime", "python-tests", "local-protocol",
     "windows-mutations", "swift-unit", "swift-mutations", "android-unit", "android-mutations",
     "candidate", "mini", "hetzner-up", "hetzner-fetch", "hetzner-down", "hetzner-reap",
 )
@@ -344,8 +344,16 @@ def main(argv: list[str] | None = None) -> int:
         runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
         if any(runner_temp.is_relative_to(root) for root in (product, torturer)):
             raise ValueError("runner diagnostics must be outside the checkouts")
-        scratch = Path(tempfile.mkdtemp(prefix="torturer-", dir=runner_temp))
-        restrict(scratch)
+        log_dir = Path(tempfile.mkdtemp(prefix="torturer-logs-", dir=runner_temp))
+        restrict(log_dir)
+        # Ownership fixtures run peer-user helpers beneath the child temp root.
+        # Keep their parents traversable, independently of private diagnostics.
+        # Unlike mkdtemp(mode=0700), mkdir(0755) inherits normal temp ACLs on
+        # Windows, including on Python versions that harden mode 0700 there.
+        work_dir = runner_temp / ("torturer-work-" + secrets.token_hex(16))
+        work_dir.mkdir(mode=0o755)
+        if not WINDOWS:
+            work_dir.chmod(0o755)
         cache = runner_temp / "torturer-go-cache"
         if cache.is_symlink():
             raise ValueError("private build cache cannot be a symlink")
@@ -361,7 +369,7 @@ def main(argv: list[str] | None = None) -> int:
         reason = "COMMAND_CONFIGURATION"
         if not command or args.timeout_seconds <= 0:
             raise ValueError("bounded command required")
-        environment = child_environment(dict(os.environ), args.label, scratch)
+        environment = child_environment(dict(os.environ), args.label, work_dir)
         # Source/toolchain helpers use the same monotonic clock as this runner.
         # Preserve a shorter job budget; never extend it for a later selector.
         deadline = time.monotonic() + args.timeout_seconds
@@ -372,9 +380,9 @@ def main(argv: list[str] | None = None) -> int:
             deadline = min(deadline, inherited)
         environment[COMMAND_DEADLINE_ENV] = str(deadline)
         environment["DOBBY_PRODUCT_ROOT"] = str(product)
-        descriptor = os.open(scratch / "private.log", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        descriptor = os.open(log_dir / "raw.log", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, "w+b") as log:
-            restrict(scratch / "private.log")
+            restrict(log_dir / "raw.log")
             reason = "COMMAND_START"
             remaining = deadline - time.monotonic()
             if remaining <= 0:

@@ -70,10 +70,33 @@ raise SystemExit(7)
         self.assertEqual(code, 7)
         self.assertNotIn("private_source_snippet", output)
         self.assertNotIn("synthetic-secret-value", output)
-        logs = list(self.runner.glob("torturer-*/private.log"))
+        logs = list(self.runner.glob("torturer-logs-*/raw.log"))
         self.assertEqual(len(logs), 1)
-        self.assertEqual(stat.S_IMODE(logs[0].stat().st_mode), 0o600)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(logs[0].stat().st_mode), 0o600)
         self.assertIn(payload, logs[0].read_text())
+
+    def test_child_temp_is_separate_from_restricted_diagnostics(self):
+        with patch.object(launcher, "restrict", wraps=launcher.restrict) as restrict:
+            code, _ = self.invoke('''import os
+from pathlib import Path
+work = Path(os.environ['TMPDIR'])
+assert str(work) == os.environ['TMP'] == os.environ['TEMP']
+assert work.name.startswith('torturer-work-')
+assert not (work / 'raw.log').exists()
+(work / 'child-marker').touch()
+''')
+        self.assertEqual(code, 0)
+        work, = self.runner.glob("torturer-work-*")
+        log_dir, = self.runner.glob("torturer-logs-*")
+        self.assertEqual(work.parent, log_dir.parent)
+        self.assertTrue((work / "child-marker").is_file())
+        self.assertNotIn(work, [call.args[0] for call in restrict.call_args_list])
+        self.assertIn(log_dir, [call.args[0] for call in restrict.call_args_list])
+        self.assertIn(log_dir / "raw.log", [call.args[0] for call in restrict.call_args_list])
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(work.stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(log_dir.stat().st_mode), 0o700)
 
     def test_success_and_credential_removal(self):
         for root in (self.product, self.private):
@@ -104,7 +127,7 @@ assert subprocess.run(['git','config','--local','--get-regexp','extraheader'], c
     def test_reason_uses_retained_descriptor_after_child_replaces_log_with_fifo(self):
         code, output = self.invoke('''import os
 from pathlib import Path
-path = Path(os.environ['TMPDIR']) / 'private.log'
+path, = Path(os.environ['TMPDIR']).parent.glob('torturer-logs-*/raw.log')
 path.unlink()
 os.mkfifo(path)
 print('JAVA_HOME is not set: private path', flush=True)
