@@ -1,5 +1,10 @@
 import Combine
 import Foundation
+#if canImport(DobbyDiagnosticFiles)
+import DobbyDiagnosticFiles
+#else
+import IOSIntegration
+#endif
 
 private enum DobbySessionErrorOrigin: Equatable {
     case sourceSnapshot

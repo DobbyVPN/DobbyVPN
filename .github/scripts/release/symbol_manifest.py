@@ -46,6 +46,7 @@ DIAGNOSTIC_FILES = (
     "core/ffi/android/logger.go",
     "ui/windows/DobbyVPN.Windows/NativeDiagnostics.cs",
     "ui/apple/shared/diagnostics/DiagnosticFiles.swift",
+    "ui/apple/shared/diagnostics/DobbyDiagnosticRedaction.swift",
     "ui/apple/ios/integration/IOSLifecycleDiagnostics.swift",
     "ui/apple/ios/integration/LogStore.swift",
     "ui/apple/ios/integration/IOSProviderOperations.swift",

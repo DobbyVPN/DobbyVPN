@@ -1009,7 +1009,6 @@ public sealed partial class MainWindow : Window
             "Edited the subscription source",
             new
             {
-                source,
                 input_kind = kind.ToString(),
                 revision,
                 duplicate_suppressed = edit.DuplicateSuppressed,
@@ -1019,7 +1018,6 @@ public sealed partial class MainWindow : Window
                 sequence = _snapshot?.Sequence,
                 source_dirty = _subscriptionLoad.SourceDirty,
                 is_loading = _subscriptionLoad.IsLoading,
-                accepted_source = _acceptedInThisWindow,
                 source_initialized = _sourceInitialized,
                 editor_focus_state = SourceEditor.FocusState.ToString(),
                 busy = Busy
@@ -1225,7 +1223,6 @@ public sealed partial class MainWindow : Window
             {
                 request_revision = request.Revision,
                 latest_revision = _subscriptionLoad.Revision,
-                source,
                 is_current = _subscriptionLoad.IsCurrent(request),
                 session_id = _snapshot?.SessionId,
                 sequence = _snapshot?.Sequence
@@ -1239,7 +1236,6 @@ public sealed partial class MainWindow : Window
                 "Started the preflight Snapshot before Configure",
                 new
                 {
-                    source,
                     request_revision = request.Revision,
                     latest_revision = _subscriptionLoad.Revision,
                     session_id = snapshotBeforeConfigure?.SessionId
@@ -1251,7 +1247,6 @@ public sealed partial class MainWindow : Window
                 "Completed the preflight Snapshot before Configure",
                 new
                 {
-                    source,
                     request_revision = request.Revision,
                     latest_revision = _subscriptionLoad.Revision,
                     session_id = current.SessionId,
@@ -1262,7 +1257,6 @@ public sealed partial class MainWindow : Window
                 "Submitting a subscription URL to the Go backend",
                 new
                 {
-                    source,
                     request_revision = request.Revision,
                     latest_revision = _subscriptionLoad.Revision,
                     session_id = current.SessionId,
@@ -1281,7 +1275,6 @@ public sealed partial class MainWindow : Window
                     {
                         request_revision = request.Revision,
                         latest_revision = _subscriptionLoad.Revision,
-                        source,
                         is_current = _subscriptionLoad.IsCurrent(request),
                         sequence = _acceptedSequence
                     });
@@ -1295,7 +1288,6 @@ public sealed partial class MainWindow : Window
                     {
                         request_revision = request.Revision,
                         latest_revision = _subscriptionLoad.Revision,
-                        source,
                         is_current = _subscriptionLoad.IsCurrent(request),
                         sequence = current.Sequence
                     });
@@ -1311,8 +1303,7 @@ public sealed partial class MainWindow : Window
                     error = error.ToString(),
                     is_current = _subscriptionLoad.IsCurrent(request),
                     request_revision = request.Revision,
-                    latest_revision = _subscriptionLoad.Revision,
-                    source
+                    latest_revision = _subscriptionLoad.Revision
                 });
             if (_subscriptionLoad.IsCurrent(request))
             {
@@ -1342,9 +1333,7 @@ public sealed partial class MainWindow : Window
                     {
                         request_revision = request.Revision,
                         latest_revision = _subscriptionLoad.Revision,
-                        source,
                         next_revision = next?.Revision,
-                        next_source = next?.Source,
                         source_dirty = _subscriptionLoad.SourceDirty,
                         is_loading = _subscriptionLoad.IsLoading
                     });
