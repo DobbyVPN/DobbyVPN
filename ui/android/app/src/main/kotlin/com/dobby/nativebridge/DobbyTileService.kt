@@ -10,11 +10,12 @@ import android.os.Handler
 import android.os.Looper
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import com.dobby.presentation.AppInUse
 import com.dobby.presentation.QuickTile
 import com.dobby.presentation.TileAction
 import com.dobby.presentation.TileLook
+import com.dobby.presentation.TileSession
 import com.dobby.ui.MainActivity
-import com.dobby.ui.SessionData
 import com.dobby.ui.decodeSessionSnapshot
 import com.dobby.vpn.R
 import java.util.concurrent.LinkedBlockingQueue
@@ -71,22 +72,27 @@ open class DobbyTileService : TileService() {
         tile.updateTile()
     }
 
-    private fun snapshot(): SessionData {
+    private fun snapshot(): TileSession {
         check(NativeGoSession.isAvailable()) { "Go backend is unavailable" }
         val envelope = NativeGoSession.snapshot("")
-        return decodeSessionSnapshot(JSONObject(envelope), envelope)
+        val session = decodeSessionSnapshot(JSONObject(envelope), envelope)
+        return TileSession(
+            session.sessionId, session.sequence, session.generation, session.digest, session.state, session.primaryAction,
+            session.vpnActive, session.configured, session.canSwitch, session.recovering,
+        )
     }
 
+    /** Reads whether the app is in use on the caller's thread: the main thread when the system calls onClick. */
     internal fun tap() {
+        val appInUse = AppInUse.now()
         worker.execute {
             val outcome = runCatching {
                 val session = snapshot()
-                val action = QuickTile.tap(
-                    session.primaryAction, session.vpnActive, session.configured, session.canSwitch,
-                    backendAvailable = true,
-                    consentNeeded = { VpnService.prepare(this) != null },
-                )
-                NativeVpnBridge.recordServiceDiagnostic(this, "tile.tap", "action=$action state=${session.state} configured=${session.configured}")
+                val action = QuickTile.tap(session, backendAvailable = true, appInUse = appInUse) {
+                    VpnService.prepare(this) != null
+                }
+                NativeVpnBridge.recordServiceDiagnostic(this, "tile.tap",
+                    "action=$action state=${session.state} configured=${session.configured} app_in_use=$appInUse")
                 when (action) {
                     TileAction.STOP -> NativeGoSession.stop(session.sessionId, session.generation)
                     TileAction.OPEN_APP -> main.post { openApp() }
@@ -101,19 +107,25 @@ open class DobbyTileService : TileService() {
         }
     }
 
-    /** The main button's start: prepare the VPN service, then start the Auto selection from a fresh snapshot. */
+    /**
+     * The main button's start: prepare the VPN service, then send Start built from a snapshot read
+     * right before it, so a session or subscription that changed meanwhile is rejected by the core.
+     */
     private fun start() {
         NativeVpnBridge.prepareForSelection(applicationContext, "source=quick_tile") { result ->
             if (result != NativeVpnBridge.PreparationResult.Ready) { openApp(); return@prepareForSelection }
+            // The callback runs on the main thread, where the app keeps the state this reads.
+            val appInUse = AppInUse.now()
             worker.execute {
                 val outcome = runCatching {
-                    val session = snapshot()
-                    val action = QuickTile.tap(
-                        session.primaryAction, session.vpnActive, session.configured, session.canSwitch,
-                        backendAvailable = true, consentNeeded = { false },
-                    )
-                    if (action == TileAction.START) {
-                        NativeGoSession.startSelection(session.sessionId, session.sequence, "AUTO_SELECT", 0, session.digest, true)
+                    val request = QuickTile.startFrom(snapshot(), appInUse)
+                    when {
+                        request != null -> NativeGoSession.startSelection(
+                            request.sessionId, request.expectedSequence, request.mode, request.index,
+                            request.digest, request.replaceCurrent,
+                        )
+                        appInUse -> main.post { openApp() }
+                        else -> Unit // Something else started or stopped the session meanwhile.
                     }
                 }
                 outcome.exceptionOrNull()?.let {

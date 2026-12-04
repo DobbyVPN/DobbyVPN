@@ -31,6 +31,7 @@ import androidx.lifecycle.ViewModelProvider
 import com.dobby.nativebridge.LogUploader
 import com.dobby.nativebridge.NativeGoSession
 import com.dobby.nativebridge.NativeVpnBridge
+import com.dobby.presentation.AppInUse
 import com.dobby.presentation.ConsentRecovery
 import com.dobby.presentation.DiagnosticRedaction
 import com.dobby.presentation.LoadTrigger
@@ -828,6 +829,7 @@ internal class SessionController(
 
 
     init {
+        AppInUse.register(this, ::inUse)
         LogUploader.cleanupStartup(activity.applicationContext)
         clipboard.addPrimaryClipChangedListener(clipboardListener)
         if (backendAvailable) {
@@ -1349,6 +1351,10 @@ internal class SessionController(
         }
     }
 
+    /** What the main button refuses to start through; the Quick Settings tile then opens the app instead. */
+    private fun inUse(): Boolean = visible || state.loading || state.sourceDirty || state.loadError.isNotEmpty() ||
+        permissionTarget != null || consentRecovery.pending != null
+
     fun setVisible(value: Boolean) {
         visible = value
         if (value) {
@@ -1546,6 +1552,7 @@ internal class SessionController(
     fun copyUploadReference() { clipboard.setPrimaryClip(ClipData.newPlainText("DobbyVPN logs", state.uploadedReference)) }
 
     fun close() {
+        AppInUse.unregister(this)
         selectionAdmission.close {
             lifetime.close()
             sourceLoads.close()
