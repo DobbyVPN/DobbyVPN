@@ -54,7 +54,7 @@ class PrivateLauncherTests(unittest.TestCase):
         self.assertRegex(lines[0], r"^::stop-commands::[0-9a-f]{64}$")
         self.assertEqual(lines[-1], "::" + lines[0].split("::")[-1] + "::")
         self.assertEqual(len(lines), 3)
-        self.assertRegex(lines[1], r"^\[torturer\] python-tests: (PASS \([0-9.]+s\)|FAIL \(exit=[0-9-]+, [0-9.]+s\))$")
+        self.assertRegex(lines[1], r"^\[torturer\] python-tests: (PASS \([0-9.]+s\)|FAIL \(exit=[0-9-]+, [0-9.]+s, reason=[A-Z_]+\))$")
         return code, stdout.getvalue()
 
     def test_compiler_traceback_secrets_and_workflow_commands_never_escape(self):
@@ -85,6 +85,60 @@ assert os.environ['GIT_CONFIG_GLOBAL'] == os.devnull
 assert subprocess.run(['git','config','--local','--get-regexp','extraheader'], capture_output=True).returncode == 1
 ''')
         self.assertEqual(code, 0)
+
+    def test_only_fixed_failure_reasons_escape_untrusted_output(self):
+        for diagnostic, reason in (
+            ("A compatible .NET SDK was not found. private/path/global.json", "DOTNET_SDK_MISMATCH"),
+            ("public Swift fixture requires an inherited platform deadline: private snippet", "MISSING_COMMAND_DEADLINE"),
+            ("Could not resolve all artifacts: private/path", "DEPENDENCY_RESOLUTION"),
+            ("reason=INVENTED_PRIVATE_CODE ::error::private snippet", "COMMAND_EXECUTION"),
+        ):
+            with self.subTest(reason=reason):
+                code, output = self.invoke(f"print({diagnostic!r}); raise SystemExit(1)")
+                self.assertEqual(code, 1)
+                self.assertIn(f"reason={reason}", output)
+                self.assertNotIn("private", output)
+                self.assertNotIn("INVENTED_PRIVATE_CODE", output)
+
+    @unittest.skipIf(os.name == "nt", "POSIX log path replacement")
+    def test_reason_uses_retained_descriptor_after_child_replaces_log_with_fifo(self):
+        code, output = self.invoke('''import os
+from pathlib import Path
+path = Path(os.environ['TMPDIR']) / 'private.log'
+path.unlink()
+os.mkfifo(path)
+print('JAVA_HOME is not set: private path', flush=True)
+raise SystemExit(1)
+''')
+        self.assertEqual(code, 1)
+        self.assertIn("reason=MISSING_JAVA", output)
+
+    def test_child_deadline_is_bounded_and_preserves_a_shorter_job_budget(self):
+        for remaining in (5, 600):
+            deadline = time.monotonic() + remaining
+            code, _ = self.invoke('''import os,time
+deadline = float(os.environ['DOBBYVPN_COMMAND_DEADLINE_MONOTONIC'])
+assert 0 < deadline - time.monotonic() <= 15
+assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
+''', environment={**self.environment, launcher.COMMAND_DEADLINE_ENV: str(deadline)})
+            self.assertEqual(code, 0)
+            if remaining == 5:
+                self.assertEqual(self.invoke(f"import os; assert float(os.environ[{launcher.COMMAND_DEADLINE_ENV!r}]) == {deadline!r}",
+                    environment={**self.environment, launcher.COMMAND_DEADLINE_ENV: str(deadline)})[0], 0)
+
+    def test_expired_or_invalid_deadline_does_not_start_private_commands(self):
+        marker = self.root / "executed"
+        for value in (str(time.monotonic() - 1), "nan", "inf", "invalid"):
+            code, output = self.invoke(f"from pathlib import Path; Path({str(marker)!r}).touch()",
+                environment={**self.environment, launcher.COMMAND_DEADLINE_ENV: value})
+            self.assertEqual(code, 124 if value not in {"nan", "inf", "invalid"} else 2)
+            self.assertFalse(marker.exists())
+
+    def test_parent_also_enforces_the_shorter_job_budget(self):
+        code, output = self.invoke("import time; time.sleep(30)",
+            environment={**self.environment, launcher.COMMAND_DEADLINE_ENV: str(time.monotonic() + 1)})
+        self.assertEqual(code, 124)
+        self.assertIn("reason=COMMAND_TIMEOUT", output)
 
     def test_missing_checkout_or_pin_and_mismatched_pin_fail_closed(self):
         marker = self.root / "executed"

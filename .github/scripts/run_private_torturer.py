@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import math
 import os
 from pathlib import Path
 import re
@@ -71,6 +72,38 @@ LABELS = (
     "candidate", "mini", "hetzner-up", "hetzner-fetch", "hetzner-down", "hetzner-reap",
 )
 COMMAND_FILES = ("GITHUB_STEP_SUMMARY", "GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_PATH")
+COMMAND_DEADLINE_ENV = "DOBBYVPN_COMMAND_DEADLINE_MONOTONIC"
+
+
+def failure_reason(stream) -> str:
+    """Map known diagnostics to constants; never publish any captured bytes.
+
+    Treat output as untrusted (including forged codes and workflow commands).
+    Read a bounded tail, and return only literals owned by this launcher.
+    """
+    try:
+        # Use the parent's retained descriptor, even if a child replaced the
+        # pathname with a symlink, device or FIFO.
+        stream.seek(0, os.SEEK_END)
+        stream.seek(max(0, stream.tell() - 128 * 1024))
+        data = stream.read(128 * 1024)
+    except OSError:
+        return "COMMAND_EXECUTION"
+    signatures = (
+        (b"A compatible .NET SDK was not found", "DOTNET_SDK_MISMATCH"),
+        (b"requires an inherited platform deadline", "MISSING_COMMAND_DEADLINE"),
+        (b"platform deadline expired before", "COMMAND_DEADLINE_EXPIRED"),
+        (b"No module named pip", "MISSING_PIP"),
+        (b"JAVA_HOME is not set", "MISSING_JAVA"),
+        (b"JAVA_HOME is set to an invalid directory", "MISSING_JAVA"),
+        (b"SDK location not found", "MISSING_ANDROID_SDK"),
+        (b"Android NDK LLVM toolchain is unavailable", "MISSING_ANDROID_NDK"),
+        (b"Could not resolve all", "DEPENDENCY_RESOLUTION"),
+        (b"Verification failed for", "DEPENDENCY_VERIFICATION"),
+        (b"unable to create native thread", "HOST_RESOURCE_LIMIT"),
+        (b"Gradle build daemon disappeared unexpectedly", "GRADLE_DAEMON_LOST"),
+    )
+    return next((code for signature, code in signatures if signature in data), "COMMAND_EXECUTION")
 
 
 def verify_checkout(product: Path, torturer: Path, environment: dict[str, str]) -> None:
@@ -296,6 +329,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     started = time.monotonic()
     code = 2
+    reason = "CHECKOUT_VERIFICATION"
     token = secrets.token_hex(32)
     print(f"::stop-commands::{token}", flush=True)
     previous = {}
@@ -306,6 +340,7 @@ def main(argv: list[str] | None = None) -> int:
             previous[sig] = signal.signal(sig, interrupted)
         product, torturer = args.product_root.resolve(), args.torturer_root.resolve()
         verify_checkout(product, torturer, dict(os.environ))
+        reason = "PRIVATE_STORAGE"
         runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
         if any(runner_temp.is_relative_to(root) for root in (product, torturer)):
             raise ValueError("runner diagnostics must be outside the checkouts")
@@ -323,17 +358,36 @@ def main(argv: list[str] | None = None) -> int:
         else:
             restrict(cache)
         command = args.command[1:] if args.command[:1] == ["--"] else args.command
+        reason = "COMMAND_CONFIGURATION"
         if not command or args.timeout_seconds <= 0:
             raise ValueError("bounded command required")
-        descriptor = os.open(scratch / "private.log", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, "wb") as log:
+        environment = child_environment(dict(os.environ), args.label, scratch)
+        # Source/toolchain helpers use the same monotonic clock as this runner.
+        # Preserve a shorter job budget; never extend it for a later selector.
+        deadline = time.monotonic() + args.timeout_seconds
+        if COMMAND_DEADLINE_ENV in environment:
+            inherited = float(environment[COMMAND_DEADLINE_ENV])
+            if not math.isfinite(inherited):
+                raise ValueError("finite command deadline required")
+            deadline = min(deadline, inherited)
+        environment[COMMAND_DEADLINE_ENV] = str(deadline)
+        environment["DOBBY_PRODUCT_ROOT"] = str(product)
+        descriptor = os.open(scratch / "private.log", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "w+b") as log:
             restrict(scratch / "private.log")
-            code = execute(command, torturer, child_environment(dict(os.environ), args.label, scratch),
-                           log, args.timeout_seconds)
+            reason = "COMMAND_START"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(command, 0)
+            code = execute(command, torturer, environment, log, remaining)
+            if code:
+                reason = failure_reason(log)
     except subprocess.TimeoutExpired:
         code = 124
+        reason = "COMMAND_TIMEOUT"
     except (KeyboardInterrupt, InterruptedError):
         code = 130
+        reason = "COMMAND_CANCELLED"
     except BaseException:
         # Exception messages and tracebacks can contain private paths/source.
         code = 2
@@ -341,7 +395,7 @@ def main(argv: list[str] | None = None) -> int:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
         elapsed = time.monotonic() - started
-        status = f"PASS ({elapsed:.1f}s)" if code == 0 else f"FAIL (exit={code}, {elapsed:.1f}s)"
+        status = f"PASS ({elapsed:.1f}s)" if code == 0 else f"FAIL (exit={code}, {elapsed:.1f}s, reason={reason})"
         print(f"[torturer] {args.label}: {status}", flush=True)
         print(f"::{token}::", flush=True)
     return code if 0 <= code <= 255 else 1

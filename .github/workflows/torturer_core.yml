@@ -52,7 +52,7 @@ jobs:
           candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
           approved = {
               'ci_scope.py': '23bc3a385293686c324f26a293b4cad0959560cefdb68b820ddf8e08f4b8bd95',
-              'run_private_torturer.py': 'cd33e257271f35197d18874d0834aca1556ae6621b1ae628f04c270476a6d378',
+              'run_private_torturer.py': '570bf3de11669c8ef9b9a4f88e26974c4f8c4862c37dab4c781dd558d8915fea',
           }
           for name, digest in approved.items():
               target = trusted / name
@@ -61,7 +61,7 @@ jobs:
               if compatible:
                   continue
               source = candidate / name
-              if source.is_symlink() or hashlib.sha256(source.read_bytes()).hexdigest() != digest:
+              if source.is_symlink() or hashlib.sha256(source.read_bytes().replace(b"\r\n", b"\n")).hexdigest() != digest:
                   raise SystemExit('untrusted CI helper bootstrap rejected')
               trusted.mkdir(parents=True, exist_ok=True)
               shutil.copyfile(source, target)
@@ -131,7 +131,7 @@ jobs:
           candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
           approved = {
               'ci_scope.py': '23bc3a385293686c324f26a293b4cad0959560cefdb68b820ddf8e08f4b8bd95',
-              'run_private_torturer.py': 'cd33e257271f35197d18874d0834aca1556ae6621b1ae628f04c270476a6d378',
+              'run_private_torturer.py': '570bf3de11669c8ef9b9a4f88e26974c4f8c4862c37dab4c781dd558d8915fea',
           }
           for name, digest in approved.items():
               target = trusted / name
@@ -140,7 +140,7 @@ jobs:
               if compatible:
                   continue
               source = candidate / name
-              if source.is_symlink() or hashlib.sha256(source.read_bytes()).hexdigest() != digest:
+              if source.is_symlink() or hashlib.sha256(source.read_bytes().replace(b"\r\n", b"\n")).hexdigest() != digest:
                   raise SystemExit('untrusted CI helper bootstrap rejected')
               trusted.mkdir(parents=True, exist_ok=True)
               shutil.copyfile(source, target)
@@ -161,12 +161,34 @@ jobs:
           fetch-depth: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && '0' || '1' }}
           ssh-key: ${{ secrets.TORTURER_READ_KEY }}
           persist-credentials: false
+      - name: Set shared source-check deadline
+        run: |
+          python=python3
+          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
+          "$python" -I - <<'PY' >> "$GITHUB_ENV"
+          import os, time
+          print(f"DOBBYVPN_COMMAND_DEADLINE_MONOTONIC={time.monotonic() + 1800}")
+          print("DOBBYVPN_PINNED_TOOL_CACHE=" + os.path.join(os.environ["RUNNER_TEMP"], "pinned-tool-archives"))
+          PY
+      - name: Restore dependency archives
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          # Download archives only; never cache private sources or compiled output.
+          path: |
+            ~/go/pkg/mod/cache/download
+            ~/.gradle/caches/modules-2
+            ${{ runner.temp }}/pinned-tool-archives
+          key: torturer-core-dependencies-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('candidate/.go-version', 'candidate/core/go.mod', 'candidate/core/go.sum', 'candidate/ui/android/**/*.gradle.kts', 'candidate/ui/android/gradle/verification-metadata.xml', 'torturer/source_tests/product/ui/android/presentation/unit-test-wiring.gradle.kts') }}
+      - name: Select pinned Xcode
+        if: matrix.platform == 'macos'
+        run: sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: candidate/.go-version
           cache: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
-        if: matrix.platform == 'windows'
+        # All Go suites invoke the Windows serializer, including Linux and macOS.
+        if: contains(matrix.checks, 'go-')
         with:
           global-json-file: candidate/global.json
       - name: Read Android pins
@@ -189,13 +211,19 @@ jobs:
       - name: Run private source checks
         env:
           CHECKS: ${{ matrix.checks }}
+          ANDROID_NDK_VERSION: ${{ steps.pins.outputs.android_ndk }}
         run: |
           set -euo pipefail
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
+          if [ -n "$ANDROID_NDK_VERSION" ]; then
+            export ANDROID_NDK_HOME="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/ndk/$ANDROID_NDK_VERSION"
+          fi
+          status=0
           for check in $CHECKS; do
-            "$python" -I "$RUNNER_TEMP/trusted-ci/.github/scripts/run_private_torturer.py" --product-root "$GITHUB_WORKSPACE/candidate" --torturer-root "$GITHUB_WORKSPACE/torturer" --label "$check" --timeout-seconds 1800 -- "$python" source_checks.py "$check" --product-root "$GITHUB_WORKSPACE/candidate"
+            "$python" -I "$RUNNER_TEMP/trusted-ci/.github/scripts/run_private_torturer.py" --product-root "$GITHUB_WORKSPACE/candidate" --torturer-root "$GITHUB_WORKSPACE/torturer" --label "$check" --timeout-seconds 1800 -- "$python" source_checks.py "$check" --product-root "$GITHUB_WORKSPACE/candidate" || status=1
           done
+          exit "$status"
       - name: Remove private checkout and scratch
         if: always()
         run: |

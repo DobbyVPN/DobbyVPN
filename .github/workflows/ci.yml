@@ -125,9 +125,9 @@ jobs:
   windows_ui_build:
     name: Windows application build
     needs: ci_scope
-    # Windows sources, SDK pins and CI orchestration changes select compilation.
-    # Pushes to main and manual full CI always compile the application.
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') && needs.ci_scope.outputs.windows_ui == 'true' }}
+    # Full CI always compiles Windows, including when the base classifier is older.
+    # Reduced scopes may also select it through changed Windows paths.
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') && (needs.ci_scope.outputs.scope == 'full' || needs.ci_scope.outputs.windows_ui == 'true') }}
     runs-on: windows-2022
     timeout-minutes: 15
     permissions:
@@ -505,8 +505,8 @@ jobs:
           require_common() {
             require_result 'Git history secret scan' success "$SECURITY_RESULT"
             require_result 'GitHub workflow validation' success "$ACTIONLINT_RESULT"
-            # Conditional on the changed paths, in every scope: required when they changed, skipped when they did not.
-            if [ "$WINDOWS_UI" = true ]; then
+            # Match windows_ui_build even when an older base classifier returns false.
+            if [ "$CI_SCOPE" = full ] || [ "$WINDOWS_UI" = true ]; then
               require_result 'Windows application build' success "$WINDOWS_UI_BUILD_RESULT"
             else
               require_result 'Windows application build' skipped "$WINDOWS_UI_BUILD_RESULT"
