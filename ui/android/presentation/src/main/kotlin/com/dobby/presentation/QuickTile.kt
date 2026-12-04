@@ -66,24 +66,30 @@ object QuickTile {
 /**
  * Whether the app's screen is open, or the app is loading a subscription, holds an unapplied URL or a
  * load error, or waits for the VPN consent. Those states exist only in the app, so the tile leaves
- * starting to the app while this is true. The app's controller registers the check; it is read on
- * the main thread, where the controller keeps that state.
+ * starting to the app while this is true. The app's controller registers the check.
+ *
+ * One lock makes the tile's check and its Start one step: the app becomes busy (its screen opens, a
+ * load, an edit or a consent request begins) only under [claim], and the tile holds [claim] from
+ * reading [now] until the core has answered its Start. So the app cannot become busy in between.
  */
 object AppInUse {
+    private val gate = Any()
     @Volatile private var owner: Any? = null
     @Volatile private var check: (() -> Boolean)? = null
 
-    fun register(owner: Any, inUse: () -> Boolean) {
+    fun <T> claim(change: () -> T): T = synchronized(gate) { change() }
+
+    fun register(owner: Any, inUse: () -> Boolean) = claim {
         this.check = inUse
         this.owner = owner
     }
 
-    fun unregister(owner: Any) {
+    fun unregister(owner: Any) = claim {
         if (this.owner === owner) {
             this.owner = null
             check = null
         }
     }
 
-    fun now(): Boolean = check?.invoke() == true
+    fun now(): Boolean = synchronized(gate) { check?.invoke() == true }
 }

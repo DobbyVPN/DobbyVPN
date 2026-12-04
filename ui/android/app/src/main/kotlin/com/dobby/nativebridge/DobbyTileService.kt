@@ -72,8 +72,13 @@ open class DobbyTileService : TileService() {
         tile.updateTile()
     }
 
+    /**
+     * Attaches the core the way the VPN service does when the process was started for the tile alone.
+     * The core then knows only the saved subscription URL, not an accepted subscription, so the session
+     * is not configured and the tile opens the app, which loads it.
+     */
     private fun snapshot(): TileSession {
-        check(NativeGoSession.isAvailable()) { "Go backend is unavailable" }
+        if (!NativeGoSession.isAvailable()) NativeGoSession.attach(this)
         val envelope = NativeGoSession.snapshot("")
         val session = decodeSessionSnapshot(JSONObject(envelope), envelope)
         return TileSession(
@@ -82,19 +87,20 @@ open class DobbyTileService : TileService() {
         )
     }
 
-    /** Reads whether the app is in use on the caller's thread: the main thread when the system calls onClick. */
     internal fun tap() {
-        val appInUse = AppInUse.now()
         worker.execute {
             val outcome = runCatching {
                 val session = snapshot()
-                val action = QuickTile.tap(session, backendAvailable = true, appInUse = appInUse) {
+                val action = QuickTile.tap(session, backendAvailable = true, appInUse = AppInUse.now()) {
                     VpnService.prepare(this) != null
                 }
                 NativeVpnBridge.recordServiceDiagnostic(this, "tile.tap",
-                    "action=$action state=${session.state} configured=${session.configured} app_in_use=$appInUse")
+                    "action=$action state=${session.state} configured=${session.configured}")
                 when (action) {
-                    TileAction.STOP -> NativeGoSession.stop(session.sessionId, session.generation)
+                    // A refused Stop (the session changed meanwhile) needs nothing more: the tile redraws the state below.
+                    TileAction.STOP -> refused(NativeGoSession.stop(session.sessionId, session.generation))?.let {
+                        NativeVpnBridge.recordServiceDiagnostic(this, "tile.stop_refused", it)
+                    }
                     TileAction.OPEN_APP -> main.post { openApp() }
                     TileAction.START -> start()
                 }
@@ -110,32 +116,36 @@ open class DobbyTileService : TileService() {
     /**
      * The main button's start: prepare the VPN service, then send Start built from a snapshot read
      * right before it, so a session or subscription that changed meanwhile is rejected by the core.
+     * The check that the app is not in use and the Start happen under one lock that the app takes
+     * to become busy. If the app is in use or the core refuses the Start, the tile opens the app.
      */
     private fun start() {
         NativeVpnBridge.prepareForSelection(applicationContext, "source=quick_tile") { result ->
             if (result != NativeVpnBridge.PreparationResult.Ready) { openApp(); return@prepareForSelection }
-            // The callback runs on the main thread, where the app keeps the state this reads.
-            val appInUse = AppInUse.now()
             worker.execute {
                 val outcome = runCatching {
-                    val request = QuickTile.startFrom(snapshot(), appInUse)
-                    when {
-                        request != null -> NativeGoSession.startSelection(
+                    AppInUse.claim {
+                        val request = QuickTile.startFrom(snapshot(), AppInUse.now())
+                            ?: return@claim "the app is in use or the session cannot start now"
+                        refused(NativeGoSession.startSelection(
                             request.sessionId, request.expectedSequence, request.mode, request.index,
                             request.digest, request.replaceCurrent,
-                        )
-                        appInUse -> main.post { openApp() }
-                        else -> Unit // Something else started or stopped the session meanwhile.
+                        ))
                     }
                 }
-                outcome.exceptionOrNull()?.let {
-                    NativeVpnBridge.recordServiceDiagnostic(this, "tile.start_failed", "Quick Settings tile start failed", it)
+                val reason = outcome.exceptionOrNull()?.toString() ?: outcome.getOrNull()
+                if (reason != null) {
+                    NativeVpnBridge.recordServiceDiagnostic(this, "tile.start_refused", reason)
                     main.post { openApp() }
                 }
                 refresh()
             }
         }
     }
+
+    /** Null if the core accepted the command, else its refusal, e.g. CONFLICT or NOT_CONFIGURED. */
+    private fun refused(envelope: String): String? =
+        JSONObject(envelope).takeUnless { it.optBoolean("ok") }?.let { it.optJSONObject("error")?.toString() ?: envelope }
 
     internal open fun openApp() {
         val intent = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

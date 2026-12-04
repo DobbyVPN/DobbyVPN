@@ -854,8 +854,10 @@ internal class SessionController(
         if (!backendAvailable) {
             cancelPreparation()
             permissionTarget = null
-            state = state.copy(source = value, sourceDirty = true, loading = false, busy = false,
-                loadError = backendUnavailableMessage.ifBlank { "Go backend is unavailable" })
+            AppInUse.claim {
+                state = state.copy(source = value, sourceDirty = true, loading = false, busy = false,
+                    loadError = backendUnavailableMessage.ifBlank { "Go backend is unavailable" })
+            }
             return
         }
         cancelPreparation()
@@ -881,7 +883,7 @@ internal class SessionController(
         }
         if (permissionTarget != null) state = state.copy(busy = false)
         permissionTarget = null
-        state = state.copy(source = value, sourceDirty = true, error = "", loadError = "")
+        AppInUse.claim { state = state.copy(source = value, sourceDirty = true, error = "", loadError = "") }
     }
 
     private fun startSourceLoad(request: SubscriptionRequest) {
@@ -891,7 +893,7 @@ internal class SessionController(
         }
         NativeVpnBridge.recordDiagnostic(activity, "subscription.load_started",
             "Loading subscription revision=${request.revision} source=${request.source}")
-        state = state.copy(loading = true)
+        AppInUse.claim { state = state.copy(loading = true) }
         loadWorker.execute {
             val outcome = runCatching {
                 val envelope = NativeGoSession.snapshot("")
@@ -1121,15 +1123,17 @@ internal class SessionController(
         dismissedErrors = emptySet()
         val current = latest
         state = state.copy(busy = true, error = "")
-        permissionTarget = PendingPermissionAction(
-            current,
-            SelectionData(
-                digest = current.digest,
-                mode = if (index == null) "AUTO_SELECT" else "PROFILE_INDEX",
-                index = index ?: 0,
-            ),
-            PermissionTarget(current.sessionId, current.digest, current.generation, sourceLoads.revision),
-        )
+        AppInUse.claim {
+            permissionTarget = PendingPermissionAction(
+                current,
+                SelectionData(
+                    digest = current.digest,
+                    mode = if (index == null) "AUTO_SELECT" else "PROFILE_INDEX",
+                    index = index ?: 0,
+                ),
+                PermissionTarget(current.sessionId, current.digest, current.generation, sourceLoads.revision),
+            )
+        }
         preparePermission()
     }
 
@@ -1146,12 +1150,14 @@ internal class SessionController(
         }
         dismissedErrors = emptySet()
         state = state.copy(busy = true, error = "")
-        permissionTarget = PendingPermissionAction(
-            session = current,
-            selection = SelectionData(current.activeDigest, current.activeMode, current.activeIndex),
-            fence = PermissionTarget(current.sessionId, current.digest, current.generation, sourceLoads.revision),
-            retry = true,
-        )
+        AppInUse.claim {
+            permissionTarget = PendingPermissionAction(
+                session = current,
+                selection = SelectionData(current.activeDigest, current.activeMode, current.activeIndex),
+                fence = PermissionTarget(current.sessionId, current.digest, current.generation, sourceLoads.revision),
+                retry = true,
+            )
+        }
         preparePermission()
     }
 
@@ -1351,12 +1357,15 @@ internal class SessionController(
         }
     }
 
-    /** What the main button refuses to start through; the Quick Settings tile then opens the app instead. */
+    /**
+     * What the main button refuses to start through; the Quick Settings tile then opens the app instead.
+     * The tile reads it on its own thread under [AppInUse.claim], which the app also takes to become busy.
+     */
     private fun inUse(): Boolean = visible || state.loading || state.sourceDirty || state.loadError.isNotEmpty() ||
         permissionTarget != null || consentRecovery.pending != null
 
     fun setVisible(value: Boolean) {
-        visible = value
+        AppInUse.claim { visible = value }
         if (value) {
             worker.execute { if (visible) refreshSnapshot() }
             refreshClipboard()
