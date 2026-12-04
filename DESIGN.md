@@ -429,8 +429,8 @@ Paths are relative to `core/` except the Swift memory-pressure anchor.
 | HTTPS redirect limit | 10; reject when `len(via) >= 10` | `sessionapi/config_loader.go:setConfigRedirectPolicy` |
 | Unknown Outline field warnings | 20 per profile, then summary; other warnings additional | `sessionapi/config_diagnostics.go:unknownOutlineFieldWarnings` |
 | Probe quorum / accepted HTTP status | 2 of 3; 200–399 | `probe/probe.go:httpProbeMinSuccesses`, `probeEndpoint` |
-| Initial readiness | 6 tries, 5 s each, 200 ms between | `sessionapi/runtime/lifecycle.go:New` |
-| Connected checks | 10 s spacing; 3 consecutive failures | `sessionapi/runtime/lifecycle.go:New`, `defaultHealthFailureThreshold` |
+| Initial readiness | 6 tries, 5 s each, 200 ms between | `sessionapi/runtime/lifecycle.go:initialReadinessAttempts` |
+| Connected checks | 10 s spacing; 3 consecutive failures | `sessionapi/runtime/lifecycle.go:connectedHealthInterval`, `connectedHealthFailureThreshold` |
 | Immediate recovery allowance / reset | 3 / 5 connected minutes | `sessionapi/api.go:autoRecoveryLimit`, `autoRecoveryStable` |
 | Delayed retry / healthy reset | 5, 15, 30, 60, 120 s; repeat 120 s / 30 s healthy | `sessionapi/auto_retry.go:autoRetryDelays`, `autoRetryProvenHealthy` |
 | Cleanup budget | 30 s from first stop/rollback | `sessionapi/shutdown.go:CleanupTimeout` |

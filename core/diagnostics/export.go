@@ -127,12 +127,6 @@ func (writer ContextWriter) Write(data []byte) (int, error) {
 	return writer.Writer.Write(data)
 }
 
-// ExportGzip leaves a complete gzip only after every input and the destination
-// close succeed. Missing streams are normal with a stopped backend.
-func ExportGzip(destination string, inputs []ExportInput, header string) error {
-	return ExportGzipContext(context.Background(), destination, inputs, header)
-}
-
 // ExportGzipContext stops copying at a chunk boundary when ctx is cancelled.
 func ExportGzipContext(ctx context.Context, destination string, inputs []ExportInput, header string) (resultErr error) {
 	var output *os.File

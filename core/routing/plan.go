@@ -34,7 +34,6 @@ type Lease struct {
 	mu      sync.Mutex
 	closed  bool
 	release func(context.Context) error
-	repair  func() (bool, error)
 }
 
 func NewPlan(sessionID string) *Plan {
@@ -101,27 +100,4 @@ func (p *Plan) Close(ctx context.Context) error {
 		p.leases = p.leases[:index]
 	}
 	return nil
-}
-
-// Repair verifies retained route identities before restoring only absent routes.
-func (p *Plan) Repair() (bool, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed {
-		return false, nil
-	}
-	repaired := false
-	for _, lease := range p.leases {
-		lease.mu.Lock()
-		changed, err := false, error(nil)
-		if lease.repair != nil {
-			changed, err = lease.repair()
-		}
-		lease.mu.Unlock()
-		if err != nil {
-			return repaired, err
-		}
-		repaired = repaired || changed
-	}
-	return repaired, nil
 }

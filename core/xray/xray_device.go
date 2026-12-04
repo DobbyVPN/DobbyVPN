@@ -10,6 +10,7 @@ import (
 	"core/auth"
 	"core/dnscache"
 	log "core/log"
+	"core/protocol"
 	"core/xray/common"
 	"core/xray/internal"
 
@@ -49,7 +50,7 @@ func NewXrayDevice(ctx context.Context, config map[string]any, dnsCache *dnscach
 		ctx: ctx, cancel: cancel,
 		xrayInstance: nil,
 		config:       config,
-		proxyAddr:    fmt.Sprintf("%s:%s@127.0.0.1:%d", socksUser, socksPass, port),
+		proxyAddr:    protocol.LocalSOCKSAddr(socksUser, socksPass, fmt.Sprintf("127.0.0.1:%d", port)),
 		svrPort:      port,
 		socksUser:    socksUser,
 		socksPass:    socksPass,
