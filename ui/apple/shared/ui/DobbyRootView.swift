@@ -120,7 +120,7 @@ public struct DobbyRootView: View {
                         DobbyPermissionNotice(text: "Allow DobbyVPN in System Settings to connect.", identifier: "system.approval")
                     }
                     mainButton
-                    publicIPRows
+                    publicIPLine
                     reconnectLine(identifier: "connection.reconnect")
                     connections
                         .frame(minHeight: pt(72), maxHeight: trayHeight(geometry.size.height))
@@ -131,6 +131,10 @@ public struct DobbyRootView: View {
                 .padding(.bottom, pt(12))
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("Connection controls")
+                // The controls, with the profile list up to its four rows, take
+                // their height first; the log below gets what is left, so the
+                // public IP line costs log height, not profile rows.
+                .layoutPriority(1)
             logs.frame(maxHeight: .infinity)
             }
 #if os(macOS)
@@ -556,36 +560,32 @@ extension DobbyRootView {
         }
     }
 
-    /// The public address observed before this connection and through the VPN,
-    /// shown while a connection attempt is live.
+    /// One quiet line "before → with VPN" under the main button while a
+    /// connection attempt is live. The arrow sits in the middle; a long address
+    /// (IPv6) wraps inside its own half.
     @ViewBuilder
-    private var publicIPRows: some View {
+    private var publicIPLine: some View {
         if let publicIP = model.snapshot.publicIP {
-            VStack(spacing: pt(4)) {
-                publicIPRow(label: "Before connection", measurement: publicIP.before, identifier: "connection.ip.before")
-                publicIPRow(label: "With VPN", measurement: publicIP.after, identifier: "connection.ip.after")
+            HStack(spacing: pt(6)) {
+                publicIPValue("Before connection", publicIP.before, identifier: "connection.ip.before")
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .multilineTextAlignment(.trailing)
+                Text("→").accessibilityHidden(true)
+                publicIPValue("With VPN", publicIP.after, identifier: "connection.ip.after")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .multilineTextAlignment(.leading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .dobbyFont(13, design: .monospaced)
+            .foregroundColor(.muted)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("connection.ip")
         }
     }
 
-    private func publicIPRow(label: String, measurement: DobbyPublicIPMeasurement, identifier: String) -> some View {
-        let display = publicIPDisplay(measurement)
-        return HStack(spacing: pt(6)) {
-            Text(label)
-                .dobbyFont(13)
-                .foregroundColor(.muted)
-                .accessibilityHidden(true)
-            Spacer(minLength: pt(8))
-            Text(display)
-                .dobbyFont(13, design: .monospaced)
-                .foregroundColor(.ink)
-                .lineLimit(1)
-                .accessibilityIdentifier(identifier)
-                .accessibilityLabel("\(label): \(display)")
-        }
+    private func publicIPValue(_ label: String, _ measurement: DobbyPublicIPMeasurement, identifier: String) -> some View {
+        Text(publicIPDisplay(measurement))
+            .accessibilityIdentifier(identifier)
+            .accessibilityLabel("\(label): \(publicIPSpoken(measurement))")
     }
 
     /// "Reconnecting in 15 s…" counting down, or "Reconnecting…", next to Retry

@@ -322,13 +322,22 @@ public struct DobbyPublicIP: Decodable, Sendable, Equatable {
     public let after: DobbyPublicIPMeasurement
 }
 
-/// How a public-address observation is shown in the connection controls.
+/// How one side of the public-address line is shown: the address, "…" while
+/// it is still being measured, or "—" when it could not be measured.
 public func publicIPDisplay(_ measurement: DobbyPublicIPMeasurement) -> String {
     switch measurement.state {
     case "observed": return measurement.value
-    case "measuring": return "Measuring…"
+    case "unavailable": return "—"
+    default: return "…"
+    }
+}
+
+/// The same side in words, for VoiceOver.
+public func publicIPSpoken(_ measurement: DobbyPublicIPMeasurement) -> String {
+    switch measurement.state {
+    case "observed": return measurement.value
     case "unavailable": return "Unavailable"
-    default: return "—"
+    default: return "Measuring…"
     }
 }
 
