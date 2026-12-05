@@ -693,11 +693,14 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private const double LogMinHeight = 120;
+
     /// <summary>
     /// The tray is as tall as on macOS (trayHeight in DobbyRootView.swift, whose points are these units): room for four
     /// rows, less in a short window so that the log keeps a quarter of its height. The log's minimum comes first: when
     /// the controls and the upload line leave less, the tray shrinks below its own, down to nothing, and its list
-    /// scrolls in what is left. Runs after every layout pass and writes only a changed height.
+    /// scrolls in what is left. A long address (IPv6) that wraps the public IP line takes its extra lines from the
+    /// log's minimum, not from the tray. Runs after every layout pass and writes only a changed height.
     /// </summary>
     private void SizeTray()
     {
@@ -707,7 +710,12 @@ public sealed partial class MainWindow : Window
         var fourRows = 4 * Math.Max(rowHeight, 42) + 5 * 6;
         var tray = Math.Max(Math.Min(height - 135 - height / 4, fourRows), 54);
         var margins = ConnectionsTray.Margin.Top + ConnectionsTray.Margin.Bottom;
-        var room = height - ControlsRow.ActualHeight - SeparatorRow.ActualHeight - UploadRow.ActualHeight - LogRow.MinHeight;
+        var wrapped = PublicIPPanel.Visibility == Visibility.Visible
+            ? Math.Max(PublicIPPanel.ActualHeight - PublicIPArrow.ActualHeight, 0)
+            : 0;
+        var logFloor = Math.Max(LogMinHeight - wrapped, 0);
+        if (Math.Abs(LogRow.MinHeight - logFloor) > 0.5) LogRow.MinHeight = logFloor;
+        var room = height - ControlsRow.ActualHeight - SeparatorRow.ActualHeight - UploadRow.ActualHeight - logFloor;
         var wanted = Math.Max(Math.Min(tray + margins, room), 0);
         if (Math.Abs(TrayRow.Height.Value - wanted) > 0.5) TrayRow.Height = new GridLength(wanted);
     }

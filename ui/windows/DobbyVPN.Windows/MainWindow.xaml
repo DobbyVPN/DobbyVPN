@@ -135,11 +135,11 @@
         <Grid x:Name="PublicIPPanel" ColumnDefinitions="*,Auto,*" ColumnSpacing="4.5" Visibility="Collapsed"
               AutomationProperties.AutomationId="connection.ip">
           <TextBlock x:Name="PublicIPBeforeText" FontSize="11.9" FontFamily="{StaticResource Mono}" TextWrapping="Wrap"
-                     TextAlignment="Right" Foreground="{StaticResource Muted}" AutomationProperties.AutomationId="connection.ip.before" />
-          <TextBlock Grid.Column="1" Text="→" FontSize="11.9" FontFamily="{StaticResource Mono}"
-                     Foreground="{StaticResource Muted}" AutomationProperties.AccessibilityView="Raw" />
+                     TextAlignment="Right" VerticalAlignment="Center" Foreground="{StaticResource Muted}" AutomationProperties.AutomationId="connection.ip.before" />
+          <TextBlock x:Name="PublicIPArrow" Grid.Column="1" Text="→" FontSize="11.9" FontFamily="{StaticResource Mono}"
+                     VerticalAlignment="Center" Foreground="{StaticResource Muted}" AutomationProperties.AccessibilityView="Raw" />
           <TextBlock x:Name="PublicIPAfterText" Grid.Column="2" FontSize="11.9" FontFamily="{StaticResource Mono}" TextWrapping="Wrap"
-                     TextAlignment="Left" Foreground="{StaticResource Muted}" AutomationProperties.AutomationId="connection.ip.after" />
+                     TextAlignment="Left" VerticalAlignment="Center" Foreground="{StaticResource Muted}" AutomationProperties.AutomationId="connection.ip.after" />
         </Grid>
 
         <StackPanel x:Name="ActiveFailurePanel" Spacing="6" Visibility="Collapsed"
