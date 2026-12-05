@@ -75,6 +75,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -160,7 +161,7 @@ internal fun DobbyApp(controller: SessionController) {
                         Text("Enter a subscription URL to connect.", color = Muted, fontSize = 13.sp)
                     }
                     MainActions(controller)
-                    PublicIPRows(controller)
+                    PublicIPLine(controller)
                     Connections(controller, Modifier.padding(top = 8.dp).height(trayHeight))
                 }
                 Logs(controller, Modifier.weight(1f))
@@ -243,29 +244,35 @@ private fun MainActions(controller: SessionController) {
     }
 }
 
+/// One quiet line "before → with VPN" under the main button while a connection
+/// attempt is live. The arrow sits in the middle; a long address (IPv6) wraps
+/// inside its own half.
 @Composable
-private fun PublicIPRows(controller: SessionController) {
-    val before = controller.publicIPBeforeDisplay ?: return
-    val after = controller.publicIPAfterDisplay ?: return
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        PublicIPRow("Before connection", before, "connection.ip.before")
-        PublicIPRow("With VPN", after, "connection.ip.after")
+private fun PublicIPLine(controller: SessionController) {
+    val (before, after) = controller.publicIP ?: return
+    Row(
+        Modifier.fillMaxWidth().testTag("connection.ip"),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        PublicIPValue("Before connection", before, "connection.ip.before", TextAlign.End, Modifier.weight(1f))
+        Text("→", color = Muted, fontSize = 13.sp, fontFamily = FontFamily.Monospace,
+            modifier = Modifier.clearAndSetSemantics {})
+        PublicIPValue("With VPN", after, "connection.ip.after", TextAlign.Start, Modifier.weight(1f))
     }
 }
 
 @Composable
-private fun PublicIPRow(label: String, display: String, tag: String) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, color = Muted, fontSize = 13.sp)
-        Spacer(Modifier.weight(1f))
-        Text(
-            display,
-            color = Ink,
-            fontSize = 13.sp,
-            fontFamily = FontFamily.Monospace,
-            modifier = Modifier.testTag(tag),
-        )
-    }
+private fun PublicIPValue(label: String, measurement: PublicIPMeasurement, tag: String, align: TextAlign, modifier: Modifier) {
+    val spoken = "$label: ${spokenPublicIP(measurement)}"
+    Text(
+        displayPublicIP(measurement),
+        color = Muted,
+        fontSize = 13.sp,
+        fontFamily = FontFamily.Monospace,
+        textAlign = align,
+        modifier = modifier.testTag(tag).semantics { contentDescription = spoken },
+    )
 }
 
 @Composable
