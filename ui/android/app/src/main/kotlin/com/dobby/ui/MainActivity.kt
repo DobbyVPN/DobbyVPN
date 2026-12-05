@@ -659,12 +659,19 @@ private data class PendingPermissionAction(
 )
 internal data class PublicIPMeasurement(val state: String = "", val value: String = "")
 
-/// How a public-address observation is shown in the connection controls.
+/// How one side of the public-address line is shown: the address, "…" while
+/// it is still being measured, or "—" when it could not be measured.
 internal fun displayPublicIP(measurement: PublicIPMeasurement): String = when (measurement.state) {
     "observed" -> measurement.value
-    "measuring" -> "Measuring…"
+    "unavailable" -> "—"
+    else -> "…"
+}
+
+/// The same side in words, for TalkBack.
+internal fun spokenPublicIP(measurement: PublicIPMeasurement): String = when (measurement.state) {
+    "observed" -> measurement.value
     "unavailable" -> "Unavailable"
-    else -> "—"
+    else -> "Measuring…"
 }
 
 internal data class SessionData(
@@ -1032,11 +1039,9 @@ internal class SessionController(
         }
     }
 
-    /// The before/after public-address rows; null while no attempt record exists.
-    val publicIPBeforeDisplay: String?
-        get() = if (state.session.publicIPPresent) displayPublicIP(state.session.publicIPBefore) else null
-    val publicIPAfterDisplay: String?
-        get() = if (state.session.publicIPPresent) displayPublicIP(state.session.publicIPAfter) else null
+    /// The before/after public-address measurements; null while no attempt record exists.
+    val publicIP: Pair<PublicIPMeasurement, PublicIPMeasurement>?
+        get() = if (state.session.publicIPPresent) state.session.publicIPBefore to state.session.publicIPAfter else null
 
     private val connected get() = state.session.primaryAction == "STOP"
 
