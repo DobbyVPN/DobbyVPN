@@ -617,21 +617,23 @@ public sealed partial class MainWindow : Window
                 AutomationNotificationKind.ActionCompleted, AutomationNotificationProcessing.MostRecent, status, "connection.status");
     }
 
-    /// One side of the public-address line: the address, "…" while it is still
-    /// being measured, or "—" when it could not be measured.
+    /// One side of the public-address line: the address, "…" while it is being
+    /// measured, or "—" when it could not be measured or is not measured (for
+    /// example while an automatic retry waits).
     private static string PublicIPDisplay(PublicIPMeasurement measurement) => measurement.State switch
     {
         "observed" => measurement.Value,
-        "unavailable" => "—",
-        _ => "…",
+        "measuring" => "…",
+        _ => "—",
     };
 
     /// The same side in words, for Narrator and UI Automation.
     private static string PublicIPSpoken(PublicIPMeasurement measurement) => measurement.State switch
     {
         "observed" => measurement.Value,
+        "measuring" => "Measuring…",
         "unavailable" => "Unavailable",
-        _ => "Measuring…",
+        _ => "—",
     };
 
     private void RenderTray()

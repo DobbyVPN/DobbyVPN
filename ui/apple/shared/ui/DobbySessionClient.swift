@@ -323,12 +323,13 @@ public struct DobbyPublicIP: Decodable, Sendable, Equatable {
 }
 
 /// How one side of the public-address line is shown: the address, "…" while
-/// it is still being measured, or "—" when it could not be measured.
+/// it is being measured, or "—" when it could not be measured or is not
+/// measured (for example while an automatic retry waits).
 public func publicIPDisplay(_ measurement: DobbyPublicIPMeasurement) -> String {
     switch measurement.state {
     case "observed": return measurement.value
-    case "unavailable": return "—"
-    default: return "…"
+    case "measuring": return "…"
+    default: return "—"
     }
 }
 
@@ -336,8 +337,9 @@ public func publicIPDisplay(_ measurement: DobbyPublicIPMeasurement) -> String {
 public func publicIPSpoken(_ measurement: DobbyPublicIPMeasurement) -> String {
     switch measurement.state {
     case "observed": return measurement.value
+    case "measuring": return "Measuring…"
     case "unavailable": return "Unavailable"
-    default: return "Measuring…"
+    default: return "—"
     }
 }
 

@@ -660,18 +660,20 @@ private data class PendingPermissionAction(
 internal data class PublicIPMeasurement(val state: String = "", val value: String = "")
 
 /// How one side of the public-address line is shown: the address, "…" while
-/// it is still being measured, or "—" when it could not be measured.
+/// it is being measured, or "—" when it could not be measured or is not
+/// measured (for example while an automatic retry waits).
 internal fun displayPublicIP(measurement: PublicIPMeasurement): String = when (measurement.state) {
     "observed" -> measurement.value
-    "unavailable" -> "—"
-    else -> "…"
+    "measuring" -> "…"
+    else -> "—"
 }
 
 /// The same side in words, for TalkBack.
 internal fun spokenPublicIP(measurement: PublicIPMeasurement): String = when (measurement.state) {
     "observed" -> measurement.value
+    "measuring" -> "Measuring…"
     "unavailable" -> "Unavailable"
-    else -> "Measuring…"
+    else -> "—"
 }
 
 internal data class SessionData(
