@@ -336,6 +336,7 @@ class DobbyVpnService : VpnService() {
         val active = sessionID == activeSession && generation == activeGeneration
         val released = sessionID == lastClosedSession && generation == lastClosedGeneration && lastCloseSucceeded == true
         if ((!active && !released) || (vpnInterface != null && !active)) return
+        DobbyTileService.stateChanged(this)
         val message = "Go state=$state generation=$generation failure=$failureCode"
         Log.i(TAG, message)
         NativeVpnBridge.recordServiceDiagnostic(this, "vpn.service.state", message)
