@@ -16,7 +16,7 @@ func relayWorker(t *testing.T, device *OutlineDevice, conn *scriptedCloseConn) *
 	finished := &atomic.Bool{}
 	if err := device.Submit(func() {
 		buf := make([]byte, 1)
-		_, _ = conn.Conn.Read(buf) // returns once the pipe is closed
+		_, _ = conn.Read(buf) // returns once the pipe is closed
 		time.Sleep(50 * time.Millisecond)
 		finished.Store(true)
 	}); err != nil {

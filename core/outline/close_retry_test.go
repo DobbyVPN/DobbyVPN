@@ -54,10 +54,12 @@ func (c *scriptedCloseConn) closeCalls() int {
 // server, so a test controls every tracked connection and worker.
 func newBareDevice(t *testing.T) *OutlineDevice {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Tests that never call device.Close still release the listener.
+	t.Cleanup(func() { _ = listener.Close() })
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	return &OutlineDevice{ctx: ctx, cancel: cancel, connections: make(map[*ownedConn]struct{}), listener: listener}

@@ -73,7 +73,7 @@ func startWSSServer(t *testing.T, mode string) *wssServer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,9 +194,9 @@ func newWSSDevice(t *testing.T, server *wssServer) (*OutlineDevice, *failedFirst
 	}
 	providers := protected_dialer.NewOutlineProviders(device.ctx, cache, registerPendingStreamConn)
 	providers.StreamDialers.RegisterType("tls", func(ctx context.Context, c *configurl.Config) (transport.StreamDialer, error) {
-		base, err := providers.StreamDialers.NewInstance(ctx, c.BaseConfig)
-		if err != nil {
-			return nil, err
+		base, baseErr := providers.StreamDialers.NewInstance(ctx, c.BaseConfig)
+		if baseErr != nil {
+			return nil, baseErr
 		}
 		return sdktls.NewStreamDialer(base, sdktls.WithSNI(deadServerHost),
 			sdktls.WithCertVerifier(&sdktls.StandardCertVerifier{CertificateName: deadServerHost, Roots: server.roots}))
