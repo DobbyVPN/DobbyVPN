@@ -580,8 +580,10 @@ public sealed partial class MainWindow : Window
         PublicIPPanel.Visibility = publicIP is null ? Visibility.Collapsed : Visibility.Visible;
         if (publicIP is not null)
         {
-            PublicIPBeforeText.Text = $"Before connection: {PublicIPDisplay(publicIP.Before)}";
-            PublicIPAfterText.Text = $"With VPN: {PublicIPDisplay(publicIP.After)}";
+            PublicIPBeforeText.Text = PublicIPDisplay(publicIP.Before);
+            PublicIPAfterText.Text = PublicIPDisplay(publicIP.After);
+            AutomationProperties.SetName(PublicIPBeforeText, $"Before connection: {PublicIPSpoken(publicIP.Before)}");
+            AutomationProperties.SetName(PublicIPAfterText, $"With VPN: {PublicIPSpoken(publicIP.After)}");
         }
 
         ActiveFailurePanel.Visibility = ShowActiveFailure ? Visibility.Visible : Visibility.Collapsed;
@@ -615,12 +617,21 @@ public sealed partial class MainWindow : Window
                 AutomationNotificationKind.ActionCompleted, AutomationNotificationProcessing.MostRecent, status, "connection.status");
     }
 
+    /// One side of the public-address line: the address, "…" while it is still
+    /// being measured, or "—" when it could not be measured.
     private static string PublicIPDisplay(PublicIPMeasurement measurement) => measurement.State switch
     {
         "observed" => measurement.Value,
-        "measuring" => "Measuring…",
+        "unavailable" => "—",
+        _ => "…",
+    };
+
+    /// The same side in words, for Narrator and UI Automation.
+    private static string PublicIPSpoken(PublicIPMeasurement measurement) => measurement.State switch
+    {
+        "observed" => measurement.Value,
         "unavailable" => "Unavailable",
-        _ => "—",
+        _ => "Measuring…",
     };
 
     private void RenderTray()
