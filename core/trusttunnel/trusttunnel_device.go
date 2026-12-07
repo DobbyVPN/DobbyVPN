@@ -124,7 +124,7 @@ func NewTrustTunnelDevice(ctx context.Context, accepted map[string]any, cache *d
 	d := &TrustTunnelDevice{
 		trusttunnelInstance: tt.NewTrustTunnelManager(),
 		config:              parsedConfig,
-		proxyAddr:           fmt.Sprintf("%s:%s@127.0.0.1:%d", socksUser, socksPass, port),
+		proxyAddr:           protocol.LocalSOCKSAddr(socksUser, socksPass, socksAddress),
 		socksAddress:        socksAddress,
 		svrIP:               ip,
 		upstreamIPs:         upstreamIPs,
@@ -192,7 +192,7 @@ func numericEndpointIPs(addresses []any) ([]net.IP, error) {
 	return ips, nil
 }
 
-func (d *TrustTunnelDevice) Open(routingTableID int, uplinkIface string) error {
+func (d *TrustTunnelDevice) Open() error {
 	if d == nil {
 		return errors.New("trusttunnel device is not initialized")
 	}
@@ -233,24 +233,9 @@ func (d *TrustTunnelDevice) Open(routingTableID int, uplinkIface string) error {
 	}
 	endpoint["addresses"] = localAddresses
 
-	routingIface, ok := parsedConfig["routing"]
-	if !ok {
-		routingIface = make(map[string]interface{})
-		parsedConfig["routing"] = routingIface
-	}
-	routingMap, ok := routingIface.(map[string]interface{})
-	if !ok {
-		return errors.New("invalid routing section in config")
-	}
-
-	routingMap["routing_table_id"] = routingTableID
-	if uplinkIface != "" {
-		routingMap["uplink_interface"] = uplinkIface
-	}
-
 	buf := new(bytes.Buffer)
 	if err := toml.NewEncoder(buf).Encode(parsedConfig); err != nil {
-		return fmt.Errorf("failed to re-encode config with routing: %w", err)
+		return fmt.Errorf("failed to re-encode config: %w", err)
 	}
 	finalConfig := buf.String()
 
@@ -318,7 +303,8 @@ func (d *TrustTunnelDevice) GetProxyAddr() string {
 
 func (d *TrustTunnelDevice) Close() error {
 	if d == nil {
-		return errors.New("trusttunnel device is not initialized")
+		// A device that was never created holds nothing; Stop must not fail on it.
+		return nil
 	}
 	if d.readiness != nil {
 		d.readiness.close()

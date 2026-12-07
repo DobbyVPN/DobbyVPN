@@ -1,17 +1,16 @@
 package outline
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net"
 	"runtime/debug"
-	"runtime/pprof"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"core/diagnostics"
 	"core/log"
 )
 
@@ -159,17 +158,52 @@ func (c *ownedConn) Close() error {
 	if c.closed {
 		return nil
 	}
-	if err := c.Conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
-		return err
+	err := c.Conn.Close()
+	if errors.Is(err, net.ErrClosed) {
+		err = nil
+	}
+	// A transport can report a failure after it has already released the
+	// socket: TLS returns an error when close_notify cannot reach a peer that
+	// is gone. One immediate retry tells this apart from a close that really
+	// failed, because a released transport answers nil or net.ErrClosed.
+	if err != nil {
+		if retryErr := c.Conn.Close(); retryErr != nil && !errors.Is(retryErr, net.ErrClosed) {
+			return err
+		}
 	}
 	c.closed = true
 	c.owner.mu.Lock()
 	delete(c.owner.connections, c)
 	c.owner.mu.Unlock()
-	return nil
+	return err
 }
 
+// unreleased returns a Close error only while the connection still holds its
+// table entry. A close the transport acknowledged on retry released ownership,
+// so Stop goes on to wait for workers; a close that really failed stays for a
+// later Stop to retry.
+func (c *ownedConn) unreleased(err error) error {
+	if err == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
+	return err
+}
+
+// CloseWrite shares Close's lock: the SOCKS relay half-closes the target from
+// one goroutine while another closes it, and transports such as the WebSocket
+// stream are not safe for those two calls at once. After Close there is
+// nothing left to half-close.
 func (c *ownedConn) CloseWrite() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
 	if writer, ok := c.Conn.(interface{ CloseWrite() error }); ok {
 		return writer.CloseWrite()
 	}
@@ -236,16 +270,20 @@ func (d *OutlineDevice) Resolve(parent context.Context, _ string) (context.Conte
 
 func (d *OutlineDevice) Close() error {
 	if d == nil {
-		return errors.New("outline device is not initialized")
+		// A device that was never created holds nothing; Stop must not fail on it.
+		return nil
 	}
 	started := time.Now()
 	var phase atomic.Value
 	phase.Store("close-lock")
 	// This trigger only records diagnostics; cleanup still owns every resource.
 	timer := time.AfterFunc(3*time.Second, func() {
-		var stacks bytes.Buffer
-		err := pprof.Lookup("goroutine").WriteTo(&stacks, 2)
-		log.Warnf(Category, "Outline close slow phase=%s elapsed=%s activeWorkers=%d stackError=%v\n%s", phase.Load(), time.Since(started), d.activeWorkers.Load(), err, stacks.String())
+		// Announce the entered phase before the expensive capture.
+		log.Warnf(Category, "Outline close slow phase=%s elapsed=%s activeWorkers=%d",
+			phase.Load(), time.Since(started), d.activeWorkers.Load())
+		stacks, truncated, captureErr := diagnostics.CaptureGoroutines()
+		log.HangCapture(truncated, captureErr, stacks)
+		log.StageMark("cleanup", "capture", "", diagnostics.CaptureResult(truncated, captureErr))
 	})
 	defer timer.Stop()
 	setPhase := func(name string) { phase.Store(name) }
@@ -277,7 +315,7 @@ func (d *OutlineDevice) Close() error {
 		phaseStarted = time.Now()
 		log.Infof(Category, "Outline close phase=connection-close started index=%d count=%d type=%T activeWorkers=%d", i+1, len(connections), conn.Conn, d.activeWorkers.Load())
 		err := conn.Close()
-		result = errors.Join(result, err)
+		result = errors.Join(result, conn.unreleased(err))
 		log.Infof(Category, "Outline close phase=connection-close finished index=%d count=%d type=%T elapsed=%s activeWorkers=%d error=%v", i+1, len(connections), conn.Conn, time.Since(phaseStarted), d.activeWorkers.Load(), err)
 	}
 	if result != nil {
@@ -302,7 +340,7 @@ func (d *OutlineDevice) Close() error {
 		phaseStarted = time.Now()
 		log.Infof(Category, "Outline close phase=late-connection-close item started index=%d count=%d type=%T activeWorkers=%d", i+1, len(connections), conn.Conn, d.activeWorkers.Load())
 		err := conn.Close()
-		result = errors.Join(result, err)
+		result = errors.Join(result, conn.unreleased(err))
 		log.Infof(Category, "Outline close phase=late-connection-close item finished index=%d count=%d type=%T elapsed=%s activeWorkers=%d error=%v", i+1, len(connections), conn.Conn, time.Since(phaseStarted), d.activeWorkers.Load(), err)
 	}
 	setPhase("complete")

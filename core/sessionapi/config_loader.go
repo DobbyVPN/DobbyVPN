@@ -3,6 +3,7 @@ package sessionapi
 import (
 	"context"
 	"core/buildinfo"
+	"core/errtree"
 	"core/log"
 	"crypto/tls"
 	"errors"
@@ -192,28 +193,18 @@ func cacheEligibleDialFailure(err error) bool {
 	if errors.As(err, &cleanup) {
 		return false
 	}
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		causes := joined.Unwrap()
-		for _, nested := range causes {
-			if !cacheEligibleDialFailure(nested) {
-				return false
-			}
+	return errtree.All(err, func(leaf error) bool {
+		// net/http's TLS handshake timeout implements net.Error but does not
+		// wrap context.DeadlineExceeded or a socket errno.
+		var networkError net.Error
+		if errors.As(leaf, &networkError) && networkError.Timeout() {
+			return true
 		}
-		return len(causes) != 0
-	}
-	if nested := errors.Unwrap(err); nested != nil {
-		return cacheEligibleDialFailure(nested)
-	}
-	// net/http's TLS handshake timeout implements net.Error but does not
-	// wrap context.DeadlineExceeded or a socket errno.
-	var networkError net.Error
-	if errors.As(err, &networkError) && networkError.Timeout() {
-		return true
-	}
-	var dns *net.DNSError
-	var errno syscall.Errno
-	return errors.Is(err, context.DeadlineExceeded) || errors.As(err, &dns) ||
-		errors.As(err, &errno) && offlineSocketErrors[errno]
+		var dns *net.DNSError
+		var errno syscall.Errno
+		return errors.Is(leaf, context.DeadlineExceeded) || errors.As(leaf, &dns) ||
+			errors.As(leaf, &errno) && offlineSocketErrors[errno]
+	})
 }
 
 var offlineSocketErrors = map[syscall.Errno]bool{

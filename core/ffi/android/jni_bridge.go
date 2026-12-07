@@ -530,15 +530,6 @@ func Java_com_dobby_nativebridge_NativeGoSession_configure(
 	return jniResult(env, mobileSessions.Configure(jniString(env, session), int64(sequence), jniBytes(env, raw)))
 }
 
-//export Java_com_dobby_nativebridge_NativeGoSession_start
-func Java_com_dobby_nativebridge_NativeGoSession_start(
-	env *C.JNIEnv, _ C.jclass, session C.jstring, sequence C.jlong, mode C.jstring, index C.jint, raw C.jbyteArray,
-) C.jstring {
-	return jniResult(env, mobileSessions.StartWithSource(
-		jniString(env, session), int64(sequence), jniString(env, mode), int32(index), jniBytes(env, raw),
-	))
-}
-
 //export Java_com_dobby_nativebridge_NativeGoSession_startSelection
 func Java_com_dobby_nativebridge_NativeGoSession_startSelection(
 	env *C.JNIEnv, _ C.jclass, session C.jstring, sequence C.jlong, mode C.jstring, index C.jint, digest C.jstring, replace C.jboolean,
@@ -582,8 +573,8 @@ func Java_com_dobby_nativebridge_NativeGoSession_restore(env *C.JNIEnv, _ C.jcla
 }
 
 //export Java_com_dobby_nativebridge_NativeGoSession_prepareLogUpload
-func Java_com_dobby_nativebridge_NativeGoSession_prepareLogUpload(env *C.JNIEnv, _ C.jclass, session C.jstring, digest C.jstring) C.jstring {
-	return jniResult(env, mobileSessions.PrepareLogUpload(jniString(env, session), jniString(env, digest)))
+func Java_com_dobby_nativebridge_NativeGoSession_prepareLogUpload(env *C.JNIEnv, _ C.jclass, session C.jstring, digest C.jstring, archiveBytes C.jlong) C.jstring {
+	return jniResult(env, mobileSessions.PrepareLogUpload(jniString(env, session), jniString(env, digest), int64(archiveBytes)))
 }
 
 //export Java_com_dobby_nativebridge_NativeGoSession_appendServiceDiagnostic

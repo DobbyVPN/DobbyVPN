@@ -67,6 +67,7 @@ internal fun decodeSessionSnapshot(response: JSONObject, envelope: String): Sess
     val profiles = snapshot.field<JSONArray>("profiles")
     val active = snapshot.optionalObject("active_profile")?.profile()
     val failure = snapshot.optionalObject("last_failure")
+    val failureCode = failure?.field<String>("code").orEmpty()
     val index = snapshot.integer("active_index")
     if (index !in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) throw JSONException("Invalid active_index")
     return SessionData(
@@ -98,8 +99,17 @@ internal fun decodeSessionSnapshot(response: JSONObject, envelope: String): Sess
         cleanupComplete = snapshot.field("cleanup_complete"),
         failure = failure?.let {
             val message = it.field<String>("message")
-            val code = it.field<String>("code")
-            if (message.isBlank()) code else "$message ($code)"
+            if (message.isBlank()) failureCode else "$message ($failureCode)"
         }.orEmpty(),
+        failureCode = failureCode,
+        publicIPPresent = snapshot.has("public_ip"),
+        publicIPBefore = decodePublicIPMeasurement(snapshot.optionalObject("public_ip")?.optionalObject("before")),
+        publicIPAfter = decodePublicIPMeasurement(snapshot.optionalObject("public_ip")?.optionalObject("after")),
     )
 }
+
+private fun decodePublicIPMeasurement(measurement: JSONObject?): PublicIPMeasurement =
+    PublicIPMeasurement(
+        state = measurement?.optionalText("state").orEmpty(),
+        value = measurement?.optionalText("value").orEmpty(),
+    )

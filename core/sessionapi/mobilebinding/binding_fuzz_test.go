@@ -31,7 +31,7 @@ func (fakeManager) Snapshot(context.Context, string) (sessionapi.SnapshotResult,
 	return sessionapi.SnapshotResult{}, nil
 }
 
-func (fakeManager) PrepareLogUpload(context.Context, string, string) (sessionapi.LogUploadPreparation, error) {
+func (fakeManager) PrepareLogUpload(context.Context, string, string, int64) (sessionapi.LogUploadPreparation, error) {
 	return sessionapi.LogUploadPreparation{}, nil
 }
 
@@ -65,7 +65,7 @@ func FuzzCallJSONParameters(f *testing.F) {
 		{"Configure", `{"expected_sequence":-1}`},
 		{"ParseImportLink", `{"link":"trojan://synthetic@host.invalid:443"}`},
 		{"NetworkEvent", `{"reason":"network-change"}`},
-		{"PrepareLogUpload", `{"session_id":"s","digest":"d"}`},
+		{"PrepareLogUpload", `{"session_id":"s","digest":"d","archive_bytes":1}`},
 		{"Unknown", `{}`},
 		{"", `{}`},
 		{"Snapshot", `{"extra":1}`},

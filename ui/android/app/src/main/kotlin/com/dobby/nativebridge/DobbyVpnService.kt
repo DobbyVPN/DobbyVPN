@@ -145,7 +145,16 @@ class DobbyVpnService : VpnService() {
         operationFailure = null
         val fd = if (isReadyForTunnel()) acquireDescriptor(sessionID, generation, dnsServersJSON) else -1
         return JSONObject().put("fd", fd).put("cleanup_pending", vpnInterface != null || underlyingNetwork != null)
-            .apply { if (fd < 0) put("error", operationFailure?.stackTraceToString() ?: "VPN service is stopping") }
+            .apply {
+                if (fd < 0) {
+                    if (operationFailure is NoPhysicalNetworkException) {
+                        put("error_code", "NO_NETWORK")
+                        put("error", "No physical network is available")
+                    } else {
+                        put("error", operationFailure?.stackTraceToString() ?: "VPN service is stopping")
+                    }
+                }
+            }
             .toString()
     }
 
@@ -182,8 +191,9 @@ class DobbyVpnService : VpnService() {
                 cancelDns = { underlyingNetwork?.cancelQueries() },
                 stopNetwork = { underlyingNetwork?.stop(); underlyingNetwork = null },
             )
-            val owner = UnderlyingNetworkOwner(this) {
-                NativeVpnBridge.recordServiceDiagnostic(this, "vpn.underlying_network", it)
+            val owner = UnderlyingNetworkOwner(this) { message, failure ->
+                NativeVpnBridge.recordServiceDiagnostic(
+                    this, "vpn.underlying_network", message, failure = failure)
             }
             underlyingNetwork = owner
             val physical = owner.start()
@@ -326,6 +336,7 @@ class DobbyVpnService : VpnService() {
         val active = sessionID == activeSession && generation == activeGeneration
         val released = sessionID == lastClosedSession && generation == lastClosedGeneration && lastCloseSucceeded == true
         if ((!active && !released) || (vpnInterface != null && !active)) return
+        DobbyTileService.stateChanged(this)
         val message = "Go state=$state generation=$generation failure=$failureCode"
         Log.i(TAG, message)
         NativeVpnBridge.recordServiceDiagnostic(this, "vpn.service.state", message)
@@ -496,7 +507,7 @@ class DobbyVpnService : VpnService() {
             else -> getString(R.string.vpn_notification_connecting)
         }
         val builder = Notification.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.stat_sys_warning)
+            .setSmallIcon(R.drawable.ic_notification_sock)
             .setContentTitle(title)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

@@ -87,21 +87,6 @@ func sameWindowsRoute(a, b *winipcfg.MibIPforwardRow2) bool {
 		a.Loopback == b.Loopback && a.Publish == b.Publish && a.Immortal == b.Immortal
 }
 
-// AcquireProxyRoute adds the exact VPN-server bypass route only when it is
-// absent and registers its exact deletion with plan immediately.
-func AcquireProxyRoute(plan *Plan, proxyIP, gatewayIP, interfaceName string) (bool, error) {
-	if isLoopbackIP(proxyIP) {
-		log.Debugf(Category, "Outline/routing: Skipping proxy route for loopback server: %s", proxyIP)
-		return false, nil
-	}
-	return acquireWindowsRoute(plan, "proxy route "+proxyIP, windowsRoute{prefix: proxyIP + "/32", nextHop: gatewayIP, interfaceName: interfaceName})
-}
-
-func isLoopbackIP(ip string) bool {
-	parsed := net.ParseIP(ip)
-	return parsed != nil && parsed.IsLoopback()
-}
-
 func acquireWindowsRoute(plan *Plan, name string, route windowsRoute) (bool, error) {
 	key, err := windowsRouteIdentity(route)
 	if err != nil {
@@ -170,7 +155,7 @@ func CleanupStaleWindowsIPv6FirewallRules() error {
 // their selected physical interface. No endpoint-specific host route is needed.
 func ConfigureWindowsRouting(plan *Plan, tunDeviceName string) error {
 	for _, prefix := range []string{"0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"} {
-		nextHop := "0.0.0.0"
+		nextHop := windowsOnLinkNextHop
 		if strings.Contains(prefix, ":") {
 			nextHop = "::"
 		}

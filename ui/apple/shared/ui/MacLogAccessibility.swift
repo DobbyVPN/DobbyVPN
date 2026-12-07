@@ -11,14 +11,6 @@ struct MacLogVisibleFragment {
     let isFullyVisible: Bool
 }
 
-struct MacLogAccessibilityObservation {
-    let parentRole: String
-    let visibleCount: Int
-    let firstID: String
-    let firstRole: String
-    let firstFrame: CGRect
-}
-
 // Role-specific virtual elements use AppKit's standard accessibility protocol.
 // Retain them in the renderer; their parent remains weak to avoid a cycle.
 final class MacLogRecordAccessibilityElement: NSObject, NSAccessibilityStaticText {
@@ -49,15 +41,8 @@ final class MacLogRecordAccessibilityElement: NSObject, NSAccessibilityStaticTex
 final class DobbyLogTextView: NSTextView {
     var onSendLogs: () -> Void = {}
     var onUploadLogs: (() -> Void)?
-    /// The last upload for "Copy last reference (…)"; its title is built when the menu opens,
-    /// so an upload from yesterday shows its date after midnight.
-    var lastUpload: DobbyUploadReference?
-    var onCopyLastReference: (String) -> Void = { _ in }
-    var now: () -> Date = Date.init
     var onClear: () -> Void = {}
-    var onAccessibilityObservation: ((MacLogAccessibilityObservation) -> Void)?
     private var recordElements: [String: MacLogRecordAccessibilityElement] = [:]
-    private var reportedAccessibilityObservation = false
 
     override func accessibilityChildren() -> [Any]? {
         guard let window else { recordElements.removeAll(); return [] }
@@ -79,13 +64,6 @@ final class DobbyLogTextView: NSTextView {
             return child
         }
         recordElements = visible
-        if !reportedAccessibilityObservation, let first = elements.first, let onAccessibilityObservation {
-            reportedAccessibilityObservation = true
-            onAccessibilityObservation(MacLogAccessibilityObservation(
-                parentRole: accessibilityRole()?.rawValue ?? "unavailable", visibleCount: elements.count,
-                firstID: first.accessibilityIdentifier(),
-                firstRole: first.accessibilityRole()?.rawValue ?? "unavailable", firstFrame: first.accessibilityFrame()))
-        }
         return elements
     }
 
@@ -96,9 +74,6 @@ final class DobbyLogTextView: NSTextView {
     var logsMenu: NSMenu {
         let menu = NSMenu()
         if let onUploadLogs { menu.addItem(LogsMenuItem("Upload logs", handler: onUploadLogs)) }
-        if let lastUpload {
-            menu.addItem(LogsMenuItem(lastUpload.menuTitle(now: now())) { [weak self] in self?.onCopyLastReference(lastUpload.reference) })
-        }
         menu.addItem(LogsMenuItem("Send logs") { [weak self] in self?.onSendLogs() })
         menu.addItem(LogsMenuItem("Clear") { [weak self] in self?.onClear() })
         return menu

@@ -22,9 +22,9 @@ import (
 // GenerateXrayConfig overwrites user's inbounds with a local SOCKS5 inbound
 // (TCP+UDP) for use by tun2socks.
 func GenerateXrayConfig(
-	accepted map[string]any, socksListen string,
-	socksPort, routingTableID int,
-	uplinkIface, user, pass string,
+	accepted map[string]any,
+	socksPort int,
+	user, pass string,
 	dnsCache *dnscache.Cache,
 ) (*core.Config, error) {
 	if dnsCache == nil {
@@ -33,9 +33,6 @@ func GenerateXrayConfig(
 
 	userConfig := protocol.CloneFields(accepted)
 
-	if socksListen == "" {
-		socksListen = "127.0.0.1"
-	}
 	if socksPort <= 0 || socksPort > 65535 {
 		return nil, fmt.Errorf("invalid socksPort=%d", socksPort)
 	}
@@ -45,7 +42,7 @@ func GenerateXrayConfig(
 	socksInbound := map[string]interface{}{
 		"tag":      "socks-in",
 		"protocol": "socks",
-		"listen":   socksListen,
+		"listen":   "127.0.0.1",
 		"port":     socksPort,
 		"settings": map[string]interface{}{
 			"auth": "password",
@@ -56,7 +53,7 @@ func GenerateXrayConfig(
 				},
 			},
 			"udp": true,
-			"ip":  socksListen,
+			"ip":  "127.0.0.1",
 		},
 		"sniffing": map[string]interface{}{
 			"enabled":      true,

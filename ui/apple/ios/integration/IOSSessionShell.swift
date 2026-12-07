@@ -18,16 +18,17 @@ public final class IOSSessionShell: NSObject {
     /// NetworkExtension message is a control transport, not a secret channel.
     /// `setUpVPN` is set only for the Snapshot a user setup action sends; it
     /// may create the VPN profile and so show the iOS permission prompt.
-    public func call(method: String, parameters: [String: Any], setUpVPN: Bool = false) -> String {
-        let hasStartSource = method == "Start" && parameters["source"] is String
-        let usesMailbox = method == "Configure" || hasStartSource
-        let providerMethod = hasStartSource ? "StartWithSource" : method
+    public func call(
+        method: String, parameters: [String: Any],
+        attemptID: String? = nil, setUpVPN: Bool = false
+    ) -> String {
+        let usesMailbox = method == "Configure"
         if usesMailbox { configurationLock.lock() }
         defer {
             if usesMailbox { configurationLock.unlock() }
         }
 
-        let requestID = requestID(for: providerMethod)
+        let requestID = requestID(for: method)
         var forwardedParameters = parameters
         var hasConfigurationMailbox = false
 
@@ -59,12 +60,15 @@ public final class IOSSessionShell: NSObject {
             )
         } catch {
             logs.writeLog(level: "ERROR",
-                log: "iOS session command encoding failed method=\(providerMethod):\n\(diagnosticErrorDescription(error))"
+                log: "iOS session command encoding failed method=\(method):\n\(diagnosticErrorDescription(error))"
             )
             return failure("INVALID_ARGUMENT", message: "command parameters are invalid")
         }
 
-        let result = executeResult(method: providerMethod, requestID: requestID, params: params, setUpVPN: setUpVPN)
+        let result = executeResult(
+            method: method, requestID: requestID, params: params,
+            attemptID: attemptID, setUpVPN: setUpVPN
+        )
         if hasConfigurationMailbox,
            result.isGoResult,
            let response = result.response.data(using: .utf8),
@@ -80,10 +84,11 @@ public final class IOSSessionShell: NSObject {
         method: String,
         requestID: String,
         params: Data,
+        attemptID: String?,
         setUpVPN: Bool
     ) -> (response: String, isGoResult: Bool) {
         IOSSessionExchange.execute(
-            method: method, requestID: requestID, params: params,
+            method: method, requestID: requestID, params: params, attemptID: attemptID,
             trace: diagnosticSampler.shouldTrace(method: method),
             send: { manager.sendProviderMessage($0, setUpVPN: setUpVPN) },
             failure: { self.failure($0, message: $1) },

@@ -1,5 +1,10 @@
 import Combine
 import Foundation
+#if canImport(DobbyDiagnosticFiles)
+import DobbyDiagnosticFiles
+#else
+import IOSIntegration
+#endif
 
 private enum DobbySessionErrorOrigin: Equatable {
     case sourceSnapshot
@@ -55,20 +60,15 @@ public final class DobbySessionViewModel: ObservableObject {
     /// An import link waits here until the user confirms that it may replace the saved subscription.
     @Published public private(set) var pendingImport: String?
     @Published var logEntries: [DobbyLogEntry] = []
-    #if os(macOS)
-    private var lastMacLogCaptureDiagnosticUptime: TimeInterval?
-    var macLogCaptureDiagnosticNow: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
-    #endif
+    var lastLoggedLogSizeBuckets: String?
     @Published var clearRevision = 0
     @Published public private(set) var logsError = ""
     @Published public private(set) var exportingLogs = false
     @Published var uploadStatus = ""
     @Published var uploadError = ""
-    @Published var latestUpload: DobbyUploadReference?
     @Published var uploadResult: DobbyUploadReference?
+    var announcedUploadReference = ""
     private var uploadTask: Task<Void, Never>?
-    private var uploadCancellation: DobbyUploadCancellation?
-    private let uploadReferenceKey = "DobbyVPN.latestLogUpload"
     private static var cleanedUploadDirectories = false
 
     @Published public var sourceText = "" {
@@ -95,7 +95,7 @@ public final class DobbySessionViewModel: ObservableObject {
     private var snapshotInFlight = false
     private var sourceIsDirty = false
     private var acceptedSource = ""
-    private var logsVisible = false
+    var logsVisible = false
     private var logsInFlight = false
     private var logsRefreshPending = false
     private var logsClearInFlight = false
@@ -108,7 +108,7 @@ public final class DobbySessionViewModel: ObservableObject {
     private var snapshotFailureMessage: String?
     @Published private var vpnSetup = DobbyVPNSetupFlow()
     private var diagnosticWriteError = ""
-    private let logWorker = DispatchQueue(label: "com.dobbyvpn.native-ui.diagnostics")
+    let logWorker = DispatchQueue(label: "com.dobbyvpn.native-ui.diagnostics")
 
     public convenience init(client: DobbySessionClient) {
         self.init(client: client, debounceScheduler: SystemSessionDebounceScheduler(), automaticallyPoll: true)
@@ -125,13 +125,13 @@ public final class DobbySessionViewModel: ObservableObject {
     ) {
         self.client = client
         self.debounceScheduler = debounceScheduler
-        latestUpload = DobbyLatestUploadFile.load(forLog: client.uiDiagnosticPath, defaultsKey: uploadReferenceKey)
         if !Self.cleanedUploadDirectories {
             Self.cleanedUploadDirectories = true
             do { try DobbyUploadDirectory.removeAbandoned() }
             catch { uploadError = "Could not clean abandoned uploads: \(String(reflecting: error))" }
         }
         recordAppStarted()
+        recordLogViewSize(logEntries)
         if !uploadError.isEmpty { recordError(uploadError) }
         refreshSnapshot()
         if automaticallyPoll {
@@ -175,7 +175,7 @@ public final class DobbySessionViewModel: ObservableObject {
         !busy && !snapshot.sessionID.isEmpty && protectedRetryState
     }
 
-    private var networkCanBeStopped: Bool {
+    var networkCanBeStopped: Bool {
         snapshot.vpnActive || snapshot.primaryAction == "STOP"
     }
 
@@ -318,8 +318,9 @@ public final class DobbySessionViewModel: ObservableObject {
                         let sameSource = self.snapshot.configured && !accepted.isEmpty && accepted == source
                         if sameSource { self.sourceIsDirty = false }
                         let owner = self.snapshot.configured && !sameSource && !accepted.isEmpty
-                            ? " Showing profiles from \(accepted)." : ""
-                        self.loadError = "Could not load \(source): \(failure.localizedDescription).\(owner)"
+                            ? " Showing profiles from the previously accepted subscription." : ""
+                        let detail = DobbyDiagnosticRedaction.redact(failure.localizedDescription)
+                        self.loadError = "Could not load the subscription link: \(detail).\(owner)"
                     }
                 }
                 self.refreshSnapshot()
@@ -547,6 +548,7 @@ public final class DobbySessionViewModel: ObservableObject {
                 if revision == self.logsRevision && !self.logsClearInFlight {
                     // Publish only real changes so an idle log view is not redrawn.
                     if self.logEntries != result.entries { self.logEntries = result.entries }
+                    self.recordLogViewSize(logDisplayEntries(result.entries))
                     let logsError = [result.error, self.diagnosticWriteError].filter { !$0.isEmpty }.joined(separator: "\n")
                     if self.logsError != logsError { self.logsError = logsError }
                 } else {
@@ -617,47 +619,14 @@ private extension DobbySessionViewModel {
 }
 
 extension DobbySessionViewModel {
-    private func recordAppStarted() {
-        let commit = client.sourceCommit == "N/A" ? "" : String(client.sourceCommit.prefix(8))
-        let line = ["app started", "doBBYVPN \(client.version)", commit].filter { !$0.isEmpty }.joined(separator: " · ")
-        recordDiagnostic(line, event: "app.started", level: "INFO")
-    }
-
-    private func recordError(_ message: String) {
-        recordDiagnostic(message)
-    }
-
-    func recordDiagnostic(
-        _ message: String,
-        event: String = "ui.failure",
-        level: String = "ERROR"
-    ) {
-        let path = client.uiDiagnosticPath
-        let excludedPaths = client.diagnosticPaths
-        logWorker.async { [weak self] in
-            do {
-                try appendUIDiagnostic(message, to: path, event: event, level: level, excludedPaths: excludedPaths)
-                Task { @MainActor [weak self] in
-                    guard let self, self.logsVisible else { return }
-                    self.refreshLogs()
-                }
-            } catch {
-                var failure = "UI diagnostic write failed: \(String(reflecting: error))\nOriginal diagnostic: \(message)"
-                do { try FileHandle.standardError.write(contentsOf: Data((failure + "\n").utf8)) } catch {
-                    failure += "\nStderr write failed: \(String(reflecting: error))"
-                }
-                Task { @MainActor [weak self] in
-                    self?.diagnosticWriteError = failure
-                    self?.logsError = failure
-                }
-            }
-        }
+    /// A failed UI-log append is surfaced beside the other log-view failures.
+    func reportUIDiagnosticFailure(_ failure: String) {
+        diagnosticWriteError = failure
+        logsError = failure
     }
 }
 
 extension DobbySessionViewModel {
-    func cancelLogsUpload() { uploadCancellation?.cancel(); uploadTask?.cancel() }
-
     func startLogsUpload() {
         guard uploadTask == nil, snapshot.logsUploadAvailable else { return }
         let client = client
@@ -665,9 +634,8 @@ extension DobbySessionViewModel {
         let digest = snapshot.digest
         let writeError = diagnosticWriteError
         uploadError = ""
-        uploadStatus = "Preparing logs…"
-        let cancellation = DobbyUploadCancellation()
-        uploadCancellation = cancellation
+        uploadResult = nil
+        uploadStatus = "Uploading logs…"
         uploadTask = Task { [weak self] in
             guard let self else { return }
             var directory: DobbyUploadDirectory?
@@ -681,43 +649,40 @@ extension DobbySessionViewModel {
                     }
                 }
                 self.uploadTask = nil
-                self.uploadCancellation = nil
                 self.uploadStatus = ""
             }
             do {
-                let preparation = try await Task.detached {
-                    try DobbyResponse.result(from: client.call("PrepareLogUpload", parameters: ["session_id": sessionID, "digest": digest]), as: DobbyUploadPreparation.self)
-                }.value
-                try Task.checkCancellation()
                 let dir = try DobbyUploadDirectory()
                 directory = dir
-                let file = dir.url.appendingPathComponent(preparation.reference + ".gz")
+                let file = dir.url.appendingPathComponent("archive.gz")
                 let header = "DobbyVPN \(client.version)\nSource commit: \(client.sourceCommit)\nCaptured: \(ISO8601DateFormatter().string(from: Date()))\n\n" + writeError
-                let issues = try await withTaskCancellationHandler {
-                    try await Task.detached {
-                        try exportDiagnostics(paths: client.diagnosticPaths, to: file, header: header, checkCancellation: cancellation.check)
-                    }.value
-                } onCancel: {
-                    cancellation.cancel()
-                }
+                // Preparation follows archive creation so the accepted size is
+                // the exact bytes. A failed flush aborts before capture.
+                let issues = try await Task.detached {
+                    do { try client.flushDiagnostics() }
+                    catch { throw DobbyClientError.diagnostics("Backend diagnostic flush failed: \(String(reflecting: error))") }
+                    return try exportDiagnostics(paths: client.diagnosticPaths, to: file, header: header)
+                }.value
                 guard issues.isEmpty else { throw DobbyClientError.diagnostics(issues) }
-                try Task.checkCancellation()
-                self.uploadStatus = "Uploading logs…"
+                let size = try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber
+                let archiveBytes = size?.int64Value ?? 0
+                let preparation = try await Task.detached {
+                    try DobbyResponse.result(from: client.call("PrepareLogUpload", parameters: [
+                        "session_id": sessionID, "digest": digest, "archive_bytes": archiveBytes,
+                    ]), as: DobbyUploadPreparation.self)
+                }.value
                 try await uploadDiagnostics(preparation, file: file)
                 let result = DobbyUploadReference(reference: preparation.reference, completed: Date(), provider: preparation.provider)
                 self.finishUpload(result)
-                // The upload already succeeded; failing to save the reference must not be reported as a failed upload.
-                do { try DobbyLatestUploadFile.save(result, forLog: client.uiDiagnosticPath, defaultsKey: self.uploadReferenceKey) }
+                #if os(macOS)
+                // dobby-cli shows the latest upload from this file. The upload already
+                // succeeded; failing to save the reference must not be reported as a failed upload.
+                do { try DobbyLatestUploadFile.write(result, forLog: client.uiDiagnosticPath) }
                 catch { self.recordError("Could not save latest upload reference: \(String(reflecting: error))") }
-            } catch is CancellationError {
-                self.uploadError = "Log upload cancelled"
+                #endif
             } catch {
-                if Task.isCancelled {
-                    self.uploadError = "Log upload cancelled"
-                } else {
-                    self.uploadError = "Log upload failed: \(error.localizedDescription)"
-                    self.recordError(self.uploadError)
-                }
+                self.uploadError = "Log upload failed: \(error.localizedDescription)"
+                self.recordError(self.uploadError)
             }
         }
     }
@@ -746,7 +711,6 @@ extension DobbySessionViewModel {
             }
         }
     }
-
 }
 
 extension DobbySessionViewModel {
@@ -950,47 +914,3 @@ extension DobbySessionViewModel {
 }
 
 private struct ConfigurationReceipt: Decodable { let sequence: Int64 }
-
-#if os(macOS)
-private let macLogCaptureDiagnosticInterval: TimeInterval = 1
-
-extension DobbySessionViewModel {
-    func recordMacLogAccessibility(_ observation: MacLogAccessibilityObservation) {
-        recordDiagnostic(
-            "parent_role=\(observation.parentRole) visible_count=\(observation.visibleCount) " +
-            "first_id=\(observation.firstID) first_role=\(observation.firstRole) " +
-            "first_frame=\(NSStringFromRect(observation.firstFrame))",
-            event: "logs.accessibility-children", level: "DEBUG"
-        )
-    }
-
-    func recordMacLogCapture(_ anchor: MacLogReadingAnchor) {
-        let now = macLogCaptureDiagnosticNow()
-        if let last = lastMacLogCaptureDiagnosticUptime, now - last < macLogCaptureDiagnosticInterval { return }
-        lastMacLogCaptureDiagnosticUptime = now
-        recordDiagnostic(
-            "record_id=\(anchor.recordID) character_offset=\(anchor.characterOffset) " +
-            "anchor_viewport_y=\(anchor.viewportY)",
-            event: "logs.frozen-position-captured", level: "DEBUG"
-        )
-    }
-
-    func recordMacLogRestore(_ observation: MacLogRestoreObservation) {
-        recordDiagnostic(
-            "record_id=\(observation.anchor.recordID) character_offset=\(observation.anchor.characterOffset) " +
-            "anchor_viewport_y=\(observation.anchor.viewportY) " +
-            "previous_origin=\(observation.previousOrigin) restored_origin=\(observation.restoredOrigin) " +
-            "viewport_size=\(observation.viewportSize) content_size=\(observation.contentSize)",
-            event: "logs.frozen-position-restored", level: "DEBUG"
-        )
-    }
-}
-#endif
-
-#if os(iOS)
-extension DobbySessionViewModel {
-    func recordLogMenuGesture(_ observation: String) {
-        recordDiagnostic(observation, event: "ui.logs_menu_gesture", level: "DEBUG")
-    }
-}
-#endif

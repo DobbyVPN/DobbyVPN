@@ -1,7 +1,9 @@
 package dnscache
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -225,17 +227,34 @@ func TestLastKnownAnswerWarnsOncePerEpisode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, after, found := strings.Cut(string(raw), "serve-stale episode test start")
-	if !found {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	marked, warnings := false, 0
+	for decoder.More() {
+		var event struct {
+			Message, Host string
+			AnswerAgeMS   *float64 `json:"answer_age_ms"`
+		}
+		if err := decoder.Decode(&event); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(event.Message, "serve-stale episode test start") {
+			marked = true
+		}
+		if marked && strings.Contains(event.Message, "using the last known endpoint address") {
+			warnings++
+			if event.Host != "[redacted]" || event.AnswerAgeMS == nil || *event.AnswerAgeMS < 0 {
+				t.Fatalf("warning must retain the redacted host and answer age: %+v", event)
+			}
+		}
+	}
+	if !marked {
 		t.Fatalf("marker missing:\n%s", raw)
 	}
-	raw = []byte(after)
-	warnings := strings.Count(after, "using the last known endpoint address")
 	if warnings != 2 {
 		t.Fatalf("want one warning per failure episode (2 episodes), got %d:\n%s", warnings, raw)
 	}
-	if !strings.Contains(string(raw), "endpoint.example") || !strings.Contains(string(raw), "answer_age_ms") {
-		t.Fatalf("warning must name the host and the answer age:\n%s", raw)
+	if bytes.Contains(raw, []byte("endpoint.example")) {
+		t.Fatalf("warning leaked the endpoint hostname:\n%s", raw)
 	}
 }
 
@@ -553,7 +572,7 @@ func TestBackgroundQueryIsBoundToCurrentRevision(t *testing.T) {
 	old := cache.revision
 	cache.mu.RUnlock()
 	cache.NetworkChanged()
-	if r := cache.startRefresh(cache.resolver, "network-a", "endpoint.example", old); r != nil {
+	if r, _ := cache.startRefresh(cache.resolver, "network-a", "endpoint.example", old); r != nil {
 		t.Fatal("a query of a replaced revision must not be registered")
 	}
 	if _, ok := cache.ofRevision([]net.IPAddr{{IP: net.ParseIP("192.0.2.1")}}, old); ok {

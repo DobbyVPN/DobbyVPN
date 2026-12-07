@@ -14,10 +14,10 @@ first_output=''
 reproducibility=''
 dependency_manifest=''
 metadata_output=''
+symbols_output=''
 source_repository='DobbyVPN/DobbyVPN'
 local_build=0
 single_build=0
-test_seams=0
 trusted_archive_source=0
 release_provenance_requested=0
 gradle_archive=''
@@ -38,12 +38,12 @@ while (($#)); do
     --reproducibility) reproducibility=${2:?missing --reproducibility value}; release_provenance_requested=1; shift 2 ;;
     --dependency-manifest) dependency_manifest=${2:?missing --dependency-manifest value}; release_provenance_requested=1; shift 2 ;;
     --metadata-output) metadata_output=${2:?missing --metadata-output value}; shift 2 ;;
+    --symbols-output) symbols_output=${2:?missing --symbols-output value}; shift 2 ;;
     --gradle-archive) gradle_archive=$2; shift 2 ;;
     --gradle-root) gradle_root=$2; shift 2 ;;
     --go-binary) go_binary=$2; shift 2 ;;
     --local) local_build=1; shift ;;
     --single-build) single_build=1; shift ;;
-    --test-seams) test_seams=1; shift ;;
     --trusted-archive-source) trusted_archive_source=1; shift ;;
     --source-repository) source_repository=$2; release_provenance_requested=1; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -61,10 +61,6 @@ source_root=$(cd -- "$source_root" && pwd -P)
   echo 'source tree must be a full lowercase Git tree identity' >&2
   exit 2
 }
-if [[ "$test_seams" == 1 && ( "$local_build" != 1 || -n "$source_sha" || -n "$source_tree" || "$trusted_archive_source" == 1 || "$release_provenance_requested" == 1 ) ]]; then
-  echo '--test-seams requires --local and cannot use source identities, archived/trusted source, or Release provenance outputs' >&2
-  exit 2
-fi
 if [[ "$local_build" == 1 && ( -n "$source_tree" || "$trusted_archive_source" == 1 ) ]]; then
   echo '--local cannot be combined with an archived source tree' >&2
   exit 2
@@ -210,10 +206,6 @@ go_path=${GOPATH:-}
 }
 unset GOROOT
 export GOPATH="$go_path" GOFLAGS='-trimpath -buildvcs=false' GOTOOLCHAIN='local'
-# Gradle owns the Go backend Exec tasks and overrides their environment. Pass
-# this explicit mode from the driver so only --local --test-seams adds the Go
-# build tag; inherited values cannot opt Release builds into test code.
-export DOBBYVPN_BUILD_LOCAL="$local_build" DOBBYVPN_BUILD_TEST_SEAMS="$test_seams"
 expected_go_version="go$(tr -d '[:space:]' < "$source_root/.go-version")"
 go_version=$("$go_bin" env GOVERSION | tee_stderr)
 [[ "$go_version" == "$expected_go_version" ]] || { echo 'Go version does not match .go-version' >&2; exit 2; }
@@ -359,6 +351,22 @@ python3 "$source_root/.github/scripts/dependency_fetch.py" retry --cwd "$source_
   --init-script "$source_root/.github/scripts/android/resolve_dependencies.gradle" \
   resolveDobbyDependencies --no-daemon --stacktrace
 
+write_symbol_bundle() {
+  local destination=$1
+  local build_root="$source_root/ui/android/app/build"
+  local kept="$build_root/generated/go-symbols/release"
+  local stripped="$build_root/generated/go-libs-stripped/release"
+  [[ -d "$kept" ]] || { echo "no unstripped ABI libs at $kept" >&2; exit 1; }
+  [[ -d "$stripped" ]] || { echo "no stripped ABI libs at $stripped" >&2; exit 1; }
+  python3 "$source_root/.github/scripts/release/symbol_manifest.py" create-android \
+    --product-root "$source_root" \
+    --go-libs "$kept" --stripped-libs "$stripped" \
+    --release-apk "$output" \
+    --output "$destination" --version "$version_name" \
+    --source-sha "$source_commit" --source-tree "$source_tree" \
+    --android-version-code "$version_code"
+}
+
 run_unsigned_build() {
   local cache=$1 tmp=$2 destination=$3 built
   export GOCACHE="$cache" GOTMPDIR="$tmp"
@@ -433,6 +441,9 @@ document = {
 manifest = Path(os.environ["METADATA_OUTPUT"])
 manifest.write_text(json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
 PY
+  if [[ -n "$symbols_output" ]]; then
+    write_symbol_bundle "$symbols_output"
+  fi
   echo "android_build_driver mode=single-build source_commit=$source_commit source_tree=$source_tree artifact=$output"
   exit 0
 fi

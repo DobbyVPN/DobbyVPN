@@ -176,7 +176,10 @@ func (c *nativeRuntime) Disconnect(ctx context.Context) error {
 	if cancel != nil {
 		cancel()
 	}
-	if err := c.waitForShutdown(ctx, done, "disconnect"); err != nil {
+	ended := log.StageBegin("disconnect", "native", "")
+	waitErr := c.waitForShutdown(ctx, done, "disconnect")
+	ended(internalRuntimeStageResult(waitErr))
+	if err := waitErr; err != nil {
 		return err
 	}
 	if c.app != nil {
@@ -249,15 +252,6 @@ func (c *nativeRuntime) terminalRunError(generation uint64) error {
 	return c.runErr
 }
 
-func (c *nativeRuntime) stateValue() lifecycleState {
-	if c == nil {
-		return stateFailed
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.state
-}
-
 func (c *nativeRuntime) generationValue() uint64 {
 	if c == nil {
 		return 0
@@ -283,7 +277,4 @@ func (c *nativeRuntime) Attach(ctx context.Context, generation uint64, address s
 }
 func (c *nativeRuntime) Detach(ctx context.Context, generation uint64) error {
 	return c.app.Engine.Detach(ctx, generation)
-}
-func (c *nativeRuntime) ProtocolParameters() (int, string) {
-	return c.app.RoutingConfig.RoutingTableID, c.app.UplinkInterface
 }

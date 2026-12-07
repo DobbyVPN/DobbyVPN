@@ -101,17 +101,6 @@ func (c *Cache) UseInterface(index int) error {
 	return nil
 }
 
-// AppleLinkResolver uses the native resolver scoped to a physical interface.
-// Its network owner supplies the before/after revision fence.
-func AppleLinkResolver(index int) Resolver {
-	return func(ctx context.Context, host string) ([]net.IPAddr, error) {
-		if index <= 0 || uint64(index) > math.MaxUint32 {
-			return nil, fmt.Errorf("invalid physical interface index %d", index)
-		}
-		return resolveAppleLink(ctx, index, host)
-	}
-}
-
 func resolveAppleLink(ctx context.Context, index int, host string) ([]net.IPAddr, error) {
 	type response struct {
 		addresses []net.IPAddr

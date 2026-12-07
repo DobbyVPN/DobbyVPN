@@ -26,12 +26,23 @@ struct DobbyVPNMacApp: App {
         WindowGroup {
             DobbyRootView(model: model)
                 .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
+                .onAppear { delegate.showMenuBar(model) }
         }
     }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var windowObserver: NSObjectProtocol?
+    private var menuBar: DobbyMenuBar?
+
+    /// The menu bar sock reads the window's model, so it starts with the first window and stays until Quit.
+    @MainActor
+    func showMenuBar(_ model: DobbySessionViewModel) {
+        guard menuBar == nil else { return }
+        let menuBar = DobbyMenuBar(model: model)
+        menuBar.install()
+        self.menuBar = menuBar
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let window = NSApp.keyWindow {

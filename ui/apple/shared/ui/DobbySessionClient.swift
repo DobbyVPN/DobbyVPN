@@ -109,6 +109,43 @@ func readSnapshot(
     }
 }
 
+/// macOS: a system extension request waits for the user's approval in System Settings.
+/// The window shows the step and its main button opens the pane (#586).
+public protocol DobbySystemApprovalProviding: DobbySessionClient {
+    var systemApprovalPending: Bool { get }
+    func openSystemApprovalSettings()
+}
+
+/// Polls the client for a pending System Settings approval, independently of
+/// the Go snapshot: the approval belongs to macOS, not to the session.
+@MainActor
+final class DobbySystemApprovalMonitor: ObservableObject {
+    @Published private(set) var pending = false
+    private let provider: DobbySystemApprovalProviding?
+    private var timer: Timer?
+
+    init(client: DobbySessionClient, interval: TimeInterval = 0.75) {
+        provider = client as? DobbySystemApprovalProviding
+        guard provider != nil else { return }
+        refresh()
+        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refresh() }
+        }
+    }
+
+    deinit { timer?.invalidate() }
+
+    func refresh() {
+        let value = provider?.systemApprovalPending ?? false
+        if value != pending { pending = value }
+    }
+
+    func openSettings() { provider?.openSystemApprovalSettings() }
+
+    /// While approval is pending the main button opens System Settings instead.
+    func title(replacing title: String) -> String { pending ? "Open System Settings" : title }
+}
+
 /// Native failure presentation for platforms whose transport may outlive the backend.
 public protocol DobbyDisconnectObserving: DobbySessionClient {
     var disconnectFailure: String { get }
@@ -144,6 +181,9 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
     public let logsUploadAvailable: Bool
     /// When the service retries a FAILED connection by itself; nil when no attempt is scheduled.
     public let nextRetryAt: Date?
+    /// This attempt's before/after public-address observations; nil while no
+    /// connection attempt record exists.
+    public let publicIP: DobbyPublicIP?
 
     /// Snapshot schema version this app understands; the Go service sends its own.
     public static let expectedProtocolVersion = 1
@@ -179,6 +219,7 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
         case canSwitch = "can_switch"
         case logsUploadAvailable = "logs_upload_available"
         case nextRetryAtUnixMs = "next_retry_at_unix_ms"
+        case publicIP = "public_ip"
     }
 
     public init(from decoder: Decoder) throws {
@@ -219,6 +260,7 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
         // Older services do not send it; a missing or non-positive value means no scheduled attempt.
         let nextRetryMs = try values.decodeIfPresent(Int64.self, forKey: .nextRetryAtUnixMs) ?? 0
         nextRetryAt = nextRetryMs > 0 ? Date(timeIntervalSince1970: TimeInterval(nextRetryMs) / 1000) : nil
+        publicIP = try values.decodeIfPresent(DobbyPublicIP.self, forKey: .publicIP)
     }
 
     public init(
@@ -226,7 +268,7 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
         configured: Bool, sourceURL: String, sourceError: String,
         activeProfile: DobbyProfile?, lastFailure: DobbyFailure?, recovering: Bool,
         networkGeneration: UInt64 = 0, vpnActive: Bool = false, canRetry: Bool = false,
-        nextRetryAt: Date? = nil
+        nextRetryAt: Date? = nil, publicIP: DobbyPublicIP? = nil
     ) {
         self.sessionID = sessionID
         self.sequence = sequence
@@ -252,6 +294,52 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
         canSwitch = false
         logsUploadAvailable = false
         self.nextRetryAt = nextRetryAt
+        self.publicIP = publicIP
+    }
+}
+
+public struct DobbyPublicIPMeasurement: Decodable, Sendable, Equatable {
+    public let state: String
+    public let value: String
+
+    public init(state: String, value: String) {
+        self.state = state
+        self.value = value
+    }
+
+    private enum CodingKeys: String, CodingKey { case state, value }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        state = try values.decodeIfPresent(String.self, forKey: .state) ?? ""
+        value = try values.decodeIfPresent(String.self, forKey: .value) ?? ""
+    }
+}
+
+/// The public-address observations of one connection attempt.
+public struct DobbyPublicIP: Decodable, Sendable, Equatable {
+    public let before: DobbyPublicIPMeasurement
+    public let after: DobbyPublicIPMeasurement
+}
+
+/// How one side of the public-address line is shown: the address, "…" while
+/// it is being measured, or "—" when it could not be measured or is not
+/// measured (for example while an automatic retry waits).
+public func publicIPDisplay(_ measurement: DobbyPublicIPMeasurement) -> String {
+    switch measurement.state {
+    case "observed": return measurement.value
+    case "measuring": return "…"
+    default: return "—"
+    }
+}
+
+/// The same side in words, for VoiceOver.
+public func publicIPSpoken(_ measurement: DobbyPublicIPMeasurement) -> String {
+    switch measurement.state {
+    case "observed": return measurement.value
+    case "measuring": return "Measuring…"
+    case "unavailable": return "Unavailable"
+    default: return "—"
     }
 }
 

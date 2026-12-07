@@ -49,6 +49,10 @@ runtime directory `/run/dobbyvpn/control.sock` and works without a desktop
 session. `DOBBYVPN_CONTROL_SOCKET` can still select an alternative Unix
 socket when needed.
 
+CLI snapshot results omit the subscription URL and report `source_url_set`
+as a Boolean instead. This indicates whether an accepted URL is retained,
+including while disconnected; it does not indicate an active VPN connection.
+
 Linux DEB installation starts the service when system policy permits. Upgrades
 preserve disabled and masked services. The first upgrade from the older 1.5.4
 package may re-enable a disabled, unmasked service because that package did
@@ -92,14 +96,19 @@ the current connection running. Failed loads offer **Retry**; **Stop** or
 the accepted URL and restores it when the app reopens. The startup log shows the
 version and commit. File and inline configuration remain available in the CLI.
 
+On Android, returning to the app brings an off-screen active profile into view.
+An already visible active row keeps its position, and ordinary foreground
+scrolling is not pinned to the active row. With no active connection, the list
+keeps its scroll position across background returns and Activity recreation.
+
 The VPN interface, routes and DNS stay active while DobbyVPN switches protocols.
 If a server becomes unreachable and VPN protection is still active, DobbyVPN
 retries the saved selection automatically. **Retry** starts the next attempt
 immediately. **Stop** cancels scheduled attempts and releases VPN protection.
 Existing application connections may need to reconnect after a transport failure.
 
-VPN DNS uses `9.9.9.9`, `1.1.1.1`, `2620:fe::fe` and
-`2606:4700:4700::1111`. Gateway hostnames use the underlying network's DNS.
+VPN DNS uses the IPv4 resolvers `9.9.9.9` and `1.1.1.1` on every platform;
+they also answer AAAA queries. Gateway hostnames use the underlying network's DNS.
 If that resolver temporarily fails, DobbyVPN can reuse a recent address for
 the VPN server from the same network.
 IPv4 and IPv6 application traffic are supported independently of the gateway's
@@ -131,8 +140,14 @@ On Linux and other desktop platforms, use `dobby-cli logs` to view diagnostics,
 `dobby-cli logs clear` hides earlier entries in the CLI view without removing
 retained diagnostics from exports. `DOBBY_CLI_LOG_PATH` selects the CLI log
 and its saved view boundary. Diagnostics use two destinations, each with current and previous
-generations (at most four retained files in total), rotating after 150 MB while preserving complete records. Product
-logs and exports remain unsanitized.
+generations (at most four retained files in total), rotating after 150 MB while preserving complete records.
+Go and the native GUI diagnostic writers redact network identifiers in messages
+and structured field values before persisting them. The Go diagnostic owner
+migrates historical log files on desktop; the Windows and macOS GUI writers only
+append and rotate their shared history. Android's first startup with the historical-log privacy
+fix removes older diagnostic history and cached share archives once; later
+restarts preserve newly recorded history. This does not remove log copies
+already saved outside the app. Treat exported diagnostics as private.
 
 When enabled by your provider, Upload in the log menu sends a complete compressed
 snapshot and shows a support reference after the server confirms it. You can
@@ -159,6 +174,10 @@ Windows MSI, a universal macOS PKG for Intel and Apple silicon, an Android APK, 
 unsigned iOS Xcode archive. These builds retain symbols and disable Go
 optimization and inlining for debugging. Prebuilt third-party libraries retain
 their upstream build settings.
+
+When building desktop packages from a source archive without Git metadata, pass
+`--source-sha` and `--source-tree` to `desktop_package.py build`. The tree identity
+can also be supplied as `SOURCE_TREE`; symbol bundles retain that identity.
 
 Desktop Debug installers replace the regular installation. Android Debug uses
 a separate app named **DobbyVPN Debug** and a development certificate; a later
@@ -192,6 +211,13 @@ name that cannot be resolved at connection time is ignored. Dropped traffic
 stays in the VPN, and the service log gets a warning with counts only.
 
 If a subscription is rejected, the error names the profile (its position in the file, counted from 1) and the field. A response that is not a DobbyVPN subscription (HTML, JSON, YAML, a base64 list or a single share link such as `vless://`) is reported as such; it is not converted. Unknown `[[Outline]]` fields, a non-string `DisguisePrefix`, and a `WebSocketPath` without `WebSocket = true` do not reject the subscription; they are written to the service log as warnings.
+
+On Apple, Android, and Windows, subscription-load error dialogs use safe
+subscription labels and redact nested network identifiers. Copy preserves the
+complete safe diagnostic rather than the truncated display text. HTTP statuses
+and failure categories remain available without exposing subscription links.
+Capitalized hostname suffixes are redacted too; qualified failure names ending in
+`Error` or `Exception`, such as `net.OpError`, remain readable.
 
 **Connection variants** (automatic first-working selection and failover)
 ```toml
@@ -256,6 +282,7 @@ ends that generation. Session commands always emit JSON.
 | 2 | Wrong command line or options, or a rejected configuration source. |
 | 3 | The Dobby VPN service is unavailable: it is stopped, not installed, or access to it was denied. The message names the check to run, and JSON commands print the failure code `SERVICE_UNAVAILABLE`. |
 | 4 | The operation failed, including timeouts and failures reported by the service. |
+| 5 | The service rejected the caller's authorization (`PERMISSION_DENIED`). For installed-user-pinned services, run as the user Dobby VPN was installed for, without sudo or another account. Unpinned headless Linux services still allow root. |
 | 8 | Conflict: the accepted configuration or the session generation changed; take a new `snapshot` and retry. |
 
 The command line is checked before anything is written or connected, so a typo
@@ -355,6 +382,18 @@ supported.
 ## macOS package signing
 
 From 1.5.17, the distributed Release and Debug installers use Developer ID signing and Apple notarization. The Debug package includes symbols. For live debugger attachment, use a development-signed build with the debugging entitlement.
+
+## Pull request reviews
+
+Ready (non-draft) pull requests receive an automated review pass once CI checks
+complete:
+
+- **`critic: passed`:** No blocking defects were found on the current head
+  commit. Pushing a new commit clears this label until the updated commit is
+  reviewed.
+- **`critic: needs fixes`:** One or more blocking defects were flagged in the
+  review comment. Pushing fixes triggers a follow-up review that updates the
+  label automatically.
 
 ## References:
 * 1. [Connection Prefix Disguises](https://developers.google.com/outline/docs/guides/service-providers/prefixing)

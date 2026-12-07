@@ -4,11 +4,10 @@ import UIKit
 
 struct DobbyShareSheet: UIViewControllerRepresentable {
     let url: URL?
-    var text: String? = nil
     var onControllerCreated: () -> Void = {}
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        let controller = UIActivityViewController(activityItems: text.map { [$0] } ?? url.map { [$0] } ?? [], applicationActivities: nil)
+        let controller = UIActivityViewController(activityItems: url.map { [$0] } ?? [], applicationActivities: nil)
         onControllerCreated()
         return controller
     }
@@ -37,19 +36,6 @@ final class DobbyMacSharePresenter: NSObject, @preconcurrency NSSharingServicePi
         self.reportError = reportError
         super.init()
         Self.live[ObjectIdentifier(self)] = self
-    }
-
-    init(text: String, reportError: @escaping (String) -> Void) {
-        self.url = nil
-        self.item = text
-        self.reportError = reportError
-        super.init()
-        Self.live[ObjectIdentifier(self)] = self
-    }
-
-    static func present(text: String, reportError: @escaping (String) -> Void) {
-        let presenter = DobbyMacSharePresenter(text: text, reportError: reportError)
-        presenter.present(in: (NSApp.keyWindow ?? NSApp.mainWindow)?.contentView)
     }
 
     static func present(url: URL, reportError: @escaping (String) -> Void) {
@@ -108,7 +94,6 @@ final class DobbyMacSharePresenter: NSObject, @preconcurrency NSSharingServicePi
 final class DobbyLogTextView: UITextView, UIGestureRecognizerDelegate {
     var onSendLogs: () -> Void = {}
     var onShowMenu: () -> Void = {}
-    var onMenuGestureObservation: (String) -> Void = { _ in }
     var onClear: () -> Void = {}
     var onAccessibilityScroll: () -> Void = {}
     var preservesReadingPosition = false
@@ -149,16 +134,10 @@ final class DobbyLogTextView: UITextView, UIGestureRecognizerDelegate {
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
         let nativeTap = other as? UITapGestureRecognizer
         let sameView = other.view === self
-        let descendant = other.view?.isDescendant(of: self) == true
-        let priority = nativeTap != nil && sameView
-        onMenuGestureObservation("phase=arbitration other=\(String(describing: type(of: other))) " +
-            "view=\(other.view.map { String(describing: type(of: $0)) } ?? "nil") " +
-            "taps=\(nativeTap?.numberOfTapsRequired ?? -1) same_view=\(sameView) descendant=\(descendant) priority=\(priority)")
-        return priority
+        return nativeTap != nil && sameView
     }
 
     @objc private func showLogsMenu(_ gesture: UITapGestureRecognizer) {
-        onMenuGestureObservation("phase=recognized state=\(gesture.state.rawValue) taps=\(gesture.numberOfTapsRequired)")
         onShowMenu()
     }
 
@@ -184,27 +163,42 @@ final class DobbyLogTextView: UITextView, UIGestureRecognizerDelegate {
         accessibilityLabel = NSLocalizedString("Connection logs", comment: "")
     }
 
-    override var accessibilityElements: [Any]? {
-        get {
-            var visible: [String: IOSLogRecordAccessibilityElement] = [:]
-            let elements = visibleIOSLogRecordFragments(in: self).map { fragment in
-                let suffix = fragment.isWholeRecord ? "" : ".fragment.\(fragment.offset).\(fragment.length)" +
-                    (fragment.isFullyVisible ? "" : ".partial")
-                let identifier = "logs.record." + fragment.recordID + suffix
-                let element = recordElements[identifier] ?? IOSLogRecordAccessibilityElement(accessibilityContainer: self)
-                element.logView = self
-                element.accessibilityIdentifier = identifier
-                element.accessibilityLabel = fragment.text
-                element.accessibilityTraits = .staticText
-                element.accessibilityFrame = UIAccessibility.convertToScreenCoordinates(fragment.frame, in: self)
-                element.accessibilityCustomActions = accessibilityCustomActions
-                visible[identifier] = element
-                return element
-            }
-            recordElements = visible
-            return elements
+    private func logRecordAccessibilityElements() -> [IOSLogRecordAccessibilityElement] {
+        var visible: [String: IOSLogRecordAccessibilityElement] = [:]
+        let elements = visibleIOSLogRecordFragments(in: self).map { fragment in
+            let suffix = fragment.isWholeRecord ? "" : ".fragment.\(fragment.offset).\(fragment.length)" +
+                (fragment.isFullyVisible ? "" : ".partial")
+            let identifier = "logs.record." + fragment.recordID + suffix
+            let element = recordElements[identifier] ?? IOSLogRecordAccessibilityElement(accessibilityContainer: self)
+            element.logView = self
+            element.accessibilityIdentifier = identifier
+            element.accessibilityLabel = fragment.text
+            element.accessibilityTraits = .staticText
+            element.accessibilityFrame = UIAccessibility.convertToScreenCoordinates(fragment.frame, in: self)
+            element.accessibilityCustomActions = accessibilityCustomActions
+            visible[identifier] = element
+            return element
         }
+        recordElements = visible
+        return elements
+    }
+
+    // Every container entry point serves the record elements; UIKit's own
+    // paragraph elements lay out the whole text on the main thread per query.
+    override var accessibilityElements: [Any]? {
+        get { logRecordAccessibilityElements() }
         set { super.accessibilityElements = newValue }
+    }
+
+    override func accessibilityElementCount() -> Int { logRecordAccessibilityElements().count }
+
+    override func accessibilityElement(at index: Int) -> Any? {
+        let elements = logRecordAccessibilityElements()
+        return index >= 0 && index < elements.count ? elements[index] : nil
+    }
+
+    override func index(ofAccessibilityElement element: Any) -> Int {
+        logRecordAccessibilityElements().firstIndex { $0 === element as AnyObject } ?? NSNotFound
     }
 
     var accessibilityViewportText: String {
@@ -296,7 +290,6 @@ struct DobbyLogView: UIViewRepresentable {
     let clear: Int
     let onSendLogs: () -> Void
     var onShowMenu: () -> Void = {}
-    var onMenuGestureObservation: (String) -> Void = { _ in }
     let onClear: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -322,7 +315,6 @@ struct DobbyLogView: UIViewRepresentable {
         if let logView = view as? DobbyLogTextView {
             logView.onSendLogs = onSendLogs
             logView.onShowMenu = onShowMenu
-            logView.onMenuGestureObservation = onMenuGestureObservation
             logView.onClear = onClear
             logView.onAccessibilityScroll = { [weak coordinator, weak logView] in
                 guard let logView else { return }
@@ -483,13 +475,7 @@ struct DobbyLogView: NSViewRepresentable {
     let interactive: Bool
     let onSendLogs: () -> Void
     var onUploadLogs: (() -> Void)? = nil
-    /// The last upload for "Copy last reference (…)", and what copying it does.
-    var lastUpload: DobbyUploadReference? = nil
-    var onCopyLastReference: (String) -> Void = { _ in }
     let onClear: () -> Void
-    var onReadingPositionRestored: (MacLogRestoreObservation) -> Void = { _ in }
-    var onReadingPositionCaptured: (MacLogReadingAnchor) -> Void = { _ in }
-    var onAccessibilityObservation: (MacLogAccessibilityObservation) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -557,9 +543,6 @@ struct DobbyLogView: NSViewRepresentable {
         let coordinator = context.coordinator
         view.onSendLogs = onSendLogs
         view.onUploadLogs = onUploadLogs
-        view.lastUpload = lastUpload
-        view.onCopyLastReference = onCopyLastReference
-        view.onAccessibilityObservation = onAccessibilityObservation
         view.onClear = { [weak coordinator] in
             coordinator?.resetForClear()
             onClear()
@@ -638,9 +621,7 @@ struct DobbyLogView: NSViewRepresentable {
                 viewportBottom: scroll.contentView.bounds.maxY,
                 contentHeight: scroll.documentView?.bounds.height ?? 0
             )
-            let anchor = atBottom ? nil : captureMacLogReadingAnchor(scroll)
-            if let anchor { parent.onReadingPositionCaptured(anchor) }
-            observeUserScroll(atBottom: atBottom, anchor: anchor)
+            observeUserScroll(atBottom: atBottom, anchor: atBottom ? nil : captureMacLogReadingAnchor(scroll))
         }
 
         func observeUserScroll(atBottom: Bool, anchor: MacLogReadingAnchor?) {
@@ -698,9 +679,7 @@ struct DobbyLogView: NSViewRepresentable {
                 guard let scroll, !self.updating, !self.interacting, !self.desiredFollowing,
                       self.gestureGeneration == scheduledGeneration,
                       let anchor = self.readingAnchor else { return }
-                if let observation = restoreMacLogReadingAnchor(anchor, in: scroll) {
-                    self.parent.onReadingPositionRestored(observation)
-                }
+                _ = restoreMacLogReadingAnchor(anchor, in: scroll)
             }
         }
 
@@ -743,41 +722,26 @@ func captureMacLogReadingAnchor(_ scroll: NSScrollView) -> MacLogReadingAnchor? 
         viewportY: line.minY + view.textContainerOrigin.y - scroll.contentView.bounds.minY)
 }
 
-struct MacLogRestoreObservation {
-    let anchor: MacLogReadingAnchor
-    let previousOrigin: CGPoint
-    let restoredOrigin: CGPoint
-    let viewportSize: CGSize
-    let contentSize: CGSize
-}
-
 @discardableResult
-func restoreMacLogReadingAnchor(_ anchor: MacLogReadingAnchor, in scroll: NSScrollView) -> MacLogRestoreObservation? {
+func restoreMacLogReadingAnchor(_ anchor: MacLogReadingAnchor, in scroll: NSScrollView) -> Bool {
     guard let view = scroll.documentView as? NSTextView, let storage = view.textStorage,
           let layout = view.layoutManager, let container = view.textContainer,
           let range = logRecordRange(anchor.recordID, in: storage),
-          anchor.characterOffset >= 0, anchor.characterOffset < range.length else { return nil }
+          anchor.characterOffset >= 0, anchor.characterOffset < range.length else { return false }
     layout.ensureLayout(for: container)
     let character = (storage.string as NSString).rangeOfComposedCharacterSequence(at: range.location + anchor.characterOffset).location
     let glyph = layout.glyphIndexForCharacter(at: character)
-    guard glyph < layout.numberOfGlyphs else { return nil }
+    guard glyph < layout.numberOfGlyphs else { return false }
     let line = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
     let maxY = max(0, view.bounds.height - scroll.contentView.bounds.height)
     let y = min(max(line.minY + view.textContainerOrigin.y - anchor.viewportY, 0), maxY)
-    guard abs(scroll.contentView.bounds.minY - y) > 0.5 else { return nil }
+    guard abs(scroll.contentView.bounds.minY - y) > 0.5 else { return false }
     let previous = scroll.contentView.bounds.origin
     scroll.contentView.scroll(to: NSPoint(x: previous.x, y: y))
     scroll.reflectScrolledClipView(scroll.contentView)
-    let restored = scroll.contentView.bounds.origin
-    guard abs(restored.y - previous.y) > 0.5 else { return nil }
-    return MacLogRestoreObservation(anchor: anchor, previousOrigin: previous, restoredOrigin: restored,
-                                    viewportSize: scroll.contentView.bounds.size, contentSize: view.bounds.size)
+    return abs(scroll.contentView.bounds.origin.y - previous.y) > 0.5
 }
 #endif
-
-func resetLogFollowingForClear(following: Binding<Bool>) {
-    following.wrappedValue = true
-}
 
 func shouldFollowLogUpdates(viewportBottom: CGFloat, contentHeight: CGFloat) -> Bool {
     viewportBottom >= contentHeight - 24
@@ -849,12 +813,51 @@ private let logTimeFormat: DateFormatter = {
     return format
 }()
 
+let logDisplayEntryLimit = 200
+let logDisplayScalarLimit = 32_768
+let logDisplayTruncationMarker = "\n[Display truncated; the complete record stays in the log files and in Send logs.]"
+
+/// The records the log view draws: at most `logDisplayEntryLimit` records and
+/// `logDisplayScalarLimit` message scalars. A newest record longer than the whole
+/// budget is cut on a Character boundary inside the budget and marked. The stored
+/// record and the files are untouched; the full history stays in the log files
+/// and in the `Send logs` export.
+func logDisplayEntries(_ entries: [DobbyLogEntry]) -> [DobbyLogEntry] {
+    var kept = Array(entries.suffix(logDisplayEntryLimit))
+    var scalars = kept.reduce(0) { $0 + $1.message.unicodeScalars.count }
+    while scalars > logDisplayScalarLimit, kept.count > 1 {
+        scalars -= kept.removeFirst().message.unicodeScalars.count
+    }
+    guard scalars > logDisplayScalarLimit, let newest = kept.last else { return kept }
+    let budget = max(0, logDisplayScalarLimit - logDisplayTruncationMarker.unicodeScalars.count)
+    kept[kept.count - 1] = DobbyLogEntry(
+        id: newest.id, timestamp: newest.timestamp, level: newest.level, source: newest.source,
+        message: logDisplayPrefix(newest.message, scalars: budget) + logDisplayTruncationMarker,
+        raw: newest.raw, date: newest.date
+    )
+    return kept
+}
+
+/// The longest Character-aligned prefix of `message` that fits in `budget`
+/// Unicode scalars, so a combining sequence is never split from its base.
+private func logDisplayPrefix(_ message: String, scalars budget: Int) -> String {
+    var used = 0
+    var end = message.startIndex
+    for index in message.indices {
+        let character = message[index]
+        if used + character.unicodeScalars.count > budget { return String(message[..<end]) }
+        used += character.unicodeScalars.count
+        end = message.index(after: index)
+    }
+    return message
+}
+
 func logText(_ entries: [DobbyLogEntry]) -> NSAttributedString {
     let output = NSMutableAttributedString(string: "")
     let paragraph = NSMutableParagraphStyle()
     // Extra space goes below each line so a line's text starts at the top of its fragment.
     paragraph.lineSpacing = 3
-    for entry in entries {
+    for entry in logDisplayEntries(entries) {
         let start = output.length
         let time = entry.date.map(logTimeFormat.string) ?? entry.timestamp
         if !time.isEmpty {

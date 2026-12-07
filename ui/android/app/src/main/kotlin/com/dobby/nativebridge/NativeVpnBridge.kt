@@ -4,13 +4,13 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.VpnService
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import android.util.Log
 import com.dobby.ui.MainActivity
 import com.dobby.presentation.ConsentLaunchQueue
+import com.dobby.presentation.DiagnosticRedaction
 import com.dobby.presentation.ServiceReadinessQueue
 import com.dobby.presentation.PreparationDelivery
 import java.io.File
@@ -27,7 +27,6 @@ import org.json.JSONObject
  */
 object NativeVpnBridge {
     private const val CONSENT_LAUNCH_NOT_REQUESTED = "NOT_REQUESTED"
-    private const val CONSENT_LAUNCH_QUEUED = "QUEUED"
     private const val CONSENT_LAUNCH_STARTED = "STARTED"
     private const val CONSENT_LAUNCH_RETURNED = "RETURNED"
     private const val CONSENT_LAUNCH_FAILED = "FAILED"
@@ -297,13 +296,13 @@ object NativeVpnBridge {
                         IOException(failure ?: "Go logger returned no diagnostic flush result"))
                 }
             }
-            val metadata = JSONObject().put("app_version", com.dobby.vpn.BuildConfig.VERSION_NAME)
-                .put("source_commit", com.dobby.vpn.BuildConfig.PROJECT_REPOSITORY_COMMIT)
-                .put("platform", "Android ${Build.VERSION.RELEASE}")
-                .put("captured_at", java.time.Instant.now().toString())
-                .put("native_diagnostics_unavailable", nativeDiagnosticsUnavailable())
+            val header = diagnosticExportHeader(
+                com.dobby.vpn.BuildConfig.VERSION_NAME,
+                com.dobby.vpn.BuildConfig.PROJECT_REPOSITORY_COMMIT,
+                nativeDiagnosticsUnavailable(),
+            )
             val paths = diagnosticPaths(context).lineSequence().filter(String::isNotBlank).map(::File).toList()
-            archive.outputStream().use { writeDiagnosticArchive(it, paths, metadata) }
+            archive.outputStream().use { writeDiagnosticArchive(it, paths, header) }
             return archive
         } catch (failure: Throwable) {
             try { deleteLogExport(context, archive) } catch (cleanup: Throwable) { failure.addSuppressed(cleanup) }
@@ -396,9 +395,9 @@ object NativeVpnBridge {
                 .put("source_commit", com.dobby.vpn.BuildConfig.PROJECT_REPOSITORY_COMMIT)
                 .put("build_configuration", com.dobby.vpn.BuildConfig.BUILD_TYPE)
                 .put("event", event)
-                .put("message", message)
+                .put("message", DiagnosticRedaction.redact(message))
                 .apply {
-                    if (failure != null) put("error_detail", stackTrace(failure))
+                    if (failure != null) put("error_detail", DiagnosticRedaction.redactFailure(failure))
                 }
                 .toString()
             if (serviceRecord) {
@@ -448,8 +447,6 @@ object NativeVpnBridge {
             emit("Native diagnostic fallback id=$id kind=$kind part=${index + 1}/$parts utf8_base64=$encoded")
         }
     }
-
-    private fun stackTrace(failure: Throwable): String = failure.stackTraceToString()
 
     private fun isoTimestamp(): String =
         SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", Locale.US).apply {

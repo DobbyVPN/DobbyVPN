@@ -22,11 +22,9 @@ import (
 // sessionapi/runtime. The session manager owns the externally meaningful
 // state and generation; this type only tracks local resource cleanup.
 type nativeRuntime struct {
-	tun        io.ReadWriteCloser
-	engine     *tunnel.Engine
-	networkRef sessionapi.SessionRef
-	// cleanupErr retains the failed rollback for a repeated Disconnect call.
-	cleanupErr        error
+	tun               io.ReadWriteCloser
+	engine            *tunnel.Engine
+	networkRef        sessionapi.SessionRef
 	state             lifecycleState
 	tunOwned          bool
 	tunCloseAttempted bool
@@ -100,14 +98,12 @@ func (c *nativeRuntime) connectLocked(ctx context.Context) (err error) {
 		return lifecycleBusyError(c.state)
 	}
 	c.state = statePreparing
-	c.cleanupErr = nil
 	c.tunOwned = false
 	c.tunCloseAttempted = false
 	c.tunCloseErr = nil
 	fail := func(cause error) error {
 		c.state = stateFailed
 		cleanupErr := c.cleanupResourcesLocked(sessionapi.CleanupContext(ctx))
-		c.cleanupErr = cleanupErr
 		return errors.Join(cause, cleanupErr)
 	}
 	if c.connectWasCanceled() {
@@ -204,8 +200,9 @@ func (c *nativeRuntime) disconnectLocked(ctx context.Context) error {
 	}
 	c.state = stateStopping
 
+	ended := log.StageBegin("disconnect", "native", "")
 	err := c.cleanupResourcesLocked(sessionapi.CleanupContext(ctx))
-	c.cleanupErr = err
+	ended(internalRuntimeStageResult(err))
 	if err != nil {
 		c.state = stateFailed
 	} else {
@@ -217,19 +214,9 @@ func (c *nativeRuntime) disconnectLocked(ctx context.Context) error {
 	return err
 }
 
-func (c *nativeRuntime) stateValue() lifecycleState {
-	if c == nil {
-		return stateFailed
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.state
-}
-
 func (c *nativeRuntime) Attach(ctx context.Context, generation uint64, address string, cache *dnscache.Cache, bypass *tunnel.BypassPolicy) error {
 	return c.engine.Attach(ctx, generation, address, cache, bypass)
 }
 func (c *nativeRuntime) Detach(ctx context.Context, generation uint64) error {
 	return c.engine.Detach(ctx, generation)
 }
-func (c *nativeRuntime) ProtocolParameters() (int, string) { return 0, "" }

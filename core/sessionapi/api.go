@@ -6,6 +6,7 @@ package sessionapi
 
 import (
 	"context"
+	"core/diagnostics"
 	"core/iprange"
 	"core/log"
 	"core/protocol"
@@ -52,6 +53,7 @@ const (
 	FailureMalformedConfig FailureCode = "MALFORMED_CONFIG"
 	FailureProbe           FailureCode = "PROBE_FAILED"
 	FailurePlatform        FailureCode = "PLATFORM_FAILED"
+	FailureNoNetwork       FailureCode = "NO_NETWORK"
 	FailureRuntime         FailureCode = "RUNTIME_FAILED"
 	FailureCanceled        FailureCode = "CANCELED"
 	FailureInternal        FailureCode = "INTERNAL"
@@ -126,8 +128,6 @@ type StartTarget struct {
 	Index          int
 	ReplaceCurrent bool
 	Digest         string
-	// Nil reuses the accepted configuration; non-nil replaces it before AUTO_SELECT startup.
-	Source []byte
 }
 
 // Selection identifies a target within one immutable configuration inventory.
@@ -207,10 +207,35 @@ type SnapshotResult struct {
 	Recovering          bool
 	PrimaryAction       string
 
+	// PublicIP carries this attempt's before/after public-address observations;
+	// nil when no attempt record exists.
+	PublicIP *PublicIP
+
 	ServiceRestorePending bool
 	// NextRetryAt is when a FAILED session with its tunnel kept retries by
 	// itself; zero when no automatic retry is scheduled.
 	NextRetryAt time.Time
+}
+
+// PublicIP observation states. A measurement starts in PublicIPMeasuring and
+// settles to PublicIPObserved or PublicIPUnavailable; "" means not measured yet.
+const (
+	PublicIPMeasuring   = "measuring"
+	PublicIPObserved    = "observed"
+	PublicIPUnavailable = "unavailable"
+)
+
+// PublicIPMeasurement is one observation of the public address. Value is set
+// only when State is PublicIPObserved.
+type PublicIPMeasurement struct {
+	State string
+	Value string
+}
+
+// PublicIP holds the before/after observations of one connection attempt.
+type PublicIP struct {
+	Before PublicIPMeasurement
+	After  PublicIPMeasurement
 }
 
 // SessionRef is passed to every platform/runtime operation.  It prevents a
@@ -264,6 +289,15 @@ type ProbingLease interface {
 	ProbeNow(reason string)
 }
 
+// ProxyLease is implemented by runtimes whose lease exposes the connected
+// tunnel's authenticated local SOCKS endpoint. The manager observes the public
+// address through that endpoint, so the value is the VPN egress on every
+// platform, including iOS where the provider's own sockets bypass its tunnel.
+type ProxyLease interface {
+	RuntimeLease
+	ProxyAddr() string
+}
+
 // PlatformAdapter owns platform permission and callback registration for one
 // network generation. PrepareTunnel is called once per VPN activation.
 // ProtectSocket is exposed here so implementations can make failure fatal for
@@ -305,16 +339,17 @@ type ManagerOptions struct {
 }
 
 type Manager struct {
-	restoreLoader ConfigLoader
-	protection    DesktopProtection
-	runtime       Runtime
-	platform      PlatformAdapter
-	loader        ConfigLoader
-	sourceStore   SourceStore
-	now           func() time.Time
-	afterFunc     func(time.Duration, func()) func() bool
-	initErr       error
-	session       *session
+	restoreLoader  ConfigLoader
+	protection     DesktopProtection
+	runtime        Runtime
+	platform       PlatformAdapter
+	loader         ConfigLoader
+	sourceStore    SourceStore
+	now            func() time.Time
+	afterFunc      func(time.Duration, func()) func() bool
+	lookupPublicIP publicIPLookup
+	initErr        error
+	session        *session
 }
 
 const (
@@ -345,6 +380,7 @@ type session struct {
 	id           string
 	state        State
 	generation   uint64
+	attemptID    string
 	loaded       profileInventory
 	logsEndpoint string
 	sourceError  string
@@ -379,6 +415,7 @@ type session struct {
 
 	probeGeneration uint64
 	prober          ProbingLease
+	publicIP        *PublicIP
 
 	autoRetryCount      int
 	autoRetryToken      uint64
@@ -722,21 +759,6 @@ func (m *Manager) start(requestCtx context.Context, sessionID string, expectedSe
 	if contextErr := requestCtx.Err(); contextErr != nil {
 		return StartResult{}, failureWithCause(FailureCanceled, "start was canceled before it was accepted", contextErr)
 	}
-	// A GUI submits its changed source with Start. Configuration is accepted
-	// before tunnel startup, so it remains available if this attempt fails.
-	// Clear Source before storing the target for health recovery.
-	source := target.Source
-	target.Source = nil
-	if source != nil {
-		if target.Mode != AutoSelect {
-			return StartResult{}, failure(FailureInvalidArgument, "a source can only be started with AUTO_SELECT")
-		}
-		configured, configureErr := m.Configure(requestCtx, sessionID, expectedSequence, source)
-		if configureErr != nil {
-			return StartResult{}, configureErr
-		}
-		expectedSequence = configured.Sequence
-	}
 	if setupErr := s.lockAfterProtectionSetup(requestCtx); setupErr != nil {
 		return StartResult{}, setupErr
 	}
@@ -753,7 +775,7 @@ func (m *Manager) start(requestCtx context.Context, sessionID string, expectedSe
 		return StartResult{}, failure(FailureNotConfigured, "configure a session before starting it")
 	}
 	if canRetry(s) {
-		result, err = m.retryLocked(requestCtx, s, target, source != nil)
+		result, err = m.retryLocked(requestCtx, s, target)
 		if err == nil {
 			s.acceptStartLocked(restoreEpoch)
 		}
@@ -793,6 +815,9 @@ func (m *Manager) start(requestCtx context.Context, sessionID string, expectedSe
 	s.generation++
 	generation := s.generation
 	s.startOriginGeneration = generation
+	attempt := diagnostics.NewAttemptID()
+	s.attemptID = attempt
+	diagnostics.SetAttemptID(attempt)
 	// Accepted work outlives the request and is canceled by Stop or recovery.
 	ctx, cancel := context.WithCancel(context.WithoutCancel(requestCtx))
 	s.cleanupBudget = &cleanupBudget{}
@@ -805,11 +830,19 @@ func (m *Manager) start(requestCtx context.Context, sessionID string, expectedSe
 	s.lastConnectedAt = time.Time{}
 	s.hasConnectedAt = false
 	m.resetAutoRetryLocked(s)
+	// A fresh observation record per user action; automatic continuations keep
+	// theirs. An OS restore starts with no reliable direct vantage point, so it
+	// records the before value as unavailable instead of delaying preparation.
+	before := PublicIPMeasuring
+	if restoreEpoch != nil {
+		before = PublicIPUnavailable
+	}
+	s.publicIP = &PublicIP{Before: PublicIPMeasurement{State: before}}
 	s.state = StateProbing
 	m.appendLocked(s)
 	result = StartResult{Generation: generation, Sequence: s.sequence}
 	s.mu.Unlock()
-	go m.runStart(ctx, s, generation, target) // #nosec G118 -- generation work intentionally outlives the initiating request and owns its cancel function.
+	go m.runStart(ctx, s, attempt, generation, target) // #nosec G118 -- generation work intentionally outlives the initiating request and owns its cancel function.
 	return result, nil
 }
 
@@ -834,8 +867,8 @@ func validateStartTarget(s *session, target StartTarget) error {
 	return nil
 }
 
-func (m *Manager) retryLocked(requestCtx context.Context, s *session, target StartTarget, suppliedSource bool) (StartResult, error) {
-	if suppliedSource || target.ReplaceCurrent || target.Mode != s.activeTarget.Mode ||
+func (m *Manager) retryLocked(requestCtx context.Context, s *session, target StartTarget) (StartResult, error) {
+	if target.ReplaceCurrent || target.Mode != s.activeTarget.Mode ||
 		(target.Mode == ProfileIndex && target.Index != s.activeTarget.Index) ||
 		(target.Digest != "" && target.Digest != s.activeInventory.digest) {
 		return StartResult{}, failure(FailureConflict, "retry requires the saved active selection")
@@ -844,6 +877,9 @@ func (m *Manager) retryLocked(requestCtx context.Context, s *session, target Sta
 		return StartResult{}, err
 	}
 	m.resetAutoRetryLocked(s)
+	// A user Retry starts a fresh record; the automatic retry below keeps the
+	// record of the connection it continues.
+	s.publicIP = &PublicIP{Before: PublicIPMeasurement{State: PublicIPMeasuring}}
 	generation := m.restartFailedLocked(s)
 	return StartResult{Generation: generation, Sequence: s.sequence}, nil
 }
@@ -852,9 +888,9 @@ func (m *Manager) retryLocked(requestCtx context.Context, s *session, target Sta
 // kept network. Retry and the automatic retry both use it.
 func (m *Manager) restartFailedLocked(s *session) uint64 {
 	s.recoveryCount, s.recoveryOriginGeneration = 0, 0
-	ctx, generation := m.beginAttemptLocked(s, s.activeTarget)
+	ctx, generation, attempt := m.beginAttemptLocked(s, s.activeTarget)
 	s.startOriginGeneration = generation
-	go m.runStart(ctx, s, generation, s.activeTarget)
+	go m.runStart(ctx, s, attempt, generation, s.activeTarget)
 	return generation
 }
 
@@ -914,6 +950,7 @@ func (m *Manager) Stop(ctx context.Context, sessionID string, generation uint64)
 	if stopGenerationInactive(s, generation) {
 		return StopResult{}, failure(FailureStaleGeneration, "generation is no longer active")
 	}
+	log.StageMark("cancel", "stop-requested", s.attemptID, "")
 	s.restoreEpoch++
 	m.resetAutoRetryLocked(s)
 	s.cancelProtectedFetchLocked()
@@ -1164,8 +1201,13 @@ func (m *Manager) prepareNetwork(ctx context.Context, s *session) error {
 }
 
 // runStart owns acquisition and cleanup, including canceled late callbacks.
-func (m *Manager) runStart(ctx context.Context, s *session, generation uint64, target StartTarget) {
+func (m *Manager) runStart(ctx context.Context, s *session, attempt string, generation uint64, target StartTarget) {
+	ended := log.StageBegin("connect", "connect", attempt)
+	defer func() { ended(connectOutcome(s, generation)) }()
 	ctx = context.WithValue(ctx, cleanupBudgetKey{}, s.cleanupBudget)
+	// Measure before the tunnel takes over routing, so the "before" value can
+	// never be observed through the VPN egress.
+	m.measurePublicIPBefore(ctx, s)
 	if err := m.prepareNetwork(ctx, s); err != nil {
 		m.finish(s, generation, err)
 		return
@@ -1203,6 +1245,7 @@ func (m *Manager) runStart(ctx context.Context, s *session, generation uint64, t
 		}
 		if err == nil && ctx.Err() == nil {
 			if m.advanceConnected(s, generation, &profile.Summary, lease) {
+				m.startPublicIPAfter(ctx, s, lease)
 				m.waitForAttemptEnd(ctx, s, generation, lease)
 				m.finish(s, generation, nil)
 				return
@@ -1364,6 +1407,7 @@ func (m *Manager) finish(s *session, generation uint64, cause error) {
 		s.state, s.active, s.lastFailure = StateFailed, nil, FailureCleanup
 		s.lastFailureMessage = errorMessage(errors.Join(cause, cleanupErr))
 		s.cleanupDone = false
+		s.publicIP = nil
 		m.appendLocked(s)
 		return
 	}
@@ -1384,6 +1428,7 @@ func (m *Manager) finish(s *session, generation uint64, cause error) {
 		s.pending = nil
 		s.recovering, s.restartAfterCleanup = false, false
 		s.recoveryOriginGeneration, s.startOriginGeneration = 0, 0
+		s.publicIP = nil
 		m.appendLocked(s)
 		return
 	}
@@ -1395,9 +1440,12 @@ func (m *Manager) finish(s *session, generation uint64, cause error) {
 			s.pending = nil
 			s.recoveryCount = 0
 			s.activeInventory.retainPolicy(log.DesktopTunnelPolicyKey)
+			// A user switch is a new user action: it starts a fresh record. A
+			// health-recovery restart keeps the current connection's record.
+			s.publicIP = &PublicIP{Before: PublicIPMeasurement{State: PublicIPMeasuring}}
 		}
-		ctx, next := m.beginAttemptLocked(s, target)
-		go m.runStart(ctx, s, next, target)
+		ctx, next, attempt := m.beginAttemptLocked(s, target)
+		go m.runStart(ctx, s, attempt, next, target)
 		return
 	}
 	m.finishProtectedFailureLocked(s, cause)
@@ -1435,6 +1483,15 @@ func (m *Manager) finishProtectedFailureLocked(s *session, cause error) {
 	s.recovering, s.recoveryOriginGeneration = false, 0
 	s.failureAfterCleanup, s.failureMessageAfterCleanup = "", ""
 	m.scheduleAutoRetryLocked(s, cause)
+	if s.autoRetryAt.IsZero() {
+		// No continuation is scheduled, so the attempt is over and its
+		// observations must not present as the current connection's values.
+		s.publicIP = nil
+	} else if s.publicIP != nil {
+		// The record is kept for the scheduled continuation, but the dead
+		// generation's through-tunnel observation is no longer current.
+		s.publicIP.After = PublicIPMeasurement{}
+	}
 	m.appendLocked(s)
 }
 
@@ -1443,21 +1500,63 @@ func (m *Manager) shouldRollbackFirstStart(s *session, cause error) bool {
 }
 
 func (m *Manager) retireFinishedResources(s *session, work *ledger, cause error) (releaseNetwork bool, cleanupErr error) {
+	disconnectEnd := log.StageBegin("disconnect", "disconnect", "")
+	defer func() { disconnectEnd(stageResult(cleanupErr)) }()
 	if work != nil && CodeOf(cause) != FailureCleanup {
+		end := log.StageBegin("cleanup", "attempt-ledger", "")
 		cleanupErr = work.release(m.cleanupContext(s))
+		end(stageResult(cleanupErr))
 	}
 	s.mu.Lock()
 	releaseNetwork = s.stopRequested || s.closing || !s.vpnActive || m.shouldRollbackFirstStart(s, cause)
 	network := s.networkLedger
 	s.mu.Unlock()
 	if cleanupErr == nil && CodeOf(cause) != FailureCleanup && releaseNetwork && network != nil {
+		end := log.StageBegin("cleanup", "network-ledger", "")
 		cleanupErr = network.release(m.cleanupContext(s))
+		end(stageResult(cleanupErr))
 	}
 	return releaseNetwork, cleanupErr
 }
 
-func (m *Manager) beginAttemptLocked(s *session, target StartTarget) (attemptContext context.Context, generation uint64) {
+// connectOutcome states how one start attempt ended, for its timeline record.
+func connectOutcome(s *session, generation uint64) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.generation != generation {
+		return "superseded"
+	}
+	if s.lastFailure != "" {
+		return "failed:" + string(s.lastFailure)
+	}
+	if s.stopRequested || s.closing || s.state == StateStopping {
+		return "canceled"
+	}
+	if s.state == StateConnected {
+		return "ok"
+	}
+	return string(s.state)
+}
+
+// stageResult names one finished stage outcome.
+func stageResult(err error) string {
+	if err != nil {
+		return "failed"
+	}
+	return "ok"
+}
+
+func (m *Manager) beginAttemptLocked(s *session, target StartTarget) (attemptContext context.Context, generation uint64, attempt string) {
 	s.generation++
+	// A continued attempt keeps its record but must not present the previous
+	// generation's through-tunnel observation as current while the new
+	// connection is still being established.
+	if s.publicIP != nil {
+		s.publicIP.After = PublicIPMeasurement{}
+	}
+	attempt = diagnostics.NewAttemptID()
+	s.attemptID = attempt
+	diagnostics.SetAttemptID(attempt)
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cleanupBudget = &cleanupBudget{}
 	s.attemptCtx = ctx
@@ -1468,7 +1567,7 @@ func (m *Manager) beginAttemptLocked(s *session, target StartTarget) (attemptCon
 	s.failureMessageAfterCleanup = ""
 	s.state = StateProbing
 	m.appendLocked(s)
-	return ctx, s.generation
+	return ctx, s.generation, attempt
 }
 
 func (config profileInventory) retainPolicy(keepDetails ...string) {
@@ -1529,7 +1628,7 @@ func snapshotLocked(s *session) SnapshotResult {
 		LastFailureMessage: s.lastFailureMessage, CleanupComplete: s.cleanupDone,
 		Recovering: s.recovering, PrimaryAction: primaryActionLocked(s),
 		ServiceRestorePending: s.serviceRestorePending, OfflineAcceptedAt: s.offlineAcceptedAt,
-		NextRetryAt: s.autoRetryAt,
+		NextRetryAt: s.autoRetryAt, PublicIP: snapshotPublicIP(s),
 	}
 }
 

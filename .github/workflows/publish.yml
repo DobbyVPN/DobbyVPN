@@ -414,6 +414,25 @@ jobs:
           mkdir "$provenance"
           python3 .github/scripts/release/download_artifact.py \
             "$TEST_RUN_ID" dobbyvpn-android-provenance "$provenance"
+          symbols="$RUNNER_TEMP/selected-symbol-bundles"
+          mkdir -p "$symbols"
+          for bundle in \
+            dobbyvpn-symbols-linux-amd64.tar.gz \
+            dobbyvpn-symbols-windows-amd64.tar.gz \
+            dobbyvpn-symbols-macos-universal.tar.gz \
+            dobbyvpn-symbols-android.tar.gz \
+            dobbyvpn-symbols-ios.tar.gz; do
+            destination="$symbols/${bundle%.tar.gz}"
+            mkdir "$destination"
+            python3 .github/scripts/release/download_artifact.py \
+              "$BUILD_RUN_ID" "$bundle" "$destination"
+          done
+          # The iOS symbol bundle identifies the Release archive that produced
+          # its dSYMs. Keep it outside the public asset staging directory.
+          ios_release="$RUNNER_TEMP/selected-ios-release-archive"
+          mkdir "$ios_release"
+          python3 .github/scripts/release/download_artifact.py \
+            "$BUILD_RUN_ID" DobbyVPN.xcarchive.tar.gz "$ios_release"
       - name: Assemble selected Release artifacts without collisions
         run: |
           python3 - "$RUNNER_TEMP/selected-release-artifacts" release <<'PYTHON'
@@ -528,6 +547,12 @@ jobs:
             --source-sha "$RELEASE_SOURCE_SHA" --version-name "$RELEASE_VERSION" \
             --version-code "$ANDROID_VERSION_CODE" \
             --signer-certificate-sha256 "$EXPECTED_ANDROID_SIGNER_SHA256"
+      - name: Stage stable signed Android APK
+        env:
+          RELEASE_VERSION: ${{ steps.metadata.outputs.version }}
+        run: |
+          set -euo pipefail
+          cp -- "release/DobbyVPN-v$RELEASE_VERSION-sign.apk" release/dobbyVPN-android.apk
       - name: Create Build/Test/Release provenance
         env:
           RELEASE_VERSION: ${{ steps.metadata.outputs.version }}
@@ -539,6 +564,17 @@ jobs:
             --version "$RELEASE_VERSION" --update-file release/version.txt
           printf '%s' "$RELEASE_NOTES" > "$RUNNER_TEMP/release-notes.md"
           notes_sha256="$(sha256sum "$RUNNER_TEMP/release-notes.md" | cut -d' ' -f1)"
+          python3 .github/scripts/release/symbol_manifest.py create-release \
+            --bundles "$RUNNER_TEMP/selected-symbol-bundles" \
+            --release-directory release \
+            --ios-package "$RUNNER_TEMP/selected-ios-release-archive/DobbyVPN.xcarchive.tar.gz" \
+            --output "release/DobbyVPN-v$RELEASE_VERSION-build-identity.json" \
+            --version "$RELEASE_VERSION" \
+            --source-sha "$RELEASE_SOURCE_SHA" \
+            --build-run-id "$BUILD_RUN_ID" \
+            --build-run-number "$BUILD_RUN_NUMBER" \
+            --android-version-code "$ANDROID_VERSION_CODE" \
+            --apple-build-number "$APPLE_BUILD_NUMBER"
           python3 .github/scripts/release/release_provenance.py create-published \
             --directory release --tag "v$RELEASE_VERSION" --version "$RELEASE_VERSION" \
             --source-sha "$RELEASE_SOURCE_SHA" \
@@ -550,12 +586,14 @@ jobs:
             --test-result-sha256 "$TEST_RESULT_SHA256" --release-notes-sha256 "$notes_sha256" \
             --asset "DobbyVPN-v$RELEASE_VERSION-android-provenance.json" \
             --asset "DobbyVPN-v$RELEASE_VERSION-sign.apk" \
+            --asset dobbyVPN-android.apk \
             --asset "DobbyVPN-v$RELEASE_VERSION-unsign.apk" \
             --asset version.txt --asset dobbyVPN-linux.deb --asset dobbyVPN-macos-universal.pkg \
             --asset dobbyVPN-windows-amd64.msi \
             --asset dobbyVPN-linux-debug.deb --asset dobbyVPN-windows-amd64-debug.msi \
             --asset dobbyVPN-macos-universal-debug.pkg \
-            --asset DobbyVPN.xcarchive-debug.tar.gz --asset "DobbyVPN-v$RELEASE_VERSION-debug.apk"
+            --asset DobbyVPN.xcarchive-debug.tar.gz --asset "DobbyVPN-v$RELEASE_VERSION-debug.apk" \
+            --asset "DobbyVPN-v$RELEASE_VERSION-build-identity.json"
       - name: Stage public assets and exact Release notes
         run: |
           set -euo pipefail
@@ -673,12 +711,14 @@ jobs:
             --release-notes-sha256 "${{ steps.prepared.outputs.release_notes_sha256 }}" \
             --asset "DobbyVPN-v$RELEASE_VERSION-android-provenance.json" \
             --asset "DobbyVPN-v$RELEASE_VERSION-sign.apk" \
+            --asset dobbyVPN-android.apk \
             --asset "DobbyVPN-v$RELEASE_VERSION-unsign.apk" \
             --asset version.txt --asset dobbyVPN-linux.deb --asset dobbyVPN-macos-universal.pkg \
             --asset dobbyVPN-windows-amd64.msi \
             --asset dobbyVPN-linux-debug.deb --asset dobbyVPN-windows-amd64-debug.msi \
             --asset dobbyVPN-macos-universal-debug.pkg \
-            --asset DobbyVPN.xcarchive-debug.tar.gz --asset "DobbyVPN-v$RELEASE_VERSION-debug.apk"
+            --asset DobbyVPN.xcarchive-debug.tar.gz --asset "DobbyVPN-v$RELEASE_VERSION-debug.apk" \
+            --asset "DobbyVPN-v$RELEASE_VERSION-build-identity.json"
           cp -a "$RUNNER_TEMP/prepared-release/release" release
       - name: Create tag and GitHub Release
         env:
@@ -740,6 +780,7 @@ jobs:
           fi
           cat "$release_lookup_stderr" >&2
           if [ "$exact_release_count" -eq 1 ]; then
+            created_draft=0
             echo "GitHub Release $tag already exists; checking its Build/Test/Release provenance."
             mkdir "$RUNNER_TEMP/existing-release"
             gh release download "$tag" --dir "$RUNNER_TEMP/existing-release"
@@ -755,13 +796,16 @@ jobs:
               --test-result-sha256 "$TEST_RESULT_SHA256" --release-notes-sha256 "$RELEASE_NOTES_SHA256" \
               --asset "DobbyVPN-v$RELEASE_VERSION-android-provenance.json" \
               --asset "DobbyVPN-v$RELEASE_VERSION-sign.apk" \
+              --asset dobbyVPN-android.apk \
               --asset "DobbyVPN-v$RELEASE_VERSION-unsign.apk" \
               --asset version.txt --asset dobbyVPN-linux.deb --asset dobbyVPN-macos-universal.pkg \
               --asset dobbyVPN-windows-amd64.msi \
               --asset dobbyVPN-linux-debug.deb --asset dobbyVPN-windows-amd64-debug.msi \
               --asset dobbyVPN-macos-universal-debug.pkg \
-              --asset DobbyVPN.xcarchive-debug.tar.gz --asset "DobbyVPN-v$RELEASE_VERSION-debug.apk"
+              --asset DobbyVPN.xcarchive-debug.tar.gz --asset "DobbyVPN-v$RELEASE_VERSION-debug.apk" \
+              --asset "DobbyVPN-v$RELEASE_VERSION-build-identity.json"
           else
+            created_draft=1
             echo "GitHub Release $tag is absent from the complete paginated list; checking the local tag."
             if git show-ref --verify --quiet "refs/tags/$tag"; then
               test "$(git rev-list -n1 "$tag^{commit}")" = "$RELEASE_SOURCE_SHA"
@@ -777,13 +821,20 @@ jobs:
               git tag --annotate "$tag" "$RELEASE_SOURCE_SHA" --message "DobbyVPN $tag"
               git push origin "refs/tags/$tag"
             fi
-            gh release create "$tag" --verify-tag --title "$tag" \
+            gh release create "$tag" --draft --verify-tag --title "$tag" \
               --notes-file "$RUNNER_TEMP/prepared-release/release-notes.md" release/*
           fi
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > "$RUNNER_TEMP/release.json"
-          python3 - "$RUNNER_TEMP/release.json" <<'PYTHON'
+          [ -z "${GITHUB_ENV:-}" ] || echo "CREATED_DRAFT_RELEASE=$created_draft" >> "$GITHUB_ENV"
+          gh release view "$tag" --json body,isDraft,isPrerelease > "$RUNNER_TEMP/release.json"
+          python3 - "$RUNNER_TEMP/release.json" "$created_draft" <<'PYTHON'
           import hashlib, json, os, sys
           release = json.load(open(sys.argv[1], encoding="utf-8"))
+          must_be_draft = sys.argv[2] == "1"
+          is_draft = release.get("isDraft")
+          if not isinstance(is_draft, bool) or release.get("isPrerelease") is not False:
+              raise SystemExit("GitHub Release has invalid draft or prerelease state")
+          if must_be_draft and is_draft is not True:
+              raise SystemExit("GitHub Release must remain a non-prerelease draft before Delivery")
           body = release.get("body")
           if not isinstance(body, str):
               raise SystemExit("GitHub Release body is missing or invalid")
@@ -797,6 +848,7 @@ jobs:
           ANDROID_VERSION_CODE: ${{ steps.metadata.outputs.version_code }}
           APPLE_BUILD_NUMBER: ${{ needs.resolve_inputs.outputs.apple_build_number }}
           RELEASE_NOTES_SHA256: ${{ steps.prepared.outputs.release_notes_sha256 }}
+          CREATED_DRAFT_RELEASE: ${{ env.CREATED_DRAFT_RELEASE }}
         run: |
           set -euo pipefail
           mkdir -p published
@@ -812,19 +864,27 @@ jobs:
             --test-result-sha256 "$TEST_RESULT_SHA256" --release-notes-sha256 "$RELEASE_NOTES_SHA256" \
             --asset "DobbyVPN-v$RELEASE_VERSION-android-provenance.json" \
             --asset "DobbyVPN-v$RELEASE_VERSION-sign.apk" \
+            --asset dobbyVPN-android.apk \
             --asset "DobbyVPN-v$RELEASE_VERSION-unsign.apk" \
             --asset version.txt --asset dobbyVPN-linux.deb --asset dobbyVPN-macos-universal.pkg \
             --asset dobbyVPN-windows-amd64.msi \
             --asset dobbyVPN-linux-debug.deb --asset dobbyVPN-windows-amd64-debug.msi \
             --asset dobbyVPN-macos-universal-debug.pkg \
-            --asset DobbyVPN.xcarchive-debug.tar.gz --asset "DobbyVPN-v$RELEASE_VERSION-debug.apk"
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$RELEASE_VERSION" > "$RUNNER_TEMP/release.json"
+            --asset DobbyVPN.xcarchive-debug.tar.gz --asset "DobbyVPN-v$RELEASE_VERSION-debug.apk" \
+            --asset "DobbyVPN-v$RELEASE_VERSION-build-identity.json"
+          gh release view "v$RELEASE_VERSION" --json body,isDraft,isPrerelease > "$RUNNER_TEMP/release.json"
           python3 - "$RUNNER_TEMP/release.json" <<'PYTHON'
           import hashlib, json, os, sys
           release = json.load(open(sys.argv[1], encoding="utf-8"))
+          must_be_draft = os.environ.get("CREATED_DRAFT_RELEASE", "1") == "1"
+          is_draft = release.get("isDraft")
+          if not isinstance(is_draft, bool) or release.get("isPrerelease") is not False:
+              raise SystemExit("staged GitHub Release has invalid draft or prerelease state")
+          if must_be_draft and is_draft is not True:
+              raise SystemExit("staged GitHub Release must remain a non-prerelease draft before Delivery")
           body = release.get("body")
           if not isinstance(body, str) or hashlib.sha256(body.encode("utf-8")).hexdigest() != os.environ["RELEASE_NOTES_SHA256"]:
-              raise SystemExit("published GitHub Release notes do not match the reviewed Release input")
+              raise SystemExit("staged GitHub Release notes do not match the reviewed Release input")
           PYTHON
       - name: Record the successful Release identity for Delivery
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -4,7 +4,10 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -34,6 +37,7 @@ import androidx.compose.foundation.layout.windowInsetsBottomHeight
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -49,6 +53,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -67,8 +72,10 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -98,6 +105,8 @@ import androidx.core.view.ViewCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.dobby.presentation.shownError
+import com.dobby.vpn.R
+import kotlinx.coroutines.flow.first
 
 internal val Paper = Color(0xFFD9D2C9)
 internal val Ink = Color(0xFF141414)
@@ -110,6 +119,12 @@ private val ButtonShape = RoundedCornerShape(10.dp)
 private val MaxTrayHeight = 264.dp
 private val MinTrayHeight = 72.dp
 private val ControlsHeight = 180.dp
+
+private data class ProfileScrollRequest(
+    val foregroundEpoch: Int,
+    val sessionId: String,
+    val digest: String,
+)
 
 @Composable
 internal fun DobbyApp(controller: SessionController) {
@@ -146,6 +161,7 @@ internal fun DobbyApp(controller: SessionController) {
                         Text("Enter a subscription URL to connect.", color = Muted, fontSize = 13.sp)
                     }
                     MainActions(controller)
+                    PublicIPLine(controller)
                     Connections(controller, Modifier.padding(top = 8.dp).height(trayHeight))
                 }
                 Logs(controller, Modifier.weight(1f))
@@ -228,6 +244,37 @@ private fun MainActions(controller: SessionController) {
     }
 }
 
+/// One quiet line "before → with VPN" under the main button while a connection
+/// attempt is live. The arrow sits in the middle; a long address (IPv6) wraps
+/// inside its own half.
+@Composable
+private fun PublicIPLine(controller: SessionController) {
+    val (before, after) = controller.publicIP ?: return
+    Row(
+        Modifier.fillMaxWidth().testTag("connection.ip"),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        PublicIPValue("Before connection", before, "connection.ip.before", TextAlign.End, Modifier.weight(1f))
+        Text("→", color = Muted, fontSize = 13.sp, fontFamily = FontFamily.Monospace,
+            modifier = Modifier.clearAndSetSemantics {})
+        PublicIPValue("With VPN", after, "connection.ip.after", TextAlign.Start, Modifier.weight(1f))
+    }
+}
+
+@Composable
+private fun PublicIPValue(label: String, measurement: PublicIPMeasurement, tag: String, align: TextAlign, modifier: Modifier) {
+    val spoken = "$label: ${spokenPublicIP(measurement)}"
+    Text(
+        displayPublicIP(measurement),
+        color = Muted,
+        fontSize = 13.sp,
+        fontFamily = FontFamily.Monospace,
+        textAlign = align,
+        modifier = modifier.testTag(tag).semantics { contentDescription = spoken },
+    )
+}
+
 @Composable
 private fun MainButton(controller: SessionController, modifier: Modifier = Modifier) {
     val title = controller.mainActionTitle
@@ -286,9 +333,83 @@ private fun StopButton(controller: SessionController, modifier: Modifier = Modif
 @Composable
 private fun Connections(controller: SessionController, modifier: Modifier) {
     val session = controller.state.session
+    val orphan = controller.orphanProfile
+    // Keep the saveable position even while an empty/error placeholder replaces the list.
+    val listState = rememberLazyListState()
+    val dragged by listState.interactionSource.collectIsDraggedAsState()
+    var foreground by remember { mutableStateOf(false) }
+    var foregroundEpoch by remember { mutableStateOf(0) }
+    var consumedRequest by remember { mutableStateOf<ProfileScrollRequest?>(null) }
+    LifecycleEventEffect(Lifecycle.Event.ON_START) {
+        foreground = true
+        foregroundEpoch++
+    }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { foreground = false }
+
+    val orphanKey = remember(session.activeDigest, orphan?.index) {
+        orphan?.let { "active:${session.activeDigest}:${it.index}" }
+    }
+    fun eligible(status: ProfileStatus?): Boolean = when (status) {
+        ProfileStatus.CONNECTING, ProfileStatus.CONNECTED, ProfileStatus.RECONNECTING -> true
+        else -> false
+    }
+    val orphanActive = orphan != null && eligible(controller.orphanStatus())
+    val activeIndex = if (orphanActive) -1 else session.profiles.indexOfFirst {
+        eligible(controller.profileStatus(it.index))
+    }
+    val targetPosition = when {
+        orphanActive -> 0
+        activeIndex >= 0 -> activeIndex + if (orphan != null) 1 else 0
+        else -> -1
+    }
+    val targetKey = remember(orphanActive, orphanKey, session.digest, session.profiles, activeIndex) {
+        when {
+            orphanActive -> orphanKey
+            activeIndex >= 0 -> "profile:${session.digest}:${session.profiles[activeIndex].index}"
+            else -> null
+        }
+    }
+    val request = remember(foregroundEpoch, session.sessionId, session.digest) {
+        ProfileScrollRequest(foregroundEpoch, session.sessionId, session.digest)
+    }
+    val itemCount = session.profiles.size + if (orphan != null) 1 else 0
+    LaunchedEffect(foreground, request, session.profiles, orphanKey, targetKey, targetPosition, itemCount, dragged) {
+        if (!foreground || targetKey == null || targetPosition < 0 || consumedRequest == request) {
+            return@LaunchedEffect
+        }
+        if (dragged || listState.isScrollInProgress) {
+            consumedRequest = request
+            return@LaunchedEffect
+        }
+        val layout = snapshotFlow {
+            if (dragged || listState.isScrollInProgress) null else listState.layoutInfo
+        }.first { info ->
+            info == null || info.totalItemsCount == itemCount &&
+                info.viewportEndOffset > info.viewportStartOffset &&
+                info.visibleItemsInfo.isNotEmpty() &&
+                info.visibleItemsInfo.all { item ->
+                    val profilePosition = item.index - if (orphan != null) 1 else 0
+                    val expected = if (orphan != null && item.index == 0) orphanKey
+                    else session.profiles.getOrNull(profilePosition)?.let {
+                        "profile:${session.digest}:${it.index}"
+                    }
+                    expected != null && item.key == expected
+                }
+        }
+        if (layout == null || !foreground || dragged || listState.isScrollInProgress) {
+            consumedRequest = request
+            return@LaunchedEffect
+        }
+        val shown = layout.visibleItemsInfo.firstOrNull { it.key == targetKey }
+        val start = layout.viewportStartOffset + layout.beforeContentPadding
+        val end = layout.viewportEndOffset - layout.afterContentPadding
+        if (shown == null || shown.offset < start || shown.offset + shown.size > end) {
+            listState.scrollToItem(targetPosition)
+        }
+        consumedRequest = request
+    }
     Box(modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Tray)
         .testTag("connection.profiles")) {
-        val orphan = controller.orphanProfile
         if (session.profiles.isEmpty() && orphan == null && controller.state.loadError.isNotEmpty()) {
             Column(
                 Modifier.align(Alignment.Center),
@@ -316,11 +437,14 @@ private fun Connections(controller: SessionController, modifier: Modifier) {
         } else {
             LazyColumn(
                 Modifier.fillMaxSize(),
+                state = listState,
                 contentPadding = PaddingValues(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (orphan != null) item(key = "active") { OrphanRow(controller, orphan) }
-                items(session.profiles, key = { it.index }) { ConnectionRow(controller, it, session.digest) }
+                if (orphan != null) item(key = orphanKey!!) { OrphanRow(controller, orphan) }
+                items(session.profiles, key = { "profile:${session.digest}:${it.index}" }) {
+                    ConnectionRow(controller, it, session.digest)
+                }
             }
         }
     }
@@ -409,57 +533,104 @@ private fun Logs(controller: SessionController, modifier: Modifier) {
     val density = LocalDensity.current
     var menuAt by remember { mutableStateOf<IntOffset?>(null) }
     val uploadAction = remember { intArrayOf(-1) }
-    if (state.showUploadSuccess) {
-        AlertDialog(
-            onDismissRequest = { controller.dismissUploadSuccess() },
-            title = { Text("Logs uploaded") },
-            text = { Text(state.uploadedReference, Modifier.testTag("logs.upload.success")) },
-            confirmButton = { TextButton(onClick = { controller.copyUploadReference() }, modifier = Modifier.testTag("logs.upload.success.copy")) { Text("Copy") } },
-            dismissButton = { Row {
-                TextButton(onClick = { controller.shareUploadReference() }, modifier = Modifier.testTag("logs.upload.success.share")) { Text("Share") }
-                TextButton(onClick = { controller.dismissUploadSuccess() }) { Text("Close") }
-            } },
-        )
-    }
     Column(modifier.fillMaxWidth().background(Surface)) {
         Box(Modifier.fillMaxWidth().height(1.5.dp).background(Ink))
-        Box(Modifier.fillMaxWidth().weight(1f)) {
-            AndroidView(
-                factory = { context ->
-                    controller.createLogView(context).apply {
-                        with(density) { setPadding(12.dp.roundToPx(), 6.dp.roundToPx(), 12.dp.roundToPx(), 0) }
-                        onDoubleTap = { x, y -> menuAt = IntOffset(x, y) }
-                        ViewCompat.addAccessibilityAction(this, "Send logs") { _, _ -> controller.exportLogs(); true }
-                        ViewCompat.addAccessibilityAction(this, "Clear") { _, _ -> controller.clearLogs(); true }
+        // The upload line may take at most half of this area, so the logs always keep room.
+        BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
+            val lineMaxHeight = maxHeight / 2
+            Column(Modifier.fillMaxSize()) {
+                UploadLine(controller, lineMaxHeight)
+                Box(Modifier.fillMaxWidth().weight(1f)) {
+                    AndroidView(
+                        factory = { context ->
+                            controller.createLogView(context).apply {
+                                with(density) { setPadding(12.dp.roundToPx(), 6.dp.roundToPx(), 12.dp.roundToPx(), 0) }
+                                onDoubleTap = { x, y -> menuAt = IntOffset(x, y) }
+                                ViewCompat.addAccessibilityAction(this, "Send logs") { _, _ -> controller.exportLogs(); true }
+                                ViewCompat.addAccessibilityAction(this, "Clear") { _, _ -> controller.clearLogs(); true }
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize().clipToBounds(),
+                        update = {
+                            if (uploadAction[0] != -1) ViewCompat.removeAccessibilityAction(it, uploadAction[0])
+                            uploadAction[0] = -1
+                            if (state.session.logsUploadAvailable && !state.uploadingLogs) {
+                                uploadAction[0] = ViewCompat.addAccessibilityAction(it, "Upload logs") { _, _ -> controller.uploadLogs(); true }
+                            }
+                            it.update(state.logs, state.clearRevision)
+                            controller.restoreRetainedLogView(it)
+                        },
+                    )
+                    menuAt?.let { position ->
+                        LogsMenu(controller, position, close = { menuAt = null })
                     }
-                },
-                modifier = Modifier.fillMaxSize().clipToBounds(),
-                update = {
-                    if (uploadAction[0] != -1) ViewCompat.removeAccessibilityAction(it, uploadAction[0])
-                    uploadAction[0] = -1
-                    if (state.session.logsUploadAvailable && !state.uploadingLogs) {
-                        uploadAction[0] = ViewCompat.addAccessibilityAction(it, "Upload logs") { _, _ -> controller.uploadLogs(); true }
-                    }
-                    it.update(state.logs, state.clearRevision)
-                    controller.restoreRetainedLogView(it)
-                },
-            )
-            menuAt?.let { position ->
-                LogsMenu(controller, position, close = { menuAt = null })
-            }
-        }
-        if (state.uploadingLogs) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(state.uploadPhase, Modifier.weight(1f).testTag("logs.upload.progress"))
-                TextButton(onClick = { controller.cancelUpload() }, modifier = Modifier.testTag("logs.upload.cancel.persistent")) { Text("Cancel") }
+                }
             }
         }
         Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
     }
 }
 
+// "Uploading logs…", then "Uploaded: <number>" with Copy and Close: one line above the logs
+// in the app's text style. Nothing covers the screen; the logs and the main button stay usable.
+@Composable
+private fun UploadLine(controller: SessionController, maxHeight: Dp) {
+    val state = controller.state
+    val reference = state.uploadedReference
+    val view = LocalView.current
+    LaunchedEffect(reference) {
+        if (reference.isNotEmpty() && reference != controller.announcedUploadReference) {
+            controller.announcedUploadReference = reference
+            @Suppress("DEPRECATION") // TalkBack hears the number once when the line appears.
+            view.announceForAccessibility("Logs uploaded $reference")
+        }
+    }
+    val line = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
+    val capped = Modifier.heightIn(max = maxHeight)
+    if (state.uploadingLogs) {
+        Text("Uploading logs…", capped.then(line).verticalScroll(rememberScrollState()).testTag("logs.upload.progress"), color = Ink, fontSize = 13.sp)
+    } else if (reference.isNotEmpty()) {
+        val number = @Composable { modifier: Modifier ->
+            Text("Uploaded: $reference", modifier.testTag("logs.upload.success"), color = Ink, fontSize = 13.sp)
+        }
+        val actions = @Composable {
+            UploadAction("Copy", "Copy upload number", "logs.upload.success.copy") { controller.copyUploadReference() }
+            UploadAction("Close", "Close upload result", "logs.upload.success.close") { controller.dismissUploadSuccess() }
+        }
+        if (LocalDensity.current.fontScale >= 1.3f) {
+            // Large text: Copy and Close keep their full height in one row beside the number;
+            // only the number is limited to the line's share and scrolls inside it.
+            // Less vertical padding here, so a short window keeps room for the logs.
+            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                number(Modifier.weight(1f).heightIn(max = (maxHeight - 4.dp).coerceAtLeast(0.dp))
+                    .verticalScroll(rememberScrollState()))
+                actions()
+            }
+        } else {
+            FlowRow(capped.then(line).verticalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                number(Modifier)
+                actions()
+            }
+        }
+    }
+}
+
+@Composable
+private fun UploadAction(title: String, label: String, tag: String, onClick: () -> Unit) {
+    Text(
+        title,
+        color = Ink,
+        fontSize = 12.sp,
+        fontWeight = FontWeight.SemiBold,
+        textDecoration = TextDecoration.Underline,
+        modifier = Modifier.testTag(tag).clickable(role = Role.Button, onClickLabel = label, onClick = onClick)
+            .semantics { contentDescription = label }.padding(vertical = 4.dp),
+    )
+}
+
 // The logs menu opens at the double-tap point as one panel in the app's button style:
-// optional upload rows on top, then Clear and Send logs edge to edge.
+// the optional Upload logs row on top, then Clear and Send logs edge to edge.
 @Composable
 private fun LogsMenu(controller: SessionController, position: IntOffset, close: () -> Unit) {
     val state = controller.state
@@ -483,22 +654,6 @@ private fun LogsMenu(controller: SessionController, position: IntOffset, close: 
         ) {
             if (state.session.logsUploadAvailable) {
                 MenuRow(if (state.uploadingLogs) "Uploading logs…" else "Upload logs", "logs.upload", enabled = !state.uploadingLogs) { close(); controller.uploadLogs() }
-                MenuDivider()
-            }
-            if (state.uploadingLogs) {
-                MenuRow("Cancel upload", "logs.upload.cancel") { close(); controller.cancelUpload() }
-                MenuDivider()
-            }
-            if (state.uploadedReference.isNotEmpty()) {
-                Text(
-                    "${state.uploadedReference}\n${state.uploadedProvider}\n${state.uploadedTime}",
-                    Modifier.fillMaxWidth().testTag("logs.upload.reference").padding(horizontal = 12.dp, vertical = 10.dp),
-                    color = Muted, fontSize = 13.sp, lineHeight = 17.sp, textAlign = TextAlign.Center,
-                )
-                MenuDivider()
-                MenuRow("Copy reference", "logs.upload.copy") { close(); controller.copyUploadReference() }
-                MenuDivider()
-                MenuRow("Share reference", "logs.upload.share") { close(); controller.shareUploadReference() }
                 MenuDivider()
             }
             Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).height(IntrinsicSize.Min)) {
@@ -569,6 +724,8 @@ private fun ErrorDialog(controller: SessionController) {
     LaunchedEffect(controller.rawErrors, controller.state.session.sessionId) { controller.forgetClearedErrors() }
     val detail = shownError(errors, controller.dismissedErrors) ?: return
     val loadFailed = detail == controller.state.loadError
+    val noNetwork = !loadFailed && detail == controller.state.session.failure &&
+        controller.state.session.failureCode == "NO_NETWORK"
     val protectedFailure = controller.isProtectedFailure
     val showStop = controller.state.session.primaryAction == "STOP" && controller.state.session.vpnActive
     val close = { controller.dismissError(detail) }
@@ -587,7 +744,11 @@ private fun ErrorDialog(controller: SessionController) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 SockIcon(holey = true, width = 26.dp)
                 Text(
-                    if (loadFailed) "Couldn't load the subscription" else "Something went wrong",
+                    when {
+                        loadFailed -> "Couldn't load the subscription"
+                        noNetwork -> stringResource(R.string.connection_error_no_network_title)
+                        else -> "Something went wrong"
+                    },
                     color = Ink,
                     fontSize = 18.sp,
                     lineHeight = 22.sp,
@@ -603,7 +764,15 @@ private fun ErrorDialog(controller: SessionController) {
                     modifier = Modifier.padding(top = 8.dp),
                 )
             }
-            Row(
+            if (noNetwork) {
+                Text(
+                    stringResource(R.string.connection_error_no_network_message),
+                    color = Muted,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+            } else Row(
                 Modifier.weight(1f, fill = false).padding(top = 10.dp)
                     .heightIn(max = 240.dp)
                     .fillMaxWidth()

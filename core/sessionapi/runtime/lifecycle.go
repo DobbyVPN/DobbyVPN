@@ -13,8 +13,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"core/diagnostics"
 	"core/dnscache"
-	"core/iprange"
+	"core/errtree"
 	"core/log"
 	"core/probe"
 	"core/protocol"
@@ -43,13 +44,6 @@ type TunnelLease interface {
 	Release(context.Context) error
 }
 
-// InputProvider resolves the bypass host names for one start attempt; the
-// configuration's ranges are shared. Its returned policy is immutable and is
-// carried by that attempt's tunnel.
-type InputProvider interface {
-	Resolve(context.Context, *iprange.Set, []string) (*tunnel.BypassPolicy, error)
-}
-
 // DeviceFactory receives only the normalized config for every protocol and
 // the resolver context owned by the retained VPN network.
 type DeviceFactory func(context.Context, sessionapi.RuntimeProfile, *dnscache.Cache) (protocol.ProtocolDevice, error)
@@ -61,7 +55,6 @@ type sessionCore interface {
 	Disconnect(context.Context) error
 	Attach(context.Context, uint64, string, *dnscache.Cache, *tunnel.BypassPolicy) error
 	Detach(context.Context, uint64) error
-	ProtocolParameters() (int, string)
 }
 
 // connectCanceler is implemented by native runtimes whose Connect operation
@@ -84,18 +77,24 @@ var errConnectCancellationPending = errors.New("native session connect cancellat
 type ConnectedHealthFunc func(context.Context, sessionapi.SessionRef, string) error
 
 type Options struct {
-	Tunnel                  TunnelProvider
-	Inputs                  InputProvider
-	NewDevice               DeviceFactory
-	NewCore                 CoreFactory
-	InitialReadiness        ConnectedHealthFunc
-	ReadinessAttempts       int
-	ReadinessAttemptTimeout time.Duration
-	ReadinessRetryInterval  time.Duration
-	ConnectedHealth         ConnectedHealthFunc
-	HealthInterval          time.Duration
-	HealthFailureThreshold  int
+	Tunnel           TunnelProvider
+	NewDevice        DeviceFactory
+	NewCore          CoreFactory
+	InitialReadiness ConnectedHealthFunc
+	ConnectedHealth  ConnectedHealthFunc
 }
+
+const (
+	// A slow saturated link can briefly starve independent readiness or health
+	// requests while the active transfer is still making progress. Require
+	// three complete health failures before teardown on every platform;
+	// successful checks still reset the consecutive-failure count immediately.
+	initialReadinessAttempts        = 6
+	initialReadinessAttemptTimeout  = 5 * time.Second
+	initialReadinessRetryInterval   = 200 * time.Millisecond
+	connectedHealthInterval         = 10 * time.Second
+	connectedHealthFailureThreshold = 3
+)
 
 // New returns a session Runtime. Its operation mutex deliberately serializes all
 // runs: native tunnel resources are process-wide, so parallel profile starts
@@ -114,31 +113,7 @@ func New(options Options) sessionapi.Runtime {
 	if r.options.InitialReadiness == nil {
 		r.options.InitialReadiness = r.options.ConnectedHealth
 	}
-	if r.options.ReadinessAttempts <= 0 {
-		r.options.ReadinessAttempts = 6
-	}
-	if r.options.ReadinessAttemptTimeout <= 0 {
-		r.options.ReadinessAttemptTimeout = 5 * time.Second
-	}
-	if r.options.ReadinessRetryInterval <= 0 {
-		r.options.ReadinessRetryInterval = 200 * time.Millisecond
-	}
-	if r.options.HealthInterval <= 0 {
-		r.options.HealthInterval = 10 * time.Second
-	}
-	if r.options.HealthFailureThreshold <= 0 {
-		r.options.HealthFailureThreshold = defaultHealthFailureThreshold()
-	}
-	configureTestSeams(&r.options)
 	return r
-}
-
-func defaultHealthFailureThreshold() int {
-	// A slow saturated link can briefly starve independent health requests even
-	// while the active transfer is still making progress. Require three complete
-	// failed cycles before teardown on every platform; successful checks still
-	// reset the consecutive-failure count immediately.
-	return 3
 }
 
 type runtime struct {
@@ -167,10 +142,14 @@ type networkOwner struct {
 	lease lease
 }
 
-// Stop also ends the cache's background DNS queries, which would otherwise
-// keep using the stopped session's resolver until their timeout.
+// Stop also ends the cache's background DNS queries and waits for them, within
+// the cleanup budget, before the network and its protection are released: the
+// DNS work the protection authorized never outlives it.
 func (n *networkOwner) Stop(ctx context.Context) error {
 	n.cache.Close()
+	if err := n.cache.Wait(ctx); err != nil {
+		return err
+	}
 	return n.lease.Stop(ctx)
 }
 
@@ -229,7 +208,9 @@ func (r *runtime) PrepareNetwork(ctx context.Context, ref sessionapi.SessionRef,
 		return disconnectErr
 	})
 	acquisitionDone := context.AfterFunc(ctx, cancel)
+	ended := log.StageBegin("connect", "network-acquire", diagnostics.CurrentAttemptID())
 	err = connectContext(networkCtx, n.core)
+	ended(stageOutcome(err))
 	acquisitionDone()
 	if err != nil {
 		return n, err
@@ -303,15 +284,18 @@ func (r *runtime) Start(ctx context.Context, ref sessionapi.SessionRef, profile 
 			return r.options.InitialReadiness(checkCtx, checkRef, proxyAddr)
 		}
 	}
-	if err := waitForInitialReadiness(
+	readinessEnd := log.StageBegin("connect", "readiness-wait", diagnostics.CurrentAttemptID())
+	readinessErr := waitForInitialReadiness(
 		ctx,
 		ref,
 		lease.proxyAddr,
 		initialReadiness,
-		r.options.ReadinessAttempts,
-		r.options.ReadinessAttemptTimeout,
-		r.options.ReadinessRetryInterval,
-	); err != nil {
+		initialReadinessAttempts,
+		initialReadinessAttemptTimeout,
+		initialReadinessRetryInterval,
+	)
+	readinessEnd(stageOutcome(readinessErr))
+	if err := readinessErr; err != nil {
 		logReadinessFailure(ctx, ref.Generation, err)
 		cleanupErr := lease.Stop(sessionapi.CleanupContext(ctx))
 		if cleanupErr == nil {
@@ -341,8 +325,7 @@ func (r *runtime) Start(ctx context.Context, ref sessionapi.SessionRef, profile 
 	core := r.network.core
 	lease.push(func(ctx context.Context) error { return core.Detach(ctx, ref.Generation) })
 	lease.setOnDone(r.releaseActive)
-	healthInterval, healthFailureThreshold := testHealthMonitorTiming(r.options.HealthInterval, r.options.HealthFailureThreshold)
-	lease.startHealthMonitor(ctx, ref, lease.proxyAddr, r.options.ConnectedHealth, healthInterval, healthFailureThreshold)
+	lease.startHealthMonitor(ctx, ref, lease.proxyAddr, r.options.ConnectedHealth, connectedHealthInterval, connectedHealthFailureThreshold)
 	return lease, nil
 }
 
@@ -369,13 +352,7 @@ func (r *runtime) startLocked(ctx context.Context, ref sessionapi.SessionRef, pr
 		}
 		return nil, cause
 	}
-	var bypass *tunnel.BypassPolicy
-	var err error
-	if r.options.Inputs == nil {
-		bypass, err = tunnel.ResolveBypassPolicyWithResolver(ctx, profile.ExcludeSet, profile.ExcludeHosts, r.network.cache.ResolveAddresses)
-	} else {
-		bypass, err = r.options.Inputs.Resolve(ctx, profile.ExcludeSet, profile.ExcludeHosts)
-	}
+	bypass, err := tunnel.ResolveBypassPolicyWithResolver(ctx, profile.ExcludeSet, profile.ExcludeHosts, r.network.cache.ResolveAddresses)
 	if err != nil {
 		return fail(fmt.Errorf("resolve bypass policy: %w", err))
 	}
@@ -428,8 +405,7 @@ func (r *runtime) startLocked(ctx context.Context, ref sessionapi.SessionRef, pr
 	if owned.proxyAddr == "" {
 		return fail(errors.New("protocol device returned an empty SOCKS endpoint"))
 	}
-	mark, iface := n.core.ProtocolParameters()
-	if err := device.Open(mark, iface); err != nil {
+	if err := device.Open(); err != nil {
 		return fail(fmt.Errorf("open protocol: %w", err))
 	}
 	if err := ctx.Err(); err != nil {
@@ -449,28 +425,7 @@ func logReadinessFailure(ctx context.Context, generation uint64, err error) {
 
 // onlyCanceledLeaves excludes joined failures that include a genuine error.
 func onlyCanceledLeaves(err error) bool {
-	if err == nil {
-		return false
-	}
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		found := false
-		for _, child := range joined.Unwrap() {
-			if child == nil {
-				continue
-			}
-			found = true
-			if !onlyCanceledLeaves(child) {
-				return false
-			}
-		}
-		return found
-	}
-	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
-		if child := wrapped.Unwrap(); child != nil {
-			return onlyCanceledLeaves(child)
-		}
-	}
-	return errors.Is(err, context.Canceled)
+	return errtree.All(err, func(leaf error) bool { return errors.Is(leaf, context.Canceled) })
 }
 
 func waitForInitialReadiness(
@@ -535,6 +490,7 @@ func connectContext(ctx context.Context, client sessionCore) error {
 	case <-ctx.Done():
 		var cancelErr error
 		if canceler, ok := client.(connectCanceler); ok {
+			log.StageMark("cancel", "cancel-requested", "", "")
 			// Native startup owns the lifecycle mutex while it is inside a
 			// non-context-aware platform call.  Its cancellation request is
 			// deliberately lock-free; cleanup remains serialized by Connect and
@@ -590,6 +546,10 @@ func (l *lease) ProbeNow(reason string) {
 	default:
 	}
 }
+
+// ProxyAddr implements sessionapi.ProxyLease. It exposes the connected
+// tunnel's authenticated local SOCKS endpoint to the manager.
+func (l *lease) ProxyAddr() string { return l.proxyAddr }
 
 func (l *lease) startHealthMonitor(parent context.Context, ref sessionapi.SessionRef, proxyAddr string, check ConnectedHealthFunc, interval time.Duration, threshold int) {
 	ctx, cancel := context.WithCancel(parent)
@@ -667,7 +627,7 @@ func logEventHealthCheckResult(ctx context.Context, ref sessionapi.SessionRef, r
 	if ctx.Err() != nil {
 		fields["result"] = "canceled"
 	} else if err != nil {
-		fields["result"] = "failed"
+		fields["result"] = stageResultFailed
 		log.Warn(category, "event health check completed", fields)
 		return
 	}
@@ -738,3 +698,14 @@ func connectedHealthTimeout(ctx context.Context) (time.Duration, error) {
 func defaultConnectedHealth(ctx context.Context, _ sessionapi.SessionRef, proxyAddr string) error {
 	return measureConnectedHealth(ctx, proxyAddr)
 }
+
+// stageOutcome names one finished connect stage.
+func stageOutcome(err error) string {
+	if err != nil {
+		return stageResultFailed
+	}
+	return "ok"
+}
+
+// stageResultFailed is the result every finished stage reports on error.
+const stageResultFailed = "failed"

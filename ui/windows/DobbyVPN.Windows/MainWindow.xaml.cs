@@ -74,7 +74,7 @@ public sealed partial class MainWindow : Window
     {
         InitializeComponent();
         _logs = new LogViewport(LogsScroll, LogEntries, LogsMenu, Root.Resources, _diagnostics);
-        RestoreLogUpload();
+        CleanupLogUploads();
         SizeWindow();
         FocusSink.LostFocus += (_, _) => FocusSink.IsTabStop = false;
         Root.Loaded += (_, _) =>
@@ -84,6 +84,7 @@ public sealed partial class MainWindow : Window
             if (ErrorShown) KeepFocusInError();
             else ClearFocus();
         };
+        Root.LayoutUpdated += (_, _) => SizeTray();
         SourceEditor.KeyDown += (_, args) =>
         {
             if (args.Key == global::Windows.System.VirtualKey.Enter) ClearFocus();
@@ -575,6 +576,16 @@ public sealed partial class MainWindow : Window
         ConnectionButton.BorderBrush = Palette(outlined ? "Ink" : "Rule");
         ConnectionButton.BorderThickness = new Thickness(filled ? 0 : outlined ? 2 : 1.5);
 
+        var publicIP = _snapshot?.PublicIP;
+        PublicIPPanel.Visibility = publicIP is null ? Visibility.Collapsed : Visibility.Visible;
+        if (publicIP is not null)
+        {
+            PublicIPBeforeText.Text = PublicIPDisplay(publicIP.Before);
+            PublicIPAfterText.Text = PublicIPDisplay(publicIP.After);
+            AutomationProperties.SetName(PublicIPBeforeText, $"Before connection: {PublicIPSpoken(publicIP.Before)}");
+            AutomationProperties.SetName(PublicIPAfterText, $"With VPN: {PublicIPSpoken(publicIP.After)}");
+        }
+
         ActiveFailurePanel.Visibility = ShowActiveFailure ? Visibility.Visible : Visibility.Collapsed;
         ActiveFailureText.Text = _snapshot?.LastFailure is { } failure
             ? $"{failure.Message} ({failure.Code})"
@@ -605,6 +616,25 @@ public sealed partial class MainWindow : Window
             FrameworkElementAutomationPeer.FromElement(ConnectionButton)?.RaiseNotificationEvent(
                 AutomationNotificationKind.ActionCompleted, AutomationNotificationProcessing.MostRecent, status, "connection.status");
     }
+
+    /// One side of the public-address line: the address, "…" while it is being
+    /// measured, or "—" when it could not be measured or is not measured (for
+    /// example while an automatic retry waits).
+    private static string PublicIPDisplay(PublicIPMeasurement measurement) => measurement.State switch
+    {
+        "observed" => measurement.Value,
+        "measuring" => "…",
+        _ => "—",
+    };
+
+    /// The same side in words, for Narrator and UI Automation.
+    private static string PublicIPSpoken(PublicIPMeasurement measurement) => measurement.State switch
+    {
+        "observed" => measurement.Value,
+        "measuring" => "Measuring…",
+        "unavailable" => "Unavailable",
+        _ => "—",
+    };
 
     private void RenderTray()
     {
@@ -663,6 +693,33 @@ public sealed partial class MainWindow : Window
                 [ProtocolName(profile.Protocol), status], IsOn(status), title, CanAct(index) && title != "Connected",
                 token => PerformActionAsync(index, false, token)));
         }
+    }
+
+    private const double LogMinHeight = 120;
+
+    /// <summary>
+    /// The tray is as tall as on macOS (trayHeight in DobbyRootView.swift, whose points are these units): room for four
+    /// rows, less in a short window so that the log keeps a quarter of its height. The log's minimum comes first: when
+    /// the controls and the upload line leave less, the tray shrinks below its own, down to nothing, and its list
+    /// scrolls in what is left. A long address (IPv6) that wraps the public IP line takes its extra lines from the
+    /// log's minimum, not from the tray. Runs after every layout pass and writes only a changed height.
+    /// </summary>
+    private void SizeTray()
+    {
+        var height = Root.ActualHeight;
+        if (height <= 0) return;
+        var rowHeight = ProfileList.Children.OfType<FrameworkElement>().Select(row => row.ActualHeight).DefaultIfEmpty(0).Max();
+        var fourRows = 4 * Math.Max(rowHeight, 42) + 5 * 6;
+        var tray = Math.Max(Math.Min(height - 135 - height / 4, fourRows), 54);
+        var margins = ConnectionsTray.Margin.Top + ConnectionsTray.Margin.Bottom;
+        var wrapped = PublicIPPanel.Visibility == Visibility.Visible
+            ? Math.Max(PublicIPPanel.ActualHeight - PublicIPArrow.ActualHeight, 0)
+            : 0;
+        var logFloor = Math.Max(LogMinHeight - wrapped, 0);
+        if (Math.Abs(LogRow.MinHeight - logFloor) > 0.5) LogRow.MinHeight = logFloor;
+        var room = height - ControlsRow.ActualHeight - SeparatorRow.ActualHeight - UploadRow.ActualHeight - logFloor;
+        var wanted = Math.Max(Math.Min(tray + margins, room), 0);
+        if (Math.Abs(TrayRow.Height.Value - wanted) > 0.5) TrayRow.Height = new GridLength(wanted);
     }
 
     private Button CreateRow(string id, string name, string?[] details, bool on, string action, bool enabled, Func<CancellationToken, Task> click)
@@ -973,7 +1030,6 @@ public sealed partial class MainWindow : Window
             "Edited the subscription source",
             new
             {
-                source,
                 input_kind = kind.ToString(),
                 revision,
                 duplicate_suppressed = edit.DuplicateSuppressed,
@@ -983,6 +1039,8 @@ public sealed partial class MainWindow : Window
                 sequence = _snapshot?.Sequence,
                 source_dirty = _subscriptionLoad.SourceDirty,
                 is_loading = _subscriptionLoad.IsLoading,
+                source_initialized = _sourceInitialized,
+                editor_focus_state = SourceEditor.FocusState.ToString(),
                 busy = Busy
             });
         // A duplicate notification did not start a new attempt. Keep any load
@@ -1186,7 +1244,6 @@ public sealed partial class MainWindow : Window
             {
                 request_revision = request.Revision,
                 latest_revision = _subscriptionLoad.Revision,
-                source,
                 is_current = _subscriptionLoad.IsCurrent(request),
                 session_id = _snapshot?.SessionId,
                 sequence = _snapshot?.Sequence
@@ -1200,7 +1257,6 @@ public sealed partial class MainWindow : Window
                 "Started the preflight Snapshot before Configure",
                 new
                 {
-                    source,
                     request_revision = request.Revision,
                     latest_revision = _subscriptionLoad.Revision,
                     session_id = snapshotBeforeConfigure?.SessionId
@@ -1212,7 +1268,6 @@ public sealed partial class MainWindow : Window
                 "Completed the preflight Snapshot before Configure",
                 new
                 {
-                    source,
                     request_revision = request.Revision,
                     latest_revision = _subscriptionLoad.Revision,
                     session_id = current.SessionId,
@@ -1223,7 +1278,6 @@ public sealed partial class MainWindow : Window
                 "Submitting a subscription URL to the Go backend",
                 new
                 {
-                    source,
                     request_revision = request.Revision,
                     latest_revision = _subscriptionLoad.Revision,
                     session_id = current.SessionId,
@@ -1242,7 +1296,6 @@ public sealed partial class MainWindow : Window
                     {
                         request_revision = request.Revision,
                         latest_revision = _subscriptionLoad.Revision,
-                        source,
                         is_current = _subscriptionLoad.IsCurrent(request),
                         sequence = _acceptedSequence
                     });
@@ -1256,7 +1309,6 @@ public sealed partial class MainWindow : Window
                     {
                         request_revision = request.Revision,
                         latest_revision = _subscriptionLoad.Revision,
-                        source,
                         is_current = _subscriptionLoad.IsCurrent(request),
                         sequence = current.Sequence
                     });
@@ -1272,8 +1324,7 @@ public sealed partial class MainWindow : Window
                     error = error.ToString(),
                     is_current = _subscriptionLoad.IsCurrent(request),
                     request_revision = request.Revision,
-                    latest_revision = _subscriptionLoad.Revision,
-                    source
+                    latest_revision = _subscriptionLoad.Revision
                 });
             if (_subscriptionLoad.IsCurrent(request))
             {
@@ -1281,8 +1332,8 @@ public sealed partial class MainWindow : Window
                 bool sameSource = _snapshot?.Configured == true && accepted.Length > 0 && request.Source == accepted;
                 if (sameSource) _subscriptionLoad.MarkAccepted(request);
                 var owner = _snapshot?.Configured == true && !sameSource && accepted.Length > 0
-                    ? $" Showing profiles from {accepted}." : "";
-                _loadError = $"Could not load {request.Source}: {error.Message}.{owner}";
+                    ? " Showing profiles from the previously accepted subscription." : "";
+                _loadError = $"Could not load the subscription link: {DiagnosticRedaction.Redact(error.Message)}.{owner}";
                 RecordError(error.ToString());
             }
         }
@@ -1303,9 +1354,7 @@ public sealed partial class MainWindow : Window
                     {
                         request_revision = request.Revision,
                         latest_revision = _subscriptionLoad.Revision,
-                        source,
                         next_revision = next?.Revision,
-                        next_source = next?.Source,
                         source_dirty = _subscriptionLoad.SourceDirty,
                         is_loading = _subscriptionLoad.IsLoading
                     });
@@ -1396,17 +1445,19 @@ public sealed partial class MainWindow : Window
         public string Destination { get; init; } = "";
         public string Authorization { get; init; } = "";
         public string Provider { get; init; } = "";
-        [JsonPropertyName("max_bytes")] public long MaxBytes { get; init; }
+        [JsonPropertyName("timeout_seconds")] public long TimeoutSeconds { get; init; }
     }
 
-    // Same file and JSON as dobby-cli (`<ui log>.upload`), so an upload made in either place is visible in both.
+    // Same file and JSON as dobby-cli (`<ui log>.upload`), so `dobby-cli logs` shows an upload made in the window.
     private sealed record LastLogUpload(
         [property: JsonPropertyName("reference"), JsonRequired] string Reference,
         [property: JsonPropertyName("provider"), JsonRequired] string Provider,
         [property: JsonPropertyName("time"), JsonRequired] DateTimeOffset Time);
     private static string LatestUploadPath => NativeDiagnostics.Current.UiPath + ".upload";
     private static string LogUploadDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DobbyVPN", "LogUploads");
-    private void RestoreLogUpload()
+    // Removes upload directories a closed window left behind. The number of an
+    // upload is shown once, right after it; nothing is restored at startup.
+    private void CleanupLogUploads()
     {
         try
         {
@@ -1434,60 +1485,12 @@ public sealed partial class MainWindow : Window
                 }
             }
             finally { if (acquired) cleanupGate.ReleaseMutex(); }
-            var metadata = LatestUploadPath;
-            if (!File.Exists(metadata)) return;
-            var latest = JsonSerializer.Deserialize<LastLogUpload>(File.ReadAllText(metadata));
-            if (latest is null || string.IsNullOrEmpty(latest.Reference) || latest.Provider is null) return;
-            _lastLogReference = latest.Reference;
-            UploadStatusText.Text = $"Uploaded: {latest.Reference} · {latest.Time.LocalDateTime:g} · {latest.Provider}";
-            UploadStatusPanel.Visibility = Visibility.Visible;
-            UploadProgress.Visibility = Visibility.Collapsed;
-            UploadCancelButton.Visibility = Visibility.Collapsed;
-            UploadCopyButton.Visibility = Visibility.Visible;
-            UploadShareButton.Visibility = Visibility.Visible;
-            UploadDismissButton.Visibility = Visibility.Visible;
-            CopyUploadItem.Text = $"Copy upload {latest.Reference} ({latest.Time.LocalDateTime:g})";
-            CopyUploadItem.Visibility = Visibility.Visible;
-            ShareUploadItem.Visibility = Visibility.Visible;
         }
         catch (Exception error) { _diagnostics.Record(error.ToString(), "logs.upload.restore"); }
     }
 
     private void UploadLogs_Click(object sender, RoutedEventArgs e) => StartWindowWork(UploadLogsAsync);
-    private void CancelUpload_Click(object sender, RoutedEventArgs e) => _logUploadCancellation?.Cancel();
     private void DismissUpload_Click(object sender, RoutedEventArgs e) => UploadStatusPanel.Visibility = Visibility.Collapsed;
-    [ComImport, Guid("3A3DCD6C-3EAB-43DC-BCDE-45671CE800C8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IDataTransferManagerInterop
-    {
-        IntPtr GetForWindow(IntPtr window, ref Guid iid);
-        void ShowShareUIForWindow(IntPtr window);
-    }
-
-    private DataTransferManager? _shareManager;
-    private void ShareUpload_Click(object sender, RoutedEventArgs e)
-    {
-        if (_lastLogReference.Length == 0) return;
-        try
-        {
-            var window = WinRT.Interop.WindowNative.GetWindowHandle(this);
-            var interop = DataTransferManager.As<IDataTransferManagerInterop>();
-            if (_shareManager is null)
-            {
-                var iid = new Guid("a5caee9b-8708-49d1-8d36-67d25a8da00c");
-                var pointer = interop.GetForWindow(window, ref iid);
-                try { _shareManager = WinRT.MarshalInterface<DataTransferManager>.FromAbi(pointer); }
-                finally { Marshal.Release(pointer); }
-                _shareManager.DataRequested += (_, args) =>
-                {
-                    args.Request.Data.Properties.Title = "DobbyVPN logs";
-                    args.Request.Data.SetText("DobbyVPN logs: " + _lastLogReference);
-                };
-            }
-            interop.ShowShareUIForWindow(window);
-        }
-        catch (Exception error) { _diagnostics.Record(error.ToString(), "logs.upload.share"); }
-    }
-
     private void CopyUpload_Click(object sender, RoutedEventArgs e)
     {
         if (_lastLogReference.Length == 0) return;
@@ -1502,14 +1505,10 @@ public sealed partial class MainWindow : Window
         using var upload = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _logUploadCancellation = upload;
         UploadLogsItem.IsEnabled = false;
-        CancelUploadItem.Visibility = Visibility.Visible;
         UploadLogsItem.Text = "Uploading logs…";
-        UploadStatusText.Text = "Preparing logs…";
+        UploadStatusText.Text = "Uploading logs…";
         UploadStatusPanel.Visibility = Visibility.Visible;
-        UploadProgress.Visibility = Visibility.Visible;
-        UploadCancelButton.Visibility = Visibility.Visible;
         UploadCopyButton.Visibility = Visibility.Collapsed;
-        UploadShareButton.Visibility = Visibility.Collapsed;
         UploadDismissButton.Visibility = Visibility.Collapsed;
         string? temporary = null;
         string? privateDirectory = null;
@@ -1517,7 +1516,7 @@ public sealed partial class MainWindow : Window
         var confirmed = false;
         try
         {
-            var prepared = await _control.CallAsync<LogUploadPreparation>("PrepareLogUpload", new { session_id = snapshot.SessionId, digest = snapshot.Digest }, upload.Token);
+            await _control.CallAsync<JsonElement>("FlushDiagnostics", new { }, upload.Token);
             var directory = LogUploadDirectory;
             Directory.CreateDirectory(directory);
             using (var createGate = new Mutex(false, @"Local\DobbyVPN.LogUploadCleanup"))
@@ -1531,25 +1530,26 @@ public sealed partial class MainWindow : Window
                 }
                 finally { createGate.ReleaseMutex(); }
             }
-            temporary = Path.Combine(privateDirectory, prepared.Reference + ".gz");
+            temporary = Path.Combine(privateDirectory, "archive.gz");
             await using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true))
                 await _diagnostics.ExportAsync(output, ExportHeader, upload.Token, requireComplete: true);
             upload.Token.ThrowIfCancellationRequested();
-            UploadStatusText.Text = "Uploading logs…";
-            await LogUpload.PutAsync(temporary, prepared.Destination, prepared.Authorization, prepared.MaxBytes, upload.Token);
+            // Preparation follows archive creation so it fences the exact bytes.
+            var archiveBytes = new FileInfo(temporary).Length;
+            var prepared = await _control.CallAsync<LogUploadPreparation>("PrepareLogUpload",
+                new { session_id = snapshot.SessionId, digest = snapshot.Digest, archive_bytes = archiveBytes }, upload.Token);
+            upload.Token.ThrowIfCancellationRequested();
+            await LogUpload.PutAsync(temporary, prepared.Destination, prepared.Authorization, prepared.TimeoutSeconds, upload.Token);
             confirmed = true;
             _lastLogReference = prepared.Reference;
             UploadStatusText.Text = "Uploaded: " + prepared.Reference;
-            UploadProgress.Visibility = Visibility.Collapsed;
-            UploadCancelButton.Visibility = Visibility.Collapsed;
             UploadCopyButton.Visibility = Visibility.Visible;
-            UploadShareButton.Visibility = Visibility.Visible;
             UploadDismissButton.Visibility = Visibility.Visible;
+            FrameworkElementAutomationPeer.CreatePeerForElement(UploadStatusText)?.RaiseNotificationEvent(
+                AutomationNotificationKind.ActionCompleted, AutomationNotificationProcessing.MostRecent,
+                "Logs uploaded " + prepared.Reference, "logs.upload.result");
+            // dobby-cli shows the latest upload from this file; the window does not read it back.
             var latest = new LastLogUpload(prepared.Reference, prepared.Provider, DateTimeOffset.UtcNow);
-            UploadStatusText.Text = $"Uploaded: {latest.Reference} · {latest.Time.LocalDateTime:g} · {latest.Provider}";
-            CopyUploadItem.Text = $"Copy upload {latest.Reference} ({latest.Time.LocalDateTime:g})";
-            CopyUploadItem.Visibility = Visibility.Visible;
-            ShareUploadItem.Visibility = Visibility.Visible;
             var metadata = LatestUploadPath;
             Directory.CreateDirectory(Path.GetDirectoryName(metadata)!);
             // A unique name per write: several windows (or dobby-cli) may save at the same time.
@@ -1584,7 +1584,6 @@ public sealed partial class MainWindow : Window
             _logUploadCancellation = null;
             if (!_lifetime.IsClosing)
             {
-                CancelUploadItem.Visibility = Visibility.Collapsed;
                 UploadLogsItem.Text = "Upload logs";
                 UploadLogsItem.IsEnabled = true;
             }

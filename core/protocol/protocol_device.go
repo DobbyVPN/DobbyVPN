@@ -4,7 +4,7 @@ package protocol
 // that provides a local SOCKS5 bridge for tun2socks.
 type ProtocolDevice interface {
 	// Open starts the protocol engine.
-	Open(routingTableID int, uplinkIface string) error
+	Open() error
 
 	// GetProxyAddr returns the authenticated local endpoint ("user:password@127.0.0.1:port")
 	// where tun2socks should forward device traffic.

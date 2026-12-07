@@ -234,28 +234,6 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         )
     }
 
-    func logInterfaces() {
-        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddrPtr) == 0 else {
-            let code = errno
-            logs.writeLog(level: "WARN",
-                log: "[Interfaces] getifaddrs failed errno=\(code) error=\(String(cString: strerror(code)))"
-            )
-            return
-        }
-        var ptr = ifaddrPtr
-        while ptr != nil {
-            if let name = ptr?.pointee.ifa_name {
-                let interfaceName = String(cString: name)
-                if interfaceName.starts(with: "utun") {
-                    logs.writeLog(log: "Active interface: \(interfaceName)")
-                }
-            }
-            ptr = ptr?.pointee.ifa_next
-        }
-        freeifaddrs(ifaddrPtr)
-    }
-
     func logInterfacesDetailed(label: String) {
         logs.writeLog(log: "[Interfaces] ========== INTERFACES: \(label) ==========")
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
@@ -487,7 +465,9 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         logResources("stop")
-        let operationID = "ios-stop-\(UUID().uuidString)"
+        // The app's Stop adopted its attempt before calling the provider; an OS
+        // stop keeps the identity of the attempt whose resources are released.
+        let operationID = DiagnosticsAttempt.current
         logs.writeLog(log: "[tunnel] stopTunnel teardown=begin operation_id=\(operationID) reason=\(reason)")
         Task {
             await teardownForStop(
@@ -540,6 +520,14 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     private func dispatchProviderCommand(_ messageData: Data, trace: Bool) -> Data {
         IOSProviderCommandHandler.dispatch(
             messageData, trace: trace, tunnelID: tunnelId,
+            adoptAttempt: { DiagnosticsAttempt.adopt($0) },
+            recordStage: { phase, result, elapsedMs, attemptID, method in
+                self.logs.writeStage(
+                    operation: method == "Stop" ? "cancel" : "connect",
+                    stage: "command", role: "ios-tunnel", phase: phase,
+                    attemptID: attemptID, fields: ["command": method],
+                    result: result, elapsedMs: elapsedMs)
+            },
             loadMailbox: { self.secrets.data(for: SharedKeychainSecretStore.sessionConfigurationMailboxKey) },
             callGo: { method, operationID, params, configuration in
                 GomobileProviderSessionClient.call(method: method, operationID: operationID, params: params, rawConfiguration: configuration)

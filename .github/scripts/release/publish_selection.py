@@ -21,6 +21,7 @@ PUBLISH_RESULT_ARTIFACT = "publish-result"
 ASSET_NAMES = (
     "DobbyVPN-v{version}-android-provenance.json",
     "DobbyVPN-v{version}-sign.apk",
+    "dobbyVPN-android.apk",
     "DobbyVPN-v{version}-unsign.apk",
     "version.txt",
     "dobbyVPN-linux.deb",
@@ -29,6 +30,7 @@ ASSET_NAMES = (
     "dobbyVPN-windows-amd64-debug.msi",
     "DobbyVPN.xcarchive-debug.tar.gz",
     "DobbyVPN-v{version}-debug.apk",
+    "DobbyVPN-v{version}-build-identity.json",
 )
 
 
@@ -165,6 +167,27 @@ def _release_assets(directory: Path, version: str) -> None:
         )
 
 
+def _find_release_by_tag(repository: str, tag: str) -> dict[str, Any]:
+    pages = build_manifest._json_command([
+        "gh", "api", "--paginate", "--slurp", f"repos/{repository}/releases?per_page=100",
+    ])
+    if not isinstance(pages, list) or not pages:
+        raise PublishSelectionError("GitHub returned an invalid releases collection")
+    matches = []
+    for page in pages:
+        if not isinstance(page, list):
+            raise PublishSelectionError("GitHub returned an invalid releases page")
+        for item in page:
+            if isinstance(item, dict) and item.get("tag_name") == tag:
+                matches.append(item)
+    if len(matches) != 1:
+        raise PublishSelectionError("selected Publish release is missing or ambiguous")
+    release = matches[0]
+    if not isinstance(release.get("draft"), bool) or release.get("prerelease") is not False:
+        raise PublishSelectionError("selected Publish release has invalid draft or prerelease state")
+    return release
+
+
 def resolve_publish(repository: str, run_id: int, destination: Path) -> dict[str, Any]:
     run = validate_publish_run(
         build_manifest._json_command(["gh", "api", f"repos/{repository}/actions/runs/{run_id}"]),
@@ -186,12 +209,7 @@ def resolve_publish(repository: str, run_id: int, destination: Path) -> dict[str
     tag = f"v{version}"
     if payload.get("tag") != tag:
         raise PublishSelectionError("Publish result stable tag does not match Build VERSION")
-    release_api = build_manifest._json_command(["gh", "api", f"repos/{repository}/releases/tags/{tag}"])
-    if (
-        not isinstance(release_api, dict) or release_api.get("tag_name") != tag
-        or release_api.get("draft") is not False or release_api.get("prerelease") is not False
-    ):
-        raise PublishSelectionError("selected Publish does not have a stable GitHub Release")
+    release_api = _find_release_by_tag(repository, tag)
     body = release_api.get("body")
     if not isinstance(body, str) or hashlib.sha256(body.encode("utf-8")).hexdigest() != payload.get("release_notes_sha256"):
         raise PublishSelectionError("GitHub Release notes do not match the reviewed Publish notes")

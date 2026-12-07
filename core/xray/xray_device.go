@@ -10,6 +10,7 @@ import (
 	"core/auth"
 	"core/dnscache"
 	log "core/log"
+	"core/protocol"
 	"core/xray/common"
 	"core/xray/internal"
 
@@ -49,7 +50,7 @@ func NewXrayDevice(ctx context.Context, config map[string]any, dnsCache *dnscach
 		ctx: ctx, cancel: cancel,
 		xrayInstance: nil,
 		config:       config,
-		proxyAddr:    fmt.Sprintf("%s:%s@127.0.0.1:%d", socksUser, socksPass, port),
+		proxyAddr:    protocol.LocalSOCKSAddr(socksUser, socksPass, fmt.Sprintf("127.0.0.1:%d", port)),
 		svrPort:      port,
 		socksUser:    socksUser,
 		socksPass:    socksPass,
@@ -96,7 +97,7 @@ func allocateLocalSocksPort() (int, error) {
 
 var instanceOwner sync.Mutex
 
-func (d *XrayDevice) Open(routingTableID int, uplinkIface string) error {
+func (d *XrayDevice) Open() error {
 	if d == nil {
 		return errors.New("xray device is not initialized")
 	}
@@ -126,7 +127,7 @@ func (d *XrayDevice) Open(routingTableID int, uplinkIface string) error {
 	}
 	internal.SetupXrayLogging(loglevel)
 
-	xrayConfig, err := internal.GenerateXrayConfig(d.config, "127.0.0.1", d.svrPort, routingTableID, uplinkIface, d.socksUser, d.socksPass, d.dnsCache)
+	xrayConfig, err := internal.GenerateXrayConfig(d.config, d.svrPort, d.socksUser, d.socksPass, d.dnsCache)
 	if err != nil {
 		return fmt.Errorf("failed to generate xray config: %w", err)
 	}
@@ -158,7 +159,8 @@ func (d *XrayDevice) Close() error {
 
 func (d *XrayDevice) CloseContext(ctx context.Context) error {
 	if d == nil {
-		return errors.New("xray device is not initialized")
+		// A device that was never created holds nothing; Stop must not fail on it.
+		return nil
 	}
 	if d.cancel != nil {
 		d.cancel()

@@ -8,9 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -24,6 +24,7 @@ import (
 	"core/clientserver/controljson"
 	"core/diagnostics"
 	applicationlog "core/log"
+	"core/publicip"
 	"core/sessionapi"
 )
 
@@ -36,6 +37,8 @@ const (
 	exitConnect = 3
 	// exitRuntime: the operation failed (including a timeout).
 	exitRuntime = 4
+	// exitPermission: the service rejected the caller's authorization.
+	exitPermission = 5
 	// exitConflict: the accepted configuration or session generation changed.
 	exitConflict             = 8
 	stderrLabel              = "stderr"
@@ -100,7 +103,11 @@ func initApplicationLogger() error {
 	if err != nil {
 		return err
 	}
-	return applicationlog.SetPath(path)
+	if err := applicationlog.SetPath(path); err != nil {
+		return err
+	}
+	diagnostics.SetRole(diagnostics.RoleCLI)
+	return nil
 }
 
 func prepareCLIHistory() error {
@@ -177,7 +184,19 @@ func parseServiceCommand(args []string) (run serviceCommand, usageMessage string
 	}
 }
 
+// cliSnapshot keeps source-editor data in the shared application snapshot,
+// but treats CLI stdout as a diagnostic/public output boundary.
+type cliSnapshot struct {
+	wire.Snapshot
+	SourceURLSet bool `json:"source_url_set"`
+}
+
 func writeJSONResult(result any) int {
+	if snapshot, ok := result.(wire.Snapshot); ok {
+		sourceURLSet := snapshot.SourceURL != ""
+		snapshot.SourceURL = ""
+		result = cliSnapshot{Snapshot: snapshot, SourceURLSet: sourceURLSet}
+	}
 	if err := json.NewEncoder(os.Stdout).Encode(wire.Response[any]{OK: true, Result: result}); err != nil {
 		return reportFailure(fmt.Errorf("encode CLI response: %w", err))
 	}
@@ -489,10 +508,12 @@ func applicationLogPath(home string) string {
 	return filepath.Join(home, ".dobbyvpn", "app_logs.txt")
 }
 
-func clearApplicationLog() int {
+func clearApplicationLog(client controljson.Client) int {
 	paths, err := diagnosticPaths()
 	if err == nil {
-		err = saveViewBoundary(paths)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		err = saveViewBoundary(ctx, client, paths)
 	}
 	if err != nil {
 		return reportFailure(fmt.Errorf("clear diagnostic view: %w", err))
@@ -691,44 +712,14 @@ func isWindowsPath(source string) bool {
 }
 
 func externalIP() int {
-	const maxResponseBytes = 64
 	client := &http.Client{Timeout: 10 * time.Second}
-	var failures []error
-	for _, endpoint := range []string{"https://api.ipify.org", "https://ifconfig.me/ip"} {
-		request, err := http.NewRequestWithContext(context.Background(), http.MethodGet, endpoint, http.NoBody)
-		if err != nil {
-			failures = append(failures, fmt.Errorf("create external IP request: %w", err))
-			continue
-		}
-		response, err := client.Do(request)
-		if err != nil {
-			failures = append(failures, fmt.Errorf("external IP request failed: %w", err))
-			continue
-		}
-		body, readErr := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
-		closeErr := response.Body.Close()
-		if closeErr != nil {
-			failures = append(failures, fmt.Errorf("close external IP response: %w", closeErr))
-			continue
-		}
-		if readErr != nil {
-			failures = append(failures, fmt.Errorf("read external IP response: %w", readErr))
-			continue
-		}
-		if response.StatusCode < 200 || response.StatusCode >= 300 {
-			failures = append(failures, fmt.Errorf("external IP response status=%d body=%q", response.StatusCode, body))
-			continue
-		}
-		// IPv4 and IPv6 text plus the usual trailing newline fit within 64 bytes.
-		address, parseErr := netip.ParseAddr(strings.TrimSpace(string(body)))
-		if len(body) <= maxResponseBytes && parseErr == nil && address.Zone() == "" {
-			fmt.Println(address)
-			return exitOK
-		}
-		failures = append(failures, errors.New("external IP response is not a single IP address"))
+	value, err := publicip.Lookup(context.Background(), client, publicip.DefaultEndpoints)
+	if err != nil {
+		reportCLIError("external IP lookup failed", err)
+		return exitRuntime
 	}
-	reportCLIError("external IP lookup failed", errors.Join(failures...))
-	return exitRuntime
+	fmt.Println(value)
+	return exitOK
 }
 
 func reportFailure(err error) int {
@@ -742,12 +733,18 @@ func reportFailure(err error) int {
 	}
 	var remote *controljson.CallError
 	if errors.As(err, &remote) {
-		if remote.Code == string(sessionapi.FailureConflict) || remote.Code == string(sessionapi.FailureInvalidArgument) {
+		rejectedExit := exitRuntime
+		switch remote.Code {
+		case string(sessionapi.FailureConflict):
+			rejectedExit = exitConflict
+		case string(sessionapi.FailureInvalidArgument):
+			rejectedExit = exitArgs
+		case controljson.PermissionDeniedCode:
+			rejectedExit = exitPermission
+		}
+		if rejectedExit != exitRuntime {
 			fmt.Fprintf(os.Stderr, "dobby-cli: operation rejected failureCode=%s failureMessage=%q\n", remote.Code, remote.Message)
-			if remote.Code == string(sessionapi.FailureConflict) {
-				return exitConflict
-			}
-			return exitArgs
+			return rejectedExit
 		}
 	}
 	if applicationlog.IsInitialized() {
@@ -778,5 +775,6 @@ func usage(message string) int {
 func printHelp() {
 	fmt.Println("dobby-cli configure <file-or-https-url|-> | start (--auto | --profile <index>) [--session-id <id> --config-digest <digest>] | stop [--session-id <id> --generation <number>] | snapshot | logs [--follow] | logs export <new-file> | logs upload | logs clear | external-ip")
 	fmt.Println("configure -: read the HTTPS subscription URL or TOML profile from stdin (keeps the URL out of the process list).")
-	fmt.Println("Exit codes: 0 success; 2 invalid command line or rejected configuration source; 3 Dobby VPN service unavailable; 4 operation failed; 8 conflict (state changed, take a new snapshot).")
+	fmt.Println("Installed-user-pinned services: run dobby-cli as the user Dobby VPN was installed for, without sudo or another account.")
+	fmt.Println("Exit codes: 0 success; 2 invalid command line or rejected configuration source; 3 Dobby VPN service unavailable; 4 operation failed; 5 permission denied; 8 conflict (state changed, take a new snapshot).")
 }

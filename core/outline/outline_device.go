@@ -6,13 +6,11 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/url"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	socks5 "github.com/things-go/go-socks5"
@@ -20,8 +18,10 @@ import (
 	"golang.getoutline.org/sdk/transport"
 
 	"core/auth"
+	"core/common"
 	"core/dnscache"
 	"core/log"
+	"core/protocol"
 	"core/tunnel/protected_dialer"
 )
 
@@ -55,6 +55,7 @@ type OutlineDevice struct {
 	hasUDPPath    bool
 	ipv6          ipv6Capability
 	dnsRequests   chan struct{}
+	legNotice     *common.NoticeBudget
 }
 
 func NewOutlineDevice(ctx context.Context, transportConfig string, dnsCache *dnscache.Cache) (*OutlineDevice, error) {
@@ -97,6 +98,7 @@ func NewOutlineDevice(ctx context.Context, transportConfig string, dnsCache *dns
 		hasTCPPath:   hasTCPPath,
 		hasUDPPath:   hasUDPPath,
 		dnsRequests:  make(chan struct{}, 64),
+		legNotice:    common.NewNoticeBudget(proxyLegNoticeLimit),
 	}
 
 	username, password := auth.GenerateRandomAuth(), auth.GenerateRandomAuth()
@@ -119,7 +121,7 @@ func NewOutlineDevice(ctx context.Context, transportConfig string, dnsCache *dns
 	}
 
 	od.listener = listener
-	od.proxyAddr = url.UserPassword(username, password).String() + "@" + listener.Addr().String()
+	od.proxyAddr = protocol.LocalSOCKSAddr(username, password, listener.Addr().String())
 
 	_ = od.Submit(func() {
 		log.Debugf(Category, "SOCKS5 started on %s", od.proxyAddr)
@@ -141,12 +143,22 @@ type socksLogger struct {
 	device *OutlineDevice
 }
 
-func endsConnectionRoutinely(err error) bool {
-	if errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
-		return true
+// recordProxyLegDial reports a failed dial through the proxy leg. A dial the
+// device itself ended (context cancelled or connection closed) stays at debug
+// and outside the budget, matching the tunnel's routine dial handling.
+func (d *OutlineDevice) recordProxyLegDial(ctx context.Context, addr string, err error) {
+	record := log.Debugf
+	if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, net.ErrClosed) {
+		ok, exhaustedNow := d.legNotice.Take()
+		if ok {
+			record = log.Warnf
+		}
+		if exhaustedNow {
+			log.Warnf(Category, "[SOCKS5 TCP] proxy leg diagnostics suppressed after %d records", proxyLegNoticeLimit)
+		}
 	}
-	message := err.Error()
-	return strings.Contains(message, "wsarecv: An existing connection was forcibly closed by the remote host.") || strings.Contains(message, "wsasend: An established connection was aborted by the software in your host machine.")
+	record(Category, "[SOCKS5 TCP] proxy leg end dst=%s class=dial direction=dial bytesUp=0 bytesDown=0 initiator=unknown leg=proxy reason=%s err=%v",
+		addr, common.StreamErrorClass(err), err)
 }
 
 func (l socksLogger) Errorf(format string, args ...interface{}) {
@@ -169,7 +181,7 @@ func (l socksLogger) Errorf(format string, args ...interface{}) {
 		return
 	}
 	for _, arg := range args {
-		if err, ok := arg.(error); ok && endsConnectionRoutinely(err) {
+		if err, ok := arg.(error); ok && routineStreamEnd(err) {
 			log.Debugf(Category, "[SOCKS5 internal] "+format, args...)
 			return
 		}
@@ -213,10 +225,11 @@ func (d *OutlineDevice) handleDial(ctx context.Context, network, addr string) (n
 			// The protected dialer logs each actual transport endpoint. A
 			// composable transport does not have one immutable server address.
 			writeLog(Category, "[SOCKS5 TCP] dial ended dst=%s elapsed=%s ctxErr=%v cause=%s err=%v", addr, time.Since(start), ctx.Err(), contextCause(ctx), err)
+			d.recordProxyLegDial(ctx, addr, err)
 			return nil, fmt.Errorf("StreamDialer failed for %s: %w", addr, err)
 		}
 
-		return d.track(conn)
+		return d.track(&proxyLegConn{Conn: conn, dst: addr, noticed: d.legNotice})
 
 	case "udp":
 		// Some platform resolvers did not receive replies through otherwise
@@ -344,7 +357,7 @@ func (c *truncatedDNSConn) SetWriteDeadline(t time.Time) error { return nil }
 
 // Open implements protocol.ProtocolDevice. The SOCKS5 server is already started
 // by NewOutlineDevice, so this is a no-op.
-func (d *OutlineDevice) Open(routingTableID int, uplinkIface string) error {
+func (d *OutlineDevice) Open() error {
 	if d == nil {
 		return errors.New("outline device is not initialized")
 	}

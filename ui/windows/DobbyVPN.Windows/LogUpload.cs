@@ -8,32 +8,22 @@ using System.Threading.Tasks;
 
 namespace DobbyVPN.Windows;
 
-// The backend supplies the destination and authorization from the accepted
-// configuration. Never follow a redirect with those credentials.
+// The backend supplies the destination, authorization and transfer duration
+// from the accepted configuration. Never follow a redirect with those credentials.
 internal static class LogUpload
 {
-    internal static async Task PutAsync(string path, string destination, string authorization, long maxBytes,
+    internal static async Task PutAsync(string path, string destination, string authorization, long timeoutSeconds,
         CancellationToken cancellationToken, HttpMessageHandler? handler = null)
-        => await PutCoreAsync(path, destination, authorization, maxBytes, cancellationToken, TimeSpan.FromMinutes(15), handler);
-
-    // Allows deterministic deadline checks without changing the production deadline.
-    internal static Task PutWithTimeoutForTestAsync(string path, string destination, string authorization, long maxBytes,
-        CancellationToken cancellationToken, TimeSpan timeout, HttpMessageHandler? handler = null)
-        => PutCoreAsync(path, destination, authorization, maxBytes, cancellationToken, timeout, handler);
-
-    private static async Task PutCoreAsync(string path, string destination, string authorization, long maxBytes,
-        CancellationToken cancellationToken, TimeSpan duration, HttpMessageHandler? handler)
     {
-        if (!Uri.TryCreate(destination, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps || !string.IsNullOrEmpty(uri.UserInfo))
-            throw new InvalidDataException("The diagnostic upload destination must be an HTTPS URL without embedded credentials.");
+        if (timeoutSeconds <= 0)
+            throw new InvalidDataException("The upload preparation returned an invalid transfer duration.");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(duration);
+        timeout.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
         using var client = handler is null
             ? new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
             : new HttpClient(handler, false);
         client.Timeout = Timeout.InfiniteTimeSpan;
         await using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, true);
-        if (input.Length > maxBytes) throw new InvalidDataException("Compressed diagnostics exceed the upload limit.");
         using var request = new HttpRequestMessage(HttpMethod.Put, destination);
         request.Headers.TryAddWithoutValidation("If-None-Match", "*");
         if (!string.IsNullOrEmpty(authorization)) request.Headers.TryAddWithoutValidation("Authorization", authorization);
