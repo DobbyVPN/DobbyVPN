@@ -93,7 +93,7 @@ android {
     namespace = "com.dobby.vpn"
     compileSdk {
         version = release(37) {
-            minorApiLevel = 0
+            minorApiLevel = 1
         }
     }
     ndkVersion = pinnedAndroidNdkVersion
