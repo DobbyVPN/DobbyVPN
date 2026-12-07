@@ -124,7 +124,7 @@ func NewTrustTunnelDevice(ctx context.Context, accepted map[string]any, cache *d
 	d := &TrustTunnelDevice{
 		trusttunnelInstance: tt.NewTrustTunnelManager(),
 		config:              parsedConfig,
-		proxyAddr:           fmt.Sprintf("%s:%s@127.0.0.1:%d", socksUser, socksPass, port),
+		proxyAddr:           protocol.LocalSOCKSAddr(socksUser, socksPass, socksAddress),
 		socksAddress:        socksAddress,
 		svrIP:               ip,
 		upstreamIPs:         upstreamIPs,

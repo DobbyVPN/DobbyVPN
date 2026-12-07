@@ -131,13 +131,16 @@
           <Button.KeyboardAccelerators><KeyboardAccelerator Key="Enter" Modifiers="Control" /></Button.KeyboardAccelerators>
         </Button>
 
-        <StackPanel x:Name="PublicIPPanel" Spacing="2" Visibility="Collapsed"
-                    AutomationProperties.AutomationId="connection.ip">
-          <TextBlock x:Name="PublicIPBeforeText" FontSize="11.9" TextWrapping="Wrap"
-                     Foreground="{StaticResource Muted}" AutomationProperties.AutomationId="connection.ip.before" />
-          <TextBlock x:Name="PublicIPAfterText" FontSize="11.9" TextWrapping="Wrap"
-                     Foreground="{StaticResource Muted}" AutomationProperties.AutomationId="connection.ip.after" />
-        </StackPanel>
+        <!-- One quiet line "before → with VPN"; a long address (IPv6) wraps inside its own half. -->
+        <Grid x:Name="PublicIPPanel" ColumnDefinitions="*,Auto,*" ColumnSpacing="4.5" Visibility="Collapsed"
+              AutomationProperties.AutomationId="connection.ip">
+          <TextBlock x:Name="PublicIPBeforeText" FontSize="11.9" FontFamily="{StaticResource Mono}" TextWrapping="Wrap"
+                     TextAlignment="Right" VerticalAlignment="Center" Foreground="{StaticResource Muted}" AutomationProperties.AutomationId="connection.ip.before" />
+          <TextBlock x:Name="PublicIPArrow" Grid.Column="1" Text="→" FontSize="11.9" FontFamily="{StaticResource Mono}"
+                     VerticalAlignment="Center" Foreground="{StaticResource Muted}" AutomationProperties.AccessibilityView="Raw" />
+          <TextBlock x:Name="PublicIPAfterText" Grid.Column="2" FontSize="11.9" FontFamily="{StaticResource Mono}" TextWrapping="Wrap"
+                     TextAlignment="Left" VerticalAlignment="Center" Foreground="{StaticResource Muted}" AutomationProperties.AutomationId="connection.ip.after" />
+        </Grid>
 
         <StackPanel x:Name="ActiveFailurePanel" Spacing="6" Visibility="Collapsed"
                     AutomationProperties.AutomationId="connection.active-failure">

@@ -15,7 +15,7 @@ import (
 
 	"core/diagnostics"
 	"core/dnscache"
-	"core/iprange"
+	"core/errtree"
 	"core/log"
 	"core/probe"
 	"core/protocol"
@@ -42,13 +42,6 @@ type TunnelLease interface {
 	io.ReadWriteCloser
 	Fd() uintptr
 	Release(context.Context) error
-}
-
-// InputProvider resolves the bypass host names for one start attempt; the
-// configuration's ranges are shared. Its returned policy is immutable and is
-// carried by that attempt's tunnel.
-type InputProvider interface {
-	Resolve(context.Context, *iprange.Set, []string) (*tunnel.BypassPolicy, error)
 }
 
 // DeviceFactory receives only the normalized config for every protocol and
@@ -84,21 +77,24 @@ var errConnectCancellationPending = errors.New("native session connect cancellat
 type ConnectedHealthFunc func(context.Context, sessionapi.SessionRef, string) error
 
 type Options struct {
-	Tunnel                  TunnelProvider
-	Inputs                  InputProvider
-	NewDevice               DeviceFactory
-	NewCore                 CoreFactory
-	InitialReadiness        ConnectedHealthFunc
-	ReadinessAttempts       int
-	ReadinessAttemptTimeout time.Duration
-	ReadinessRetryInterval  time.Duration
-	ConnectedHealth         ConnectedHealthFunc
-	HealthInterval          time.Duration
-	HealthFailureThreshold  int
-	// AttemptID returns the attempt that owns these stages. It defaults to the
-	// process-wide attempt identity the session manager installs.
-	AttemptID func() string
+	Tunnel           TunnelProvider
+	NewDevice        DeviceFactory
+	NewCore          CoreFactory
+	InitialReadiness ConnectedHealthFunc
+	ConnectedHealth  ConnectedHealthFunc
 }
+
+const (
+	// A slow saturated link can briefly starve independent readiness or health
+	// requests while the active transfer is still making progress. Require
+	// three complete health failures before teardown on every platform;
+	// successful checks still reset the consecutive-failure count immediately.
+	initialReadinessAttempts        = 6
+	initialReadinessAttemptTimeout  = 5 * time.Second
+	initialReadinessRetryInterval   = 200 * time.Millisecond
+	connectedHealthInterval         = 10 * time.Second
+	connectedHealthFailureThreshold = 3
+)
 
 // New returns a session Runtime. Its operation mutex deliberately serializes all
 // runs: native tunnel resources are process-wide, so parallel profile starts
@@ -114,36 +110,10 @@ func New(options Options) sessionapi.Runtime {
 	if r.options.ConnectedHealth == nil {
 		r.options.ConnectedHealth = defaultConnectedHealth
 	}
-	if r.options.AttemptID == nil {
-		r.options.AttemptID = diagnostics.CurrentAttemptID
-	}
 	if r.options.InitialReadiness == nil {
 		r.options.InitialReadiness = r.options.ConnectedHealth
 	}
-	if r.options.ReadinessAttempts <= 0 {
-		r.options.ReadinessAttempts = 6
-	}
-	if r.options.ReadinessAttemptTimeout <= 0 {
-		r.options.ReadinessAttemptTimeout = 5 * time.Second
-	}
-	if r.options.ReadinessRetryInterval <= 0 {
-		r.options.ReadinessRetryInterval = 200 * time.Millisecond
-	}
-	if r.options.HealthInterval <= 0 {
-		r.options.HealthInterval = 10 * time.Second
-	}
-	if r.options.HealthFailureThreshold <= 0 {
-		r.options.HealthFailureThreshold = defaultHealthFailureThreshold()
-	}
 	return r
-}
-
-func defaultHealthFailureThreshold() int {
-	// A slow saturated link can briefly starve independent health requests even
-	// while the active transfer is still making progress. Require three complete
-	// failed cycles before teardown on every platform; successful checks still
-	// reset the consecutive-failure count immediately.
-	return 3
 }
 
 type runtime struct {
@@ -238,7 +208,7 @@ func (r *runtime) PrepareNetwork(ctx context.Context, ref sessionapi.SessionRef,
 		return disconnectErr
 	})
 	acquisitionDone := context.AfterFunc(ctx, cancel)
-	ended := log.StageBegin("connect", "network-acquire", r.options.AttemptID())
+	ended := log.StageBegin("connect", "network-acquire", diagnostics.CurrentAttemptID())
 	err = connectContext(networkCtx, n.core)
 	ended(stageOutcome(err))
 	acquisitionDone()
@@ -314,15 +284,15 @@ func (r *runtime) Start(ctx context.Context, ref sessionapi.SessionRef, profile 
 			return r.options.InitialReadiness(checkCtx, checkRef, proxyAddr)
 		}
 	}
-	readinessEnd := log.StageBegin("connect", "readiness-wait", r.options.AttemptID())
+	readinessEnd := log.StageBegin("connect", "readiness-wait", diagnostics.CurrentAttemptID())
 	readinessErr := waitForInitialReadiness(
 		ctx,
 		ref,
 		lease.proxyAddr,
 		initialReadiness,
-		r.options.ReadinessAttempts,
-		r.options.ReadinessAttemptTimeout,
-		r.options.ReadinessRetryInterval,
+		initialReadinessAttempts,
+		initialReadinessAttemptTimeout,
+		initialReadinessRetryInterval,
 	)
 	readinessEnd(stageOutcome(readinessErr))
 	if err := readinessErr; err != nil {
@@ -355,7 +325,7 @@ func (r *runtime) Start(ctx context.Context, ref sessionapi.SessionRef, profile 
 	core := r.network.core
 	lease.push(func(ctx context.Context) error { return core.Detach(ctx, ref.Generation) })
 	lease.setOnDone(r.releaseActive)
-	lease.startHealthMonitor(ctx, ref, lease.proxyAddr, r.options.ConnectedHealth, r.options.HealthInterval, r.options.HealthFailureThreshold)
+	lease.startHealthMonitor(ctx, ref, lease.proxyAddr, r.options.ConnectedHealth, connectedHealthInterval, connectedHealthFailureThreshold)
 	return lease, nil
 }
 
@@ -382,13 +352,7 @@ func (r *runtime) startLocked(ctx context.Context, ref sessionapi.SessionRef, pr
 		}
 		return nil, cause
 	}
-	var bypass *tunnel.BypassPolicy
-	var err error
-	if r.options.Inputs == nil {
-		bypass, err = tunnel.ResolveBypassPolicyWithResolver(ctx, profile.ExcludeSet, profile.ExcludeHosts, r.network.cache.ResolveAddresses)
-	} else {
-		bypass, err = r.options.Inputs.Resolve(ctx, profile.ExcludeSet, profile.ExcludeHosts)
-	}
+	bypass, err := tunnel.ResolveBypassPolicyWithResolver(ctx, profile.ExcludeSet, profile.ExcludeHosts, r.network.cache.ResolveAddresses)
 	if err != nil {
 		return fail(fmt.Errorf("resolve bypass policy: %w", err))
 	}
@@ -461,28 +425,7 @@ func logReadinessFailure(ctx context.Context, generation uint64, err error) {
 
 // onlyCanceledLeaves excludes joined failures that include a genuine error.
 func onlyCanceledLeaves(err error) bool {
-	if err == nil {
-		return false
-	}
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		found := false
-		for _, child := range joined.Unwrap() {
-			if child == nil {
-				continue
-			}
-			found = true
-			if !onlyCanceledLeaves(child) {
-				return false
-			}
-		}
-		return found
-	}
-	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
-		if child := wrapped.Unwrap(); child != nil {
-			return onlyCanceledLeaves(child)
-		}
-	}
-	return errors.Is(err, context.Canceled)
+	return errtree.All(err, func(leaf error) bool { return errors.Is(leaf, context.Canceled) })
 }
 
 func waitForInitialReadiness(

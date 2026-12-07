@@ -101,7 +101,7 @@ public struct IOSProviderCommand: Equatable {
     /// Commands that represent one user operation and therefore carry an
     /// attempt identity.
     public static func isLifecycleCommand(_ method: String) -> Bool {
-        ["Start", "StartWithSource", "Stop", "Configure"].contains(method)
+        ["Start", "Stop", "Configure"].contains(method)
     }
 
     /// One attempt identity: 32 lowercase hex characters.

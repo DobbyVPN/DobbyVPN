@@ -11,14 +11,6 @@ struct MacLogVisibleFragment {
     let isFullyVisible: Bool
 }
 
-struct MacLogAccessibilityObservation {
-    let parentRole: String
-    let visibleCount: Int
-    let firstID: String
-    let firstRole: String
-    let firstFrame: CGRect
-}
-
 // Role-specific virtual elements use AppKit's standard accessibility protocol.
 // Retain them in the renderer; their parent remains weak to avoid a cycle.
 final class MacLogRecordAccessibilityElement: NSObject, NSAccessibilityStaticText {
@@ -50,9 +42,7 @@ final class DobbyLogTextView: NSTextView {
     var onSendLogs: () -> Void = {}
     var onUploadLogs: (() -> Void)?
     var onClear: () -> Void = {}
-    var onAccessibilityObservation: ((MacLogAccessibilityObservation) -> Void)?
     private var recordElements: [String: MacLogRecordAccessibilityElement] = [:]
-    private var reportedAccessibilityObservation = false
 
     override func accessibilityChildren() -> [Any]? {
         guard let window else { recordElements.removeAll(); return [] }
@@ -74,13 +64,6 @@ final class DobbyLogTextView: NSTextView {
             return child
         }
         recordElements = visible
-        if !reportedAccessibilityObservation, let first = elements.first, let onAccessibilityObservation {
-            reportedAccessibilityObservation = true
-            onAccessibilityObservation(MacLogAccessibilityObservation(
-                parentRole: accessibilityRole()?.rawValue ?? "unavailable", visibleCount: elements.count,
-                firstID: first.accessibilityIdentifier(),
-                firstRole: first.accessibilityRole()?.rawValue ?? "unavailable", firstFrame: first.accessibilityFrame()))
-        }
         return elements
     }
 

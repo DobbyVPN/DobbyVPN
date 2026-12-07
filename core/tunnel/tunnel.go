@@ -677,7 +677,7 @@ func (e *Engine) Attach(ctx context.Context, generation uint64, address string, 
 		return err
 	}
 	wrapper := &DobbyProxy{vpn: outbound, direct: &protected_dialer.ProtectedDirectProxy{Proxy: proxy.NewDirect(), DNSCache: cache, OwnerContext: ctx}, bypass: bypass, generation: generation, session: &e.session, notice: common.NewNoticeBudget(streamNoticeLimit)}
-	wrapper.vpn, err = newSocksTCPProxy(outbound, address, &wrapper.flows)
+	wrapper.vpn, err = newSocksTCPProxy(outbound, endpoint, &wrapper.flows)
 	if err != nil {
 		return err
 	}

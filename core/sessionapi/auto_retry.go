@@ -3,6 +3,7 @@ package sessionapi
 import (
 	"time"
 
+	"core/errtree"
 	"core/log"
 )
 
@@ -41,20 +42,10 @@ func autoRetryable(code FailureCode) bool {
 // error stays in the cause. Errors without a code, such as a resolver or
 // connection error from a protocol runtime, are treated as fixable.
 func unfixableCause(err error) bool {
-	if domain, ok := err.(*Error); ok && !autoRetryable(domain.Code) { //nolint:errorlint // every joined cause is inspected, errors.As stops at the first
-		return true
-	}
-	switch inner := err.(type) { //nolint:errorlint // walks the joined causes one by one
-	case interface{ Unwrap() []error }:
-		for _, e := range inner.Unwrap() {
-			if unfixableCause(e) {
-				return true
-			}
-		}
-	case interface{ Unwrap() error }:
-		return unfixableCause(inner.Unwrap())
-	}
-	return false
+	return errtree.Any(err, func(node error) bool {
+		domain, ok := node.(*Error) //nolint:errorlint // every node is inspected; errors.As would stop at the first
+		return ok && !autoRetryable(domain.Code)
+	})
 }
 
 // scheduleAutoRetryLocked arms the next attempt for a session that has just

@@ -2,7 +2,6 @@ package protected_dialer
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -82,17 +81,6 @@ func protectPlatformFD(fd uintptr, network, address string) error {
 	return nil
 }
 
-func protectRawConn(network, address string, c syscall.RawConn) error {
-	var protectErr error
-	err := c.Control(func(fd uintptr) {
-		protectErr = protectPlatformFD(fd, network, address)
-	})
-	if err != nil {
-		return err
-	}
-	return protectErr
-}
-
 func socketNetwork(family, socketType int) (string, error) {
 	var network string
 	switch family {
@@ -149,18 +137,9 @@ func DialContextWithProtect(ctx context.Context, cache *dnscache.Cache, network,
 	if err != nil {
 		return nil, err
 	}
-	var failures []error
-	for _, address := range addresses {
-		conn, err := dialResolvedTCP(ctx, network, address)
-		if err == nil {
-			return conn, nil
-		}
-		failures = append(failures, err)
-		if ctx.Err() != nil {
-			break
-		}
-	}
-	return nil, errors.Join(failures...)
+	return DialEach(ctx, addresses, func(ctx context.Context, dialAddress string) (net.Conn, error) {
+		return dialResolvedTCP(ctx, network, dialAddress)
+	})
 }
 
 func dialResolvedTCP(ctx context.Context, network, address string) (net.Conn, error) {
@@ -211,18 +190,9 @@ func DialUDPConnWithProtect(ctx context.Context, cache *dnscache.Cache, network,
 	if err != nil {
 		return nil, err
 	}
-	var failures []error
-	for _, dialAddress := range addresses {
-		conn, err := dialResolvedUDPConn(ctx, network, address, dialAddress, start)
-		if err == nil {
-			return conn, nil
-		}
-		failures = append(failures, err)
-		if ctx.Err() != nil {
-			break
-		}
-	}
-	return nil, errors.Join(failures...)
+	return DialEach(ctx, addresses, func(ctx context.Context, dialAddress string) (net.Conn, error) {
+		return dialResolvedUDPConn(ctx, network, address, dialAddress, start)
+	})
 }
 
 func dialResolvedUDPConn(ctx context.Context, network, address, dialAddress string, start time.Time) (net.Conn, error) {
@@ -247,33 +217,15 @@ func dialResolvedUDPConn(ctx context.Context, network, address, dialAddress stri
 	return conn, nil
 }
 
-func ProtectRawConn(network, address string, c syscall.RawConn) error {
-	realNet := network
-	if realNet == "tcp" || realNet == "" {
-		realNet = normalizeTCP(address)
-	}
-
-	return protectRawConn(realNet, address, c)
-}
-
 func DialUDPWithProtect(ctx context.Context, cache *dnscache.Cache, network, address string) (net.PacketConn, error) {
 	start := time.Now()
 	addresses, err := resolvedDialAddresses(ctx, cache, address)
 	if err != nil {
 		return nil, err
 	}
-	var failures []error
-	for _, dialAddress := range addresses {
-		packet, err := dialResolvedUDPPacket(ctx, network, address, dialAddress, start)
-		if err == nil {
-			return packet, nil
-		}
-		failures = append(failures, err)
-		if ctx.Err() != nil {
-			break
-		}
-	}
-	return nil, errors.Join(failures...)
+	return DialEach(ctx, addresses, func(ctx context.Context, dialAddress string) (net.PacketConn, error) {
+		return dialResolvedUDPPacket(ctx, network, address, dialAddress, start)
+	})
 }
 
 func dialResolvedUDPPacket(ctx context.Context, network, address, dialAddress string, start time.Time) (net.PacketConn, error) {
@@ -283,47 +235,25 @@ func dialResolvedUDPPacket(ctx context.Context, network, address, dialAddress st
 	} else {
 		log.Debugf(Category, "[Protect] UDP dial begin requestedNetwork=%s realNetwork=%s dest=%s dialDest=%s deadline=(none) protector=%T", network, realNet, address, dialAddress, protector)
 	}
-
-	if isLoopback(dialAddress) {
+	loopback := isLoopback(dialAddress)
+	if loopback {
 		log.Debugf(Category, "[Protect] UDP BYPASS loopback: %s", dialAddress)
-
-		lc := net.ListenConfig{}
-
-		pc, listenErr := lc.ListenPacket(ctx, realNet, listenAddr(realNet))
-		if listenErr != nil {
-			log.Debugf(Category, "[Protect] UDP BYPASS loopback listen error network=%s destination=%s dialDest=%s elapsed=%s err=%v", realNet, address, dialAddress, time.Since(start), listenErr)
-			return nil, listenErr
-		}
-
-		udpAddr, resolveErr := net.ResolveUDPAddr(realNet, dialAddress)
-		if resolveErr != nil {
-			if closeErr := pc.Close(); closeErr != nil {
-				log.Debugf(Category, "[Protect] UDP BYPASS loopback close after resolve error failed network=%s destination=%s closeErr=%v", realNet, address, closeErr)
-			}
-			log.Debugf(Category, "[Protect] UDP BYPASS loopback resolve error network=%s destination=%s dialDest=%s elapsed=%s err=%v", realNet, address, dialAddress, time.Since(start), resolveErr)
-			return nil, resolveErr
-		}
-
-		log.Debugf(Category, "[Protect] UDP BYPASS loopback OK network=%s destination=%s dialDest=%s elapsed=%s local=%s remote=%s", realNet, address, dialAddress, time.Since(start), pc.LocalAddr(), udpAddr)
-		return &connectedUDPConn{
-			PacketConn: pc,
-			remoteAddr: udpAddr,
-		}, nil
 	}
 
-	lc := net.ListenConfig{
-		Control: func(network, _ string, c syscall.RawConn) error {
+	lc := net.ListenConfig{}
+	if !loopback {
+		lc.Control = func(network, _ string, c syscall.RawConn) error {
 			protectErr := ProtectRawConnContext(ctx, realNet, dialAddress, c)
 			if protectErr != nil {
 				log.Errorf(Category, "[Protect] UDP protection failed network=%s dest=%s err=%v", realNet, address, protectErr)
 			}
 			return protectErr
-		},
+		}
 	}
 
 	pc, err := lc.ListenPacket(ctx, realNet, listenAddr(realNet))
 	if err != nil {
-		log.Debugf(Category, "[Protect] UDP listen error network=%s destination=%s elapsed=%s err=%v", realNet, address, time.Since(start), err)
+		log.Debugf(Category, "[Protect] UDP listen error network=%s destination=%s dialDest=%s loopback=%v elapsed=%s err=%v", realNet, address, dialAddress, loopback, time.Since(start), err)
 		return nil, err
 	}
 
@@ -336,7 +266,7 @@ func dialResolvedUDPPacket(ctx context.Context, network, address, dialAddress st
 		return nil, err
 	}
 
-	log.Debugf(Category, "[Protect] UDP dial OK network=%s destination=%s dialDest=%s elapsed=%s local=%s remote=%s", realNet, address, dialAddress, time.Since(start), pc.LocalAddr(), udpAddr)
+	log.Debugf(Category, "[Protect] UDP dial OK network=%s destination=%s dialDest=%s loopback=%v elapsed=%s local=%s remote=%s", realNet, address, dialAddress, loopback, time.Since(start), pc.LocalAddr(), udpAddr)
 	return &connectedUDPConn{
 		PacketConn: pc,
 		remoteAddr: udpAddr,
@@ -360,7 +290,7 @@ func (p *ProtectedDirectProxy) DialContext(ctx context.Context, metadata *M.Meta
 	if p == nil {
 		return nil, fmt.Errorf("protected direct proxy is required")
 	}
-	ctx = WithApplicationBypass(withSocketScope(ctx, p.OwnerContext))
+	ctx = withSocketScope(ctx, p.OwnerContext)
 	return DialContextWithProtect(ctx, p.DNSCache, metadata.Network.String(), metadata.DestinationAddress())
 }
 
@@ -372,6 +302,5 @@ func (p *ProtectedDirectProxy) DialUDP(metadata *M.Metadata) (net.PacketConn, er
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx = WithApplicationBypass(ctx)
 	return DialUDPWithProtect(ctx, p.DNSCache, metadata.Network.String(), metadata.DestinationAddress())
 }

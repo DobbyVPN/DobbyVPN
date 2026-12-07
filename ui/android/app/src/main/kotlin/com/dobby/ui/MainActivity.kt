@@ -31,6 +31,7 @@ import androidx.lifecycle.ViewModelProvider
 import com.dobby.nativebridge.LogUploader
 import com.dobby.nativebridge.NativeGoSession
 import com.dobby.nativebridge.NativeVpnBridge
+import com.dobby.presentation.AppInUse
 import com.dobby.presentation.ConsentRecovery
 import com.dobby.presentation.DiagnosticRedaction
 import com.dobby.presentation.LoadTrigger
@@ -658,8 +659,17 @@ private data class PendingPermissionAction(
 )
 internal data class PublicIPMeasurement(val state: String = "", val value: String = "")
 
-/// How a public-address observation is shown in the connection controls.
+/// How one side of the public-address line is shown: the address, "…" while
+/// it is being measured, or "—" when it could not be measured or is not
+/// measured (for example while an automatic retry waits).
 internal fun displayPublicIP(measurement: PublicIPMeasurement): String = when (measurement.state) {
+    "observed" -> measurement.value
+    "measuring" -> "…"
+    else -> "—"
+}
+
+/// The same side in words, for TalkBack.
+internal fun spokenPublicIP(measurement: PublicIPMeasurement): String = when (measurement.state) {
     "observed" -> measurement.value
     "measuring" -> "Measuring…"
     "unavailable" -> "Unavailable"
@@ -796,7 +806,9 @@ internal class SessionController(
     private var uploader: LogUploader? = null
     @Volatile private var visible = false
     @Volatile private var latest = SessionData()
+    // The tile reads this with consentRecovery.pending under AppInUse's short lock, so it is written under it too.
     private var permissionTarget: PendingPermissionAction? = null
+        set(value) = AppInUse.claim { field = value }
     private val selectionAdmission = SelectionAdmission<PendingPermissionAction>()
     private val loadWorker = Executors.newSingleThreadExecutor()
     private val sourceLoads = SubscriptionLoadCoordinator(
@@ -828,6 +840,7 @@ internal class SessionController(
 
 
     init {
+        AppInUse.register(this, ::inUse)
         LogUploader.cleanupStartup(activity.applicationContext)
         clipboard.addPrimaryClipChangedListener(clipboardListener)
         if (backendAvailable) {
@@ -852,8 +865,10 @@ internal class SessionController(
         if (!backendAvailable) {
             cancelPreparation()
             permissionTarget = null
-            state = state.copy(source = value, sourceDirty = true, loading = false, busy = false,
-                loadError = backendUnavailableMessage.ifBlank { "Go backend is unavailable" })
+            AppInUse.claim {
+                state = state.copy(source = value, sourceDirty = true, loading = false, busy = false,
+                    loadError = backendUnavailableMessage.ifBlank { "Go backend is unavailable" })
+            }
             return
         }
         cancelPreparation()
@@ -879,17 +894,19 @@ internal class SessionController(
         }
         if (permissionTarget != null) state = state.copy(busy = false)
         permissionTarget = null
-        state = state.copy(source = value, sourceDirty = true, error = "", loadError = "")
+        AppInUse.claim { state = state.copy(source = value, sourceDirty = true, error = "", loadError = "") }
     }
 
     private fun startSourceLoad(request: SubscriptionRequest) {
         if (!backendAvailable) {
-            state = state.copy(loading = false, loadError = backendUnavailableMessage.ifBlank { "Go backend is unavailable" })
+            AppInUse.claim {
+                state = state.copy(loading = false, loadError = backendUnavailableMessage.ifBlank { "Go backend is unavailable" })
+            }
             return
         }
         NativeVpnBridge.recordDiagnostic(activity, "subscription.load_started",
             "Loading subscription revision=${request.revision} source=${request.source}")
-        state = state.copy(loading = true)
+        AppInUse.claim { state = state.copy(loading = true) }
         loadWorker.execute {
             val outcome = runCatching {
                 val envelope = NativeGoSession.snapshot("")
@@ -912,20 +929,23 @@ internal class SessionController(
                 activity.applicationContext, "subscription.load_completed", message, failure = failure)
             post {
                 sourceLoads.complete(request, succeeded = outcome.isSuccess) { current ->
-                    state = state.copy(loading = false)
-                    if (current && outcome.isSuccess) acceptedSequence = maxOf(acceptedSequence, outcome.getOrThrow())
-                    if (current) {
-                        state = if (outcome.isSuccess) state.copy(sourceDirty = false, loadError = "")
-                        else {
-                            val accepted = state.session.sourceUrl
-                            val sameSource = state.session.configured && accepted.isNotEmpty() && accepted == request.source
-                            state.copy(
-                                sourceDirty = !sameSource,
-                                loadError = subscriptionLoadError(
-                                    failure?.message,
-                                    showingSavedProfiles = state.session.configured && !sameSource && accepted.isNotEmpty(),
-                                ),
-                            )
+                    // One step for the tile: loading ends together with the error or unapplied URL it leaves.
+                    AppInUse.claim {
+                        state = state.copy(loading = false)
+                        if (current && outcome.isSuccess) acceptedSequence = maxOf(acceptedSequence, outcome.getOrThrow())
+                        if (current) {
+                            state = if (outcome.isSuccess) state.copy(sourceDirty = false, loadError = "")
+                            else {
+                                val accepted = state.session.sourceUrl
+                                val sameSource = state.session.configured && accepted.isNotEmpty() && accepted == request.source
+                                state.copy(
+                                    sourceDirty = !sameSource,
+                                    loadError = subscriptionLoadError(
+                                        failure?.message,
+                                        showingSavedProfiles = state.session.configured && !sameSource && accepted.isNotEmpty(),
+                                    ),
+                                )
+                            }
                         }
                     }
                     worker.execute { refreshSnapshot() }
@@ -1021,11 +1041,9 @@ internal class SessionController(
         }
     }
 
-    /// The before/after public-address rows; null while no attempt record exists.
-    val publicIPBeforeDisplay: String?
-        get() = if (state.session.publicIPPresent) displayPublicIP(state.session.publicIPBefore) else null
-    val publicIPAfterDisplay: String?
-        get() = if (state.session.publicIPPresent) displayPublicIP(state.session.publicIPAfter) else null
+    /// The before/after public-address measurements; null while no attempt record exists.
+    val publicIP: Pair<PublicIPMeasurement, PublicIPMeasurement>?
+        get() = if (state.session.publicIPPresent) state.session.publicIPBefore to state.session.publicIPAfter else null
 
     private val connected get() = state.session.primaryAction == "STOP"
 
@@ -1252,8 +1270,11 @@ internal class SessionController(
 
     private fun continuePermission(granted: Boolean) {
         val target = permissionTarget ?: return
-        if (granted) consentRecovery.hold(pendingOf(target))
-        permissionTarget = null
+        // One step for the tile: the pending consent takes over before the permission target is cleared.
+        AppInUse.claim {
+            if (granted) consentRecovery.hold(pendingOf(target))
+            permissionTarget = null
+        }
         if (!granted) { consentRecovery.handoffComplete(); selectionAdmission.invalidate(target); report("VPN permission was not granted"); return }
         val selected = target.session
         val current = latest
@@ -1349,8 +1370,15 @@ internal class SessionController(
         }
     }
 
+    /**
+     * What the main button refuses to start through; the Quick Settings tile then opens the app instead.
+     * The tile reads it on its own thread under [AppInUse.claim], which the app also takes to become busy.
+     */
+    private fun inUse(): Boolean = visible || state.loading || state.sourceDirty || state.loadError.isNotEmpty() ||
+        permissionTarget != null || consentRecovery.pending != null
+
     fun setVisible(value: Boolean) {
-        visible = value
+        AppInUse.claim { visible = value }
         if (value) {
             worker.execute { if (visible) refreshSnapshot() }
             refreshClipboard()
@@ -1546,6 +1574,7 @@ internal class SessionController(
     fun copyUploadReference() { clipboard.setPrimaryClip(ClipData.newPlainText("DobbyVPN logs", state.uploadedReference)) }
 
     fun close() {
+        AppInUse.unregister(this)
         selectionAdmission.close {
             lifetime.close()
             sourceLoads.close()
@@ -1795,7 +1824,7 @@ internal class LiveLogView(context: android.content.Context) : android.widget.Sc
 
     fun update(entries: List<LogEntry>, clear: Int) {
         if (clear != lastClear) {
-            followState.clear()
+            followState.resume()
             lastClear = clear
             awaitingRestoredEntries = false
             restoredVisibleBoundaries = null

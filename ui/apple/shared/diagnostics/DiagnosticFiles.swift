@@ -41,7 +41,6 @@ public enum DiagnosticsAttempt {
 public enum DiagnosticFiles {
     public static let threshold: UInt64 = 150_000_000
     private static let processLock = NSLock()
-    private static var initialized = Set<String>()
     private static let runID = UUID().uuidString
     private static var sequence: UInt64 = 0
 
@@ -53,30 +52,15 @@ public enum DiagnosticFiles {
     // Capture occurrence time before waiting for the writer lock.
     public static func append(
         _ message: String, event: String, level: String, source: String, to path: URL,
-        fields: [String: Any] = [:], rotating: Bool = true, legacyDesktop: Bool = false, legacyExcludedPaths: [String] = [], legacyHome: URL? = nil,
+        fields: [String: Any] = [:], rotating: Bool = true,
         flattenFields: Bool = false, timestampDate: Date = Date()
     ) throws {
+        let safeMessage = DobbyDiagnosticRedaction.redact(message)
+        let safeFields = fields.mapValues { redactValue($0) }
         processLock.lock()
         defer { processLock.unlock() }
         try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
-        // A migration that fails before its commit marker exists must not stop the record from being written
-        // (the error is thrown after the write). Any other failure throws before writing, as before.
-        var migrationError: Error?
         try withLock(path, writing: true) {
-#if os(macOS)
-            if rotating && !initialized.contains(path.path) {
-                let home = legacyHome ?? FileManager.default.homeDirectoryForCurrentUser
-                let configured = ProcessInfo.processInfo.environment["DOBBY_UI_LOG_PATH"].flatMap { $0.isEmpty ? nil : $0 }
-                    ?? home.appendingPathComponent("Library/Logs/DobbyVPN/ui_diagnostics.jsonl").path
-                let ownsLegacy = legacyDesktop && (legacyHome != nil || path.standardizedFileURL.path == URL(fileURLWithPath: configured).standardizedFileURL.path)
-                do {
-                    try migrateDesktopLegacy(path, includeLegacy: ownsLegacy, excluding: legacyExcludedPaths, homeDirectory: home)
-                    initialized.insert(path.path)
-                } catch let failure as BeforeCommitFailure {
-                    migrationError = failure.underlying
-                }
-            }
-#endif
             sequence += 1
 #if DEBUG
             let configuration = "Debug"
@@ -85,16 +69,16 @@ public enum DiagnosticFiles {
 #endif
             let record: [String: Any] = [
                 "schema": "dobby.log/v1", "timestamp": ISO8601DateFormatter().string(from: timestampDate),
-                "source": source, "level": level, "event": event, "message": message,
+                "source": source, "level": level, "event": event, "message": safeMessage,
                 "process_id": ProcessInfo.processInfo.processIdentifier, "run_id": runID, "process_sequence": sequence,
                 "build": ["version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "development",
                           "commit": Bundle.main.infoDictionary?["DobbySourceCommit"] as? String ?? "N/A",
                           "configuration": configuration, "platform": ProcessInfo.processInfo.operatingSystemVersionString],
             ]
             var recordWithFields = record
-            if !fields.isEmpty {
-                if flattenFields { recordWithFields.merge(fields) { _, new in new } }
-                else { recordWithFields["fields"] = fields }
+            if !safeFields.isEmpty {
+                if flattenFields { recordWithFields.merge(safeFields) { _, new in new } }
+                else { recordWithFields["fields"] = safeFields }
             }
             var data = try JSONSerialization.data(withJSONObject: recordWithFields)
             data.append(0x0A)
@@ -103,7 +87,15 @@ public enum DiagnosticFiles {
             }
             try withFile(try open(path, flags: O_WRONLY | O_CREAT | O_APPEND)) { try $0.write(contentsOf: data) }
         }
-        if let migrationError { throw migrationError }
+    }
+
+    private static func redactValue(_ value: Any) -> Any {
+        switch value {
+        case let text as String: return DobbyDiagnosticRedaction.redact(text)
+        case let map as [String: Any]: return map.mapValues { redactValue($0) }
+        case let list as [Any]: return list.map(redactValue)
+        default: return value
+        }
     }
 
     private static func previous(_ path: URL) -> URL { URL(fileURLWithPath: path.path + ".previous") }
@@ -151,21 +143,6 @@ public enum DiagnosticFiles {
         catch let error as POSIXError where error.code == .ENOENT { return 0 }
     }
 
-    private static func hasRecordAfterThreshold(_ path: URL, size: UInt64) throws -> Bool {
-        guard size > threshold else { return false }
-        return try withFile(open(path, flags: O_RDONLY)) { file in
-            try file.seek(toOffset: threshold - 1)
-            var remaining = size - threshold
-            while remaining > 0 {
-                let data = try file.read(upToCount: Int(min(remaining, 65_536))) ?? Data()
-                guard !data.isEmpty else { return false }
-                if data.contains(10) { return true }
-                remaining -= UInt64(data.count)
-            }
-            return false
-        }
-    }
-
     private static func remove(_ path: URL) throws {
         if unlink(path.path) != 0 && errno != ENOENT { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
     }
@@ -176,154 +153,6 @@ public enum DiagnosticFiles {
 
     private static func rotate(_ path: URL) throws { try move(path, previous(path)) }
 
-#if os(macOS)
-    private struct LegacySource: Codable, Equatable {
-        let path: String
-        let label: String
-        private enum CodingKeys: String, CodingKey { case path = "Path", label = "Label" }
-    }
-    private struct LegacyCommit: Codable {
-        let sources: [LegacySource]?
-        let previous: Bool
-        private enum CodingKeys: String, CodingKey { case sources = "Sources", previous = "Previous" }
-        func encode(to encoder: Encoder) throws {
-            var values = encoder.container(keyedBy: CodingKeys.self)
-            if let sources { try values.encode(sources, forKey: .sources) }
-            else { try values.encodeNil(forKey: .sources) }
-            try values.encode(previous, forKey: .previous)
-        }
-    }
-
-    private static func syncDirectory(_ url: URL) throws {
-        let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC)
-        guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-        defer { Darwin.close(fd) }
-        guard fsync(fd) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-    }
-
-    private static func readMigrationMarker(_ marker: URL) throws -> Data? {
-        do {
-            return try withFile(open(marker, flags: O_RDONLY | O_NONBLOCK)) { file in
-                let limit = 1_048_576
-                var data = Data()
-                while data.count <= limit {
-                    let chunk = try file.read(upToCount: min(65_536, limit + 1 - data.count)) ?? Data()
-                    if chunk.isEmpty { break }
-                    data.append(chunk)
-                }
-                guard data.count <= limit else { throw Failure("Diagnostic migration marker exceeds size limit") }
-                return data
-            }
-        } catch let error as POSIXError where error.code == .ENOENT {
-            return nil
-        }
-    }
-
-    private static func finishCommittedMigration(
-        _ commit: LegacyCommit, destination path: URL, stage: URL, marker: URL, expectedSources: [LegacySource]
-    ) throws {
-        guard commit.sources == nil || commit.sources == expectedSources else { throw Failure("Legacy migration sources changed during recovery") }
-        for isPrevious in [true, false] {
-            let destination = isPrevious ? previous(path) : path
-            let staged = isPrevious ? previous(stage) : stage
-            if isPrevious && !commit.previous { try remove(destination); continue }
-            if FileManager.default.fileExists(atPath: staged.path) { try move(staged, destination) }
-            try syncDirectory(path.deletingLastPathComponent())
-        }
-        // A missing staged file is valid only if an earlier attempt already
-        // published a regular destination. Never discard inputs otherwise.
-        try withFile(open(path, flags: O_RDONLY | O_NONBLOCK)) { _ in }
-        if commit.previous { try withFile(open(previous(path), flags: O_RDONLY | O_NONBLOCK)) { _ in } }
-        for source in commit.sources ?? [] {
-            for suffix in [".previous", ""] { try remove(URL(fileURLWithPath: source.path + suffix)) }
-            let parent = URL(fileURLWithPath: source.path).deletingLastPathComponent()
-            if FileManager.default.fileExists(atPath: parent.path) { try syncDirectory(parent) }
-        }
-        try syncDirectory(path.deletingLastPathComponent())
-        try remove(marker)
-        try syncDirectory(path.deletingLastPathComponent())
-    }
-
-    private static func stageLegacyStreams(_ streams: [LegacySource], stage: URL, normalize: Bool) throws {
-        var count: UInt64 = 0
-        var atStart = true
-        for source in streams {
-            for suffix in [".previous", ""] {
-                let inputPath = URL(fileURLWithPath: source.path + suffix)
-                let input: FileHandle
-                do { input = try open(inputPath, flags: O_RDONLY) }
-                catch let error as POSIXError where error.code == .ENOENT { continue }
-                try withFile(input) { file in
-                    var header = try JSONSerialization.data(withJSONObject: ["event": "diagnostics.legacy", "source": source.label, "generation": suffix], options: [.sortedKeys])
-                    header.append(10)
-                    if normalize { header.removeAll() }
-                    if !atStart && !header.isEmpty { header.insert(10, at: 0); atStart = true }
-                    var needsHeader = !header.isEmpty
-                    var output: FileHandle?
-                    do {
-                        while let data = try file.read(upToCount: 65_536), !data.isEmpty {
-                            var offset = data.startIndex
-                            while offset < data.endIndex {
-                                if atStart && count >= threshold {
-                                    try output?.close(); output = nil
-                                    try rotate(stage); count = 0; needsHeader = !header.isEmpty
-                                }
-                                if output == nil { output = try open(stage, flags: O_WRONLY | O_CREAT | O_APPEND) }
-                                let newline = data[offset...].firstIndex(of: 10)
-                                let end = newline.map { data.index(after: $0) } ?? data.endIndex
-                                if needsHeader { try output?.write(contentsOf: header); count += UInt64(header.count); needsHeader = false }
-                                try output?.write(contentsOf: data[offset..<end])
-                                count += UInt64(end - offset)
-                                atStart = newline != nil
-                                offset = end
-                            }
-                        }
-                        try output?.close(); output = nil
-                    } catch {
-                        let original = error
-                        do { try output?.close() }
-                        catch { throw Failure("\(String(reflecting: original))\nClose migration: \(String(reflecting: error))") }
-                        throw original
-                    }
-                }
-            }
-        }
-        // Empty legacy inputs still publish an empty current generation.
-        if !FileManager.default.fileExists(atPath: stage.path) {
-            try withFile(open(stage, flags: O_WRONLY | O_CREAT | O_EXCL)) { _ in }
-        }
-    }
-
-    // Shares the Go owner's durable marker and staging protocol while holding
-    // the same destination lock. Never delete legacy input before publication.
-    private static func migrateDesktopLegacy(_ path: URL, includeLegacy: Bool, excluding: [String], homeDirectory: URL) throws {
-        let home = homeDirectory.appendingPathComponent(".dobbyvpn/app_logs.txt").path
-        let oldBackend = homeDirectory.appendingPathComponent("Library/Application Support/DobbyVPN/Logs/backend.jsonl").path
-        var sources: [LegacySource] = []
-        if includeLegacy {
-            sources = [LegacySource(path: home, label: "cli"), LegacySource(path: home + ".stderr", label: "stderr")]
-            if !excluding.contains(oldBackend) && oldBackend != path.path {
-                sources += [LegacySource(path: oldBackend, label: "backend"), LegacySource(path: oldBackend + ".stderr", label: "stderr")]
-            }
-            sources = sources.filter { $0.path != path.path }
-        }
-        let stage = URL(fileURLWithPath: path.path + ".legacy-stage")
-        let marker = URL(fileURLWithPath: path.path + ".legacy-commit")
-        let markerData = try readMigrationMarker(marker)
-        if let markerData {
-            let commit = try JSONDecoder().decode(LegacyCommit.self, from: markerData)
-            try finishCommittedMigration(commit, destination: path, stage: stage, marker: marker, expectedSources: sources)
-            if commit.sources != nil { return }
-        }
-        let commit: LegacyCommit
-        do {
-            guard let staged = try stageLegacyCommit(path, sources: sources, stage: stage, marker: marker) else { return }
-            commit = staged
-        } catch { throw BeforeCommitFailure(underlying: error) }
-        try syncDirectory(path.deletingLastPathComponent())
-        try finishCommittedMigration(commit, destination: path, stage: stage, marker: marker, expectedSources: sources)
-    }
-#endif
 
     private struct Input { let path: URL; let file: FileHandle; let length: UInt64 }
 
@@ -593,54 +422,6 @@ final class LogTimestampParser: @unchecked Sendable {
         return fractional.date(from: timestamp) ?? plain.date(from: timestamp)
     }
 }
-
-#if os(macOS)
-// Split out of the enum body to keep it within the lint length limit.
-extension DiagnosticFiles {
-    private struct BeforeCommitFailure: Error { let underlying: Error }
-
-    /// Stages the history and publishes the commit marker; nil if there is nothing to migrate.
-    private static func stageLegacyCommit(_ path: URL, sources: [LegacySource], stage: URL, marker: URL) throws -> LegacyCommit? {
-        try remove(stage); try remove(previous(stage))
-        let hasLegacy = sources.contains(where: { source in
-            [".previous", ""].contains { FileManager.default.fileExists(atPath: source.path + $0) }
-        })
-        var normalize = false
-        if !hasLegacy {
-            for existing in [previous(path), path] {
-                let existingSize = try size(existing)
-                if try hasRecordAfterThreshold(existing, size: existingSize) { normalize = true; break }
-            }
-        }
-        guard hasLegacy || normalize else { return nil }
-        let streams = [LegacySource(path: path.path, label: "existing")] + (normalize ? [] : sources)
-        try stageLegacyStreams(streams, stage: stage, normalize: normalize)
-        var destinationInfo = stat()
-        let hasDestination = lstat(path.path, &destinationInfo) == 0
-        if !hasDestination && errno != ENOENT { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-        for staged in [previous(stage), stage] where FileManager.default.fileExists(atPath: staged.path) {
-            try withFile(open(staged, flags: O_WRONLY | O_APPEND)) { output in
-                if hasDestination {
-                    guard fchmod(output.fileDescriptor, destinationInfo.st_mode & 0o777) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-                    if geteuid() == 0 && fchown(output.fileDescriptor, destinationInfo.st_uid, destinationInfo.st_gid) != 0 {
-                        throw POSIXError(.init(rawValue: errno) ?? .EIO)
-                    }
-                }
-                try output.synchronize()
-            }
-        }
-        let commit = LegacyCommit(sources: normalize ? nil : sources, previous: FileManager.default.fileExists(atPath: previous(stage).path))
-        let temporary = URL(fileURLWithPath: marker.path + ".tmp")
-        try remove(temporary)
-        try withFile(open(temporary, flags: O_WRONLY | O_CREAT | O_EXCL)) { output in
-            try output.write(contentsOf: JSONEncoder().encode(commit))
-            try output.synchronize()
-        }
-        try move(temporary, marker)
-        return commit
-    }
-}
-#endif
 
 extension DiagnosticFiles {
     /// One lifecycle stage record with the same field vocabulary the Go stage

@@ -120,7 +120,7 @@ public struct DobbyRootView: View {
                         DobbyPermissionNotice(text: "Allow DobbyVPN in System Settings to connect.", identifier: "system.approval")
                     }
                     mainButton
-                    publicIPRows
+                    publicIPLine
                     reconnectLine(identifier: "connection.reconnect")
                     connections
                         .frame(minHeight: pt(72), maxHeight: trayHeight(geometry.size.height))
@@ -131,6 +131,10 @@ public struct DobbyRootView: View {
                 .padding(.bottom, pt(12))
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("Connection controls")
+                // The controls, with the profile list up to its four rows, take
+                // their height first; the log below gets what is left, so the
+                // public IP line costs log height, not profile rows.
+                .layoutPriority(1)
             logs.frame(maxHeight: .infinity)
             }
 #if os(macOS)
@@ -416,8 +420,7 @@ public struct DobbyRootView: View {
                     .accessibilityIdentifier("logs.actions.viewport")
                     .onPreferenceChange(LogActionsHeight.self) { logActionsHeight = $0 }
                     DobbyLogView(entries: model.logEntries, clear: model.clearRevision, onSendLogs: sendLogs,
-                                 onShowMenu: { showingLogMenu.toggle() },
-                                 onMenuGestureObservation: model.recordLogMenuGesture, onClear: model.clearLogs)
+                                 onShowMenu: { showingLogMenu.toggle() }, onClear: model.clearLogs)
                         .accessibilityIdentifier("Connection logs")
                         .accessibilityFocused($logsFocused)
                         .frame(minHeight: pt(60), maxHeight: .infinity)
@@ -430,10 +433,7 @@ public struct DobbyRootView: View {
                 entries: model.logEntries, following: $followingLogs, clear: model.clearRevision,
                 interactive: !showingError, onSendLogs: sendLogs,
                 onUploadLogs: model.snapshot.logsUploadAvailable ? { model.startLogsUpload() } : nil,
-                onClear: { followingLogs = true; model.clearLogs() },
-                onReadingPositionRestored: model.recordMacLogRestore,
-                onReadingPositionCaptured: model.recordMacLogCapture,
-                onAccessibilityObservation: model.recordMacLogAccessibility
+                onClear: { followingLogs = true; model.clearLogs() }
             )
             .accessibilityIdentifier("Connection logs")
             .accessibilityFocused($logsFocused)
@@ -560,36 +560,32 @@ extension DobbyRootView {
         }
     }
 
-    /// The public address observed before this connection and through the VPN,
-    /// shown while a connection attempt is live.
+    /// One quiet line "before → with VPN" under the main button while a
+    /// connection attempt is live. The arrow sits in the middle; a long address
+    /// (IPv6) wraps inside its own half.
     @ViewBuilder
-    private var publicIPRows: some View {
+    private var publicIPLine: some View {
         if let publicIP = model.snapshot.publicIP {
-            VStack(spacing: pt(4)) {
-                publicIPRow(label: "Before connection", measurement: publicIP.before, identifier: "connection.ip.before")
-                publicIPRow(label: "With VPN", measurement: publicIP.after, identifier: "connection.ip.after")
+            HStack(spacing: pt(6)) {
+                publicIPValue("Before connection", publicIP.before, identifier: "connection.ip.before")
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .multilineTextAlignment(.trailing)
+                Text("→").accessibilityHidden(true)
+                publicIPValue("With VPN", publicIP.after, identifier: "connection.ip.after")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .multilineTextAlignment(.leading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .dobbyFont(13, design: .monospaced)
+            .foregroundColor(.muted)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("connection.ip")
         }
     }
 
-    private func publicIPRow(label: String, measurement: DobbyPublicIPMeasurement, identifier: String) -> some View {
-        let display = publicIPDisplay(measurement)
-        return HStack(spacing: pt(6)) {
-            Text(label)
-                .dobbyFont(13)
-                .foregroundColor(.muted)
-                .accessibilityHidden(true)
-            Spacer(minLength: pt(8))
-            Text(display)
-                .dobbyFont(13, design: .monospaced)
-                .foregroundColor(.ink)
-                .lineLimit(1)
-                .accessibilityIdentifier(identifier)
-                .accessibilityLabel("\(label): \(display)")
-        }
+    private func publicIPValue(_ label: String, _ measurement: DobbyPublicIPMeasurement, identifier: String) -> some View {
+        Text(publicIPDisplay(measurement))
+            .accessibilityIdentifier(identifier)
+            .accessibilityLabel("\(label): \(publicIPSpoken(measurement))")
     }
 
     /// "Reconnecting in 15 s…" counting down, or "Reconnecting…", next to Retry
@@ -860,25 +856,18 @@ struct SockIcon: View {
             if holey {
                 context.fill(sock, with: .color(.paper))
                 context.stroke(sock, with: .color(.ink), style: StrokeStyle(lineWidth: 2.5, lineCap: .round, dash: [3.2, 2.8]))
-                var hole = context
-                hole.translateBy(x: 10.5, y: 41)
-                hole.rotate(by: .degrees(-25))
-                hole.fill(Path(ellipseIn: CGRect(x: -3.6, y: -2.9, width: 7.2, height: 5.8)), with: .color(.ink))
+                context.fill(Self.hole, with: .color(.ink))
                 context.stroke(Self.rays, with: .color(.ink), style: StrokeStyle(lineWidth: 1.2, lineCap: .round))
             } else {
                 context.fill(sock, with: .color(.surface))
                 context.stroke(sock, with: .color(.ink), lineWidth: 2.5)
-                var stripes = Path()
-                for y in [8.5, 12.5] {
-                    stripes.move(to: CGPoint(x: 15.5, y: y))
-                    stripes.addLine(to: CGPoint(x: 30.5, y: y))
-                }
-                context.stroke(stripes, with: .color(.ink), lineWidth: 2)
+                context.stroke(Self.stripes, with: .color(.ink), lineWidth: 2)
             }
         }
     }
 
-    private static let sock: Path = {
+    // The shapes are shared with the macOS menu bar icon.
+    static let sock: Path = {
         var path = Path()
         path.move(to: CGPoint(x: 17, y: 3))
         path.addLine(to: CGPoint(x: 29, y: 3))
@@ -896,7 +885,19 @@ struct SockIcon: View {
         return path
     }()
 
-    private static let rays: Path = {
+    static let stripes: Path = {
+        var path = Path()
+        for y in [8.5, 12.5] {
+            path.move(to: CGPoint(x: 15.5, y: y))
+            path.addLine(to: CGPoint(x: 30.5, y: y))
+        }
+        return path
+    }()
+
+    static let hole = Path(ellipseIn: CGRect(x: -3.6, y: -2.9, width: 7.2, height: 5.8))
+        .applying(CGAffineTransform(translationX: 10.5, y: 41).rotated(by: -25 * .pi / 180))
+
+    static let rays: Path = {
         let rays: [[CGFloat]] = [
             [5.6, 39.6, -1.5, -0.7], [6.4, 43.8, -1.2, 1.1], [9.8, 45.5, -0.3, 1.6], [13.6, 44.6, 1, 1.3],
             [15.6, 41.2, 1.6, 0.2], [14, 37.6, 1.1, -1.3], [10.2, 36.6, -0.2, -1.6], [7, 37.2, -1, -1.2],

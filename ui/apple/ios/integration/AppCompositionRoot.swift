@@ -21,10 +21,6 @@ public enum IOSAppCompositionRoot {
         sharedDirectory().appendingPathComponent(name)
     }
 
-    public static func appLogPath() -> URL {
-        goLogFilePath()
-    }
-
     public static func goLogFilePath() -> URL {
         let isTunnel = Bundle.main.bundleIdentifier?.hasSuffix(".tunnel") == true
         return sharedLogPath(isTunnel ? "go_tunnel_logs.jsonl" : "go_app_logs.jsonl")
@@ -36,12 +32,9 @@ public enum IOSAppCompositionRoot {
     }
 
     public static let logsRepository: DobbyLogStore = {
-        let current = appLogPath()
-        return DobbyLogStore(path: current)
+        DobbyLogStore(path: goLogFilePath())
     }()
 
     public static let vpnManager = VpnManagerImpl()
     public static let sessionShell = IOSSessionShell(manager: vpnManager)
 }
-
-public let configsRepository = DobbyConfigsRepositoryImpl.shared

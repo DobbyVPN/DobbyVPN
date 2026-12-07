@@ -29,8 +29,7 @@ func TestOnlyServerEndpointDialUsesRememberedAddress(t *testing.T) {
 	if err != nil || len(addresses) != 1 || addresses[0] != "192.0.2.10:443" {
 		t.Fatalf("the server endpoint must use the remembered address: %v err=%v", addresses, err)
 	}
-	bypass := WithApplicationBypass(context.Background())
-	if addresses, err := resolvedDialAddresses(bypass, cache, "vpn.example:443"); err == nil {
-		t.Fatalf("an application bypass dial got a remembered address %v", addresses)
+	if addresses, err := resolvedDialAddresses(context.Background(), cache, "vpn.example:443"); err == nil {
+		t.Fatalf("a non-server-endpoint dial got a remembered address %v", addresses)
 	}
 }

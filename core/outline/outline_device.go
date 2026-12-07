@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/url"
 	"runtime"
 	"strconv"
 	"strings"
@@ -22,6 +21,7 @@ import (
 	"core/common"
 	"core/dnscache"
 	"core/log"
+	"core/protocol"
 	"core/tunnel/protected_dialer"
 )
 
@@ -121,7 +121,7 @@ func NewOutlineDevice(ctx context.Context, transportConfig string, dnsCache *dns
 	}
 
 	od.listener = listener
-	od.proxyAddr = url.UserPassword(username, password).String() + "@" + listener.Addr().String()
+	od.proxyAddr = protocol.LocalSOCKSAddr(username, password, listener.Addr().String())
 
 	_ = od.Submit(func() {
 		log.Debugf(Category, "SOCKS5 started on %s", od.proxyAddr)

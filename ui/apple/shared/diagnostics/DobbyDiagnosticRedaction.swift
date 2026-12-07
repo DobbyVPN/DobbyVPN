@@ -1,8 +1,10 @@
 import Foundation
 
 /// Text-only counterpart of Android DiagnosticRedaction and core/log/redact.go.
-/// Keep the patterns and pass order aligned; validation never resolves a host.
-enum DobbyDiagnosticRedaction {
+/// The diagnostic writers call this on messages and string field values before
+/// persistence. Keep the patterns and pass order aligned; validation never
+/// resolves a host.
+public enum DobbyDiagnosticRedaction {
     private static let redacted = "[redacted]"
     private static let url = expression(#"[A-Za-z][A-Za-z0-9+.\-]*://(?:\\[^\r\n]|[^\s"\\])+"#)
     private static let bracketIPv6 = expression(#"\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?\]"#)
@@ -13,7 +15,7 @@ enum DobbyDiagnosticRedaction {
     private static let typeConvention = expression(#"^(?:[A-Z][A-Za-z]*)?(?:Error|Exception)$"#)
     private static let lettersOnly = expression(#"^(?:[A-Za-z]{2,}|[Xx][Nn]--[A-Za-z0-9-]+)$"#)
 
-    static func redact(_ text: String) -> String {
+    public static func redact(_ text: String) -> String {
         var result = replacing(url, in: text) { _, _ in redacted }
         result = replacing(bracketIPv6, in: result) { _, _ in redacted }
         result = replacing(ipv6Token, in: result) { token, range in
@@ -29,7 +31,8 @@ enum DobbyDiagnosticRedaction {
         result = replacing(macAddress, in: result) { _, _ in redacted }
         result = replacing(dottedIPv4, in: result) { _, _ in redacted }
         return replacing(dottedName, in: result) { token, _ in
-            let label = String(token[token.index(after: token.lastIndex(of: ".")!)...])
+            guard let separator = token.lastIndex(of: ".") else { return nil }
+            let label = String(token[token.index(after: separator)...])
             let fullRange = NSRange(location: 0, length: label.utf16.count)
             guard lettersOnly.firstMatch(in: label, range: fullRange) != nil,
                   typeConvention.firstMatch(in: label, range: fullRange) == nil else { return nil }

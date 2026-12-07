@@ -10,13 +10,12 @@ func appendUIDiagnostic(
     _ message: String,
     to url: URL,
     event: String = "ui.failure",
-    level: String = "ERROR",
-    excludedPaths: [URL] = []
+    level: String = "ERROR"
 ) throws {
     #if os(iOS)
     try DiagnosticFiles.append(message, event: event, level: level, source: "native-ui", to: url, rotating: false)
 #else
-    try DiagnosticFiles.append(message, event: event, level: level, source: "native-ui", to: url, legacyDesktop: true, legacyExcludedPaths: excludedPaths.map(\.path))
+    try DiagnosticFiles.append(message, event: event, level: level, source: "native-ui", to: url)
 #endif
 }
 
@@ -73,10 +72,12 @@ struct DobbyUploadPreparation: Decodable, Sendable {
     let authorization: String
     let provider: String
     let maxBytes: Int64
+    let timeoutSeconds: Int64
 
     private enum CodingKeys: String, CodingKey {
         case reference, destination, authorization, provider
         case maxBytes = "max_bytes"
+        case timeoutSeconds = "timeout_seconds"
     }
 }
 
@@ -149,14 +150,12 @@ var uploadSessionConfiguration: () -> URLSessionConfiguration = { .ephemeral }
 
 /// A file-backed, single-attempt upload. Tests can inject URLProtocol through configuration.
 func uploadDiagnostics(_ preparation: DobbyUploadPreparation, file: URL,
-                       configuration: URLSessionConfiguration = uploadSessionConfiguration(), timeout: TimeInterval = 900) async throws {
-    guard preparation.destination.scheme?.lowercased() == "https" else {
-        throw DobbyClientError.diagnostics("The upload destination must use HTTPS")
+                       configuration: URLSessionConfiguration = uploadSessionConfiguration()) async throws {
+    guard preparation.timeoutSeconds > 0 else {
+        throw DobbyClientError.diagnostics("The upload preparation returned an invalid transfer duration")
     }
+    let timeout = TimeInterval(preparation.timeoutSeconds)
     let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-    guard size > 0, Int64(size) <= preparation.maxBytes else {
-        throw DobbyClientError.diagnostics("The compressed logs exceed the upload size limit")
-    }
     configuration.timeoutIntervalForRequest = timeout
     configuration.timeoutIntervalForResource = timeout
     let session = URLSession(configuration: configuration, delegate: DobbyNoUploadRedirect(), delegateQueue: nil)
@@ -278,18 +277,17 @@ extension DobbySessionViewModel {
         refresh: Bool = true
     ) {
         let path = client.uiDiagnosticPath
-        let excludedPaths = client.diagnosticPaths
         logWorker.async { [weak self] in
             do {
-                try appendUIDiagnostic(message, to: path, event: event, level: level, excludedPaths: excludedPaths)
+                try appendUIDiagnostic(message, to: path, event: event, level: level)
                 Task { @MainActor [weak self] in
                     guard let self, refresh, self.logsVisible else { return }
                     self.refreshLogs()
                 }
             } catch {
-                var failure = "UI diagnostic write failed: \(String(reflecting: error))\nOriginal diagnostic: \(message)"
+                var failure = "UI diagnostic write failed: \(DobbyDiagnosticRedaction.redact(String(reflecting: error)))\nOriginal diagnostic: \(DobbyDiagnosticRedaction.redact(message))"
                 do { try FileHandle.standardError.write(contentsOf: Data((failure + "\n").utf8)) } catch {
-                    failure += "\nStderr write failed: \(String(reflecting: error))"
+                    failure += "\nStderr write failed: \(DobbyDiagnosticRedaction.redact(String(reflecting: error)))"
                 }
                 Task { @MainActor [weak self] in self?.reportUIDiagnosticFailure(failure) }
             }

@@ -1,12 +1,10 @@
 package com.dobby.nativebridge
 
 import android.content.Context
-import android.os.Build
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
-import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -22,7 +20,8 @@ internal class LogUploader(
     /** Called once the archive is ready and the transfer begins (tests observe this moment). */
     private val transferStarted: () -> Unit = {},
     private val responseObserved: (Int) -> Unit = {},
-    private val transferTimeoutMillis: Long = TimeUnit.MINUTES.toMillis(15),
+    /** Test-only override; production uses the fenced preparation's duration. */
+    private val transferTimeoutMillis: Long? = null,
 ) {
     companion object {
         private var startupCleaned = false
@@ -49,17 +48,10 @@ internal class LogUploader(
 
     fun upload(sessionId: String, digest: String): LogUploadResult {
         checkCancelled()
-        val response = JSONObject(NativeGoSession.prepareLogUpload(sessionId, digest))
-        if (!response.optBoolean("ok")) throw IOException(response.optJSONObject("error")?.optString("message") ?: "Upload unavailable")
-        val prepared = response.getJSONObject("result")
-        val reference = prepared.getString("reference")
-        val uuid = UUID.fromString(reference)
-        require(uuid.version() == 7 && uuid.toString() == reference)
-        val destination = prepared.getString("destination")
-        val authorization = prepared.getString("authorization")
-        val maxBytes = prepared.getLong("max_bytes")
         val dir = File(context.cacheDir, "log-uploads").also { if (!it.exists() && !it.mkdirs()) throw IOException("Cannot create upload directory") }
-        val archive = File(dir, "$reference.gz")
+        // The local identity only protects abandoned-temp cleanup; the backend
+        // chooses the distinct remote reference after fencing the archive.
+        val archive = File(dir, "${UUID.randomUUID()}.gz")
         var originalFailure: Throwable? = null
         var ownsArchive = false
         var completed = false
@@ -67,24 +59,38 @@ internal class LogUploader(
             checkCancelled()
             if (!archive.createNewFile()) throw IOException("Upload archive already exists")
             ownsArchive = true
-            val metadata = JSONObject().put("app_version", com.dobby.vpn.BuildConfig.VERSION_NAME)
-                .put("source_commit", com.dobby.vpn.BuildConfig.PROJECT_REPOSITORY_COMMIT)
-                .put("platform", "Android ${Build.VERSION.RELEASE}")
-                .put("captured_at", Instant.now().toString())
-                .put("native_diagnostics_unavailable", NativeVpnBridge.nativeDiagnosticsUnavailable())
+            // Preparation follows archive creation so the accepted size is the
+            // exact bytes. A failed flush aborts before capture.
+            val flushFailure = NativeGoSession.flushDiagnostics()
+            if (!flushFailure.isNullOrEmpty()) throw IOException(flushFailure)
+            val header = diagnosticExportHeader(
+                com.dobby.vpn.BuildConfig.VERSION_NAME,
+                com.dobby.vpn.BuildConfig.PROJECT_REPOSITORY_COMMIT,
+                NativeVpnBridge.nativeDiagnosticsUnavailable(),
+            )
             val paths = NativeVpnBridge.diagnosticPaths(context).lineSequence().filter(String::isNotBlank).map(::File).toList()
-            archive.outputStream().use { writeDiagnosticArchive(it, paths, metadata, ::checkCancelled, requireComplete = true) }
+            archive.outputStream().use { writeDiagnosticArchive(it, paths, header, ::checkCancelled, requireComplete = true) }
             checkCancelled()
-            if (archive.length() > maxBytes) throw IOException("Diagnostics archive exceeds upload size limit")
+            val response = JSONObject(NativeGoSession.prepareLogUpload(sessionId, digest, archive.length()))
+            if (!response.optBoolean("ok")) throw IOException(response.optJSONObject("error")?.optString("message") ?: "Upload unavailable")
+            val prepared = response.getJSONObject("result")
+            val reference = prepared.getString("reference")
+            val uuid = UUID.fromString(reference)
+            require(uuid.version() == 7 && uuid.toString() == reference)
+            val destination = prepared.getString("destination")
+            val authorization = prepared.getString("authorization")
+            val timeoutSeconds = prepared.getLong("timeout_seconds")
+            if (timeoutSeconds <= 0) throw IOException("Upload preparation returned an invalid transfer duration")
+            val transferMillis = transferTimeoutMillis ?: TimeUnit.SECONDS.toMillis(timeoutSeconds)
             transferStarted()
             val http = URL(destination).openConnection() as? HttpsURLConnection ?: throw IOException("Upload destination is not HTTPS")
             connection = http
             val timer = Executors.newSingleThreadScheduledExecutor()
-            val deadline = timer.schedule({ cancel() }, transferTimeoutMillis, TimeUnit.MILLISECONDS)
+            val deadline = timer.schedule({ cancel() }, transferMillis, TimeUnit.MILLISECONDS)
             try {
                 checkCancelled()
-                http.connectTimeout = transferTimeoutMillis.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                http.readTimeout = transferTimeoutMillis.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                http.connectTimeout = transferMillis.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                http.readTimeout = transferMillis.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
                 http.instanceFollowRedirects = false
                 http.requestMethod = "PUT"
                 http.doOutput = true

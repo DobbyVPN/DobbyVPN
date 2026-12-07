@@ -29,7 +29,7 @@ public final class DobbyLogStore {
     @discardableResult
     public func writeLog(level: String = "INFO", log: String) -> Bool {
         guard enabled else {
-            let message = "Native diagnostic unavailable before Go logger initialization. Original record: \(log)\n"
+            let message = "Native diagnostic unavailable before Go logger initialization. Original record: \(DobbyDiagnosticRedaction.redact(log))\n"
             do { try FileHandle.standardError.write(contentsOf: Data(message.utf8)) }
             catch { return false }
             return false
@@ -39,7 +39,7 @@ public final class DobbyLogStore {
             try DiagnosticFiles.append(log, event: "native.lifecycle", level: level, source: source, to: path, rotating: false)
             return true
         } catch {
-            let message = "Native diagnostic write failed path=\(path.path): \(String(reflecting: error))\nOriginal record: \(log)\n"
+            let message = "Native diagnostic write failed path=\(path.path): \(String(reflecting: error))\nOriginal record: \(DobbyDiagnosticRedaction.redact(log))\n"
             do { try FileHandle.standardError.write(contentsOf: Data(message.utf8)) }
             catch { /* The caller still receives the original write failure. */ }
             return false

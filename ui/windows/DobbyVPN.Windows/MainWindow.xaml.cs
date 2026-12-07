@@ -580,8 +580,10 @@ public sealed partial class MainWindow : Window
         PublicIPPanel.Visibility = publicIP is null ? Visibility.Collapsed : Visibility.Visible;
         if (publicIP is not null)
         {
-            PublicIPBeforeText.Text = $"Before connection: {PublicIPDisplay(publicIP.Before)}";
-            PublicIPAfterText.Text = $"With VPN: {PublicIPDisplay(publicIP.After)}";
+            PublicIPBeforeText.Text = PublicIPDisplay(publicIP.Before);
+            PublicIPAfterText.Text = PublicIPDisplay(publicIP.After);
+            AutomationProperties.SetName(PublicIPBeforeText, $"Before connection: {PublicIPSpoken(publicIP.Before)}");
+            AutomationProperties.SetName(PublicIPAfterText, $"With VPN: {PublicIPSpoken(publicIP.After)}");
         }
 
         ActiveFailurePanel.Visibility = ShowActiveFailure ? Visibility.Visible : Visibility.Collapsed;
@@ -615,7 +617,18 @@ public sealed partial class MainWindow : Window
                 AutomationNotificationKind.ActionCompleted, AutomationNotificationProcessing.MostRecent, status, "connection.status");
     }
 
+    /// One side of the public-address line: the address, "…" while it is being
+    /// measured, or "—" when it could not be measured or is not measured (for
+    /// example while an automatic retry waits).
     private static string PublicIPDisplay(PublicIPMeasurement measurement) => measurement.State switch
+    {
+        "observed" => measurement.Value,
+        "measuring" => "…",
+        _ => "—",
+    };
+
+    /// The same side in words, for Narrator and UI Automation.
+    private static string PublicIPSpoken(PublicIPMeasurement measurement) => measurement.State switch
     {
         "observed" => measurement.Value,
         "measuring" => "Measuring…",
@@ -682,11 +695,14 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private const double LogMinHeight = 120;
+
     /// <summary>
     /// The tray is as tall as on macOS (trayHeight in DobbyRootView.swift, whose points are these units): room for four
     /// rows, less in a short window so that the log keeps a quarter of its height. The log's minimum comes first: when
     /// the controls and the upload line leave less, the tray shrinks below its own, down to nothing, and its list
-    /// scrolls in what is left. Runs after every layout pass and writes only a changed height.
+    /// scrolls in what is left. A long address (IPv6) that wraps the public IP line takes its extra lines from the
+    /// log's minimum, not from the tray. Runs after every layout pass and writes only a changed height.
     /// </summary>
     private void SizeTray()
     {
@@ -696,7 +712,12 @@ public sealed partial class MainWindow : Window
         var fourRows = 4 * Math.Max(rowHeight, 42) + 5 * 6;
         var tray = Math.Max(Math.Min(height - 135 - height / 4, fourRows), 54);
         var margins = ConnectionsTray.Margin.Top + ConnectionsTray.Margin.Bottom;
-        var room = height - ControlsRow.ActualHeight - SeparatorRow.ActualHeight - UploadRow.ActualHeight - LogRow.MinHeight;
+        var wrapped = PublicIPPanel.Visibility == Visibility.Visible
+            ? Math.Max(PublicIPPanel.ActualHeight - PublicIPArrow.ActualHeight, 0)
+            : 0;
+        var logFloor = Math.Max(LogMinHeight - wrapped, 0);
+        if (Math.Abs(LogRow.MinHeight - logFloor) > 0.5) LogRow.MinHeight = logFloor;
+        var room = height - ControlsRow.ActualHeight - SeparatorRow.ActualHeight - UploadRow.ActualHeight - logFloor;
         var wanted = Math.Max(Math.Min(tray + margins, room), 0);
         if (Math.Abs(TrayRow.Height.Value - wanted) > 0.5) TrayRow.Height = new GridLength(wanted);
     }
@@ -1009,7 +1030,6 @@ public sealed partial class MainWindow : Window
             "Edited the subscription source",
             new
             {
-                source,
                 input_kind = kind.ToString(),
                 revision,
                 duplicate_suppressed = edit.DuplicateSuppressed,
@@ -1019,7 +1039,6 @@ public sealed partial class MainWindow : Window
                 sequence = _snapshot?.Sequence,
                 source_dirty = _subscriptionLoad.SourceDirty,
                 is_loading = _subscriptionLoad.IsLoading,
-                accepted_source = _acceptedInThisWindow,
                 source_initialized = _sourceInitialized,
                 editor_focus_state = SourceEditor.FocusState.ToString(),
                 busy = Busy
@@ -1225,7 +1244,6 @@ public sealed partial class MainWindow : Window
             {
                 request_revision = request.Revision,
                 latest_revision = _subscriptionLoad.Revision,
-                source,
                 is_current = _subscriptionLoad.IsCurrent(request),
                 session_id = _snapshot?.SessionId,
                 sequence = _snapshot?.Sequence
@@ -1239,7 +1257,6 @@ public sealed partial class MainWindow : Window
                 "Started the preflight Snapshot before Configure",
                 new
                 {
-                    source,
                     request_revision = request.Revision,
                     latest_revision = _subscriptionLoad.Revision,
                     session_id = snapshotBeforeConfigure?.SessionId
@@ -1251,7 +1268,6 @@ public sealed partial class MainWindow : Window
                 "Completed the preflight Snapshot before Configure",
                 new
                 {
-                    source,
                     request_revision = request.Revision,
                     latest_revision = _subscriptionLoad.Revision,
                     session_id = current.SessionId,
@@ -1262,7 +1278,6 @@ public sealed partial class MainWindow : Window
                 "Submitting a subscription URL to the Go backend",
                 new
                 {
-                    source,
                     request_revision = request.Revision,
                     latest_revision = _subscriptionLoad.Revision,
                     session_id = current.SessionId,
@@ -1281,7 +1296,6 @@ public sealed partial class MainWindow : Window
                     {
                         request_revision = request.Revision,
                         latest_revision = _subscriptionLoad.Revision,
-                        source,
                         is_current = _subscriptionLoad.IsCurrent(request),
                         sequence = _acceptedSequence
                     });
@@ -1295,7 +1309,6 @@ public sealed partial class MainWindow : Window
                     {
                         request_revision = request.Revision,
                         latest_revision = _subscriptionLoad.Revision,
-                        source,
                         is_current = _subscriptionLoad.IsCurrent(request),
                         sequence = current.Sequence
                     });
@@ -1311,8 +1324,7 @@ public sealed partial class MainWindow : Window
                     error = error.ToString(),
                     is_current = _subscriptionLoad.IsCurrent(request),
                     request_revision = request.Revision,
-                    latest_revision = _subscriptionLoad.Revision,
-                    source
+                    latest_revision = _subscriptionLoad.Revision
                 });
             if (_subscriptionLoad.IsCurrent(request))
             {
@@ -1342,9 +1354,7 @@ public sealed partial class MainWindow : Window
                     {
                         request_revision = request.Revision,
                         latest_revision = _subscriptionLoad.Revision,
-                        source,
                         next_revision = next?.Revision,
-                        next_source = next?.Source,
                         source_dirty = _subscriptionLoad.SourceDirty,
                         is_loading = _subscriptionLoad.IsLoading
                     });
@@ -1435,7 +1445,7 @@ public sealed partial class MainWindow : Window
         public string Destination { get; init; } = "";
         public string Authorization { get; init; } = "";
         public string Provider { get; init; } = "";
-        [JsonPropertyName("max_bytes")] public long MaxBytes { get; init; }
+        [JsonPropertyName("timeout_seconds")] public long TimeoutSeconds { get; init; }
     }
 
     // Same file and JSON as dobby-cli (`<ui log>.upload`), so `dobby-cli logs` shows an upload made in the window.
@@ -1506,7 +1516,7 @@ public sealed partial class MainWindow : Window
         var confirmed = false;
         try
         {
-            var prepared = await _control.CallAsync<LogUploadPreparation>("PrepareLogUpload", new { session_id = snapshot.SessionId, digest = snapshot.Digest }, upload.Token);
+            await _control.CallAsync<JsonElement>("FlushDiagnostics", new { }, upload.Token);
             var directory = LogUploadDirectory;
             Directory.CreateDirectory(directory);
             using (var createGate = new Mutex(false, @"Local\DobbyVPN.LogUploadCleanup"))
@@ -1520,11 +1530,16 @@ public sealed partial class MainWindow : Window
                 }
                 finally { createGate.ReleaseMutex(); }
             }
-            temporary = Path.Combine(privateDirectory, prepared.Reference + ".gz");
+            temporary = Path.Combine(privateDirectory, "archive.gz");
             await using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true))
                 await _diagnostics.ExportAsync(output, ExportHeader, upload.Token, requireComplete: true);
             upload.Token.ThrowIfCancellationRequested();
-            await LogUpload.PutAsync(temporary, prepared.Destination, prepared.Authorization, prepared.MaxBytes, upload.Token);
+            // Preparation follows archive creation so it fences the exact bytes.
+            var archiveBytes = new FileInfo(temporary).Length;
+            var prepared = await _control.CallAsync<LogUploadPreparation>("PrepareLogUpload",
+                new { session_id = snapshot.SessionId, digest = snapshot.Digest, archive_bytes = archiveBytes }, upload.Token);
+            upload.Token.ThrowIfCancellationRequested();
+            await LogUpload.PutAsync(temporary, prepared.Destination, prepared.Authorization, prepared.TimeoutSeconds, upload.Token);
             confirmed = true;
             _lastLogReference = prepared.Reference;
             UploadStatusText.Text = "Uploaded: " + prepared.Reference;

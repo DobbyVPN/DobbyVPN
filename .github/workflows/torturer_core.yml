@@ -1,0 +1,253 @@
+name: Torturer Core
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: torturer-core-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+defaults:
+  run:
+    shell: bash
+jobs:
+  # Non-collaborator/fork PRs fail closed; collaborator PRs use same-repository branches.
+  scope:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      matrix: ${{ steps.scope.outputs.matrix }}
+      selected: ${{ steps.scope.outputs.selected }}
+    steps:
+      - name: Check out trusted CI helpers
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: refs/heads/main
+          path: trusted-ci
+          persist-credentials: false
+      - name: Move trusted helpers outside the candidate workspace
+        run: mv trusted-ci "$RUNNER_TEMP/trusted-ci"
+      - name: Check out candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: candidate
+          persist-credentials: false
+      - name: Select trusted helpers with digest-checked bootstrap
+        env:
+          TRUSTED_CI: ${{ runner.temp }}/trusted-ci
+        run: |
+          python=python3
+          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
+          "$python" -I - <<'PY'
+          import hashlib, os, shutil
+          from pathlib import Path
+          trusted = Path(os.environ['TRUSTED_CI']) / '.github/scripts'
+          candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
+          approved = {
+              'ci_scope.py': '23bc3a385293686c324f26a293b4cad0959560cefdb68b820ddf8e08f4b8bd95',
+              'run_private_torturer.py': '31d66eb8564ec4f5c7b9fefb6fe711bf0a9c032d8c0a9c4931f4097fdcc728e0',
+          }
+          for name, digest in approved.items():
+              target = trusted / name
+              # Main always wins when it contains the compatible helper.
+              compatible = target.is_file() and (name != 'ci_scope.py' or 'TORTURER_CORE_SCOPE_VERSION = 1' in target.read_text())
+              if compatible:
+                  continue
+              source = candidate / name
+              if source.is_symlink() or hashlib.sha256(source.read_bytes().replace(b"\r\n", b"\n")).hexdigest() != digest:
+                  raise SystemExit('untrusted CI helper bootstrap rejected')
+              trusted.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(source, target)
+          PY
+      - id: scope
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+        run: |
+          python3 -I - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, sys
+          sys.path.insert(0, os.path.join(os.environ['RUNNER_TEMP'], 'trusted-ci/.github/scripts'))
+          from ci_scope import select_pull_request_scope
+          scope = 'full'
+          if os.environ['EVENT_NAME'] == 'pull_request':
+              scope, _ = select_pull_request_scope(os.environ['REPOSITORY'], int(os.environ['PR_NUMBER']), os.environ['GITHUB_TOKEN'], expected_head_sha=os.environ['HEAD_SHA'], expected_base_sha=os.environ['BASE_SHA'], expected_changed_files=int(os.environ['CHANGED_FILES']))
+          platforms = {
+              'linux': ('ubuntu-24.04', 'go-tests python-tests local-protocol'),
+              'linux-arm': ('ubuntu-24.04-arm', 'go-native-runtime'),
+              'windows': ('windows-2022', 'go-native-runtime windows-mutations'),
+              'macos': ('macos-15', 'go-native-runtime swift-unit swift-mutations'),
+              'android': ('ubuntu-24.04', 'android-unit android-mutations'),
+          }
+          selected = {'light': [], 'release': [], 'android': ['linux', 'android'], 'apple': ['linux', 'macos']}.get(scope, list(platforms))
+          print('matrix=' + json.dumps({'include': [dict(platform=p, runner=platforms[p][0], checks=platforms[p][1]) for p in selected]}))
+          print('selected=' + str(bool(selected)).lower())
+          PY
+  core:
+    needs: scope
+    if: ${{ needs.scope.outputs.selected == 'true' }}
+    name: Core / ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.scope.outputs.matrix) }}
+    steps:
+      - name: Check out trusted CI helpers
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: refs/heads/main
+          path: trusted-ci
+          persist-credentials: false
+      - name: Move trusted helpers outside the candidate workspace
+        run: mv trusted-ci "$RUNNER_TEMP/trusted-ci"
+      - name: Check out candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: candidate
+          persist-credentials: false
+      - name: Select trusted helpers with digest-checked bootstrap
+        env:
+          TRUSTED_CI: ${{ runner.temp }}/trusted-ci
+        run: |
+          python=python3
+          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
+          "$python" -I - <<'PY'
+          import hashlib, os, shutil
+          from pathlib import Path
+          trusted = Path(os.environ['TRUSTED_CI']) / '.github/scripts'
+          candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
+          approved = {
+              'ci_scope.py': '23bc3a385293686c324f26a293b4cad0959560cefdb68b820ddf8e08f4b8bd95',
+              'run_private_torturer.py': '31d66eb8564ec4f5c7b9fefb6fe711bf0a9c032d8c0a9c4931f4097fdcc728e0',
+          }
+          for name, digest in approved.items():
+              target = trusted / name
+              # Main always wins when it contains the compatible helper.
+              compatible = target.is_file() and (name != 'ci_scope.py' or 'TORTURER_CORE_SCOPE_VERSION = 1' in target.read_text())
+              if compatible:
+                  continue
+              source = candidate / name
+              if source.is_symlink() or hashlib.sha256(source.read_bytes().replace(b"\r\n", b"\n")).hexdigest() != digest:
+                  raise SystemExit('untrusted CI helper bootstrap rejected')
+              trusted.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(source, target)
+          PY
+      - name: Validate private test revision
+        id: pin
+        run: |
+          revision="$(cat candidate/.github/torturer-revision)"
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - name: Check out pinned private checks
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: DobbyVPN/Torturer
+          ref: ${{ steps.pin.outputs.revision }}
+          path: torturer
+          # Fetch origin/main while checkout still holds the private deploy key.
+          fetch-depth: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && '0' || '1' }}
+          ssh-key: ${{ secrets.TORTURER_READ_KEY }}
+          persist-credentials: false
+      - name: Set shared source-check deadline
+        run: |
+          python=python3
+          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
+          "$python" -I - <<'PY' >> "$GITHUB_ENV"
+          import os, time
+          print(f"DOBBYVPN_COMMAND_DEADLINE_MONOTONIC={time.monotonic() + 1800}")
+          print("DOBBYVPN_PINNED_TOOL_CACHE=" + os.path.join(os.environ["RUNNER_TEMP"], "pinned-tool-archives"))
+          PY
+      - name: Restore dependency archives
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          # Download archives only; never cache private sources or compiled output.
+          path: |
+            ~/go/pkg/mod/cache/download
+            ~/.gradle/caches/modules-2
+            ${{ runner.temp }}/pinned-tool-archives
+          key: torturer-core-dependencies-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('candidate/.go-version', 'candidate/core/go.mod', 'candidate/core/go.sum', 'candidate/ui/android/**/*.gradle.kts', 'candidate/ui/android/gradle/verification-metadata.xml', 'torturer/source_tests/product/ui/android/presentation/unit-test-wiring.gradle.kts') }}
+      - name: Select pinned Xcode
+        if: matrix.platform == 'macos'
+        run: sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: candidate/.go-version
+          cache: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        # All Go suites invoke the Windows serializer, including Linux and macOS.
+        if: contains(matrix.checks, 'go-')
+        with:
+          global-json-file: candidate/global.json
+      - name: Read Android pins
+        if: matrix.platform == 'android'
+        id: pins
+        run: |
+          for pin in java_major android_sdk_platform android_build_tools android_ndk; do
+            echo "$pin=$(python3 candidate/.github/scripts/android/android_dependency_provenance.py --print-pin "$pin")" >> "$GITHUB_OUTPUT"
+          done
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        if: matrix.platform == 'android'
+        with:
+          distribution: temurin
+          java-version: ${{ steps.pins.outputs.java_major }}
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
+        if: matrix.platform == 'android'
+        with:
+          cmdline-tools-version: '15859902'
+          packages: platforms;${{ steps.pins.outputs.android_sdk_platform }} build-tools;${{ steps.pins.outputs.android_build_tools }} ndk;${{ steps.pins.outputs.android_ndk }}
+      - name: Run private source checks
+        env:
+          CHECKS: ${{ matrix.checks }}
+          ANDROID_NDK_VERSION: ${{ steps.pins.outputs.android_ndk }}
+        run: |
+          set -euo pipefail
+          python=python3
+          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
+          if [ -n "$ANDROID_NDK_VERSION" ]; then
+            export ANDROID_NDK_HOME="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/ndk/$ANDROID_NDK_VERSION"
+          fi
+          status=0
+          for check in $CHECKS; do
+            "$python" -I "$RUNNER_TEMP/trusted-ci/.github/scripts/run_private_torturer.py" --product-root "$GITHUB_WORKSPACE/candidate" --torturer-root "$GITHUB_WORKSPACE/torturer" --label "$check" --timeout-seconds 1800 -- "$python" source_checks.py "$check" --product-root "$GITHUB_WORKSPACE/candidate" || status=1
+          done
+          exit "$status"
+      - name: Remove private checkout and scratch
+        if: always()
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo -n rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-* "$RUNNER_TEMP/trusted-ci" > /dev/null 2>&1
+          else
+            rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-* "$RUNNER_TEMP/trusted-ci" > /dev/null 2>&1
+          fi
+  required:
+    name: Fast behavioral tests
+    needs: [scope, core]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require all selected Core jobs
+        env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          SELECTED: ${{ needs.scope.outputs.selected }}
+          CORE_RESULT: ${{ needs.core.result }}
+        run: |
+          set -euo pipefail
+          test "$SCOPE_RESULT" = success
+          case "$SELECTED" in
+            true) test "$CORE_RESULT" = success ;;
+            false) test "$CORE_RESULT" = skipped ;;
+            *) exit 1 ;;
+          esac

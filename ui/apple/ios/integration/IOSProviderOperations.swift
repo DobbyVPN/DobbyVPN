@@ -92,7 +92,7 @@ public enum IOSProviderCommandHandler {
             if trace || !completed { log(completed ? "INFO" : "ERROR", "[tunnel:\(tunnelID)] provider command end \(identity) stage=\(stage) completed=\(completed) elapsed=\(ProcessInfo.processInfo.systemUptime - started)") }
         }
         var configuration: Data?
-        if command.method == "Configure" || command.method == "StartWithSource" {
+        if command.method == "Configure" {
             guard let bytes = loadMailbox() else {
                 log("INFO", "[tunnel:\(tunnelID)] configuration mailbox is unavailable request_id=\(command.requestID)")
                 return response(.transport, failure("PLATFORM_FAILED", "configuration mailbox is unavailable for this request"))
@@ -115,7 +115,7 @@ public enum IOSProviderCommandHandler {
         // sent; polling and flush commands keep their request ID so they cannot
         // replace the current operation.
         let operationID = (lifecycle ? attempt : nil) ?? command.requestID
-        let result = callGo(command.method == "StartWithSource" ? "Start" : command.method, operationID, command.params, configuration)
+        let result = callGo(command.method, operationID, command.params, configuration)
         let outcome = ((try? JSONSerialization.jsonObject(with: result)) as? [String: Any])?["ok"] as? Bool
         goSucceeded = outcome == true
         if outcome != true {

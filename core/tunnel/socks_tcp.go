@@ -40,13 +40,9 @@ type socksTCPProxy struct {
 	owner   *flowOwner
 }
 
-func newSocksTCPProxy(outbound proxy.Proxy, address string, owner *flowOwner) (proxy.Proxy, error) {
+func newSocksTCPProxy(outbound proxy.Proxy, endpoint *url.URL, owner *flowOwner) (proxy.Proxy, error) {
 	if _, ok := outbound.(*proxy.Socks5); !ok {
 		return nil, fmt.Errorf("local tunnel outbound is not SOCKS5: %T", outbound)
-	}
-	endpoint, err := url.Parse("socks5://" + address)
-	if err != nil {
-		return nil, fmt.Errorf("parse local SOCKS endpoint: %w", err)
 	}
 	p := &socksTCPProxy{Proxy: outbound, address: endpoint.Host, owner: owner}
 	if endpoint.User != nil && endpoint.User.Username() != "" {

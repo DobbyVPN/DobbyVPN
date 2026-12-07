@@ -88,14 +88,6 @@ public final class NativeGoSession {
 
     public static native String configure(String sessionId, long expectedSequence, byte[] rawConfig);
 
-    public static native String start(
-        String sessionId,
-        long expectedSequence,
-        String mode,
-        int index,
-        byte[] rawConfig
-    );
-
     public static native String startSelection(String sessionId, long expectedSequence, String mode, int index, String digest, boolean replaceCurrent);
 
     public static native String stop(String sessionId, long generation);
@@ -108,5 +100,5 @@ public final class NativeGoSession {
 
     public static native String snapshot(String sessionId);
 
-    public static native String prepareLogUpload(String sessionId, String digest);
+    public static native String prepareLogUpload(String sessionId, String digest, long archiveBytes);
 }

@@ -19,6 +19,7 @@ import (
 	"core/buildinfo"
 	"core/clientserver/controljson"
 	"core/diagnostics"
+	"core/errtree"
 	applicationlog "core/log"
 	"core/sessionapi"
 
@@ -163,21 +164,10 @@ func permissionHint(err error, backend string) string {
 
 // deniedPath reports whether any joined error is a permission denial on one of paths.
 func deniedPath(err error, paths map[string]bool) bool {
-	var pathErr *fs.PathError
-	if errors.As(err, &pathErr) && errors.Is(pathErr.Err, fs.ErrPermission) && paths[pathErr.Path] {
-		return true
-	}
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		for _, inner := range joined.Unwrap() {
-			if deniedPath(inner, paths) {
-				return true
-			}
-		}
-	}
-	if wrapped := errors.Unwrap(err); wrapped != nil {
-		return deniedPath(wrapped, paths)
-	}
-	return false
+	return errtree.Any(err, func(node error) bool {
+		pathErr, ok := node.(*fs.PathError) //nolint:errorlint // every node is inspected; errors.As would rescan subtrees
+		return ok && errors.Is(pathErr.Err, fs.ErrPermission) && paths[pathErr.Path]
+	})
 }
 
 // withoutServicePermissionErrors drops exactly the capture failures a
@@ -592,24 +582,20 @@ func uploadLocked(ctx context.Context, client controljson.Client, paths []string
 	if snapshotErr != nil {
 		return snapshotErr
 	}
-	var prepared sessionapi.LogUploadPreparation
-	if err := client.Call(ctx, "PrepareLogUpload", struct {
-		SessionID string `json:"session_id"`
-		Digest    string `json:"digest"`
-	}{snapshot.SessionID, snapshot.Digest}, &prepared); err != nil {
-		return err
-	}
 	if err := cleanupUploadTemps(tempDir); err != nil {
 		return err
 	}
-	// The UUID comes from the fenced preparation, and is the remote filename.
-	id, parseErr := uuid.Parse(prepared.Reference)
-	if parseErr != nil || id.Version() != 7 || id.String() != prepared.Reference {
-		return errors.New("invalid upload reference")
-	}
-	name := filepath.Join(tempDir, prepared.Reference+".gz")
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	// Preparation follows archive creation so it can fence the exact bytes.
+	// Flushing therefore happens before capture, and a failure aborts this
+	// attempt instead of uploading an incomplete archive.
+	if err := client.Call(ctx, "FlushDiagnostics", struct{}{}, nil); err != nil {
+		return fmt.Errorf("flush service diagnostics: %w", err)
+	}
+	if err := applicationlog.Flush(); err != nil {
+		return fmt.Errorf("flush cli diagnostics: %w", err)
 	}
 	inputs, err := captureDiagnosticInputs(ctx, client, paths, nil, false)
 	// The capture may hold readable handles and a service tail even when it
@@ -624,12 +610,36 @@ func uploadLocked(ctx context.Context, client controljson.Client, paths []string
 	if err != nil {
 		return err
 	}
+	// The local identity only names the abandoned-upload temporary; the
+	// backend chooses the distinct remote reference after fencing.
+	local, localErr := uuid.NewV7()
+	if localErr != nil {
+		return fmt.Errorf("allocate upload archive: %w", localErr)
+	}
+	name := filepath.Join(tempDir, local.String()+".gz")
 	if err := diagnostics.ExportGzipContext(ctx, name, inputs.exportInputs(), diagnosticHeader()); err != nil {
 		return fmt.Errorf("create diagnostics archive: %w", err)
 	}
 	defer func() { resultErr = errors.Join(resultErr, removeViewTemp(name)) }()
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	info, statErr := os.Stat(name)
+	if statErr != nil {
+		return statErr
+	}
+	var prepared sessionapi.LogUploadPreparation
+	if err := client.Call(ctx, "PrepareLogUpload", struct {
+		SessionID    string `json:"session_id"`
+		Digest       string `json:"digest"`
+		ArchiveBytes int64  `json:"archive_bytes"`
+	}{snapshot.SessionID, snapshot.Digest, info.Size()}, &prepared); err != nil {
+		return err
+	}
+	// The UUID comes from the fenced preparation, and is the remote filename.
+	id, parseErr := uuid.Parse(prepared.Reference)
+	if parseErr != nil || id.Version() != 7 || id.String() != prepared.Reference {
+		return errors.New("invalid upload reference")
 	}
 	return sendLogArchive(ctx, transport, name, prepared, func() error {
 		fmt.Println(prepared.Reference)
@@ -647,10 +657,10 @@ func sendLogArchive(ctx context.Context, transport *http.Client, name string, pr
 	if err != nil {
 		return err
 	}
-	if info.Size() > prepared.MaxBytes {
-		return fmt.Errorf("diagnostics archive exceeds upload size limit")
+	if prepared.TimeoutSeconds <= 0 {
+		return errors.New("log upload returned an invalid transfer duration")
 	}
-	transferCtx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+	transferCtx, cancel := context.WithTimeout(ctx, time.Duration(prepared.TimeoutSeconds)*time.Second)
 	defer cancel()
 	request, err := http.NewRequestWithContext(transferCtx, http.MethodPut, prepared.Destination, io.NopCloser(file))
 	if err != nil {

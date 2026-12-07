@@ -58,12 +58,6 @@ func (p *BypassPolicy) IsBypass(metadata *M.Metadata) bool {
 	return p.excluded.Contains(destination) || p.hosts.Contains(destination) || p.upstreams.Contains(destination)
 }
 
-// ResolveBypassPolicy resolves the host names before returning a value for
-// this runtime attempt.
-func ResolveBypassPolicy(ctx context.Context, excluded *iprange.Set, hosts []string) (*BypassPolicy, error) {
-	return ResolveBypassPolicyWithResolver(ctx, excluded, hosts, net.DefaultResolver.LookupIPAddr)
-}
-
 func ResolveBypassPolicyWithResolver(ctx context.Context, excluded *iprange.Set, hosts []string, resolve func(context.Context, string) ([]net.IPAddr, error)) (*BypassPolicy, error) {
 	var resolved []iprange.Range
 	for _, host := range hosts {
