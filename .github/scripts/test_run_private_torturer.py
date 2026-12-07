@@ -1336,6 +1336,80 @@ class PublicFailureDetailsTests(LauncherFixture):
         self.assertEqual(launcher.public_excerpt_line("progress 10%\rprogress 100%"), "progress 100%")
         self.assertEqual(launcher.public_excerpt_line("token=qzkeyxyz\r done"), " done")
 
+    def assertBothFramings(self, text, private, expected=()):
+        for framing in ("text", "json"):
+            with self.subTest(framing=framing, text=text.splitlines()[0]):
+                data = text if framing == "text" else self.go_probe(
+                    [piece + "\n" for piece in text.split("\n")[:-1]])
+                published = self.report(data)
+                self.assertNotIn(private, published)
+                for kept in expected:
+                    self.assertIn(kept, published)
+
+    def test_unicode_lines_keep_tab_and_carriage_return(self):
+        # Round 2, R2-B1: the non-ASCII path keeps tab and CR exactly like the ASCII path.
+        self.assertEqual(launcher.canonical_line('\tprivate_fixture_call("caf\xe9")'), '\tprivate_fixture_call("caf\xe9")')
+        self.assertEqual(launcher.canonical_line("progress caf\xe9\rprogress 100%"), "progress caf\xe9\rprogress 100%")
+        self.assertBothFramings('Traceback (most recent call last):\n  File "/w/private.py", line 2, in test_x\n'
+                                '\tprivate_fixture_call("caf\xe9")\nValueError: wrong\n',
+                                "private_fixture_call", expected=("ValueError: wrong",))
+        for framing in ("text", "json"):
+            with self.subTest(framing=framing):
+                line = "progress caf\xe9\rprogress 100%\n"
+                published = self.report(line if framing == "text" else self.go_probe([line]))
+                self.assertIn("| progress 100%", published)
+                self.assertNotIn("caf", published)
+
+    def test_carriage_return_does_not_hide_block_openers(self):
+        # Round 2, R2-B2: an opener before a CR still protects the lines after it.
+        self.assertBothFramings('Traceback (most recent call last):\rprogress\n  File "/w/private.py", line 2, in test_x\n'
+                                '    private_fixture_call("shortvalue")\nValueError: wrong\n', "private_fixture_call")
+        self.assertBothFramings('cat >/tmp/importcfg << "EOF"\rprogress\nprivate_fixture_call("shortvalue")\nEOF\n',
+                                "private_fixture_call")
+        self.assertIn("later output withheld (block state unknown)",
+                      self.report('Traceback (most recent call last):\rprogress\n    private_fixture_call("x")\n'))
+        # A CR without an opener still shows the final part only.
+        self.assertBothFramings("step 1\rstep 2 done\n    x_test.go:3: mismatch\n", "step 1",
+                                expected=("step 2 done", "x_test.go:3: mismatch"))
+
+    def test_long_and_deep_test_names_are_bounded_before_retention(self):
+        # Round 2, R2-M1: raw names are bounded before they are kept, and the leaf rule
+        # expands no prefixes.
+        name = "TestNested/" + "/".join(["part"] * 128)
+        with patch.object(launcher, "TRACKED_TESTS", 2):
+            parser = launcher._Parser()
+            parser.feed(json.dumps({"Action": "fail", "Package": "core/x", "Test": name}).encode())
+            failures = parser.finish()
+        self.assertEqual(len(failures), 1)
+        for retained in [*parser.packages["core/x"].tests, failures[0].name]:
+            self.assertLessEqual(len(retained), launcher.NAME_CHARS)
+            self.assertLessEqual(retained.count("/"), launcher.NAME_DEPTH)
+        published = self.report(json.dumps({"Action": "fail", "Package": "core/x", "Test": name}) + "\n")
+        self.assertIn("FAIL core/x TestNested/<subtest-1>", published)
+        self.assertNotIn("/".join(["part"] * 40), published)
+        # The leaf rule still hides only real parents ("TestA-b" sorts between TestA and TestA/x).
+        parser = launcher._Parser()
+        for test in ("TestA", "TestA/x", "TestA-b"):
+            parser.feed(json.dumps({"Action": "fail", "Package": "core/x", "Test": test}).encode())
+        self.assertEqual(sorted(failure.name for failure in parser.finish()), ["TestA-b", "TestA/x"])
+        # finish() honours the shared deadline.
+        parser = launcher._Parser()
+        for test in ("TestA", "TestA/x"):
+            parser.feed(json.dumps({"Action": "run", "Package": "core/x", "Test": test}).encode())
+        parser.finish(deadline=time.monotonic() - 1)
+        self.assertTrue(parser.budget_hit)
+
+    def test_hosted_children_keep_noncredential_hetzner_settings(self):
+        # Round 2, R2-m1: only Core strips (and snapshots) the whole HETZNER_* family.
+        environment = {"HETZNER_LOCATION": "fsn1", "HETZNER_API_TOKEN": "secretvalue", "HETZNER_SSH_KEY": "keyvalue"}
+        expected = {"go-tests": {}, "python-tests": {}, "candidate": {"HETZNER_LOCATION": "fsn1"},
+                    "mini": {"HETZNER_LOCATION": "fsn1"}, "hetzner-up": environment}
+        for label, kept in expected.items():
+            with self.subTest(label=label):
+                child = launcher.child_environment(dict(environment), label, self.root)
+                self.assertEqual({key: value for key, value in child.items() if key.startswith("HETZNER_")}, kept)
+        self.assertEqual(sorted(launcher.ci_secret_values(environment, "go-tests")), ["fsn1", "keyvalue", "secretvalue"])
+
     def test_kept_host_values_in_subtest_names_get_ordinals(self):
         # M4: redaction keeps localhost readable, but a table case named after it is still data.
         for child in ("localhost", "ip6-localhost", "localhost_v6"):

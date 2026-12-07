@@ -274,6 +274,8 @@ STORED_LINE_CHARS = 16 * 1024
 PARTIAL_LINE_CHARS = 64 * 1024
 RENDER_SECONDS = 10
 TRACKED_TESTS = 20000
+NAME_CHARS = 512
+NAME_DEPTH = 16
 PEM_LINES = 200
 SECRET_WINDOW = 8
 SHORT_SECRET_CHARS = 4
@@ -556,7 +558,7 @@ def canonical_line(text):
     if text.isascii():
         return text
     return "".join(character for character in text
-                   if unicodedata.category(character) not in ("Cc", "Cf", "Zl", "Zp"))
+                   if character in "\t\r" or unicodedata.category(character) not in ("Cc", "Cf", "Zl", "Zp"))
 
 
 def _clip(text, limit):
@@ -740,6 +742,7 @@ _PEM_END = re.compile(r"-----END [A-Z0-9 ]+-----")
 _PEM_PAIR = re.compile(r"-----BEGIN [A-Z0-9 ]+-----.*-----END [A-Z0-9 ]+-----")
 _HEREDOC_START = re.compile(r"^\s*cat\b.*<<")
 _HEREDOC = re.compile(r"""^\s*cat\s*>.*?<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1(?:\s+#.*)?\s*$""")
+_TRACEBACK = "Traceback (most recent call last):"
 _TRACE = re.compile(r"^\s*(?:WORK=|mkdir -p |cd |rm -r|cp |packagefile |importmap |# import config)")
 
 
@@ -773,8 +776,11 @@ class _Guard:
             return []
         if isinstance(line, _Note):
             return self._emit(owner, line)
-        visible = line.rsplit("\r", 1)[-1]
+        hidden, _, visible = line.rpartition("\r")
         stripped = visible.strip()
+        if any(_HEREDOC_START.match(part) or _TRACEBACK in part for part in hidden.split("\r") if hidden):
+            self.uncertain = True  # a block opened in text a CR hides: where it ends is unknown
+            return self.flush()
         if _HEREDOC_START.match(visible):
             heredoc = _HEREDOC.match(visible)
             if heredoc is None:
@@ -787,7 +793,7 @@ class _Guard:
         if _PEM_BEGIN.search(line):
             self.pem = 0 if _PEM_PAIR.search(line) else 1
             return self._emit(owner, _Note("[pem]"))
-        if "Traceback (most recent call last):" in visible:
+        if _TRACEBACK in visible:
             self.traceback = True
         elif self.traceback:
             if re.match(r'^\s*File "', visible):
@@ -842,6 +848,15 @@ class _Failure:
         return " ".join(parts)
 
 
+def _bounded_name(name):
+    """Cut a raw test name to NAME_DEPTH components and NAME_CHARS characters
+    before anything keeps it; the cut tail shows as one data component."""
+    if len(name) <= NAME_CHARS and name.count("/") <= NAME_DEPTH:
+        return name
+    head = "/".join(name.split("/", NAME_DEPTH)[:NAME_DEPTH])
+    return head[:NAME_CHARS - len("/<long-name>")] + "/<long-name>"
+
+
 class _Test:
     def __init__(self):
         self.buffer = _Buffer()
@@ -880,8 +895,8 @@ class _Group:
             self.collecting = "names"
         elif self.collecting == "names":
             match = re.match(r"^\s+(\S+) \([^)]*\)\s*$", line)
-            if match:
-                self.timeout.append(match[1])
+            if match and len(self.timeout) < TRACKED_TESTS:
+                self.timeout.append(_bounded_name(match[1]))
             else:
                 self.collecting = None
 
@@ -930,6 +945,7 @@ class _Parser:
         self.marker = None
         self.skipped = 0
         self.lines = 0
+        self.budget_hit = False
 
     def feed(self, raw):
         self.lines += 1
@@ -969,6 +985,8 @@ class _Parser:
         test = record.get("Test")
         if test is not None and not isinstance(test, str):
             test = repr(test)
+        if test is not None:
+            test = _bounded_name(test)
         if action == "run" and test:
             group.test(test)
         elif action == "output" and isinstance(record.get("Output"), str):
@@ -1084,18 +1102,20 @@ class _Parser:
         group = self.text
         match = None if note else _GO_STATE.match(line)
         if match:
-            state = group.test(match[2])
+            name = _bounded_name(match[2])
+            state = group.test(name)
             if match[1] != "PAUSE":
-                group.current = match[2] if state is not None else None
+                group.current = name if state is not None else None
             group.build = None
             return
         match = None if note else _GO_TERMINAL.match(line)
         if match:
-            state = group.test(match[2])
+            name = _bounded_name(match[2])
+            state = group.test(name)
             if state is not None:
                 state.terminal = match[1].lower()
                 if match[1] == "FAIL":
-                    self.record(group, _Failure("FAIL", group, match[2], match[3], buffer=state.buffer))
+                    self.record(group, _Failure("FAIL", group, name, match[3], buffer=state.buffer))
                 else:
                     state.buffer = None
             return
@@ -1164,7 +1184,11 @@ class _Parser:
             return
         self.failures.append(failure)
 
-    def finish(self):
+    def finish(self, deadline=None):
+        def late():
+            if deadline is not None and time.monotonic() > deadline:
+                self.budget_hit = True
+            return self.budget_hit
         for key in list(self.partial):
             self.flush_key(key)
         for owner, line in self.guard.flush():
@@ -1173,20 +1197,26 @@ class _Parser:
         for group in [*self.packages.values(), *self.text_groups]:
             for name, state in group.tests.items():
                 if state.terminal is None and state.buffer is not None:
-                    if len(failures) >= TRACKED_TESTS:
+                    if len(failures) >= TRACKED_TESTS or late():
                         self.omitted += 1
                         continue
                     failures.append(_Failure("INCOMPLETE", group, name, buffer=state.buffer, limit=INCOMPLETE_LINES))
+        if late():
+            return failures
         # Leaf rule: a parent whose subtest is listed is not listed separately.
+        # Component tuples sort every descendant right after its parent, so no
+        # prefix strings are built.
+        named = sorted((id(failure.group), tuple(failure.name.split("/")), index)
+                       for index, failure in enumerate(failures) if failure.group is not None and failure.name)
         parents = set()
-        for failure in failures:
-            if failure.group is not None and failure.name:
-                name = failure.name
-                while "/" in name:
-                    name = name.rsplit("/", 1)[0]
-                    parents.add((id(failure.group), name))
-        return [failure for failure in failures
-                if not (failure.group is not None and failure.name and (id(failure.group), failure.name) in parents)]
+        for position, (group, parts, index) in enumerate(named):
+            following = position + 1
+            while following < len(named) and named[following][:2] == (group, parts):
+                following += 1
+            if (following < len(named) and named[following][0] == group
+                    and named[following][1][:len(parts)] == parts):
+                parents.add(index)
+        return [failure for index, failure in enumerate(failures) if index not in parents]
 
 
 _PRIVATE_ENV_PREFIXES = ("GIT_", "SSH_", "TORTURER_", "ACTIONS_")
@@ -1196,10 +1226,14 @@ _TRIVIAL_VALUES = frozenset("true false yes no on off none null".split())
 
 def private_environment_key(key, label):
     """One policy for both: child_environment strips these variables, and rule
-    R-B snapshots their values. Only hetzner-* fixture labels keep HETZNER_*."""
+    R-B snapshots their values. Core labels lose the whole HETZNER_* family;
+    candidate and mini lose only its two credentials; hetzner-* keep it."""
     upper = key.upper()
-    return (upper.startswith(_PRIVATE_ENV_PREFIXES) or upper in _PRIVATE_ENV_NAMES
-            or (upper.startswith("HETZNER_") and not label.startswith("hetzner-")))
+    if upper.startswith(_PRIVATE_ENV_PREFIXES) or upper in _PRIVATE_ENV_NAMES:
+        return True
+    if label in PUBLIC_DETAIL_LABELS:
+        return upper.startswith("HETZNER_")
+    return not label.startswith("hetzner-") and upper in {"HETZNER_API_TOKEN", "HETZNER_SSH_KEY"}
 
 
 def ci_secret_values(environment, label="go-tests"):
@@ -1278,11 +1312,12 @@ def public_failure_report(stream, label, *, redactor=None, secrets=()):
             discarding = not complete
             continue
         parser.feed(raw)
-    failures = parser.finish()
+    render_deadline = started + PARSE_SECONDS + RENDER_SECONDS
+    failures = parser.finish(render_deadline)
+    budget_hit = budget_hit or parser.budget_hit
     total = len(failures) + parser.omitted
     counts = {}
     prefix = f"[torturer] {label}: "
-    render_deadline = started + PARSE_SECONDS + RENDER_SECONDS
 
     def render(lines):
         published, withheld, real, secret = [], 0, 0, False
@@ -1300,7 +1335,7 @@ def public_failure_report(stream, label, *, redactor=None, secrets=()):
     listed = failures[:LISTED_FAILURES]
     harness_size = HARNESS_LINES if failures else HARNESS_LINES_ALONE
     harness = list(parser.harness)[-harness_size:]
-    if not failures and not harness and not (budget_hit or parser.skipped):
+    if not failures and not harness and not (budget_hit or parser.skipped or parser.guard.uncertain):
         return []
     fixed = 2 + len(listed) + (total > len(listed)) + (len(harness) + 1 if harness else 0) + 1
     room = max(0, REPORT_LINES - fixed)

@@ -52,7 +52,7 @@ jobs:
           candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
           approved = {
               'ci_scope.py': '23bc3a385293686c324f26a293b4cad0959560cefdb68b820ddf8e08f4b8bd95',
-              'run_private_torturer.py': 'bed0bccf4a19b6b6ed3885f3fc8da7ec9c5063ec51ae967ab34bbd6fa12ba7db',
+              'run_private_torturer.py': 'bcabc24c74f09c06d2dcf22327d2597a4da413c1606b93229f843b81d16a4cd9',
           }
           for name, digest in approved.items():
               target = trusted / name
@@ -131,7 +131,7 @@ jobs:
           candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
           approved = {
               'ci_scope.py': '23bc3a385293686c324f26a293b4cad0959560cefdb68b820ddf8e08f4b8bd95',
-              'run_private_torturer.py': 'bed0bccf4a19b6b6ed3885f3fc8da7ec9c5063ec51ae967ab34bbd6fa12ba7db',
+              'run_private_torturer.py': 'bcabc24c74f09c06d2dcf22327d2597a4da413c1606b93229f843b81d16a4cd9',
           }
           for name, digest in approved.items():
               target = trusted / name
