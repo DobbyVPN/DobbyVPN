@@ -289,16 +289,19 @@ _URL = re.compile(r"(?i)(?<![a-z0-9+.\-])([a-z][a-z0-9+.\-]{0,31})(?::(?://|\\/\
 # Owner decision 07.12: a line that holds one of these words, alone or as a part of
 # an identifier (db_password, xAuthToken, API_KEY, "token":), is withheld whole; no
 # value boundaries are parsed. id, user and username are common words: they count only
-# as the last part of a key (user_id=, userId:, --session-id). Source file names are
-# code, not data, and are skipped (session_test.go:12:).
+# as the last part of a key (user_id=, userId:, --session-id, user_name=). A source
+# location is code, not data, and is skipped (session_test.go:12:, File "x.py", line 3).
+# Patterns start only at token boundaries, so a long unbroken run is scanned once.
 _SECRET_WORDS = frozenset((
     "password passwd pass pwd secret token apikey accesskey secretkey privatekey publickey pbk psk presharedkey "
     "key auth authorization credential credentials cookie session sessionid sid shortid uuid "
     "bearer basic digest negotiate").split())
 _KEY_WORDS = frozenset("id user username".split())
 _WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
-_KEY_NAME = re.compile(r"""([A-Za-z][A-Za-z0-9_-]*)["']?\s*[:=]|--([A-Za-z][A-Za-z0-9_-]*)""")
-_SOURCE_FILE = re.compile(r"[\w./\\-]+\.(?:go|py|kt|kts|java|swift|mm?|c|cc|cpp|h|rs|js|ts|sh)\b")
+_KEY_NAME = re.compile(r"""(?<![A-Za-z0-9_-])([A-Za-z0-9_-]+)["']?\s*[:=]|--([A-Za-z][A-Za-z0-9_-]*)""")
+_SOURCE_FILE = re.compile(r"""(?<![\w./\\-])[\w./\\-]+\.(?:go|py|kt|kts|java|swift|mm?|c|cc|cpp|h|rs|js|ts|sh)"""
+                          r"""(?=:\d|", line \d)""")
+_RELATIVE_URL = re.compile(r"(?<![\w:/\\])//[A-Za-z0-9-]+\.[A-Za-z0-9.-]+[^\s\"'<>`]*")
 _TOKENS = (
     re.compile(r"\beyJ[\w-]{5,}\.[\w-]{5,}\.[\w-]*"), re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),
     re.compile(r"\bgithub_pat_\w{20,}"), re.compile(r"\bxox[abprs]-[\w-]+"), re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
@@ -398,10 +401,14 @@ def _code_run(run):
 def _secret_keyword(text):
     """True when the line holds a secret keyword (see _SECRET_WORDS)."""
     text = _SOURCE_FILE.sub(" ", text)
-    words = {word.lower() for word in _WORD.findall(text)}
+    words = {word.lower() for word in _WORD.findall(text) + re.findall(r"[A-Za-z0-9]+", text)}  # dbPassword, tOkEn
     if _SECRET_WORDS & (words | {word[:-1] for word in words if word.endswith("s")}):
         return True
-    return any(_WORD.findall(cli or key)[-1].lower() in _KEY_WORDS for key, cli in _KEY_NAME.findall(text))
+    for key, cli in _KEY_NAME.findall(text):
+        parts = [part.lower() for part in _WORD.findall(cli or key)]
+        if parts and (parts[-1] in _KEY_WORDS or "".join(parts[-2:]) in _KEY_WORDS):
+            return True
+    return False
 
 
 class Redactor:
@@ -431,6 +438,7 @@ class Redactor:
                 return replacement(match) if callable(replacement) else replacement
             return replace
         text = _URL.sub(count("url", lambda match: match[1] + "://[url]"), text)    # R2
+        text = _RELATIVE_URL.sub(count("url", "//[url]"), text)
         for pattern in _TOKENS:                                                     # R5
             text = pattern.sub(count("key", "[token]"), text)
         text = _SSH_KEY.sub(count("key", lambda match: match[1] + " [key]"), text)
@@ -1329,8 +1337,12 @@ def public_failure_report(stream, label, *, redactor=None, secrets=()):
     prefix = f"[torturer] {label}: "
 
     def render(lines):
+        nonlocal budget_hit
         published, withheld, real, secret = [], 0, 0, False
         for line in lines:
+            if time.monotonic() > render_deadline:
+                budget_hit = True
+                break
             if isinstance(line, _Note):
                 published.append(EXCERPT_PREFIX + line)
                 continue

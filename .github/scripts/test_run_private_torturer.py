@@ -1440,7 +1440,10 @@ class PublicFailureDetailsTests(LauncherFixture):
             "credentials: orchard", "pwd=orchard", "passwd: orchard", "pass orchard", "privatekey: orchard",
             "secret orchard", "accessKey=orchard", "publicKey: orchard", "username=orchard",
             # Harmless lines with a keyword are withheld as well (accepted trade-off).
-            "password is required"]
+            "password is required",
+            # Review round 6: a file name that is not a source location, mixed case, user name spellings.
+            '{"db.password.go":"orchard"}', "config db.password.go orchard", "tOkEn=orchard", "PassWord: orchard",
+            "--user-name orchard", "user_name=orchard", "userName: orchard"]
         for line in withheld:
             with self.subTest(line=line):
                 self.assertEqual(launcher.redact_line(line)[0], launcher.WITHHELD_LINE)
@@ -1452,14 +1455,42 @@ class PublicFailureDetailsTests(LauncherFixture):
         readable = ["keyboard=us", "user_agent=curl", "sidecar=enabled", "got [1 2 3] want [1 2]", "dial [::1]:443",
                     "--- FAIL: TestFoo", "expected 3 got 4", "keyring=ok passed=2 tokenizer=v2",
                     # Source file names are code, not data: their lines stay readable.
-                    "    token_test.go:15: got 3 want 4", "\t/w/core/auth/session.go:211 +0x1c"]
+                    "    token_test.go:15: got 3 want 4", "\t/w/core/auth/session.go:211 +0x1c",
+                    "password.go:15: got 3 want 4", '  File "/w/core/token_store.py", line 3, in test_x',
+                    "the user said hi", "//go:build linux", "// see the docs"]
         for line in readable:
             with self.subTest(line=line):
                 self.assertEqual(launcher.redact_line(line)[0], line)
+        # A scheme-relative link is redacted like a link with a scheme.
+        for line, expected in (("url=//feeds.example.com/s/greenorchard", "url=//[url]"),
+                               ("endpoint: //feeds.example.com/s/greenorchard x", "endpoint: //[url] x")):
+            with self.subTest(line=line):
+                self.assertEqual(launcher.redact_line(line)[0], expected)
         # Package paths and test identifiers are code: core/auth keeps its name.
         self.assertEqual(launcher._package_name("core/auth"), "core/auth")
         published = self.report(self.go_probe(["    auth_test.go:3: boom\n"]).replace("core/x", "core/auth"))
         self.assertIn("FAIL core/auth TestProbe", published)
+
+    def test_long_unbroken_lines_are_scanned_in_linear_time(self):
+        hex_line = "    hex_test.go:9: " + "0123456789abcdef" * 1000
+        started = time.monotonic()
+        published = self.report(self.go_probe([hex_line + "\n"] * 25))
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertIn("FAIL core/x TestProbe", published)
+        self.assertNotIn("0123456789abcdef" * 2, published)
+
+    def test_render_deadline_is_checked_between_excerpt_lines(self):
+        slow = launcher._excerpt_text
+
+        def excerpt_text(*args, **kwargs):
+            time.sleep(0.1)
+            return slow(*args, **kwargs)
+        lines = [f"    slow_test.go:{index}: line {index}\n" for index in range(10)]
+        with patch.object(launcher, "RENDER_SECONDS", 0.3 - launcher.PARSE_SECONDS), \
+                patch.object(launcher, "_excerpt_text", excerpt_text):
+            published = self.report(self.go_probe(lines))
+        self.assertIn("parse budget exceeded", published)
+        self.assertNotIn("slow_test.go:9: line 9", published)
 
     def test_anchor_excerpts_fit_the_excerpt_limit(self):
         def excerpt(lines):
