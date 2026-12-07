@@ -288,7 +288,7 @@ _CONTROLS = re.compile(r"[\x00-\x08\x0a-\x0c\x0e-\x1f\x7f-\x9f]")  # tab and CR 
 _URL = re.compile(r"(?i)(?<![a-z0-9+.\-])([a-z][a-z0-9+.\-]{0,31})(?::(?://|\\/\\/)|%3a%2f%2f)(?:\\[^\s]|[^\s\"'<>\\`])+")
 _HEADER = re.compile(r"(?i)\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)(\s*[:=]\s*)\S.*$")
 _ASSIGNMENT = re.compile(r"""(?<![\w-])(--?)?(["']?)([A-Za-z][A-Za-z0-9_-]{0,40})\2(\s*[:=]\s*)("(?:[^"\\]|\\.){0,4096}"|'[^']{0,4096}'|\[[^\]\s]{1,64}\](?::\d{1,5})?|[^\s,;&})\]]+)""")
-_CLI_VALUE = re.compile(r"(?<![\w-])(--?)([A-Za-z][A-Za-z0-9_-]{0,40})(\s+)([^\s-]\S*)")
+_CLI_VALUE = re.compile(r"""(?<![\w-])(--?)([A-Za-z][A-Za-z0-9_-]{0,40})(\s+)("(?:[^"\\]|\\.){0,4096}"|'[^']{0,4096}'|[^\s-]\S*)""")
 _SECRET_KEYS = frozenset((
     "password passwd pass pwd secret token apikey accesskey secretkey privatekey publickey pbk psk presharedkey "
     "key uuid id user username auth credential credentials cookie session sessionid sid shortid").split())
@@ -473,9 +473,11 @@ class Redactor:
         else:
             return match[0]
         wrapper = value[0] if len(value) > 1 and value[0] in "\"'" and value[-1] == value[0] else ""
+        if value[:1] in "\"'" and not wrapper:
+            counts["ambiguous"] = 1  # an unterminated quote: where the value ends is unknown
         inner = value[len(wrapper):len(value) - len(wrapper)]
-        if re.fullmatch(r"\[[a-z]+\]", inner) or not inner:
-            return match[0]
+        if inner in ("[secret]", "[host]", "[url]") or not inner:
+            return match[0]  # already a launcher-owned marker
         port = ""
         if kind == "host":
             if (_ip_literal(inner) or _reserved_host(inner.split(":", 1)[0])
@@ -582,6 +584,9 @@ def redact_line(text, redactor=None):
             return "[binary]", counts                                              # P2
         text = canonical_line(text)                                                 # P1
         text = (redactor or _DEFAULT_REDACTOR).apply(text, counts)
+        if counts.pop("ambiguous", 0):
+            counts["withheld"] = counts.get("withheld", 0) + 1
+            return WITHHELD_LINE, counts
         if _WITHHOLD.search(text.replace("://[url]", "")):                         # F2
             counts["withheld"] = counts.get("withheld", 0) + 1
             return WITHHELD_LINE, counts
@@ -741,7 +746,7 @@ _PEM_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]+-----")
 _PEM_END = re.compile(r"-----END [A-Z0-9 ]+-----")
 _PEM_PAIR = re.compile(r"-----BEGIN [A-Z0-9 ]+-----.*-----END [A-Z0-9 ]+-----")
 _HEREDOC_START = re.compile(r"^\s*cat\b.*<<")
-_HEREDOC = re.compile(r"""^\s*cat\s*>.*?<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1(?:\s+#.*)?\s*$""")
+_HEREDOC = re.compile(r"""^\s*cat\s*>.*?<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2(?:\s+#.*)?\s*$""")
 _TRACEBACK = "Traceback (most recent call last):"
 _TRACE = re.compile(r"^\s*(?:WORK=|mkdir -p |cd |rm -r|cp |packagefile |importmap |# import config)")
 
@@ -771,7 +776,8 @@ class _Guard:
                 self.pem = 0
             return []  # without END in PEM_LINES lines, the rest of the output stays withheld
         if self.heredoc is not None:
-            if line.strip() == self.heredoc:
+            delimiter, tabs = self.heredoc
+            if (line.lstrip("\t") if tabs else line) == delimiter:  # << needs the exact delimiter
                 self.heredoc = None
             return []
         if isinstance(line, _Note):
@@ -786,7 +792,7 @@ class _Guard:
             if heredoc is None:
                 self.uncertain = True  # the end of this trace block is unknown
                 return self.flush()
-            self.heredoc = heredoc[2]
+            self.heredoc = (heredoc[3], bool(heredoc[1]))
             return []
         if _TRACE.match(visible) or "$WORK" in line or "/pkg/tool/" in line or "\\pkg\\tool\\" in line:
             return []
@@ -878,6 +884,14 @@ class _Group:
         self.build = None
         self.current = None
 
+    def start(self, name):
+        """A new run of a test: a finished earlier run of that name keeps its
+        own buffer in its failure entry, and this run gets a fresh state."""
+        state = self.tests.get(name)
+        if state is not None and state.terminal is not None:
+            del self.tests[name]
+        return self.test(name)
+
     def test(self, name):
         state = self.tests.get(name)
         if state is None:
@@ -935,6 +949,7 @@ class _Parser:
         self.tracked = 0
         self.omitted = 0
         self.packages = {}
+        self.retired = []
         self.text = _Group(self)
         self.text_groups = [self.text]
         self.failures = []
@@ -965,6 +980,7 @@ class _Parser:
         excerpts fail closed; validated names are still collected."""
         self.skipped += 1
         self.guard.uncertain = True
+        self.guard.pending = None  # its caret check may have been in the discarded input
 
     # Go JSON events -------------------------------------------------------
     def event(self, record):
@@ -987,8 +1003,15 @@ class _Parser:
             test = repr(test)
         if test is not None:
             test = _bounded_name(test)
+        if action == "start" and (group.tests or group.failed):
+            # A new go test invocation of this package starts with fresh state.
+            for key in [key for key in self.partial if key[:2] == ("test", package)]:
+                self.flush_key(key)
+            if len(self.retired) < TRACKED_TESTS:
+                self.retired.append(group)
+            group = self.packages[package] = _Group(self, package)
         if action == "run" and test:
-            group.test(test)
+            group.start(test)
         elif action == "output" and isinstance(record.get("Output"), str):
             self.output(("test", package, test), record["Output"])
         elif action in ("pass", "skip", "fail") and test:
@@ -1031,6 +1054,8 @@ class _Parser:
                 line, parts = "".join(parts) + piece, []
                 if overflow:
                     overflow = False  # R-A: an oversized logical line is omitted whole, never split
+                elif len(line) > PARTIAL_LINE_CHARS:
+                    self.omit()
                 else:
                     self.line(key, canonical_line(line.rstrip("\r")))
             elif piece:
@@ -1103,7 +1128,7 @@ class _Parser:
         match = None if note else _GO_STATE.match(line)
         if match:
             name = _bounded_name(match[2])
-            state = group.test(name)
+            state = group.start(name) if match[1] == "RUN" else group.test(name)
             if match[1] != "PAUSE":
                 group.current = name if state is not None else None
             group.build = None
@@ -1194,7 +1219,7 @@ class _Parser:
         for owner, line in self.guard.flush():
             self.deliver(owner, line)
         failures = list(self.failures)
-        for group in [*self.packages.values(), *self.text_groups]:
+        for group in [*self.packages.values(), *self.retired, *self.text_groups]:
             for name, state in group.tests.items():
                 if state.terminal is None and state.buffer is not None:
                     if len(failures) >= TRACKED_TESTS or late():
@@ -1312,6 +1337,8 @@ def public_failure_report(stream, label, *, redactor=None, secrets=()):
             discarding = not complete
             continue
         parser.feed(raw)
+    if budget_hit:
+        parser.partial.clear()  # their continuation was never read; only a real end of input flushes them
     render_deadline = started + PARSE_SECONDS + RENDER_SECONDS
     failures = parser.finish(render_deadline)
     budget_hit = budget_hit or parser.budget_hit

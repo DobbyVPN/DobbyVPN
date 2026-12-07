@@ -1410,6 +1410,112 @@ class PublicFailureDetailsTests(LauncherFixture):
                 self.assertEqual({key: value for key, value in child.items() if key.startswith("HETZNER_")}, kept)
         self.assertEqual(sorted(launcher.ci_secret_values(environment, "go-tests")), ["fsn1", "keyvalue", "secretvalue"])
 
+    # PR review follow-up --------------------------------------------------
+    def test_quoted_multiword_credential_argument_is_redacted_whole(self):
+        cases = {'connect --password "two secret words" --verbose': 'connect --password "[secret]" --verbose',
+                 "connect --password 'two secret words' done": "connect --password '[secret]' done",
+                 r'connect --password "say \"qz quoted\" words" done': 'connect --password "[secret]" done',
+                 'connect password="two secret words" done': 'connect password="[secret]" done'}
+        for line, expected in cases.items():
+            for framing in ("text", "json"):
+                with self.subTest(line=line, framing=framing):
+                    published = self.report(line + "\n" if framing == "text" else self.go_probe([line + "\n"]))
+                    self.assertIn(expected, published)
+                    for word in ("secret words", "quoted", "two"):
+                        self.assertNotIn(word, published)
+        # An unterminated quote leaves the argument boundary unknown: the line is withheld.
+        for line in ('connect --password "two secret words', 'connect password="two secret words'):
+            with self.subTest(line=line):
+                self.assertEqual(launcher.redact_line(line)[0], launcher.WITHHELD_LINE)
+
+    def test_bracketed_value_under_a_secret_key_is_redacted(self):
+        for framing in ("text", "json"):
+            with self.subTest(framing=framing):
+                line = 'login password="[qzhiddenvalue]" token=[qzother]\n'
+                published = self.report(line if framing == "text" else self.go_probe([line]))
+                self.assertIn('password="[secret]" token=[secret]', published)
+                self.assertNotIn("qzhiddenvalue", published)
+                self.assertNotIn("qzother", published)
+        # Launcher-owned markers stay as they are.
+        self.assertEqual(launcher.redact_line('password="[secret]" host=[host]')[0], 'password="[secret]" host=[host]')
+
+    def test_plain_heredoc_closes_only_on_the_exact_delimiter(self):
+        body = 'private_fixture_call("shortvalue")\n'
+        cases = ["cat >/tmp/importcfg << 'EOF'\n  EOF\n" + body + "EOF\nafter\n",
+                 "cat >/tmp/importcfg << 'EOF'\n\tEOF\n" + body + "EOF\nafter\n",
+                 "cat >/tmp/importcfg <<-EOF\n  EOF\n" + body + "\tEOF\nafter\n"]
+        for text in cases:
+            for framing in ("text", "json"):
+                with self.subTest(text=text.splitlines()[:2], framing=framing):
+                    data = text if framing == "text" else self.go_probe(
+                        [piece + "\n" for piece in text.split("\n")[:-1]])
+                    published = self.report(data)
+                    self.assertNotIn("private_fixture_call", published)
+                    self.assertIn("after", published)
+
+    def test_pending_source_line_is_dropped_when_input_is_lost(self):
+        source = '    let k = "qzOldStyleSource"\n'
+        oversized = "        ^" + " " * (2 * 1024 * 1024) + "\n"
+        text = "Foo.swift:20:5: error: old style\n" + source + oversized
+        published = self.report(text)
+        self.assertNotIn("qzOldStyleSource", published)
+        records = self.go_probe(["Foo.swift:20:5: error: old style\n", source])
+        lines = records.splitlines()
+        oversized_record = json.dumps({"Action": "output", "Package": "core/x", "Test": "TestProbe",
+                                       "Output": oversized})
+        published = self.report("\n".join([*lines[:-1], oversized_record, lines[-1]]) + "\n")
+        self.assertIn("FAIL core/x TestProbe", published)
+        self.assertNotIn("qzOldStyleSource", published)
+
+    def test_second_invocation_of_a_test_gets_a_fresh_buffer(self):
+        first = [event("start"), *go_json_test("TestTwice", ["    twice_test.go:3: first run ok"], result="pass"),
+                 event("output", output="ok  \tcore/x\t0.1s\n"), event("pass", Elapsed=0.1)]
+        second = [*go_json_test("TestTwice", ["    twice_test.go:3: second run detail"]),
+                  event("output", output="FAIL\tcore/x\t0.1s\n"), event("fail", Elapsed=0.1)]
+        for title, events in (("with start", first + [event("start")] + second), ("without start", first + second)):
+            with self.subTest(case=title):
+                published = self.report("\n".join(events) + "\n")
+                self.assertIn("FAIL core/x TestTwice (0.42s)", published)
+                self.assertIn("second run detail", published)
+                self.assertNotIn("first run ok", published)
+        text = ["=== RUN   TestText", "    t_test.go:1: first ok", "--- PASS: TestText (0.00s)",
+                "=== RUN   TestText", "    t_test.go:1: second detail", "--- FAIL: TestText (0.00s)", "FAIL\tcore/t\t0.1s"]
+        published = self.report("\n".join(text) + "\n")
+        self.assertIn("second detail", published)
+        self.assertNotIn("first ok", published)
+
+    def test_logical_line_limit_holds_wherever_the_newline_arrives(self):
+        long_part = "x" * (launcher.PARTIAL_LINE_CHARS - 30)  # the last fragment crosses the limit
+        splits = {"newline in last fragment": ["    a_test.go:1: ", long_part, "qzTailAfterLimit\n"],
+                  "newline alone": ["    a_test.go:1: ", long_part, "qzTailAfterLimit", "\n"],
+                  "one fragment": ["    a_test.go:1: " + long_part + "qzTailAfterLimit\n"]}
+        for title, fragments_ in splits.items():
+            with self.subTest(case=title):
+                published = self.report(self.go_probe([*fragments_, "    a_test.go:2: later line\n"]))
+                self.assertIn("FAIL core/x TestProbe", published)
+                self.assertNotIn("qzTailAfterLimit", published)
+                self.assertNotIn("later line", published)
+                self.assertIn("1 oversized lines", published)
+
+    def test_parse_budget_stop_discards_unfinished_logical_lines(self):
+        records = [json.dumps({"Action": "run", "Package": "core/x", "Test": "TestBudget"}),
+                   json.dumps({"Action": "output", "Package": "core/x", "Test": "TestBudget",
+                               "Output": "    b_test.go:1: complete line\n"}),
+                   json.dumps({"Action": "output", "Package": "core/x", "Test": "TestBudget",
+                               "Output": "    b_test.go:2: key " + GITHUB_STYLE_TOKEN[:14]}),
+                   json.dumps({"Action": "output", "Package": "core/x", "Test": "TestBudget",
+                               "Output": GITHUB_STYLE_TOKEN[14:] + " end\n"})]
+        data = "\n".join(records) + "\n"
+        budget = len("\n".join(records[:3]) + "\n")
+        with patch.object(launcher, "PARSE_BYTES", budget):
+            published = self.report(data)
+        self.assertIn("parse budget exceeded", published)
+        self.assertIn("complete line", published)
+        self.assertNotIn(GITHUB_STYLE_TOKEN[:8], published)
+        # At a real end of input an unterminated final line is still shown.
+        published = self.report("\n".join(records[:3]) + "\n")
+        self.assertIn("b_test.go:2: key", published)
+
     def test_kept_host_values_in_subtest_names_get_ordinals(self):
         # M4: redaction keeps localhost readable, but a table case named after it is still data.
         for child in ("localhost", "ip6-localhost", "localhost_v6"):
@@ -1480,6 +1586,9 @@ class PublicFailureDetailsTests(LauncherFixture):
         self.assertEqual(set(pins), {digest})
 
     def test_real_go_toolchain_formats(self):
+        if os.environ.get("_DOBBY_LAUNCHER_MAIN_PUSH_CHILD") == "1":
+            # The main-push child has a 180 s budget; the parent suite runs this probe.
+            self.skipTest("runs in the parent suite")
         go = shutil.which("go")
         if go is None:
             if os.environ.get("GITHUB_ACTIONS") == "true":
