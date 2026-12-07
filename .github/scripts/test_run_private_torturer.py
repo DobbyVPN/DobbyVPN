@@ -1049,7 +1049,7 @@ class PublicFailureDetailsTests(LauncherFixture):
                     line = pad[:len(pad) - shift] + secret + " tail " + "x " * 30
                     self.assertGreater(len(line), 240)
                     published = launcher.public_excerpt_line(line)
-                    self.assertLessEqual(len(published), 240 + len(" ...[+0000 chars]"))
+                    self.assertLessEqual(len(launcher.EXCERPT_PREFIX + published), launcher.LINE_CHARS)
                     self.assertRegex(published, r" \.\.\.\[\+[0-9]+ chars\]$")
                     self.assertNoFragments(published, secret.split("://")[-1])
         # Output fragments of one logical line are joined before redaction.
@@ -1068,16 +1068,17 @@ class PublicFailureDetailsTests(LauncherFixture):
         printed = {"TestRaw": "token is plainwordsecretvalue",
                    "TestUrlEncoded": "rejected " + urllib.parse.quote(values["TORTURER_READ_KEY"], safe=""),
                    "TestBase64": "basic " + base64.b64encode(values["HETZNER_API_TOKEN"].encode()).decode(),
-                   "TestSubstring": "fragment wordsecr end", "TestClean": "abc fsn1 ordinary failure"}
+                   "TestSubstring": "fragment wordsecr end", "TestShort": "location fsn1",
+                   "TestClean": "abc ordinary failure"}
         events = []
         for name, text in printed.items():
             events += go_json_test(name, [f"    ci_test.go:3: {text}"])
         code, output, details = self.publish(events, environment=environment)
         self.assertEqual(code, 1)
-        self.assertEqual(output.count("details withheld (matched a CI secret value)"), 4)
+        self.assertEqual(output.count("details withheld (matched a CI secret value)"), 5)
         self.assertIn("FAIL core/x TestClean", output)
-        self.assertIn("abc fsn1 ordinary failure", output)
-        for name in ("TestRaw", "TestUrlEncoded", "TestBase64", "TestSubstring"):
+        self.assertIn("abc ordinary failure", output)
+        for name in ("TestRaw", "TestUrlEncoded", "TestBase64", "TestSubstring", "TestShort"):
             self.assertNotIn(name, output)
         for value in ("plainwordsecretvalue", "qz%20key", "cXpzaG9ydHZhbDE", "wordsecr"):
             self.assertNotIn(value, output)
@@ -1085,13 +1086,20 @@ class PublicFailureDetailsTests(LauncherFixture):
         self.assertNotIn("withheld (matched", clean)
 
     def test_ci_secret_snapshot_covers_every_stripped_secret(self):
-        environment = {"GITHUB_TOKEN": "g" * 20, "GH_TOKEN": "h" * 20, "GH_ENTERPRISE_TOKEN": "e" * 20,
-                       "TORTURER_READ_KEY": "t" * 20, "TORTURER_OTHER": "o" * 20, "HETZNER_API_TOKEN": "z" * 20,
-                       "HETZNER_ANYTHING": "y" * 20, "ACTIONS_RUNTIME_TOKEN": "r" * 20,
-                       "ACTIONS_ID_TOKEN_REQUEST_URL": "https://example.invalid/token", "SSH_AUTH_SOCK": "/tmp/agent",
-                       "GIT_ASKPASS_TOKEN": "a" * 20, "SHORT_SECRET": "x", "PATH": "/usr/bin"}
-        self.assertEqual(set(launcher.ci_secret_values(environment)),
-                         {"g" * 20, "h" * 20, "e" * 20, "t" * 20, "o" * 20, "z" * 20, "y" * 20, "r" * 20, "a" * 20})
+        # R-B: the expectation comes from the stripping policy itself, not from a hand-written list.
+        names = ["GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE_TOKEN", "TORTURER_READ_KEY", "TORTURER_SECRET_URL",
+                 "HETZNER_API_TOKEN", "HETZNER_SSH_KEY", "HETZNER_ANYTHING", "ACTIONS_RUNTIME_TOKEN",
+                 "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_OPAQUE", "SSH_AUTH_SOCK", "SSH_PRIVATE", "GIT_CONFIG_VALUE_0",
+                 "GIT_ASKPASS", "git_lowercase", "PATH", "HOME", "LANG", "GOFLAGS", "RUNNER_OS"]
+        environment = {name: f"value-of-{name.lower()}-qz" for name in names}
+        for label in sorted(launcher.PUBLIC_DETAIL_LABELS):
+            with self.subTest(label=label):
+                child = launcher.child_environment(dict(environment), label, self.root)
+                stripped = {name for name in names if child.get(name) != environment[name]}
+                self.assertTrue({"GIT_CONFIG_VALUE_0", "TORTURER_SECRET_URL", "SSH_PRIVATE", "ACTIONS_OPAQUE",
+                                 "HETZNER_ANYTHING"} <= stripped)
+                snapshot = set(launcher.ci_secret_values(environment, label))
+                self.assertEqual(snapshot, {environment[name] for name in stripped})
 
     def test_oversized_output_is_bounded(self):
         started = time.monotonic()
@@ -1100,7 +1108,7 @@ class PublicFailureDetailsTests(LauncherFixture):
         details = output.splitlines()[1:-2]
         self.assertLessEqual(len(details), 300)
         self.assertLessEqual(len("\n".join(details).encode()), 48 * 1024)
-        self.assertTrue(all(len(line) <= 280 for line in details))
+        self.assertTrue(all(len(line) <= launcher.LINE_CHARS for line in details))
         self.assertTrue(output.isascii())
         self.assertIn("FAIL core/x TestHuge (1.00s)", output)
         self.assertIn("121 failures found, details for 10", output)
@@ -1186,6 +1194,205 @@ class PublicFailureDetailsTests(LauncherFixture):
         self.assertRegex(lines[-2], r"^\[torturer\] go-native-runtime: FAIL \(exit=9, [0-9.]+s, reason=COMMAND_EXECUTION\)$")
         self.assertRegex(lines[-3], r"^\[torturer\] go-native-runtime: redaction url=[0-9]+ ip=[0-9]+ host=[0-9]+ "
                                     r"key=[0-9]+ opaque=[0-9]+ withheld=[0-9]+; ")
+
+    # Review round 1 -------------------------------------------------------
+    def report(self, text, environment=None, label="python-tests"):
+        data = text if isinstance(text, bytes) else text.encode()
+        return "\n".join(launcher.public_failure_report(io.BytesIO(data), label,
+                                                        secrets=launcher.ci_secret_values(environment or {})))
+
+    @staticmethod
+    def go_probe(lines, test="TestProbe"):
+        records = [{"Action": "run", "Package": "core/x", "Test": test}]
+        records += [{"Action": "output", "Package": "core/x", "Test": test, "Output": line} for line in lines]
+        records.append({"Action": "fail", "Package": "core/x", "Test": test})
+        return "\n".join(map(json.dumps, records)) + "\n"
+
+    def test_colored_and_tab_indented_source_guards_see_the_canonical_line(self):
+        # B1: guards and redaction inspect the same text (ANSI, controls and format characters removed first).
+        cases = {
+            "ansi traceback": "\x1b[31mTraceback (most recent call last):\x1b[0m\n"
+                              '  File "/w/private.py", line 2, in test_x\n'
+                              '    private_fixture_call("shortvalue")\nValueError: wrong\n',
+            "tab traceback": 'Traceback (most recent call last):\n  File "/w/private.py", line 2, in test_x\n'
+                             '\tprivate_fixture_call("shortvalue")\nValueError: wrong\n',
+            "format-split traceback": "Trace\u2060back (most recent call last):\n"
+                                      '  File "/w/private.py", line 2, in test_x\n'
+                                      '    private_fixture_call("shortvalue")\nValueError: wrong\n',
+            "ansi compiler context": 'x.swift:2:3: error: bad\n\x1b[31m2 | let fixtureValue = "shortvalue"\x1b[0m\n',
+            "ansi split pem": "-----BE\x1b[31mGIN PRIVATE KEY-----\nShortKeyPartOne\nShortKeyPartTwo\n"
+                              "ShortKeyPartThree\n-----END PRIVATE KEY-----\nafter the key\n",
+        }
+        for title, text in cases.items():
+            for framing in ("text", "json"):
+                with self.subTest(case=title, framing=framing):
+                    data = text if framing == "text" else self.go_probe(text.splitlines(keepends=True))
+                    published = self.report(data)
+                    for private in ("private_fixture_call", "shortvalue", "fixtureValue", "ShortKeyPart"):
+                        self.assertNotIn(private, published)
+                    if "pem" in title:
+                        self.assertIn("[pem]", published)
+                        self.assertIn("after the key", published)
+                    if "traceback" in title:
+                        self.assertIn("ValueError: wrong", published)
+
+    def test_omitted_input_makes_later_excerpts_fail_closed(self):
+        # B2: a discarded record or logical line could have opened a protected block.
+        source = '  File "/w/private.py", line 2, in test_x\n    private_fixture_call("shortvalue")\nValueError: wrong\n'
+        cases = {
+            "oversized record": self.go_probe(["padding " * 150000 + "\nTraceback (most recent call last):\n", source]),
+            "oversized logical line": self.go_probe([
+                "-----BEGIN PRIVATE KEY-----" + " " * 70000,
+                "\nShortKeyPartOne\nShortKeyPartTwo\nShortKeyPartThree\n-----END PRIVATE KEY-----\n"]),
+            "oversized text line": "-----BEGIN PRIVATE KEY-----" + " " * (2 * 1024 * 1024) + "\n"
+                                   "ShortKeyPartOne\n=== RUN   TestText\n    t_test.go:1: ShortKeyPartTwo\n"
+                                   "--- FAIL: TestText (0.00s)\nFAIL\tcore/t\t0.1s\n",
+        }
+        for title, data in cases.items():
+            with self.subTest(case=title):
+                published = self.report(data)
+                for private in ("private_fixture_call", "shortvalue", "ShortKeyPart"):
+                    self.assertNotIn(private, published)
+                # Validated names are still collected.
+                self.assertRegex(published, r"FAIL core/[xt] Test(Probe|Text)")
+                self.assertRegex(published, r"[1-9][0-9]* oversized")
+
+    def test_protected_block_spans_test_attribution_switches(self):
+        # B2: a PEM block opened under one test still protects lines attributed to another.
+        data = "\n".join(map(json.dumps, [
+            {"Action": "run", "Package": "core/x", "Test": "TestOne"},
+            {"Action": "output", "Package": "core/x", "Test": "TestOne", "Output": "-----BEGIN PRIVATE KEY-----\n"},
+            {"Action": "run", "Package": "core/x", "Test": "TestTwo"},
+            {"Action": "output", "Package": "core/x", "Test": "TestTwo",
+             "Output": "ShortKeyPartOne\nShortKeyPartTwo\nShortKeyPartThree\n-----END PRIVATE KEY-----\n"},
+            {"Action": "output", "Package": "core/x", "Test": "TestTwo", "Output": "    two_test.go:3: visible\n"},
+            {"Action": "fail", "Package": "core/x", "Test": "TestOne"},
+            {"Action": "fail", "Package": "core/x", "Test": "TestTwo"}])) + "\n"
+        published = self.report(data)
+        self.assertNotIn("ShortKeyPart", published)
+        self.assertIn("FAIL core/x TestTwo", published)
+        self.assertIn("two_test.go:3: visible", published)
+
+    def test_heredoc_trace_forms_are_withheld(self):
+        # M1: double quotes, extra whitespace, <<- and an unparseable terminator.
+        body = 'private_fixture_call("shortvalue")\n'
+        cases = ['cat >/tmp/importcfg << "EOF"\n' + body + "EOF\nafter\n",
+                 "cat > /tmp/importcfg << 'EOF'\n" + body + "EOF\nafter\n",
+                 "cat  >/tmp/importcfg << 'EOF'\n" + body + "EOF\nafter\n",
+                 "cat >/tmp/importcfg <<-EOF\n" + body + "\tEOF\nafter\n",
+                 "\tcat >/tmp/importcfg <<EOF # internal\n" + body + "EOF\nafter\n"]
+        for text in cases:
+            with self.subTest(text=text.splitlines()[0]):
+                published = self.report(text)
+                self.assertNotIn("private_fixture_call", published)
+                self.assertIn("after", published)
+        uncertain = self.report("cat >/tmp/importcfg << $(tag)\n" + body + "after\n")
+        self.assertNotIn("private_fixture_call", uncertain)
+
+    def test_stripped_variables_outside_keyword_families_withhold_entries(self):
+        # M2: every variable child_environment strips is snapshotted, whatever its name says.
+        for environment in ({"GIT_CONFIG_VALUE_0": "qzkeyxyz"},
+                            {"TORTURER_SECRET_URL": "https://vpn.example.invalid/qzkeyxyz"},
+                            {"SSH_PRIVATE": "qzkeyxyz"}, {"ACTIONS_OPAQUE": "qzkeyxyz"}):
+            with self.subTest(environment=environment):
+                published = self.report("got qzkeyxyz\n", environment)
+                self.assertNotIn("qzkeyxyz", published)
+                self.assertIn("details withheld (matched a CI secret value)", published)
+
+    def test_encoded_split_and_short_ci_secret_values_withhold_the_entry(self):
+        # M3: bounded encodings of a known value, format-character splits and short values.
+        cases = [
+            ("ABCDEF12", "got " + "".join("%%%02X" % byte for byte in b"ABCDEF12")),
+            ("ABCDEF12", "got " + "".join("%%%02x" % byte for byte in b"ABCDEF12")),
+            ("ABCDEF12", "got " + b"ABCDEF12".hex()),
+            ("ABCDEF12", "got " + b"ABCDEF12".hex().upper()),
+            ("a+b/c=d?", "got " + urllib.parse.quote("a+b/c=d?").lower()),
+            ("qzkeyxyz", "got qzke\u2060yxyz"),
+            ("qzkeyxy", "got qzkeyxy"),
+            ("qzkeyxy", "got " + b"qzkeyxy".hex()),
+        ]
+        for value, line in cases:
+            with self.subTest(line=line):
+                published = self.report(line + "\n", {"GITHUB_TOKEN": value})
+                self.assertIn("details withheld (matched a CI secret value)", published)
+                self.assertNotIn(line[4:], published)
+        # Trivial short values do not withhold ordinary output.
+        ordinary = self.report("got true at 0 qzkeyxyzz other\n",
+                               {"ACTIONS_STEP_DEBUG": "true", "GIT_TERMINAL_PROMPT": "0", "GH_TOKEN": "qzkeyxy"})
+        self.assertNotIn("details withheld", ordinary)
+        self.assertIn("got true at 0 qzkeyxyzz other", ordinary)
+
+    def test_escaped_url_long_run_is_removed(self):
+        # M3/F1: an escaped URL hides its syntax; a long run containing separators is not proof of safety.
+        published = self.report(r"got https\u003a\u002f\u002fuser\u003asecret123\u0040vpn.vendor.net\u002fsubscription" + "\n")
+        self.assertNotIn("secret123", published)
+        kept = launcher.redact_line("core/x.(*Engine).Close(...)\tgithub.com/DobbyVPN/DobbyVPN/core/internal/tunnel."
+                                    "(*Manager).StartSession(0xc000123456,")[0]
+        self.assertIn("github.com/DobbyVPN/DobbyVPN/core/internal/tunnel.(*Manager).StartSession", kept)
+
+    def test_value_split_by_carriage_return_is_withheld(self):
+        # R-A keeps the text after the last CR; a value cut by that CR must not leave its tail.
+        self.assertEqual(launcher.public_excerpt_line("password=qzke\ryxyz"), launcher.WITHHELD_LINE)
+        self.assertEqual(launcher.public_excerpt_line("progress 10%\rprogress 100%"), "progress 100%")
+        self.assertEqual(launcher.public_excerpt_line("token=qzkeyxyz\r done"), " done")
+
+    def test_kept_host_values_in_subtest_names_get_ordinals(self):
+        # M4: redaction keeps localhost readable, but a table case named after it is still data.
+        for child in ("localhost", "ip6-localhost", "localhost_v6"):
+            with self.subTest(child=child):
+                published = self.report("\n".join(map(json.dumps, (
+                    {"Action": "run", "Package": "core/x", "Test": "TestTable"},
+                    {"Action": "run", "Package": "core/x", "Test": "TestTable/" + child},
+                    {"Action": "fail", "Package": "core/x", "Test": "TestTable/" + child},
+                    {"Action": "fail", "Package": "core/x", "Test": "TestTable"}))) + "\n")
+                self.assertIn("FAIL core/x TestTable/<subtest-1>", published)
+                self.assertNotIn("localhost", published)
+
+    def test_reporter_setup_error_keeps_child_exit_and_status(self):
+        # M5: building the redaction context is inside the same boundary as the report itself.
+        events = go_json_test("TestBroken", ["    broken_test.go:1: detail"])
+        with patch.object(launcher, "report_redactor", side_effect=RuntimeError("private reporter bug")):
+            code, output, details = self.publish(events, code=9)
+        self.assertEqual(code, 9)
+        self.assertEqual(details, ["[torturer] go-native-runtime: failure details unavailable (reporter error)"])
+        self.assertRegex(output.splitlines()[-2], r"FAIL \(exit=9, [0-9.]+s, reason=COMMAND_EXECUTION\)$")
+        self.assertNotIn("private reporter bug", output)
+
+    def test_parse_budget_bounds_oversized_line_drain_and_retained_state(self):
+        # m1: the byte budget also covers draining an oversized line.
+        class CountingStream(io.BytesIO):
+            total = 0
+
+            def readline(self, *args):
+                line = super().readline(*args)
+                self.total += len(line)
+                return line
+        stream = CountingStream(b"x" * 10000 + b"\n" + b"y" * 10000 + b"\n")
+        with patch.object(launcher, "RECORD_BYTES", 100), patch.object(launcher, "PARSE_BYTES", 200):
+            lines = launcher.public_failure_report(stream, "python-tests")
+        self.assertLessEqual(stream.total, 200)
+        self.assertIn("parse budget exceeded", lines[-1])
+        # Retained groups and failures are capped globally, with an omitted count.
+        text = "".join(f"FAIL\tcore/p{index}\t0.1s\n" for index in range(12))
+        with patch.object(launcher, "TRACKED_TESTS", 2):
+            parser = launcher._Parser()
+            for line in text.splitlines(keepends=True):
+                parser.feed(line.encode())
+            failures = parser.finish()
+        self.assertLessEqual(len(parser.text_groups), 2)
+        self.assertLessEqual(len(failures), 2)
+        self.assertEqual(parser.omitted, 10)
+
+    def test_every_published_line_fits_the_line_bound(self):
+        # m2: one clipping helper reserves prefix and marker space for headers and excerpts.
+        long_name = "TestLong" + "Abc" * 70
+        package = "core/" + "/".join(["segment"] * 19)
+        events = go_json_test(long_name, ["    long_test.go:1: " + "word " * 80], package=package)
+        lines = self.report("\n".join(events) + "\n").splitlines()
+        self.assertTrue(any("word word" in line for line in lines))
+        for line in lines:
+            self.assertLessEqual(len(line), launcher.LINE_CHARS, line)
+        self.assertTrue(any(re.search(r" \.\.\.\[\+[0-9]+ chars\]$", line) for line in lines))
 
     def test_digest_pins_match_launcher(self):
         root = Path(__file__).resolve().parents[2]

@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.parse
 
 WINDOWS = os.name == "nt"
@@ -271,16 +272,17 @@ PARSE_BYTES = 512 * 1024 * 1024
 RECORD_BYTES = 1024 * 1024
 STORED_LINE_CHARS = 16 * 1024
 PARTIAL_LINE_CHARS = 64 * 1024
-TRACKED_TESTS = 2000
+RENDER_SECONDS = 10
+TRACKED_TESTS = 20000
 PEM_LINES = 200
-CI_SECRET_GRAM = 8
+SECRET_WINDOW = 8
+SHORT_SECRET_CHARS = 4
 EXCERPT_PREFIX = "[torturer]   | "
 LONG_LINE = "[long line omitted]"
 WITHHELD_LINE = "[line withheld]"
 
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-Z\\-_]")
-_INVISIBLE = re.compile("[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
-_CONTROLS = re.compile(r"[\x00-\x08\x0a-\x0c\x0e-\x1f\x7f-\x9f]")  # tab and CR are handled later
+_CONTROLS = re.compile(r"[\x00-\x08\x0a-\x0c\x0e-\x1f\x7f-\x9f]")  # tab and CR are kept
 _URL = re.compile(r"(?i)(?<![a-z0-9+.\-])([a-z][a-z0-9+.\-]{0,31})(?::(?://|\\/\\/)|%3a%2f%2f)(?:\\[^\s]|[^\s\"'<>\\`])+")
 _HEADER = re.compile(r"(?i)\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)(\s*[:=]\s*)\S.*$")
 _ASSIGNMENT = re.compile(r"""(?<![\w-])(--?)?(["']?)([A-Za-z][A-Za-z0-9_-]{0,40})\2(\s*[:=]\s*)("(?:[^"\\]|\\.){0,4096}"|'[^']{0,4096}'|\[[^\]\s]{1,64}\](?::\d{1,5})?|[^\s,;&})\]]+)""")
@@ -384,6 +386,17 @@ def _identifier(token):
     return singles * 4 <= count and digits * 3 <= count and short * 2 <= count
 
 
+def _code_run(run):
+    """F1 keeps a long run only when every piece of it reads as code: a Go
+    symbol or module path, a short number, a version or a pointer. Escapes,
+    percent encoding and userinfo never qualify."""
+    if "\\" in run or "%" in run or re.search(r"@(?!v\d)", run):
+        return False
+    pieces = [piece for piece in re.split(r"[/.:()*,+<>\[\]{}#=@\-]+", run) if piece]
+    return all(re.fullmatch(r"[A-Za-z]{1,3}|0x[0-9a-fA-F]+|v?\d{1,6}", piece) or _identifier(piece)
+               for piece in pieces)
+
+
 class Redactor:
     """Redaction rules R0-R11 with fail-closed fallbacks, for one logical line at a time."""
 
@@ -437,7 +450,7 @@ class Redactor:
     @staticmethod
     def _long(match, counts):
         run = match[0]
-        if "/" in run or "\\" in run or len(set(run)) < 8:
+        if len(set(run)) < 8 or _code_run(run):
             return run
         counts["opaque"] = counts.get("opaque", 0) + 1
         return "[long]"
@@ -534,13 +547,38 @@ def _escape(text):
                    else f"\\U{ord(character):08x}" for character in text)
 
 
+def canonical_line(text):
+    """The one normalization that every guard, parser rule and redaction rule
+    sees: ANSI sequences, control characters other than tab and CR, and Unicode
+    format and separator characters (zero-width, bidi, word joiner, BOM, soft
+    hyphen) are removed from the complete logical line."""
+    text = _CONTROLS.sub("", _ANSI.sub("", text))
+    if text.isascii():
+        return text
+    return "".join(character for character in text
+                   if unicodedata.category(character) not in ("Cc", "Cf", "Zl", "Zp"))
+
+
+def _clip(text, limit):
+    """Cut text to at most limit characters, the omission marker included."""
+    if len(text) <= limit:
+        return text
+    count = len(text) - limit
+    while True:
+        marker = f" ...[+{count} chars]"
+        omitted = len(text) - limit + len(marker)
+        if omitted == count:
+            return text[:limit - len(marker)] + marker
+        count = omitted
+
+
 def redact_line(text, redactor=None):
     """Redact one whole logical line. Returns (ASCII text, replacement counts)."""
     counts = {}
     try:
         if text and text.count("\ufffd") * 4 >= len(text):
             return "[binary]", counts                                              # P2
-        text = _CONTROLS.sub("", _INVISIBLE.sub("", _ANSI.sub("", text)))           # P1
+        text = canonical_line(text)                                                 # P1
         text = (redactor or _DEFAULT_REDACTOR).apply(text, counts)
         if _WITHHOLD.search(text.replace("://[url]", "")):                         # F2
             counts["withheld"] = counts.get("withheld", 0) + 1
@@ -551,17 +589,22 @@ def redact_line(text, redactor=None):
     return _escape(text), counts
 
 
-def public_excerpt_line(text, redactor=None, counts=None):
+def _excerpt_text(text, redactor=None, counts=None):
     """Redact the complete logical line first (rule R-A); only then drop
-    progress-bar text before the last CR and cut the line to LINE_CHARS."""
+    progress-bar text before the last CR. The result is not cut yet."""
     redacted, line_counts = redact_line(text, redactor)
     if counts is not None:
         for key, value in line_counts.items():
             counts[key] = counts.get(key, 0) + value
-    redacted = redacted.rsplit("\r", 1)[-1].replace("\t", "  ").rstrip()
-    if len(redacted) > LINE_CHARS:
-        redacted = redacted[:LINE_CHARS] + f" ...[+{len(redacted) - LINE_CHARS} chars]"
-    return redacted
+    before, _, visible = redacted.rpartition("\r")
+    if re.search(r"\[[a-z]+\]$", before) and visible[:1].strip():
+        return WITHHELD_LINE  # a redacted value continues after the CR; its tail is not shown
+    return visible.replace("\t", "  ").rstrip()
+
+
+def public_excerpt_line(text, redactor=None, counts=None, limit=LINE_CHARS - len(EXCERPT_PREFIX)):
+    """One published excerpt line without its prefix: redacted whole, then cut."""
+    return _clip(_excerpt_text(text, redactor, counts), limit)
 
 
 _TOP_TEST = re.compile(r"(?:Test|Example|Fuzz|Benchmark)[A-Za-z0-9_]{0,120}")
@@ -572,6 +615,8 @@ def _data_bearing(component):
     """Rule R-C: a subtest component built from data is never shown, not even redacted."""
     if not _CLEAN_COMPONENT.fullmatch(component) or redact_line(component)[0] != component:
         return True
+    if "localhost" in re.split(r"[_\-#=,+]+", component.lower()):
+        return True  # redaction keeps localhost readable, but a case named after it is data
     return any(not _identifier(run) for run in re.findall(r"[A-Za-z0-9]{16,}", component))
 
 
@@ -690,56 +735,83 @@ class _Buffer:
         return lines
 
 
+_PEM_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]+-----")
+_PEM_END = re.compile(r"-----END [A-Z0-9 ]+-----")
+_PEM_PAIR = re.compile(r"-----BEGIN [A-Z0-9 ]+-----.*-----END [A-Z0-9 ]+-----")
+_HEREDOC_START = re.compile(r"^\s*cat\b.*<<")
+_HEREDOC = re.compile(r"""^\s*cat\s*>.*?<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1(?:\s+#.*)?\s*$""")
+_TRACE = re.compile(r"^\s*(?:WORK=|mkdir -p |cd |rm -r|cp |packagefile |importmap |# import config)")
+
+
 class _Guard:
-    """Closed-code guards G1-G3 and stateful PEM rule R1 for one output stream."""
+    """Source guards G1-G3 and the stateful PEM rule R1.
+
+    One state covers the whole output, so a protected block opened under one
+    test keeps protecting lines attributed to another. Once input has been
+    discarded, or a trace block cannot be parsed, the block state is unknown:
+    the guard is uncertain and accepts nothing more (validated names are still
+    collected by the parser)."""
 
     def __init__(self):
-        self.traceback = False
-        self.heredoc = None
         self.pem = 0
-        self.pending = None
+        self.heredoc = None
+        self.traceback = False
+        self.pending = None  # (owner, line) held back for the caret rule
+        self.uncertain = False
 
-    def push(self, line):
-        out = []
+    def push(self, owner, line):
+        if self.uncertain:
+            return []
         if self.pem:
             self.pem += 1
-            if re.search(r"-----END [A-Z0-9 ]+-----", line) and self.pem <= PEM_LINES:
+            if self.pem <= PEM_LINES and _PEM_END.search(line):
                 self.pem = 0
-            return out  # without END in PEM_LINES lines, the rest of the stream stays withheld
+            return []  # without END in PEM_LINES lines, the rest of the output stays withheld
         if self.heredoc is not None:
             if line.strip() == self.heredoc:
                 self.heredoc = None
-            return out
+            return []
         if isinstance(line, _Note):
-            return self._emit(line)
-        stripped = line.strip()
-        heredoc = re.match(r"^cat >.*<<\s*'?(\w+)'?", stripped)
-        if heredoc:
-            self.heredoc = heredoc[1]
-            return out
-        if (stripped.startswith(("WORK=", "mkdir -p ", "cd ", "rm -r", "cp ", "packagefile ", "importmap ", "# import config"))
-                or "$WORK" in line or "/pkg/tool/" in line or "\\pkg\\tool\\" in line):
-            return out
-        if re.search(r"-----BEGIN [A-Z0-9 ]+-----", line):
-            self.pem = 0 if re.search(r"-----BEGIN [A-Z0-9 ]+-----.*-----END [A-Z0-9 ]+-----", line) else 1
-            return self._emit(_Note("[pem]"))
-        if line.startswith("Traceback (most recent call last):"):
+            return self._emit(owner, line)
+        visible = line.rsplit("\r", 1)[-1]
+        stripped = visible.strip()
+        if _HEREDOC_START.match(visible):
+            heredoc = _HEREDOC.match(visible)
+            if heredoc is None:
+                self.uncertain = True  # the end of this trace block is unknown
+                return self.flush()
+            self.heredoc = heredoc[2]
+            return []
+        if _TRACE.match(visible) or "$WORK" in line or "/pkg/tool/" in line or "\\pkg\\tool\\" in line:
+            return []
+        if _PEM_BEGIN.search(line):
+            self.pem = 0 if _PEM_PAIR.search(line) else 1
+            return self._emit(owner, _Note("[pem]"))
+        if "Traceback (most recent call last):" in visible:
             self.traceback = True
         elif self.traceback:
-            if line.startswith(" ") and not line.startswith("  File "):
-                return out  # source echo and caret lines of a Python traceback
-            if not line.startswith("  File "):
+            if re.match(r'^\s*File "', visible):
+                return self._emit(owner, line)
+            if visible[:1] in (" ", "\t"):
+                return []  # source echo and caret lines of a Python traceback
+            if stripped:
                 self.traceback = False
-        if re.match(r"^\s*\d+\s*\|", line) or re.match(r"^\s*\|", line):
-            return out  # compiler source context
-        if re.fullmatch(r"\s*[~^]+\s*", line) and stripped:
+        if re.match(r"^\s*(?:\d+\s*)?\|", visible):
+            return []  # compiler source context
+        if stripped and re.fullmatch(r"[~^]+", stripped):
             self.pending = None  # a caret line and the source line above it
-            return out
-        return self._emit(line)
+            return []
+        return self._emit(owner, line)
 
-    def _emit(self, line):
-        previous, self.pending = self.pending, line
+    def _emit(self, owner, line):
+        previous, self.pending = self.pending, (owner, line)
         return [] if previous is None else [previous]
+
+    def release(self, owner):
+        if self.pending is not None and self.pending[0] == owner:
+            line, self.pending = self.pending[1], None
+            return line
+        return None
 
     def flush(self):
         previous, self.pending = self.pending, None
@@ -779,23 +851,24 @@ class _Test:
 class _Group:
     """One Go package: a JSON Package, or a text-mode package before its result line."""
 
-    def __init__(self, package=None):
+    def __init__(self, parser, package=None):
+        self.parser = parser
         self.package = package
         self.tests = {}
         self.names = TestNames()
         self.buffer = _Buffer()
-        self.failures = []
+        self.failed = False
         self.timeout = None
         self.collecting = None
         self.build = None
         self.current = None
-        self.finished = False
 
     def test(self, name):
         state = self.tests.get(name)
         if state is None:
-            if len(self.tests) >= TRACKED_TESTS:
+            if self.parser.tracked >= TRACKED_TESTS:  # one global bound for every package
                 return None
+            self.parser.tracked += 1
             state = self.tests[name] = _Test()
             self.names.add("", name)
         return state
@@ -844,26 +917,19 @@ def _marker_name(kind, match):
 
 class _Parser:
     def __init__(self):
+        self.tracked = 0
+        self.omitted = 0
         self.packages = {}
-        self.text = _Group()
+        self.text = _Group(self)
         self.text_groups = [self.text]
         self.failures = []
         self.harness = collections.deque(maxlen=HARNESS_LINES_ALONE)
-        self.guards = {}
+        self.guard = _Guard()
         self.partial = {}
         self.builds = {}
         self.marker = None
         self.skipped = 0
         self.lines = 0
-        self.deadline_seen = False
-
-    def guard(self, key):
-        guard = self.guards.get(key)
-        if guard is None:
-            if len(self.guards) >= TRACKED_TESTS * 2:
-                key = None
-            guard = self.guards.setdefault(key, _Guard())
-        return guard
 
     def feed(self, raw):
         self.lines += 1
@@ -876,14 +942,13 @@ class _Parser:
             if isinstance(record, dict) and isinstance(record.get("Action"), str):
                 self.event(record)
                 return
-        for line in self.guard("text").push(text):
-            self.text_line(line)
+        self.line("text", canonical_line(text))
 
-    def long_record(self, raw_start):
+    def omit(self):
+        """Input was discarded. Whatever block it opened is unknown, so later
+        excerpts fail closed; validated names are still collected."""
         self.skipped += 1
-        if not raw_start.startswith(b"{"):
-            for line in self.guard("text").push(_Note(LONG_LINE)):
-                self.text_line(line)
+        self.guard.uncertain = True
 
     # Go JSON events -------------------------------------------------------
     def event(self, record):
@@ -900,7 +965,7 @@ class _Parser:
         if group is None:
             if len(self.packages) >= TRACKED_TESTS:
                 return
-            group = self.packages[package] = _Group(package)
+            group = self.packages[package] = _Group(self, package)
         test = record.get("Test")
         if test is not None and not isinstance(test, str):
             test = repr(test)
@@ -924,10 +989,9 @@ class _Parser:
             else:
                 state.buffer = None
         elif action in ("pass", "fail") and not test:
-            for key in [key for key in {*self.partial, *self.guards}
-                        if isinstance(key, tuple) and key[:2] == ("test", package)]:
+            for key in [key for key in self.partial if key[:2] == ("test", package)]:
                 self.flush_key(key)
-            group.finished = True
+            self.flush_key(("test", package, None))
             if action == "fail":
                 failed_build = record.get("FailedBuild")
                 if isinstance(failed_build, str):
@@ -939,17 +1003,22 @@ class _Parser:
                     self.package_failed(group)
 
     def output(self, key, text):
+        if key not in self.partial and len(self.partial) >= TRACKED_TESTS:
+            self.omit()
+            return
         parts, overflow = self.partial.get(key, ([], False))
         pieces = text.split("\n")
         for index, piece in enumerate(pieces):
             if index < len(pieces) - 1:
-                line = "".join(parts) + piece
-                parts = []
-                # R-A: never split a logical line; an oversized one is omitted whole.
-                self.line(key, _Note(LONG_LINE) if overflow else line.rstrip("\r"))
-                overflow = False
+                line, parts = "".join(parts) + piece, []
+                if overflow:
+                    overflow = False  # R-A: an oversized logical line is omitted whole, never split
+                else:
+                    self.line(key, canonical_line(line.rstrip("\r")))
             elif piece:
                 if overflow or sum(map(len, parts)) + len(piece) > PARTIAL_LINE_CHARS:
+                    if not overflow:
+                        self.omit()
                     parts, overflow = [], True
                 else:
                     parts.append(piece)
@@ -957,19 +1026,33 @@ class _Parser:
 
     def flush_key(self, key):
         parts, overflow = self.partial.pop(key, ([], False))
-        if parts or overflow:
-            self.line(key, _Note(LONG_LINE) if overflow else "".join(parts))
-        guard = self.guards.get(key)
-        if guard is not None:
-            for line in guard.flush():
-                self.attribute(key, line)
+        if parts and not overflow:
+            self.line(key, canonical_line("".join(parts)))
+        pending = self.guard.release(key)
+        if pending is not None:
+            self.deliver(key, pending)
 
     def line(self, key, text):
-        for line in self.guard(key).push(text):
+        """One complete canonical logical line, before any guard or rule sees it."""
+        if self.guard.uncertain:
+            if key == "text":
+                self.text_line(text, evidence=False)
+            elif key[0] == "test" and key[1] in self.packages:
+                self.packages[key[1]].watch_timeout(text)
+            return
+        for owner, accepted in self.guard.push(key, text):
+            self.deliver(owner, accepted)
+
+    def deliver(self, key, line):
+        if key == "text":
+            self.text_line(line)
+        else:
             self.attribute(key, line)
 
     def attribute(self, key, line):
         if key[0] == "build":
+            if key[1] not in self.builds and len(self.builds) >= TRACKED_TESTS:
+                return
             stored = self.builds.setdefault(key[1], [])
             if len(stored) < 200 and not isinstance(line, _Note):
                 stored.append(line)
@@ -980,22 +1063,23 @@ class _Parser:
             return
         if not isinstance(line, _Note):
             group.watch_timeout(line)
-            self.watch_deadline(line)
         state = group.test(test) if test else None
         (state.buffer if state is not None and state.buffer is not None else group.buffer).add(line)
 
     # Text output -----------------------------------------------------------
-    def text_line(self, line):
+    def text_line(self, line, evidence=True):
+        """Text output. Without evidence (block state unknown) only names and
+        results are parsed; nothing is kept for an excerpt."""
         note = isinstance(line, _Note)
         if not note:
-            self.watch_deadline(line)
             for pattern, kind in _MARKERS:
                 match = pattern.match(line)
                 if match:
                     self.marker = _Failure("FAIL", None, _marker_name(kind, match), lines=[])
-                    self.failures.append(self.marker)
+                    self.record(None, self.marker)
                     return
-            if self.marker is not None and len(self.marker.lines) < EXCERPT_LINES and not _FRAMING.match(line):
+            if (evidence and self.marker is not None and len(self.marker.lines) < EXCERPT_LINES
+                    and not _FRAMING.match(line)):
                 self.marker.lines.append(line)
         group = self.text
         match = None if note else _GO_STATE.match(line)
@@ -1025,11 +1109,13 @@ class _Parser:
             group.current = None
             return
         if group.build is not None:
-            if not note and len(group.build[1]) < 200:
+            if evidence and not note and len(group.build[1]) < 200:
                 group.build[1].append(line)
             return
         if not note:
             group.watch_timeout(line)
+        if not evidence:
+            return
         state = group.tests.get(group.current) if group.current else None
         if state is not None and state.buffer is not None:
             state.buffer.add(line)
@@ -1041,7 +1127,6 @@ class _Parser:
     def finish_text(self, result, package):
         group = self.text
         group.package = package
-        group.finished = True
         if result == "FAIL":
             if group.build is not None:
                 lines = [line for line in group.build[1] if _COMPILER.match(line)]
@@ -1049,11 +1134,11 @@ class _Parser:
                 self.record(group, _Failure("BUILD", group, lines=lines[:BUILD_LINES]))
             else:
                 self.package_failed(group)
-        self.text = _Group()
-        self.text_groups.append(self.text)
+        self.text = _Group(self)
+        if len(self.text_groups) < TRACKED_TESTS:
+            self.text_groups.append(self.text)
 
     def package_failed(self, group):
-        failed = bool(group.failures)
         if group.timeout:
             for name in group.timeout:
                 state = group.test(name)
@@ -1061,7 +1146,7 @@ class _Parser:
                     state.terminal = "timeout"
                     self.record(group, _Failure("TIMEOUT", group, name, buffer=state.buffer, limit=INCOMPLETE_LINES))
             return
-        if failed:
+        if group.failed:
             return
         anchored = group.buffer if group.buffer.anchor else next(
             (state.buffer for state in group.tests.values()
@@ -1073,138 +1158,189 @@ class _Parser:
 
     def record(self, group, failure):
         if group is not None:
-            group.failures.append(failure)
+            group.failed = True
+        if len(self.failures) >= TRACKED_TESTS:
+            self.omitted += 1
+            return
         self.failures.append(failure)
 
-    def watch_deadline(self, line):
-        if "[windows-go-test-exec] inherited command deadline expired" in line:
-            self.deadline_seen = True
-
     def finish(self):
-        for key in [key for key in {*self.partial, *self.guards} if isinstance(key, tuple)]:
+        for key in list(self.partial):
             self.flush_key(key)
-        for line in self.guard("text").flush():
-            self.text_line(line)
+        for owner, line in self.guard.flush():
+            self.deliver(owner, line)
         failures = list(self.failures)
         for group in [*self.packages.values(), *self.text_groups]:
             for name, state in group.tests.items():
                 if state.terminal is None and state.buffer is not None:
+                    if len(failures) >= TRACKED_TESTS:
+                        self.omitted += 1
+                        continue
                     failures.append(_Failure("INCOMPLETE", group, name, buffer=state.buffer, limit=INCOMPLETE_LINES))
         # Leaf rule: a parent whose subtest is listed is not listed separately.
-        named = {(id(failure.group), failure.name) for failure in failures if failure.name and failure.group is not None}
-        result = []
+        parents = set()
         for failure in failures:
-            if failure.group is not None and failure.name and any(
-                    key == id(failure.group) and other.startswith(failure.name + "/") for key, other in named):
-                continue
-            result.append(failure)
-        return result
+            if failure.group is not None and failure.name:
+                name = failure.name
+                while "/" in name:
+                    name = name.rsplit("/", 1)[0]
+                    parents.add((id(failure.group), name))
+        return [failure for failure in failures
+                if not (failure.group is not None and failure.name and (id(failure.group), failure.name) in parents)]
 
 
-def _secret_grams(values):
-    grams = set()
-    for value in values:
-        forms = {value, urllib.parse.quote(value, safe=""), urllib.parse.quote_plus(value)}
-        data = value.encode("utf-8", "replace")
-        for offset in range(3):
-            if data[offset:]:
-                forms.add(base64.b64encode(data[offset:]).decode().rstrip("="))
-                forms.add(base64.urlsafe_b64encode(data[offset:]).decode().rstrip("="))
-        for form in forms:
-            grams.update(form[index:index + CI_SECRET_GRAM] for index in range(len(form) - CI_SECRET_GRAM + 1))
-    return grams
+_PRIVATE_ENV_PREFIXES = ("GIT_", "SSH_", "TORTURER_", "ACTIONS_")
+_PRIVATE_ENV_NAMES = frozenset({"GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE_TOKEN"})
+_TRIVIAL_VALUES = frozenset("true false yes no on off none null".split())
 
 
-def ci_secret_values(environment):
-    """Rule R-B: values of the CI secrets child_environment removes, snapshotted
-    before removal. Values shorter than the match window are ignored."""
+def private_environment_key(key, label):
+    """One policy for both: child_environment strips these variables, and rule
+    R-B snapshots their values. Only hetzner-* fixture labels keep HETZNER_*."""
+    upper = key.upper()
+    return (upper.startswith(_PRIVATE_ENV_PREFIXES) or upper in _PRIVATE_ENV_NAMES
+            or (upper.startswith("HETZNER_") and not label.startswith("hetzner-")))
+
+
+def ci_secret_values(environment, label="go-tests"):
+    """Rule R-B: the values of every variable child_environment strips,
+    snapshotted before removal. Skipped are only values that would withhold
+    ordinary output: shorter than SHORT_SECRET_CHARS, booleans and short numbers."""
     values = []
     for key, value in environment.items():
-        upper = key.upper()
-        if not isinstance(value, str) or len(value) < CI_SECRET_GRAM or upper.endswith("_URL"):
+        if not (isinstance(key, str) and isinstance(value, str) and private_environment_key(key, label)):
             continue
-        if (upper in {"GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE_TOKEN"} or upper.startswith(("TORTURER_", "HETZNER_"))
-                or (upper.startswith(("GIT_", "SSH_", "ACTIONS_"))
-                    and re.search(r"TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL", upper))):
+        core = value.strip()
+        if (len(core) >= SHORT_SECRET_CHARS and core.lower() not in _TRIVIAL_VALUES
+                and not (core.isdigit() and len(core) < SECRET_WINDOW)):
             values.append(value)
     return values
+
+
+class _SecretMatcher:
+    """Rule R-B on public text: any SECRET_WINDOW-character window of a bounded
+    set of encodings of a known value (raw, published escape, JSON, hex, percent
+    in both cases and with the default safe characters, base64), or a complete
+    known value or encoding shorter than the window as a whole token."""
+
+    def __init__(self, values):
+        self.windows, short = set(), set()
+        for value in values:
+            data = value.encode("utf-8", "surrogatepass")
+            forms = {value, _escape(value), json.dumps(value)[1:-1], data.hex(), data.hex().upper(),
+                     "".join(f"%{byte:02X}" for byte in data), urllib.parse.quote(data, safe=""),
+                     urllib.parse.quote(data), urllib.parse.quote_plus(data)}
+            for offset in range(3 if len(data) >= SECRET_WINDOW else 1):
+                forms.add(base64.b64encode(data[offset:]).decode().rstrip("="))
+                forms.add(base64.urlsafe_b64encode(data[offset:]).decode().rstrip("="))
+            forms |= {re.sub(r"%[0-9A-F]{2}", lambda match: match[0].lower(), form) for form in forms}
+            for form in forms:
+                if len(form) >= SECRET_WINDOW:
+                    self.windows.update(form[index:index + SECRET_WINDOW]
+                                        for index in range(len(form) - SECRET_WINDOW + 1))
+                elif len(form) >= SHORT_SECRET_CHARS:
+                    short.add(form)
+        self.short = re.compile("|".join(
+            rf"(?<![A-Za-z0-9]){re.escape(form)}(?![A-Za-z0-9])"
+            for form in sorted(short, key=len, reverse=True))) if short else None
+
+    def hit(self, text):
+        if self.windows and any(text[index:index + SECRET_WINDOW] in self.windows
+                                for index in range(len(text) - SECRET_WINDOW + 1)):
+            return True
+        return bool(self.short and self.short.search(text))
 
 
 def public_failure_report(stream, label, *, redactor=None, secrets=()):
     """Return bounded, redacted public lines describing a failed Core check."""
     started = time.monotonic()
+    if secrets is None:
+        raise ValueError("CI secret snapshot unavailable")
+    matcher = _SecretMatcher(secrets)
     parser = _Parser()
-    budget_hit = False
-    stream.seek(0)
+    budget_hit = discarding = False
     consumed = 0
-    while raw := stream.readline(RECORD_BYTES + 1):
-        consumed += len(raw)
-        if len(raw) > RECORD_BYTES:
-            start = raw[:1]
-            while not raw.endswith(b"\n"):
-                raw = stream.readline(RECORD_BYTES + 1)
-                consumed += len(raw)
-                if not raw:
-                    break
-            parser.long_record(start)
-        else:
-            parser.feed(raw)
-        if consumed > PARSE_BYTES or (parser.lines % 4096 == 0 and time.monotonic() - started > PARSE_SECONDS):
+    stream.seek(0)
+    # One input loop: every byte read, oversized lines included, counts
+    # against the parse budget, and time is checked for every read.
+    while True:
+        if consumed >= PARSE_BYTES or time.monotonic() - started > PARSE_SECONDS:
             budget_hit = True
             break
+        raw = stream.readline(min(RECORD_BYTES + 1, PARSE_BYTES - consumed))
+        if not raw:
+            break
+        consumed += len(raw)
+        complete = raw.endswith(b"\n")
+        if discarding or len(raw) > RECORD_BYTES or (not complete and consumed >= PARSE_BYTES):
+            if not discarding:
+                parser.omit()
+            discarding = not complete
+            continue
+        parser.feed(raw)
     failures = parser.finish()
+    total = len(failures) + parser.omitted
     counts = {}
     prefix = f"[torturer] {label}: "
+    render_deadline = started + PARSE_SECONDS + RENDER_SECONDS
 
     def render(lines):
-        published, withheld, real = [], 0, 0
+        published, withheld, real, secret = [], 0, 0, False
         for line in lines:
             if isinstance(line, _Note):
                 published.append(EXCERPT_PREFIX + line)
                 continue
             real += 1
-            text = public_excerpt_line(line, redactor, counts)
+            text = _excerpt_text(line, redactor, counts)
+            secret = secret or matcher.hit(text)  # checked before the cut (R-A, R-B)
             withheld += text == WITHHELD_LINE
-            published.append(EXCERPT_PREFIX + text)
-        return published, real and withheld * 2 > real                          # F4
+            published.append(EXCERPT_PREFIX + _clip(text, LINE_CHARS - len(EXCERPT_PREFIX)))
+        return published, bool(real and withheld * 2 > real), secret  # F4
 
     listed = failures[:LISTED_FAILURES]
     harness_size = HARNESS_LINES if failures else HARNESS_LINES_ALONE
     harness = list(parser.harness)[-harness_size:]
-    if not failures and not harness:
+    if not failures and not harness and not (budget_hit or parser.skipped):
         return []
-    fixed = 2 + len(listed) + (len(failures) > len(listed)) + (len(harness) + 1 if harness else 0) + 1
+    fixed = 2 + len(listed) + (total > len(listed)) + (len(harness) + 1 if harness else 0) + 1
     room = max(0, REPORT_LINES - fixed)
+    withheld_mark = " [details withheld]"
+    notice = prefix + "details withheld (matched a CI secret value)"
     entries = []
     for index, failure in enumerate(listed):
-        header = prefix + failure.header()
-        lines = []
+        title = prefix + failure.header()
+        lines, withheld, secret = [], False, matcher.hit(title)
         if index < DETAILED_FAILURES:
-            lines, withheld = render(failure.excerpt()[:room])
-            if withheld:
-                header, lines = header + " [details withheld]", []
-            room -= len(lines)
-        entries.append([header, *lines])
-    if len(failures) > len(listed):
-        entries.append([prefix + f"... and {len(failures) - len(listed)} more failures"])
-    if harness:
-        lines, withheld = render(harness)
-        title = "harness tail" if failures else "no test failure recognised; harness tail"
-        entries.append([prefix + title + (" [details withheld]" if withheld else ""), *([] if withheld else lines)])
-    grams = _secret_grams(secrets)
-    notice = prefix + "details withheld (matched a CI secret value)"
-    if grams:
-        entries = [[notice] if any(line[index:index + CI_SECRET_GRAM] in grams for line in entry
-                                   for index in range(len(line) - CI_SECRET_GRAM + 1)) else entry
-                   for entry in entries]
-    summary = ([prefix + f"{len(failures)} failures found, details for {min(len(listed), DETAILED_FAILURES)}"]
-               if failures else [])
+            if time.monotonic() > render_deadline:
+                budget_hit = True
+            else:
+                lines, withheld, secret_lines = render(failure.excerpt()[:room])
+                secret = secret or secret_lines
+        if secret:
+            entries.append([notice])
+            continue
+        if withheld:
+            entries.append([_clip(title, LINE_CHARS - len(withheld_mark)) + withheld_mark])
+            continue
+        room -= len(lines)
+        entries.append([_clip(title, LINE_CHARS), *lines])
+    if total > len(listed):
+        entries.append([prefix + f"... and {total - len(listed)} more failures"])
+    if harness and time.monotonic() <= render_deadline:
+        lines, withheld, secret = render(harness)
+        title = prefix + ("harness tail" if failures else "no test failure recognised; harness tail")
+        entries.append([notice] if secret else [title + withheld_mark] if withheld else [title, *lines])
+    summary = [prefix + f"{total} failures found, details for {min(len(listed), DETAILED_FAILURES)}"] if failures else []
     totals = " ".join(f"{key}={counts.get(key, 0)}" for key in ("url", "ip", "host", "key", "opaque", "withheld"))
-    footer = (prefix + f"redaction {totals}; omitted {max(0, len(failures) - DETAILED_FAILURES)} failures, "
-              f"{parser.skipped} oversized records; parsed {parser.lines} lines in {time.monotonic() - started:.1f}s"
+    footer = (prefix + f"redaction {totals}; omitted {max(0, total - DETAILED_FAILURES)} failures, "
+              f"{parser.skipped} oversized lines"
+              + ("; later output withheld (block state unknown)" if parser.guard.uncertain else "")
+              + f"; parsed {parser.lines} lines in {time.monotonic() - started:.1f}s"
               + ("; parse budget exceeded" if budget_hit else ""))
+    footer = _clip(footer, LINE_CHARS)
     report, size = [], len(footer) + 1
     for line in summary + [line for entry in entries for line in entry]:
+        line = _clip(line, LINE_CHARS)
         if len(report) + 2 > REPORT_LINES or size + len(line) + 1 > REPORT_BYTES - 128:
             report.append(prefix + "report truncated")
             break
@@ -1213,9 +1349,11 @@ def public_failure_report(stream, label, *, redactor=None, secrets=()):
     return report + [footer]
 
 
-def failure_report_lines(stream, label, *, redactor=None, secrets=()):
-    """Never let the report change the outcome: any internal error prints one fixed line."""
+def failure_report_lines(stream, label, *, secrets=(), context=None):
+    """Never let the report change the outcome: building the redaction context
+    and the report share one boundary, and any error prints one fixed line."""
     try:
+        redactor = context() if context is not None else None
         return public_failure_report(stream, label, redactor=redactor, secrets=secrets)
     except (KeyboardInterrupt, InterruptedError):
         raise
@@ -1273,12 +1411,7 @@ def verify_checkout(product: Path, torturer: Path, environment: dict[str, str]) 
 
 
 def child_environment(environment: dict[str, str], label: str, scratch: Path) -> dict[str, str]:
-    child = {key: value for key, value in environment.items()
-             if not key.upper().startswith(("GIT_", "SSH_", "TORTURER_", "ACTIONS_"))
-             and key.upper() not in {"GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE_TOKEN", "ACTIONS_STEP_DEBUG"}}
-    if not label.startswith("hetzner-"):
-        child.pop("HETZNER_API_TOKEN", None)
-        child.pop("HETZNER_SSH_KEY", None)
+    child = {key: value for key, value in environment.items() if not private_environment_key(key, label)}
     child.update({key: os.devnull for key in COMMAND_FILES})
     child.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_COUNT="0",
                  GIT_TERMINAL_PROMPT="0", GIT_SSH_COMMAND=(
@@ -1473,7 +1606,10 @@ def main(argv: list[str] | None = None) -> int:
     token = secrets.token_hex(32)
     print(f"::stop-commands::{token}", flush=True)
     # Rule R-B: snapshot CI secret values before child_environment removes them.
-    ci_secrets = ci_secret_values(dict(os.environ))
+    try:
+        ci_secrets = ci_secret_values(dict(os.environ), args.label)
+    except Exception:
+        ci_secrets = None  # the report then prints only its fixed error line
     report = []
     cancelled = False
     scenario = stage = None
@@ -1559,10 +1695,10 @@ def main(argv: list[str] | None = None) -> int:
                 if code:
                     scenario, stage = failure_context(log)
                 # Core children hold no credentials or profiles; hosted labels never publish details.
-                if code and not cancelled and args.label in PUBLIC_DETAIL_LABELS:
+                if code not in (0, 130) and not cancelled and args.label in PUBLIC_DETAIL_LABELS:
                     report = failure_report_lines(
                         log, args.label, secrets=ci_secrets,
-                        redactor=report_redactor(product, torturer, work_dir, runner_temp, dict(os.environ)))
+                        context=lambda: report_redactor(product, torturer, work_dir, runner_temp, dict(os.environ)))
     except subprocess.TimeoutExpired:
         code = 124
         reason = "COMMAND_TIMEOUT"
