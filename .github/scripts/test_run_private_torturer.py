@@ -1431,17 +1431,28 @@ class PublicFailureDetailsTests(LauncherFixture):
     def test_credential_value_is_the_whole_shell_argument(self):
         # A shell joins adjacent quoted and unquoted fragments into one argument: the whole argument
         # under a protected key is redacted, in every key form and with either quote.
-        forms = ("--password {}", "--token {}", "password={}", "secret: {}", '"token": {}', "'token': {}")
+        forms = ("--password {}", "--token {}", "password={}", "secret: {}", '"token": {}', "'token': {}",
+                 # Compound keys: a credential word anywhere in the key, or a generic one as its last part.
+                 "db_password={}", "proxy_token: {}", "--admin-password {}", "API_KEY={}", '"client-secret": {}',
+                 "x_auth_token={}", "--session-id {}")
+        # Command substitutions are one argument too.
         joined = ['"alpha"\'beta gamma\'', '"alpha"beta', '\'alpha\'"beta gamma"', 'alpha"beta gamma"',
-                  "alpha'beta gamma'", '"alpha beta gamma"', "'alpha beta gamma'", "alpha\\ beta"]
+                  "alpha'beta gamma'", '"alpha beta gamma"', "'alpha beta gamma'", "alpha\\ beta",
+                  "$(cat alpha beta)", "`cat alpha beta`", "${alpha}beta", '"alpha"$(beta gamma)']
+        # An auth scheme word: the scheme and the argument after it are redacted together.
+        schemes = ["Bearer alphabeta", "basic alpha", 'Token "alpha beta"', "DIGEST alpha$(beta gamma)",
+                   "Negotiate 'alpha beta'"]
         # Where the argument ends is unknown: an unterminated quote, an escaped final quote, or a
         # backslash inside single quotes (shell and repr read it differently). The line is withheld.
         ambiguous = ['"alpha\\" beta gamma', "'alpha\\' beta gamma'", '"alpha beta gamma', "alpha'beta gamma",
-                     '"alpha"\'beta gamma']
+                     '"alpha"\'beta gamma', "$(cat alpha beta", "`cat alpha beta", "${alpha beta",
+                     "$(echo $(alpha) beta)", 'Bearer "alpha beta', "Basic $(cat alpha beta"]
         for form in forms:
-            for value in joined + ambiguous:
+            for value in joined + schemes + ambiguous:
                 line = "connect " + form.format(value) + " done"
-                if value in joined:
+                if value in schemes:
+                    expected = "connect " + form.format("[secret]") + " done"
+                elif value in joined:
                     single = value[0] == value[-1] and value[0] in "\"'" and value.count(value[0]) == 2
                     wrapper = value[0] if single else ""
                     expected = "connect " + form.format(wrapper + "[secret]" + wrapper) + " done"
@@ -1459,7 +1470,13 @@ class PublicFailureDetailsTests(LauncherFixture):
                                ("connect password='alpha beta', done", "connect password='[secret]', done"),
                                ('{"token": "alpha beta", "user": "qzname"}', '{"token": "[secret]", "user": "[secret]"}'),
                                ("token=alpha&mode=x", "token=[secret]&mode=x"),
-                               ("host=[::1]:443 peer=localhost", "host=[::1]:443 peer=localhost")):
+                               ("host=[::1]:443 peer=localhost", "host=[::1]:443 peer=localhost"),
+                               ("auth: Bearer", "auth: [secret]"),
+                               # After a dot the last part is read as the key; the dotted name itself looks like a host.
+                               ("client.secret=alpha", "[host]=[secret]"),
+                               # Ordinary words that only contain a generic name stay readable.
+                               *[(line, line) for line in ("keyboard=layout sidecar: ready user_agent=curl session_count=3",
+                                                           "    token_test.go:15: key_size=2048 --keyboard us")]):
             with self.subTest(line=line):
                 self.assertEqual(launcher.redact_line(line)[0], expected)
 

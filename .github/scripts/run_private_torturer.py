@@ -290,17 +290,26 @@ _HEADER = re.compile(r"(?i)\b(authorization|proxy-authorization|cookie|set-cooki
 # R4: a key=value, key: value or --key value pair. Only the key is matched here;
 # the value is read by _credentials, and only for protected keys.
 _KEY = re.compile(r"""(?<![\w-])(?:(--?)?(["']?)([A-Za-z][A-Za-z0-9_-]{0,40})\2\s*[:=]\s*|--?([A-Za-z][A-Za-z0-9_-]{0,40})\s+(?=[^\s-]))""")
-# The value is one shell argument: adjacent quoted and unquoted fragments with no
-# whitespace between them. A key=value value also ends at a separator.
+# The value is one shell argument: adjacent quoted, substituted and unquoted
+# fragments with no whitespace between them. A key=value value also ends at a separator.
 _QUOTED = r""""(?:[^"\\]|\\.)*"|'[^'\\]*'"""
 _ONE_QUOTED = re.compile(_QUOTED)
-_VALUE = re.compile(r"\[[^\]\s]{1,64}\](?::\d{1,5})?|(?:" + _QUOTED + r"""|\\.|[^\s"'\\,;&})\]])+""")
-_CLI_ARGUMENT = re.compile(r"(?:" + _QUOTED + r"""|\\.|[^\s"'\\])+""")
+_FRAGMENT = _QUOTED + r"""|`[^`\\]*`|\$\([^()]*\)|\$\{[^{}]*\}|\\.|(?!\$[({])"""
+_VALUE = re.compile(r"\[[^\]\s]{1,64}\](?::\d{1,5})?|(?:" + _FRAGMENT + r"""[^\s"'`\\,;&})\]])+""")
+_CLI_ARGUMENT = re.compile(r"(?:" + _FRAGMENT + r"""[^\s"'`\\])+""")
+_OPEN = re.compile(r"""["'`\\]|\$[({]""")  # a quote or substitution the argument rule could not close
+_SPACES = re.compile(r"[ \t]*")
 _SECRET_KEYS = frozenset((
     "password passwd pass pwd secret token apikey accesskey secretkey privatekey publickey pbk psk presharedkey "
     "key uuid id user username auth credential credentials cookie session sessionid sid shortid").split())
 _HOST_KEYS = frozenset("host hostname server serveraddress address addr endpoint peer remote domain sni servername".split())
 _URL_KEYS = frozenset("url link subscription sub suburl".split())
+# A key holding one of these anywhere is a credential (db_password, x_auth_token); the
+# short generic names above (id, key, user, session) count only as the whole key or its
+# last part, so keyboard, sidecar and user_agent stay readable.
+_CREDENTIAL_PARTS = frozenset(
+    "password passwd pwd secret token apikey accesskey secretkey privatekey presharedkey psk credential credentials".split())
+_AUTH_SCHEMES = frozenset("bearer basic token digest negotiate".split())
 _TOKENS = (
     re.compile(r"\beyJ[\w-]{5,}\.[\w-]{5,}\.[\w-]*"), re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),
     re.compile(r"\bgithub_pat_\w{20,}"), re.compile(r"\bxox[abprs]-[\w-]+"), re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
@@ -406,6 +415,14 @@ def _code_run(run):
                for piece in pieces)
 
 
+def _key_kind(key):
+    parts = [part for part in re.split(r"[_-]", key.lower()) if part]
+    for names, kind in ((_SECRET_KEYS, "secret"), (_HOST_KEYS, "host"), (_URL_KEYS, "url")):
+        if "".join(parts) in names or parts[-1] in names:
+            return kind
+    return "secret" if _CREDENTIAL_PARTS.intersection(parts) else None
+
+
 class Redactor:
     """Redaction rules R0-R11 with fail-closed fallbacks, for one logical line at a time."""
 
@@ -467,23 +484,26 @@ class Redactor:
     def _credentials(text, counts):
         """Redact the whole argument under a protected key. The value of any other key
         is not consumed, so an option nested in it (--command "curl --password x") is
-        still found. If a protected value runs into a quote that does not close, or a
-        backslash it cannot place, its end is unknown and the line is withheld."""
+        still found. If a protected value runs into a quote or substitution that does
+        not close, or a backslash it cannot place, its end is unknown and the line is
+        withheld."""
         parts, copied, position = [], 0, 0
         while (match := _KEY.search(text, position)) is not None:
             position = match.end()
-            key = match[3] or match[4]
-            normalized = key.replace("_", "").replace("-", "").lower()
-            kind = ("secret" if normalized in _SECRET_KEYS else "host" if normalized in _HOST_KEYS
-                    else "url" if normalized in _URL_KEYS else None)
+            kind = _key_kind(match[3] or match[4])
             if kind is None:
                 continue
-            value = (_CLI_ARGUMENT if match[4] else _VALUE).match(text, position)
+            reader = _CLI_ARGUMENT if match[4] else _VALUE
+            value = reader.match(text, position)
             end = value.end() if value else position
-            if text[end:end + 1] in ('"', "'", "\\"):
+            if value and value[0].lower() in _AUTH_SCHEMES:  # "Bearer <token>": the token goes too
+                start = _SPACES.match(text, end).end()
+                following = reader.match(text, start)
+                end = following.end() if following else start if _OPEN.match(text, start) else end
+            if _OPEN.match(text, end):
                 counts["ambiguous"] = 1
                 return text
-            replacement = Redactor._value(kind, value[0] if value else "", counts)
+            replacement = Redactor._value(kind, text[position:end], counts)
             if replacement is not None:
                 parts += [text[copied:position], replacement]
                 copied = end
