@@ -1477,6 +1477,13 @@ class PublicFailureDetailsTests(LauncherFixture):
                                ("token=alpha&mode=x", "token=[secret]&mode=x"),
                                ("host=[::1]:443 peer=localhost", "host=[::1]:443 peer=localhost"),
                                ("auth: Bearer", "auth: [secret]"),
+                               # A closing separator ends a key=value value only when nothing is glued after it.
+                               *[(line, launcher.WITHHELD_LINE) for line in (
+                                   "password=abc)orchardE", "token: abc}orchardE", '"token": "abc"]orchardE',
+                                   'password=abc)"orchardE"', "password=abc)7")],
+                               ("f(password=x)", "f(password=[secret])"), ("f(g(password=x)), y", "f(g(password=[secret])), y"),
+                               ("password=abc) next", "password=[secret]) next"), ("token=abc,next=1", "token=[secret],next=1"),
+                               ("--password abc)orchardE", "--password [secret]"),
                                # After a dot the last part is read as the key; the dotted name itself looks like a host.
                                ("client.secret=alpha", "[host]=[secret]"),
                                # Ordinary words that only contain a generic name stay readable.

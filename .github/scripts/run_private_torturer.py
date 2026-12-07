@@ -297,9 +297,10 @@ _ONE_QUOTED = re.compile(_QUOTED)
 _FRAGMENT = _QUOTED + r"""|`[^`\\]*`|\$\([^()]*\)|\$\{[^{}]*\}|\\.|(?!\$[({])"""
 _VALUE = re.compile(r"(?:\[[^\]\s]{1,64}\]|" + _FRAGMENT + r"""[^\s"'`\\,;&})\]])+""")
 _CLI_ARGUMENT = re.compile(r"(?:" + _FRAGMENT + r"""[^\s"'`\\])+""")
-# A value ends only at whitespace, the end of the line or (key=value) a separator.
-# Anything else there is a quote or substitution the value rule could not close.
-_VALUE_END = re.compile(r"[\s,;&})\]]|$")
+# A value ends only at whitespace, the end of the line or (key=value) a separator;
+# a closing ) } ] only when no letter, digit or quote is glued after it. Anything
+# else there is a quote or substitution the value rule could not close, or a tail.
+_VALUE_END = re.compile(r"""[\s,;&]|[})\]](?![A-Za-z0-9"'`])|$""")
 _ARGUMENT_END = re.compile(r"\s|$")
 _SPACES = re.compile(r"[ \t]*")
 _SECRET_KEYS = frozenset((
