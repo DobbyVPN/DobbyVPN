@@ -287,9 +287,15 @@ _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|
 _CONTROLS = re.compile(r"[\x00-\x08\x0a-\x0c\x0e-\x1f\x7f-\x9f]")  # tab and CR are kept
 _URL = re.compile(r"(?i)(?<![a-z0-9+.\-])([a-z][a-z0-9+.\-]{0,31})(?::(?://|\\/\\/)|%3a%2f%2f)(?:\\[^\s]|[^\s\"'<>\\`])+")
 _HEADER = re.compile(r"(?i)\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)(\s*[:=]\s*)\S.*$")
-_ASSIGNMENT = re.compile(r"""(?<![\w-])(--?)?(["']?)([A-Za-z][A-Za-z0-9_-]{0,40})\2(\s*[:=]\s*)("(?:[^"\\]|\\.){0,4096}"|'[^']{0,4096}'|\[[^\]\s]{1,64}\](?::\d{1,5})?|[^\s,;&})\]]+)""")
-_CLI_VALUE = re.compile(r"""(?<![\w-])(--?)([A-Za-z][A-Za-z0-9_-]{0,40})(\s+)("(?:[^"\\]|\\.){0,4096}"|'[^']{0,4096}'|[^\s-]\S*)""")
-_CLOSED_QUOTE = {'"': re.compile(r'"(?:[^"\\]|\\.)*"'), "'": re.compile(r"'[^'\\]*'")}
+# R4: a key=value, key: value or --key value pair. Only the key is matched here;
+# the value is read by _credentials, and only for protected keys.
+_KEY = re.compile(r"""(?<![\w-])(?:(--?)?(["']?)([A-Za-z][A-Za-z0-9_-]{0,40})\2\s*[:=]\s*|--?([A-Za-z][A-Za-z0-9_-]{0,40})\s+(?=[^\s-]))""")
+# The value is one shell argument: adjacent quoted and unquoted fragments with no
+# whitespace between them. A key=value value also ends at a separator.
+_QUOTED = r""""(?:[^"\\]|\\.)*"|'[^'\\]*'"""
+_ONE_QUOTED = re.compile(_QUOTED)
+_VALUE = re.compile(r"\[[^\]\s]{1,64}\](?::\d{1,5})?|(?:" + _QUOTED + r"""|\\.|[^\s"'\\,;&})\]])+""")
+_CLI_ARGUMENT = re.compile(r"(?:" + _QUOTED + r"""|\\.|[^\s"'\\])+""")
 _SECRET_KEYS = frozenset((
     "password passwd pass pwd secret token apikey accesskey secretkey privatekey publickey pbk psk presharedkey "
     "key uuid id user username auth credential credentials cookie session sessionid sid shortid").split())
@@ -428,8 +434,7 @@ class Redactor:
             return replace
         text = _URL.sub(count("url", lambda match: match[1] + "://[url]"), text)    # R2
         text = _HEADER.sub(count("key", lambda match: match[1] + match[2] + "[secret]"), text)  # R3
-        text = _ASSIGNMENT.sub(lambda match: self._assignment(match, counts), text)  # R4
-        text = _CLI_VALUE.sub(lambda match: self._assignment(match, counts, cli=True), text)
+        text = self._credentials(text, counts)                                     # R4
         for pattern in _TOKENS:                                                     # R5
             text = pattern.sub(count("key", "[token]"), text)
         text = _SSH_KEY.sub(count("key", lambda match: match[1] + " [key]"), text)
@@ -458,44 +463,51 @@ class Redactor:
         counts["opaque"] = counts.get("opaque", 0) + 1
         return "[long]"
 
-    def _assignment(self, match, counts, cli=False):
-        if cli:
-            dashes, key, separator, value = match.groups()
-            quote = ""
-        else:
-            dashes, quote, key, separator, value = match.groups()
-        normalized = key.replace("_", "").replace("-", "").lower()
-        if normalized in _SECRET_KEYS:
-            kind = "secret"
-        elif normalized in _HOST_KEYS:
-            kind = "host"
-        elif normalized in _URL_KEYS:
-            kind = "url"
-        else:
-            return match[0]
-        wrapper = value[0] if value[:1] in "\"'" else ""
-        following = match.string[match.end():match.end() + 1]
-        if wrapper and not (_CLOSED_QUOTE[wrapper].fullmatch(value) and (not following or following.isspace()
-                                                                          or following in ",;&)}]\"'")):
-            # Unterminated, closed by an escaped quote, or text glued to the closing quote:
-            # where the value ends is unknown, so the line is withheld.
-            counts["ambiguous"] = 1
-            wrapper = ""
+    @staticmethod
+    def _credentials(text, counts):
+        """Redact the whole argument under a protected key. The value of any other key
+        is not consumed, so an option nested in it (--command "curl --password x") is
+        still found. If a protected value runs into a quote that does not close, or a
+        backslash it cannot place, its end is unknown and the line is withheld."""
+        parts, copied, position = [], 0, 0
+        while (match := _KEY.search(text, position)) is not None:
+            position = match.end()
+            key = match[3] or match[4]
+            normalized = key.replace("_", "").replace("-", "").lower()
+            kind = ("secret" if normalized in _SECRET_KEYS else "host" if normalized in _HOST_KEYS
+                    else "url" if normalized in _URL_KEYS else None)
+            if kind is None:
+                continue
+            value = (_CLI_ARGUMENT if match[4] else _VALUE).match(text, position)
+            end = value.end() if value else position
+            if text[end:end + 1] in ('"', "'", "\\"):
+                counts["ambiguous"] = 1
+                return text
+            replacement = Redactor._value(kind, value[0] if value else "", counts)
+            if replacement is not None:
+                parts += [text[copied:position], replacement]
+                copied = end
+            position = end
+        return "".join(parts) + text[copied:]
+
+    @staticmethod
+    def _value(kind, value, counts):
+        wrapper = value[0] if _ONE_QUOTED.fullmatch(value) else ""
         inner = value[len(wrapper):len(value) - len(wrapper)]
         if inner in ("[secret]", "[host]", "[url]") or not inner:
-            return match[0]  # already a launcher-owned marker
+            return None  # empty, or already a launcher-owned marker
         port = ""
         if kind == "host":
             if (_ip_literal(inner) or _reserved_host(inner.split(":", 1)[0])
                     or re.fullmatch(r"0x[0-9a-fA-F]+|\d+", inner)):  # pointers and counts, not hosts
-                return match[0]
+                return None
             split = re.fullmatch(r"(.*?)(:\d{1,5})", inner)
             if split:
                 inner, port = split[1], split[2]
                 if _reserved_host(inner):
-                    return match[0]
+                    return None
         counts["key" if kind == "secret" else kind] = counts.get("key" if kind == "secret" else kind, 0) + 1
-        return f"{dashes or ''}{quote}{key}{quote}{separator}{wrapper}[{kind}]{port}{wrapper}"
+        return f"{wrapper}[{kind}]{port}{wrapper}"
 
     @staticmethod
     def _addresses(text, counts):
@@ -732,9 +744,11 @@ class _Buffer:
                     if goroutines == 2:
                         break
                 block.append((index, line))
+            # Room is kept for up to two omission notes, so the excerpt stays within limit.
             if goroutines == 2:
-                return self._number(block) + [_Note("... other goroutines omitted")]
-            selected = block + [item for item in list(self.tail)[-ANCHOR_TAIL:] if item[0] > block[-1][0]]
+                return self._number(block[:limit - 2]) + [_Note("... other goroutines omitted")]
+            later = [item for item in list(self.tail)[-ANCHOR_TAIL:] if item[0] > block[-1][0]][:limit - 2]
+            selected = block[:limit - 2 - len(later)] + later
         return self._number(selected)
 
     def _number(self, selected):
@@ -986,7 +1000,20 @@ class _Parser:
         excerpts fail closed; validated names are still collected."""
         self.skipped += 1
         self.guard.uncertain = True
-        self.guard.pending = None  # its caret check may have been in the discarded input
+        self.drop_pending()
+
+    def drop_pending(self):
+        """The caret check of the held line can no longer run: the line is not
+        shown, but a test name or result in it still counts."""
+        held, self.guard.pending = self.guard.pending, None
+        if held is not None:
+            self.names_only(*held)
+
+    def names_only(self, key, text):
+        if key == "text":
+            self.text_line(text, evidence=False)
+        elif key[0] == "test" and key[1] in self.packages and not isinstance(text, _Note):
+            self.packages[key[1]].watch_timeout(text)
 
     # Go JSON events -------------------------------------------------------
     def event(self, record):
@@ -1084,10 +1111,7 @@ class _Parser:
     def line(self, key, text):
         """One complete canonical logical line, before any guard or rule sees it."""
         if self.guard.uncertain:
-            if key == "text":
-                self.text_line(text, evidence=False)
-            elif key[0] == "test" and key[1] in self.packages:
-                self.packages[key[1]].watch_timeout(text)
+            self.names_only(key, text)
             return
         for owner, accepted in self.guard.push(key, text):
             self.deliver(owner, accepted)
@@ -1345,7 +1369,7 @@ def public_failure_report(stream, label, *, redactor=None, secrets=()):
         parser.feed(raw)
     if budget_hit:
         parser.partial.clear()  # their continuation was never read; only a real end of input flushes them
-        parser.guard.pending = None  # its caret line was never read either
+        parser.drop_pending()  # its caret line was never read either
     render_deadline = started + PARSE_SECONDS + RENDER_SECONDS
     failures = parser.finish(render_deadline)
     budget_hit = budget_hit or parser.budget_hit

@@ -1428,25 +1428,93 @@ class PublicFailureDetailsTests(LauncherFixture):
             with self.subTest(line=line):
                 self.assertEqual(launcher.redact_line(line)[0], launcher.WITHHELD_LINE)
 
-    def test_escaped_or_glued_closing_quote_makes_the_credential_boundary_ambiguous(self):
-        # An escaped final quote, a backslash before a single-quote close, or text glued to the
-        # closing quote leave the end of the value unknown: the line is withheld.
-        values = ['"alpha\\" beta gamma', "'alpha\\' beta gamma'", '"alpha"beta gamma', "'alpha'beta gamma"]
-        for value in values:
-            for form in ("--password {}", "--token {}", "password={}", "secret: {}", '"token": {}'):
+    def test_credential_value_is_the_whole_shell_argument(self):
+        # A shell joins adjacent quoted and unquoted fragments into one argument: the whole argument
+        # under a protected key is redacted, in every key form and with either quote.
+        forms = ("--password {}", "--token {}", "password={}", "secret: {}", '"token": {}', "'token': {}")
+        joined = ['"alpha"\'beta gamma\'', '"alpha"beta', '\'alpha\'"beta gamma"', 'alpha"beta gamma"',
+                  "alpha'beta gamma'", '"alpha beta gamma"', "'alpha beta gamma'", "alpha\\ beta"]
+        # Where the argument ends is unknown: an unterminated quote, an escaped final quote, or a
+        # backslash inside single quotes (shell and repr read it differently). The line is withheld.
+        ambiguous = ['"alpha\\" beta gamma', "'alpha\\' beta gamma'", '"alpha beta gamma', "alpha'beta gamma",
+                     '"alpha"\'beta gamma']
+        for form in forms:
+            for value in joined + ambiguous:
                 line = "connect " + form.format(value) + " done"
+                if value in joined:
+                    single = value[0] == value[-1] and value[0] in "\"'" and value.count(value[0]) == 2
+                    wrapper = value[0] if single else ""
+                    expected = "connect " + form.format(wrapper + "[secret]" + wrapper) + " done"
+                else:
+                    expected = launcher.WITHHELD_LINE
+                with self.subTest(line=line):
+                    self.assertEqual(launcher.redact_line(line)[0], expected)
                 for framing in ("text", "json"):
                     with self.subTest(line=line, framing=framing):
-                        self.assertEqual(launcher.redact_line(line)[0], launcher.WITHHELD_LINE)
                         published = self.report(line + "\n" if framing == "text" else self.go_probe([line + "\n"]))
                         for word in ("alpha", "beta", "gamma"):
                             self.assertNotIn(word, published)
-        # A properly closed value, escaped quotes inside included, is still redacted precisely.
+        # Separators still end an unquoted value, and closed values keep their quotes.
         for line, expected in (('connect --password "alpha\\" beta" done', 'connect --password "[secret]" done'),
                                ("connect password='alpha beta', done", "connect password='[secret]', done"),
-                               ('{"token": "alpha beta"}', '{"token": "[secret]"}')):
+                               ('{"token": "alpha beta", "user": "qzname"}', '{"token": "[secret]", "user": "[secret]"}'),
+                               ("token=alpha&mode=x", "token=[secret]&mode=x"),
+                               ("host=[::1]:443 peer=localhost", "host=[::1]:443 peer=localhost")):
             with self.subTest(line=line):
                 self.assertEqual(launcher.redact_line(line)[0], expected)
+
+    def test_protected_option_inside_an_unprotected_value_is_redacted(self):
+        # The value of an unprotected key is not consumed: options nested in it are still found.
+        exact = {'run --command "curl --password orchard --silent"': 'run --command "curl --password [secret] --silent"',
+                 "run -c 'curl --token orchard -s'": "run -c 'curl --token [secret] -s'",
+                 "sh -c 'curl --password orchard --fail' &": "sh -c 'curl --password [secret] --fail' &",
+                 "env TOKEN=orchard ./run": "env TOKEN=[secret] ./run",
+                 "env FOO=--password=orchard ./run": "env FOO=--password=[secret] ./run",
+                 "note: password=orchard done": "note: password=[secret] done"}
+        # The protected value runs into the closing quote of the outer value: its end is unknown.
+        withheld = ['env CURL_OPTS="--password orchard" ./run', "sh -c 'curl --password=orchard'",
+                    '{"args": "--token orchard"}', 'note="password=orchard"', '--command "echo secret: orchard"']
+        for line in [*exact, *withheld]:
+            with self.subTest(line=line):
+                self.assertEqual(launcher.redact_line(line)[0], exact.get(line, launcher.WITHHELD_LINE))
+            for framing in ("text", "json"):
+                with self.subTest(line=line, framing=framing):
+                    published = self.report(line + "\n" if framing == "text" else self.go_probe([line + "\n"]))
+                    self.assertNotIn("orchard", published)
+
+    def test_anchor_excerpts_fit_the_excerpt_limit(self):
+        def excerpt(lines):
+            code, output, details = self.publish(go_json_test("TestAnchor", lines))
+            return [line for line in details if line.startswith(launcher.EXCERPT_PREFIX)]
+
+        race = ["    race_test.go:1: start", "WARNING: DATA RACE", *[f"  diag {index}" for index in range(39)]]
+        published = excerpt(race)
+        self.assertLessEqual(len(published), launcher.EXCERPT_LINES)
+        self.assertIn(launcher.EXCERPT_PREFIX + "WARNING: DATA RACE", published)
+        self.assertIn(launcher.EXCERPT_PREFIX + "  diag 38", published)
+        self.assertTrue(any("lines omitted" in line for line in published))
+        panic = ["    panic_test.go:1: start", "panic: boom", "", "goroutine 1 [running]:",
+                 *[f"core/x.frame{index}()" for index in range(25)], "", "goroutine 2 [select]:", "core/x.other()"]
+        published = excerpt(panic)
+        self.assertLessEqual(len(published), launcher.EXCERPT_LINES)
+        self.assertIn(launcher.EXCERPT_PREFIX + "panic: boom", published)
+        self.assertIn(launcher.EXCERPT_PREFIX + "... other goroutines omitted", published)
+        self.assertNotIn(launcher.EXCERPT_PREFIX + "goroutine 2 [select]:", published)
+        # A short anchor block keeps every line, plus the tail after it.
+        short = ["WARNING: DATA RACE", "  diag a", "    race_test.go:9: race detected"]
+        self.assertEqual(excerpt(short), [launcher.EXCERPT_PREFIX + line for line in short])
+
+    def test_held_result_line_still_counts_when_input_stops(self):
+        # The test's own --- FAIL: line is held for the caret check when the input stops.
+        text = "=== RUN   TestHeld\n    held_test.go:3: boom\n--- FAIL: TestHeld (0.01s)\n"
+        with patch.object(launcher, "PARSE_BYTES", len(text)):
+            published = self.report(text + "FAIL\n")
+        self.assertIn("parse budget exceeded", published)
+        self.assertIn(": FAIL TestHeld (0.01s)", published)
+        self.assertNotIn("INCOMPLETE", published)
+        published = self.report(text + "x" * (launcher.PARTIAL_LINE_CHARS + 10) + "\n")
+        self.assertIn(": FAIL TestHeld (0.01s)", published)
+        self.assertNotIn("INCOMPLETE", published)
 
     def test_parse_budget_stop_drops_the_held_back_source_line(self):
         # The budget ends after a source line and before its caret line.
