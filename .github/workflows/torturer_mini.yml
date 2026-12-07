@@ -151,6 +151,7 @@ jobs:
           echo no | avdmanager create avd --force --name torturer --path "$RUNNER_TEMP/torturer-emulator/avd" --package 'system-images;android-36;google_apis;x86_64'
           # The pinned private launcher preserves the historical device settings.
           bash "$RUNNER_TEMP/torturer-emulator/start.sh" > "$RUNNER_TEMP/torturer-mini/emulator-boot.log" 2>&1 &
+          echo "MINI_EMULATOR_PID=$!" >> "$GITHUB_ENV"
           timeout 180 adb wait-for-device
           timeout 180 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 2; done'
           adb root
@@ -194,7 +195,20 @@ jobs:
           "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate --diagnostics-dir "$RUNNER_TEMP/torturer-mini" --timeout-seconds 180 -- "$python" -m torturer_runner.ci_mini cleanup --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-mini"
       - name: Stop Android emulator
         if: always() && matrix.platform == 'android'
-        run: adb emu kill || true
+        run: |
+          if ! timeout 10 adb emu kill; then
+            echo "::warning::adb emu kill did not complete successfully"
+          fi
+          if [[ -n "${MINI_EMULATOR_PID:-}" ]]; then
+            deadline=$((SECONDS + 60))
+            while state=$(ps -p "$MINI_EMULATOR_PID" -o state=) && [[ "$state" != *Z* ]]; do
+              if (( SECONDS >= deadline )); then
+                echo "::warning::Android emulator PID $MINI_EMULATOR_PID is still running after 60 seconds"
+                break
+              fi
+              sleep 1
+            done
+          fi
       - name: Upload mini failure diagnostics
         if: failure()
         continue-on-error: true
@@ -243,11 +257,31 @@ jobs:
       - name: Remove private checkout and scratch
         if: always()
         run: |
+          remove=(rm -rf)
           if [ "$RUNNER_OS" = Linux ]; then
-            sudo -n rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-* > /dev/null 2>&1
-          else
-            rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-* > /dev/null 2>&1
+            remove=(sudo -n "${remove[@]}")
           fi
+          if err=$(mktemp "$RUNNER_TEMP/mini-cleanup.XXXXXX" 2>/dev/null); then
+            trap 'rm -f -- "$err"' EXIT
+          else
+            echo "::warning::Could not create mini cleanup diagnostics file; removal will still be attempted"
+            err=/dev/null
+          fi
+          for attempt in 1 2 3; do
+            if LC_ALL=C "${remove[@]}" torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-* > /dev/null 2> "$err"; then
+              exit 0
+            else
+              status=$?
+            fi
+            echo "::warning::Mini cleanup attempt $attempt/3 failed with exit status $status"
+            if [ "$err" != /dev/null ]; then
+              # Publish only known reasons, never arbitrary stderr (including multiline filenames).
+              reasons=$(sed -En 's/^.*: (Permission denied|Operation not permitted|Device or resource busy|Directory not empty|Read-only file system|Input\/output error|No such file or directory|Invalid argument|File name too long|Text file busy|Not a directory)$/\1/p' "$err" | sort | uniq -c | sed -n '1,5p')
+              printf '%s\n' "${reasons:-No recognized error reason; raw stderr withheld.}"
+            fi
+            if [ "$attempt" -lt 3 ]; then sleep 2; fi
+          done
+          exit "$status"
   stop_vpn:
     needs: [start_vpn, mini]
     if: always() && github.event_name != 'schedule' && github.ref == 'refs/heads/main'
