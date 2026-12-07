@@ -25,21 +25,30 @@ type LogUploadPreparation struct {
 // PrepareLogUpload fences the accepted inventory and returns immutable upload
 // parameters. The caller owns archive creation and the network transfer, so it
 // supplies the completed archive's exact size before this fenced preparation.
-func (m *Manager) PrepareLogUpload(_ context.Context, sessionID, digest string, archiveBytes int64) (LogUploadPreparation, error) {
-	if sessionID == "" || digest == "" {
-		return LogUploadPreparation{}, failure(FailureInvalidArgument, "session ID and configuration digest are required")
+//
+// Only the configuration digest is fenced: the same digest is the same
+// accepted body, so the same logs endpoint. The session ID is accepted for
+// wire compatibility and ignored, because an ID from before a provider or
+// service restart must not block an upload to the same destination.
+func (m *Manager) PrepareLogUpload(_ context.Context, _ string, digest string, archiveBytes int64) (LogUploadPreparation, error) {
+	if digest == "" {
+		return LogUploadPreparation{}, failure(FailureInvalidArgument, "configuration digest is required")
 	}
-	s, err := m.get(sessionID)
+	s, err := m.get("")
 	if err != nil {
 		return LogUploadPreparation{}, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// The messages below are shown to the user as they are.
+	if s.loaded.digest == "" {
+		return LogUploadPreparation{}, failure(FailureNotConfigured, "The VPN service hasn't loaded the configuration yet, so logs weren't uploaded. Try again later, or export logs to share them.")
+	}
 	if digest != s.loaded.digest {
-		return LogUploadPreparation{}, failure(FailureConflict, "configuration changed; refresh its snapshot")
+		return LogUploadPreparation{}, failure(FailureConflict, "The configuration changed while logs were being prepared. Try again.")
 	}
 	if s.logsEndpoint == "" {
-		return LogUploadPreparation{}, failure(FailureConflict, "log upload is unavailable")
+		return LogUploadPreparation{}, failure(FailureConflict, "Log upload isn't available for this configuration. Export logs to share them.")
 	}
 	if err = validateLogsEndpoint(s.logsEndpoint); err != nil {
 		return LogUploadPreparation{}, failure(FailureInternal, "accepted log endpoint is invalid")
