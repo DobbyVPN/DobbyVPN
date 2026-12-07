@@ -286,34 +286,19 @@ WITHHELD_LINE = "[line withheld]"
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-Z\\-_]")
 _CONTROLS = re.compile(r"[\x00-\x08\x0a-\x0c\x0e-\x1f\x7f-\x9f]")  # tab and CR are kept
 _URL = re.compile(r"(?i)(?<![a-z0-9+.\-])([a-z][a-z0-9+.\-]{0,31})(?::(?://|\\/\\/)|%3a%2f%2f)(?:\\[^\s]|[^\s\"'<>\\`])+")
-_HEADER = re.compile(r"(?i)\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)(\s*[:=]\s*)\S.*$")
-# R4: a key=value, key: value or --key value pair. Only the key is matched here;
-# the value is read by _credentials, and only for protected keys.
-_KEY = re.compile(r"""(?<![\w-])(?:(--?)?(["']?)([A-Za-z][A-Za-z0-9_-]{0,40})\2\s*[:=]\s*|--?([A-Za-z][A-Za-z0-9_-]{0,40})\s+(?=[^\s-]))""")
-# The value is one shell argument: adjacent quoted, substituted and unquoted
-# fragments with no whitespace between them. A key=value value also ends at a separator.
-_QUOTED = r""""(?:[^"\\]|\\.)*"|'[^'\\]*'"""
-_ONE_QUOTED = re.compile(_QUOTED)
-_FRAGMENT = _QUOTED + r"""|`[^`\\]*`|\$\([^()]*\)|\$\{[^{}]*\}|\\.|(?!\$[({])"""
-_VALUE = re.compile(r"(?:\[[^\]\s]{1,64}\]|" + _FRAGMENT + r"""[^\s"'`\\,;&})\]])+""")
-_CLI_ARGUMENT = re.compile(r"(?:" + _FRAGMENT + r"""[^\s"'`\\])+""")
-# A value ends only at whitespace, the end of the line or (key=value) a separator;
-# a closing ) } ] only when no letter, digit or quote is glued after it. Anything
-# else there is a quote or substitution the value rule could not close, or a tail.
-_VALUE_END = re.compile(r"""[\s,;&]|[})\]](?![A-Za-z0-9"'`])|$""")
-_ARGUMENT_END = re.compile(r"\s|$")
-_SPACES = re.compile(r"[ \t]*")
-_SECRET_KEYS = frozenset((
+# Owner decision 07.12: a line that holds one of these words, alone or as a part of
+# an identifier (db_password, xAuthToken, API_KEY, "token":), is withheld whole; no
+# value boundaries are parsed. id, user and username are common words: they count only
+# as the last part of a key (user_id=, userId:, --session-id). Source file names are
+# code, not data, and are skipped (session_test.go:12:).
+_SECRET_WORDS = frozenset((
     "password passwd pass pwd secret token apikey accesskey secretkey privatekey publickey pbk psk presharedkey "
-    "key uuid id user username auth credential credentials cookie session sessionid sid shortid").split())
-_HOST_KEYS = frozenset("host hostname server serveraddress address addr endpoint peer remote domain sni servername".split())
-_URL_KEYS = frozenset("url link subscription sub suburl".split())
-# A key holding one of these anywhere is a credential (db_password, x_auth_token); the
-# short generic names above (id, key, user, session) count only as the whole key or its
-# last part, so keyboard, sidecar and user_agent stay readable.
-_CREDENTIAL_PARTS = frozenset(
-    "password passwd pwd secret token apikey accesskey secretkey privatekey presharedkey psk credential credentials".split())
-_AUTH_SCHEMES = frozenset("bearer basic token digest negotiate".split())
+    "key auth authorization credential credentials cookie session sessionid sid shortid uuid "
+    "bearer basic digest negotiate").split())
+_KEY_WORDS = frozenset("id user username".split())
+_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
+_KEY_NAME = re.compile(r"""([A-Za-z][A-Za-z0-9_-]*)["']?\s*[:=]|--([A-Za-z][A-Za-z0-9_-]*)""")
+_SOURCE_FILE = re.compile(r"[\w./\\-]+\.(?:go|py|kt|kts|java|swift|mm?|c|cc|cpp|h|rs|js|ts|sh)\b")
 _TOKENS = (
     re.compile(r"\beyJ[\w-]{5,}\.[\w-]{5,}\.[\w-]*"), re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),
     re.compile(r"\bgithub_pat_\w{20,}"), re.compile(r"\bxox[abprs]-[\w-]+"), re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
@@ -365,15 +350,6 @@ def _kept_address(address):
     return any(address in network for network in _KEPT_NETWORKS if network.version == address.version)
 
 
-def _ip_literal(value):
-    match = re.fullmatch(r"\[([^\]]+)\](?::\d{1,5})?", value)
-    if match:
-        value = match[1]
-    elif value.count(":") == 1:
-        value = value.split(":", 1)[0]
-    return _address(value.rstrip(".")) is not None
-
-
 def _reserved_host(name):
     name = name.rstrip(".").lower()
     return (name == "localhost" or name.rsplit(".", 1)[-1] in _RESERVED_LABELS
@@ -419,12 +395,13 @@ def _code_run(run):
                for piece in pieces)
 
 
-def _key_kind(key):
-    parts = [part for part in re.split(r"[_-]", key.lower()) if part]
-    for names, kind in ((_SECRET_KEYS, "secret"), (_HOST_KEYS, "host"), (_URL_KEYS, "url")):
-        if "".join(parts) in names or parts[-1] in names:
-            return kind
-    return "secret" if _CREDENTIAL_PARTS.intersection(parts) else None
+def _secret_keyword(text):
+    """True when the line holds a secret keyword (see _SECRET_WORDS)."""
+    text = _SOURCE_FILE.sub(" ", text)
+    words = {word.lower() for word in _WORD.findall(text)}
+    if _SECRET_WORDS & (words | {word[:-1] for word in words if word.endswith("s")}):
+        return True
+    return any(_WORD.findall(cli or key)[-1].lower() in _KEY_WORDS for key, cli in _KEY_NAME.findall(text))
 
 
 class Redactor:
@@ -454,8 +431,6 @@ class Redactor:
                 return replacement(match) if callable(replacement) else replacement
             return replace
         text = _URL.sub(count("url", lambda match: match[1] + "://[url]"), text)    # R2
-        text = _HEADER.sub(count("key", lambda match: match[1] + match[2] + "[secret]"), text)  # R3
-        text = self._credentials(text, counts)                                     # R4
         for pattern in _TOKENS:                                                     # R5
             text = pattern.sub(count("key", "[token]"), text)
         text = _SSH_KEY.sub(count("key", lambda match: match[1] + " [key]"), text)
@@ -483,55 +458,6 @@ class Redactor:
             return run
         counts["opaque"] = counts.get("opaque", 0) + 1
         return "[long]"
-
-    @staticmethod
-    def _credentials(text, counts):
-        """Redact the whole argument under a protected key. The value of any other key
-        is not consumed, so an option nested in it (--command "curl --password x") is
-        still found. If a protected value is followed by anything but whitespace or a
-        separator (a quote or substitution that does not close, a backslash it cannot
-        place), its end is unknown and the line is withheld."""
-        parts, copied, position = [], 0, 0
-        while (match := _KEY.search(text, position)) is not None:
-            position = match.end()
-            kind = _key_kind(match[3] or match[4])
-            if kind is None:
-                continue
-            reader, ending = (_CLI_ARGUMENT, _ARGUMENT_END) if match[4] else (_VALUE, _VALUE_END)
-            value = reader.match(text, position)
-            end = value.end() if value else position
-            if value and value[0].lower() in _AUTH_SCHEMES:  # "Bearer <token>": the token goes too
-                start = _SPACES.match(text, end).end()
-                following = reader.match(text, start)
-                end = following.end() if following else start
-            if not ending.match(text, end):
-                counts["ambiguous"] = 1
-                return text
-            replacement = Redactor._value(kind, text[position:end], counts)
-            if replacement is not None:
-                parts += [text[copied:position], replacement]
-                copied = end
-            position = end
-        return "".join(parts) + text[copied:]
-
-    @staticmethod
-    def _value(kind, value, counts):
-        wrapper = value[0] if _ONE_QUOTED.fullmatch(value) else ""
-        inner = value[len(wrapper):len(value) - len(wrapper)]
-        if inner in ("[secret]", "[host]", "[url]") or not inner:
-            return None  # empty, or already a launcher-owned marker
-        port = ""
-        if kind == "host":
-            if (_ip_literal(inner) or _reserved_host(inner.split(":", 1)[0])
-                    or re.fullmatch(r"0x[0-9a-fA-F]+|\d+", inner)):  # pointers and counts, not hosts
-                return None
-            split = re.fullmatch(r"(.*?)(:\d{1,5})", inner)
-            if split:
-                inner, port = split[1], split[2]
-                if _reserved_host(inner):
-                    return None
-        counts["key" if kind == "secret" else kind] = counts.get("key" if kind == "secret" else kind, 0) + 1
-        return f"{wrapper}[{kind}]{port}{wrapper}"
 
     @staticmethod
     def _addresses(text, counts):
@@ -618,17 +544,18 @@ def _clip(text, limit):
         count = omitted
 
 
-def redact_line(text, redactor=None):
-    """Redact one whole logical line. Returns (ASCII text, replacement counts)."""
+def redact_line(text, redactor=None, keywords=True):
+    """Redact one whole logical line. Returns (ASCII text, replacement counts).
+    keywords=False is for names that are code (package paths, test identifiers)."""
     counts = {}
     try:
         if text and text.count("\ufffd") * 4 >= len(text):
             return "[binary]", counts                                              # P2
         text = canonical_line(text)                                                 # P1
-        text = (redactor or _DEFAULT_REDACTOR).apply(text, counts)
-        if counts.pop("ambiguous", 0):
+        if keywords and _secret_keyword(text):                                     # R4
             counts["withheld"] = counts.get("withheld", 0) + 1
             return WITHHELD_LINE, counts
+        text = (redactor or _DEFAULT_REDACTOR).apply(text, counts)
         if _WITHHOLD.search(text.replace("://[url]", "")):                         # F2
             counts["withheld"] = counts.get("withheld", 0) + 1
             return WITHHELD_LINE, counts
@@ -721,7 +648,7 @@ class TestNames:
 
 def _package_name(package):
     if (isinstance(package, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,159}", package)
-            and ".." not in package and redact_line(package)[0] == package):
+            and ".." not in package and redact_line(package, keywords=False)[0] == package):
         return package
     return "[package]"
 
@@ -983,7 +910,7 @@ def _marker_name(kind, match):
         name = match[1]
     name = re.sub(r"\(\)$", "", name)
     if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,120}(?:[./][A-Za-z_][A-Za-z0-9_]{0,120}){0,3}", name) and \
-            redact_line(name)[0] == name:
+            redact_line(name, keywords=False)[0] == name:
         return name
     return "[unnamed test]"
 

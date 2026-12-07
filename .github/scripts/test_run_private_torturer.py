@@ -1006,9 +1006,12 @@ class PublicFailureDetailsTests(LauncherFixture):
     def test_ported_product_redaction_cases(self):
         # core/log/redact_test.go TestRedactText. Differences are deliberate:
         # typed placeholders, kept schemes, kept private/special/reserved
-        # addresses (decision D2), kept file names and secret-looking keys.
+        # addresses (decision D2), kept file names, and lines with a secret
+        # keyword withheld whole (owner decision 07.12).
         cases = (
             ("Loading subscription revision=104 source=https://example.test/sub?token=SYNTHETIC_SECRET&id=7",
+             launcher.WITHHELD_LINE),
+            ("Loading subscription revision=104 source=https://example.test/sub?q=SYNTHETIC_VALUE&n=7",
              "Loading subscription revision=104 source=https://[url]"),
             ("peer=2001:db8::", "peer=2001:db8::"), ("peer=fe80::1.", "peer=fe80::1."), ("peer=3fff::1", "peer=[ip]"),
             ("peer=[fe80::1]:443", "peer=[fe80::1]:443"), ("loopback ::1", "loopback ::1"),
@@ -1018,11 +1021,13 @@ class PublicFailureDetailsTests(LauncherFixture):
             ("server=tunnel.qz-provider.net:443", "server=[host]:443"),
             ("server=tunnel.example.xn--p1ai:443", "server=[host]:443"),
             ("server=tunnel.example.XN--P1AI:443", "server=[host]:443"), ("mac=aa:bb:cc:dd:ee:ff", "mac=[mac]"),
-            ("lookup customer-token.Com: no such host (DNS_ERROR)", "lookup [host]: no such host (DNS_ERROR)"),
-            ("TLS x509: certificate is valid for cert-secret.Org, not customer-token.Com (TLS_ERROR)",
+            ("lookup customer-token.Com: no such host (DNS_ERROR)", launcher.WITHHELD_LINE),
+            ("lookup customer-vpn.Com: no such host (DNS_ERROR)", "lookup [host]: no such host (DNS_ERROR)"),
+            ("TLS x509: certificate is valid for cert-secret.Org, not customer-token.Com (TLS_ERROR)", launcher.WITHHELD_LINE),
+            ("TLS x509: certificate is valid for cert-edge.Org, not customer-vpn.Com (TLS_ERROR)",
              "TLS x509: certificate is valid for [host], not [host] (TLS_ERROR)"),
-            ("server=customer-token.COM:443", "server=[host]:443"),
-            ("net.OpError: lookup customer-token.Com: no such host (DNS_ERROR)",
+            ("server=customer-token.COM:443", launcher.WITHHELD_LINE), ("server=customer-vpn.COM:443", "server=[host]:443"),
+            ("net.OpError: lookup customer-vpn.Com: no such host (DNS_ERROR)",
              "net.OpError: lookup [host]: no such host (DNS_ERROR)"),
             ("net.Error java.lang.Exception pkg.IOError", "net.Error java.lang.Exception pkg.IOError"),
             ("net.OpError: dial tcp: connection refused", "net.OpError: dial tcp: connection refused"),
@@ -1031,7 +1036,7 @@ class PublicFailureDetailsTests(LauncherFixture):
             ("javax.net.ssl.SSLHandshakeException", "javax.net.ssl.SSLHandshakeException"),
             ("12:30:45", "12:30:45"), ("ratio 1:2:3", "ratio 1:2:3"), ("version 1.26.10", "version 1.26.10"),
             ("duration=1.5s", "duration=1.5s"), ("config.json", "config.json"),
-            ("phase=connect generation=2 session=abc123", "phase=connect generation=2 session=[secret]"),
+            ("phase=connect generation=2 session=abc123", launcher.WITHHELD_LINE),
             ("mapped ::ffff:192.168.0.1", "mapped ::ffff:192.168.0.1"), ("mapped ::ffff:95.216.10.20", "mapped [ip]"),
         )
         for text, expected in cases:
@@ -1042,7 +1047,7 @@ class PublicFailureDetailsTests(LauncherFixture):
         # R-A: a secret that starts before the 240-character cut must not leave its prefix.
         pad = "    cut_test.go:5: " + "context " * 27
         secrets_ = {"github token": GITHUB_STYLE_TOKEN, "opaque key": WIREGUARD_KEY, "public ip": "95.216.10.20",
-                    "host": "qzcut-host.ru", "link": "https://qzcutlink-host.ru/" + "p" * 80 + "?token=qzCutTok"}
+                    "host": "qzcut-host.ru", "link": "https://qzcutlink-host.ru/" + "p" * 80 + "?q=qzCutTok"}
         for name, secret in secrets_.items():
             for shift in range(0, 12, 3):
                 with self.subTest(form=name, shift=shift):
@@ -1054,20 +1059,20 @@ class PublicFailureDetailsTests(LauncherFixture):
                     self.assertNoFragments(published, secret.split("://")[-1])
         # Output fragments of one logical line are joined before redaction.
         code, output, _ = self.publish([
-            event("run", "TestSplit"), event("output", "TestSplit", "    split_test.go:4: key " + GITHUB_STYLE_TOKEN[:14]),
+            event("run", "TestSplit"), event("output", "TestSplit", "    split_test.go:4: value " + GITHUB_STYLE_TOKEN[:14]),
             event("output", "TestSplit", GITHUB_STYLE_TOKEN[14:] + " end\n"), event("fail", "TestSplit", Elapsed=0.42)])
-        self.assertIn("split_test.go:4: key [token] end", output)
+        self.assertIn("split_test.go:4: value [token] end", output)
         self.assertNoFragments(output, GITHUB_STYLE_TOKEN)
 
     def test_ci_secret_values_printed_by_tests_withhold_the_entry(self):
         # R-B: a CI secret value that survives the pattern rules still never reaches the log.
-        values = {"GITHUB_TOKEN": "plainwordsecretvalue", "TORTURER_READ_KEY": "qz key/with+chars&more",
+        values = {"GITHUB_TOKEN": "plainwordsecretvalue", "TORTURER_READ_KEY": "qz val/with+chars&more",
                   "HETZNER_API_TOKEN": "qzshortval1", "HETZNER_SSH_KEY": "", "GH_TOKEN": "abc",
                   "HETZNER_LOCATION": "fsn1"}
         environment = {**self.environment, **values}
-        printed = {"TestRaw": "token is plainwordsecretvalue",
+        printed = {"TestRaw": "got plainwordsecretvalue",
                    "TestUrlEncoded": "rejected " + urllib.parse.quote(values["TORTURER_READ_KEY"], safe=""),
-                   "TestBase64": "basic " + base64.b64encode(values["HETZNER_API_TOKEN"].encode()).decode(),
+                   "TestBase64": "encoded " + base64.b64encode(values["HETZNER_API_TOKEN"].encode()).decode(),
                    "TestSubstring": "fragment wordsecr end", "TestShort": "location fsn1",
                    "TestClean": "abc ordinary failure"}
         events = []
@@ -1221,7 +1226,7 @@ class PublicFailureDetailsTests(LauncherFixture):
                                       '    private_fixture_call("shortvalue")\nValueError: wrong\n',
             "ansi compiler context": 'x.swift:2:3: error: bad\n\x1b[31m2 | let fixtureValue = "shortvalue"\x1b[0m\n',
             "ansi split pem": "-----BE\x1b[31mGIN PRIVATE KEY-----\nShortKeyPartOne\nShortKeyPartTwo\n"
-                              "ShortKeyPartThree\n-----END PRIVATE KEY-----\nafter the key\n",
+                              "ShortKeyPartThree\n-----END PRIVATE KEY-----\nafter the block\n",
         }
         for title, text in cases.items():
             for framing in ("text", "json"):
@@ -1232,7 +1237,7 @@ class PublicFailureDetailsTests(LauncherFixture):
                         self.assertNotIn(private, published)
                     if "pem" in title:
                         self.assertIn("[pem]", published)
-                        self.assertIn("after the key", published)
+                        self.assertIn("after the block", published)
                     if "traceback" in title:
                         self.assertIn("ValueError: wrong", published)
 
@@ -1327,14 +1332,14 @@ class PublicFailureDetailsTests(LauncherFixture):
         published = self.report(r"got https\u003a\u002f\u002fuser\u003asecret123\u0040vpn.vendor.net\u002fsubscription" + "\n")
         self.assertNotIn("secret123", published)
         kept = launcher.redact_line("core/x.(*Engine).Close(...)\tgithub.com/DobbyVPN/DobbyVPN/core/internal/tunnel."
-                                    "(*Manager).StartSession(0xc000123456,")[0]
-        self.assertIn("github.com/DobbyVPN/DobbyVPN/core/internal/tunnel.(*Manager).StartSession", kept)
+                                    "(*Manager).StartTunnel(0xc000123456,")[0]
+        self.assertIn("github.com/DobbyVPN/DobbyVPN/core/internal/tunnel.(*Manager).StartTunnel", kept)
 
     def test_value_split_by_carriage_return_is_withheld(self):
         # R-A keeps the text after the last CR; a value cut by that CR must not leave its tail.
         self.assertEqual(launcher.public_excerpt_line("password=qzke\ryxyz"), launcher.WITHHELD_LINE)
         self.assertEqual(launcher.public_excerpt_line("progress 10%\rprogress 100%"), "progress 100%")
-        self.assertEqual(launcher.public_excerpt_line("token=qzkeyxyz\r done"), " done")
+        self.assertEqual(launcher.public_excerpt_line("token=qzkeyxyz\r done"), launcher.WITHHELD_LINE)
 
     def assertBothFramings(self, text, private, expected=()):
         for framing in ("text", "json"):
@@ -1411,105 +1416,50 @@ class PublicFailureDetailsTests(LauncherFixture):
         self.assertEqual(sorted(launcher.ci_secret_values(environment, "go-tests")), ["fsn1", "keyvalue", "secretvalue"])
 
     # PR review follow-up --------------------------------------------------
-    def test_quoted_multiword_credential_argument_is_redacted_whole(self):
-        cases = {'connect --password "two secret words" --verbose': 'connect --password "[secret]" --verbose',
-                 "connect --password 'two secret words' done": "connect --password '[secret]' done",
-                 r'connect --password "say \"qz quoted\" words" done': 'connect --password "[secret]" done',
-                 'connect password="two secret words" done': 'connect password="[secret]" done'}
-        for line, expected in cases.items():
-            for framing in ("text", "json"):
-                with self.subTest(line=line, framing=framing):
-                    published = self.report(line + "\n" if framing == "text" else self.go_probe([line + "\n"]))
-                    self.assertIn(expected, published)
-                    for word in ("secret words", "quoted", "two"):
-                        self.assertNotIn(word, published)
-        # An unterminated quote leaves the argument boundary unknown: the line is withheld.
-        for line in ('connect --password "two secret words', 'connect password="two secret words'):
+    def test_lines_with_a_secret_keyword_are_withheld_whole(self):
+        # Owner decision 07.12: a line that holds a secret keyword (a word or a part of an
+        # identifier, any case) is withheld whole; no value boundaries are parsed.
+        withheld = [
+            # Every case raised in review of the earlier value-boundary scanner.
+            'connect --password "alpha"\'beta gamma\' done', 'connect --password "alpha\\" beta gamma done',
+            "connect --password 'alpha\\' beta gamma' done", 'run --command "curl --password orchard --silent"',
+            "run -c 'curl --token orchard -s'", "sh -c 'curl --password=orchard'", "env TOKEN=orchard ./run",
+            'env CURL_OPTS="--password orchard" ./run', "password=[alpha]beta", "password=abc)orchardE",
+            "failed: password=$(echo alpha\\) orchard)", 'password=$(echo "alpha) orchard")', "key=`cat orchard`",
+            "key=${orchard}", 'password=[pre"mid] orchard"', "db_password_host=123456", "--password=alpha,orchard",
+            "authentication rejected: Bearer orchard", 'server: "localhost: rejected --password orchard --silent"',
+            'login password="[orchard]" token=[orchard]', "auth: Bearer orchard13",
+            # Compound, camelCase and JSON keys.
+            "proxy_token: orchard", "--admin-password orchard", "API_KEY=orchard", '"client-secret": "orchard"',
+            "x_auth_token=orchard", "x-auth-token: orchard", "dbPassword=orchard", "xAuthToken: orchard",
+            "client.secret=orchard", "preSharedKey: orchard", '{"token": "orchard"}', "{'apiKey': 'orchard'}",
+            '{"user": "orchard"}', "user_id=orchard", "userId: orchard", "--session-id orchard", "thread_id=5",
+            # Headers, schemes and the other names of the old key list.
+            "Authorization: Basic orchard", "Cookie: a=orchard", "Set-Cookie: s=orchard", "Digest orchard",
+            "Negotiate orchard", "psk orchard", "pbk=orchard", "sid=orchard", "uuid: orchard", "shortid: orchard",
+            "credentials: orchard", "pwd=orchard", "passwd: orchard", "pass orchard", "privatekey: orchard",
+            "secret orchard", "accessKey=orchard", "publicKey: orchard", "username=orchard",
+            # Harmless lines with a keyword are withheld as well (accepted trade-off).
+            "password is required"]
+        for line in withheld:
             with self.subTest(line=line):
                 self.assertEqual(launcher.redact_line(line)[0], launcher.WITHHELD_LINE)
-
-    def test_credential_value_is_the_whole_shell_argument(self):
-        # A shell joins adjacent quoted and unquoted fragments into one argument: the whole argument
-        # under a protected key is redacted, in every key form and with either quote.
-        forms = ("--password {}", "--token {}", "password={}", "secret: {}", '"token": {}', "'token': {}",
-                 # Compound keys: a credential word anywhere in the key, or a generic one as its last part.
-                 "db_password={}", "proxy_token: {}", "--admin-password {}", "API_KEY={}", '"client-secret": {}',
-                 "x_auth_token={}", "--session-id {}")
-        # Command substitutions are one argument too.
-        joined = ['"alpha"\'beta gamma\'', '"alpha"beta', '\'alpha\'"beta gamma"', 'alpha"beta gamma"',
-                  "alpha'beta gamma'", '"alpha beta gamma"', "'alpha beta gamma'", "alpha\\ beta",
-                  "$(cat alpha beta)", "`cat alpha beta`", "${alpha}beta", '"alpha"$(beta gamma)',
-                  # Text glued after any fragment kind is the same argument.
-                  "[alpha]beta", '[alpha]"beta gamma"', "[alpha]:443beta", "$(alpha)beta", "`alpha`beta",
-                  '"alpha"[beta]']
-        # An auth scheme word: the scheme and the argument after it are redacted together.
-        schemes = ["Bearer alphabeta", "basic alpha", 'Token "alpha beta"', "DIGEST alpha$(beta gamma)",
-                   "Negotiate 'alpha beta'", "Bearer [alpha]beta", 'Basic "alpha"beta', "Token $(alpha)beta"]
-        # Where the argument ends is unknown: an unterminated quote, an escaped final quote, or a
-        # backslash inside single quotes (shell and repr read it differently). The line is withheld.
-        ambiguous = ['"alpha\\" beta gamma', "'alpha\\' beta gamma'", '"alpha beta gamma', "alpha'beta gamma",
-                     '"alpha"\'beta gamma', "$(cat alpha beta", "`cat alpha beta", "${alpha beta",
-                     "$(echo $(alpha) beta)", 'Bearer "alpha beta', "Basic $(cat alpha beta",
-                     '[alpha]"beta gamma', "[alpha]$(beta gamma", "`alpha`'beta gamma", 'Bearer alpha"beta gamma',
-                     "Bearer [alpha]'beta gamma"]
-        for form in forms:
-            for value in joined + schemes + ambiguous:
-                line = "connect " + form.format(value) + " done"
-                if value in schemes:
-                    expected = "connect " + form.format("[secret]") + " done"
-                elif value in joined:
-                    single = value[0] == value[-1] and value[0] in "\"'" and value.count(value[0]) == 2
-                    wrapper = value[0] if single else ""
-                    expected = "connect " + form.format(wrapper + "[secret]" + wrapper) + " done"
-                else:
-                    expected = launcher.WITHHELD_LINE
-                with self.subTest(line=line):
-                    self.assertEqual(launcher.redact_line(line)[0], expected)
-                for framing in ("text", "json"):
-                    with self.subTest(line=line, framing=framing):
-                        published = self.report(line + "\n" if framing == "text" else self.go_probe([line + "\n"]))
-                        for word in ("alpha", "beta", "gamma"):
-                            self.assertNotIn(word, published)
-        # Separators still end an unquoted value, and closed values keep their quotes.
-        for line, expected in (('connect --password "alpha\\" beta" done', 'connect --password "[secret]" done'),
-                               ("connect password='alpha beta', done", "connect password='[secret]', done"),
-                               ('{"token": "alpha beta", "user": "qzname"}', '{"token": "[secret]", "user": "[secret]"}'),
-                               ("token=alpha&mode=x", "token=[secret]&mode=x"),
-                               ("host=[::1]:443 peer=localhost", "host=[::1]:443 peer=localhost"),
-                               ("auth: Bearer", "auth: [secret]"),
-                               # A closing separator ends a key=value value only when nothing is glued after it.
-                               *[(line, launcher.WITHHELD_LINE) for line in (
-                                   "password=abc)orchardE", "token: abc}orchardE", '"token": "abc"]orchardE',
-                                   'password=abc)"orchardE"', "password=abc)7")],
-                               ("f(password=x)", "f(password=[secret])"), ("f(g(password=x)), y", "f(g(password=[secret])), y"),
-                               ("password=abc) next", "password=[secret]) next"), ("token=abc,next=1", "token=[secret],next=1"),
-                               ("--password abc)orchardE", "--password [secret]"),
-                               # After a dot the last part is read as the key; the dotted name itself looks like a host.
-                               ("client.secret=alpha", "[host]=[secret]"),
-                               # Ordinary words that only contain a generic name stay readable.
-                               *[(line, line) for line in ("keyboard=layout sidecar: ready user_agent=curl session_count=3",
-                                                           "    token_test.go:15: key_size=2048 --keyboard us")]):
-            with self.subTest(line=line):
-                self.assertEqual(launcher.redact_line(line)[0], expected)
-
-    def test_protected_option_inside_an_unprotected_value_is_redacted(self):
-        # The value of an unprotected key is not consumed: options nested in it are still found.
-        exact = {'run --command "curl --password orchard --silent"': 'run --command "curl --password [secret] --silent"',
-                 "run -c 'curl --token orchard -s'": "run -c 'curl --token [secret] -s'",
-                 "sh -c 'curl --password orchard --fail' &": "sh -c 'curl --password [secret] --fail' &",
-                 "env TOKEN=orchard ./run": "env TOKEN=[secret] ./run",
-                 "env FOO=--password=orchard ./run": "env FOO=--password=[secret] ./run",
-                 "note: password=orchard done": "note: password=[secret] done"}
-        # The protected value runs into the closing quote of the outer value: its end is unknown.
-        withheld = ['env CURL_OPTS="--password orchard" ./run', "sh -c 'curl --password=orchard'",
-                    '{"args": "--token orchard"}', 'note="password=orchard"', '--command "echo secret: orchard"']
-        for line in [*exact, *withheld]:
-            with self.subTest(line=line):
-                self.assertEqual(launcher.redact_line(line)[0], exact.get(line, launcher.WITHHELD_LINE))
             for framing in ("text", "json"):
                 with self.subTest(line=line, framing=framing):
                     published = self.report(line + "\n" if framing == "text" else self.go_probe([line + "\n"]))
-                    self.assertNotIn("orchard", published)
+                    for word in ("orchard", "alpha", "beta", "123456"):
+                        self.assertNotIn(word, published)
+        readable = ["keyboard=us", "user_agent=curl", "sidecar=enabled", "got [1 2 3] want [1 2]", "dial [::1]:443",
+                    "--- FAIL: TestFoo", "expected 3 got 4", "keyring=ok passed=2 tokenizer=v2",
+                    # Source file names are code, not data: their lines stay readable.
+                    "    token_test.go:15: got 3 want 4", "\t/w/core/auth/session.go:211 +0x1c"]
+        for line in readable:
+            with self.subTest(line=line):
+                self.assertEqual(launcher.redact_line(line)[0], line)
+        # Package paths and test identifiers are code: core/auth keeps its name.
+        self.assertEqual(launcher._package_name("core/auth"), "core/auth")
+        published = self.report(self.go_probe(["    auth_test.go:3: boom\n"]).replace("core/x", "core/auth"))
+        self.assertIn("FAIL core/auth TestProbe", published)
 
     def test_anchor_excerpts_fit_the_excerpt_limit(self):
         def excerpt(lines):
@@ -1541,7 +1491,10 @@ class PublicFailureDetailsTests(LauncherFixture):
         self.assertIn("parse budget exceeded", published)
         self.assertIn(": FAIL TestHeld (0.01s)", published)
         self.assertNotIn("INCOMPLETE", published)
-        published = self.report(text + "x" * (launcher.PARTIAL_LINE_CHARS + 10) + "\n")
+        # An oversized record right after it is discarded through omit().
+        with patch.object(launcher, "RECORD_BYTES", 1000):
+            published = self.report(text + "x" * 2000 + "\n")
+        self.assertIn("1 oversized lines", published)
         self.assertIn(": FAIL TestHeld (0.01s)", published)
         self.assertNotIn("INCOMPLETE", published)
 
@@ -1559,17 +1512,6 @@ class PublicFailureDetailsTests(LauncherFixture):
             published = self.report("\n".join(records) + "\n")
         self.assertIn("parse budget exceeded", published)
         self.assertNotIn("qzOldStyleSource", published)
-
-    def test_bracketed_value_under_a_secret_key_is_redacted(self):
-        for framing in ("text", "json"):
-            with self.subTest(framing=framing):
-                line = 'login password="[qzhiddenvalue]" token=[qzother]\n'
-                published = self.report(line if framing == "text" else self.go_probe([line]))
-                self.assertIn('password="[secret]" token=[secret]', published)
-                self.assertNotIn("qzhiddenvalue", published)
-                self.assertNotIn("qzother", published)
-        # Launcher-owned markers stay as they are.
-        self.assertEqual(launcher.redact_line('password="[secret]" host=[host]')[0], 'password="[secret]" host=[host]')
 
     def test_plain_heredoc_closes_only_on_the_exact_delimiter(self):
         body = 'private_fixture_call("shortvalue")\n'
@@ -1636,7 +1578,7 @@ class PublicFailureDetailsTests(LauncherFixture):
                    json.dumps({"Action": "output", "Package": "core/x", "Test": "TestBudget",
                                "Output": "    b_test.go:1: held for its caret check\n"}),
                    json.dumps({"Action": "output", "Package": "core/x", "Test": "TestBudget",
-                               "Output": "    b_test.go:2: key " + GITHUB_STYLE_TOKEN[:14]}),
+                               "Output": "    b_test.go:2: value " + GITHUB_STYLE_TOKEN[:14]}),
                    json.dumps({"Action": "output", "Package": "core/x", "Test": "TestBudget",
                                "Output": GITHUB_STYLE_TOKEN[14:] + " end\n"})]
         data = "\n".join(records) + "\n"
@@ -1648,7 +1590,7 @@ class PublicFailureDetailsTests(LauncherFixture):
         self.assertNotIn(GITHUB_STYLE_TOKEN[:8], published)
         # At a real end of input an unterminated final line is still shown.
         published = self.report("\n".join(records[:4]) + "\n")
-        self.assertIn("b_test.go:2: key", published)
+        self.assertIn("b_test.go:2: value", published)
 
     def test_kept_host_values_in_subtest_names_get_ordinals(self):
         # M4: redaction keeps localhost readable, but a table case named after it is still data.
