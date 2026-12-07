@@ -30,7 +30,7 @@ type LogUploadPreparation struct {
 // accepted body, so the same logs endpoint. The session ID is accepted for
 // wire compatibility and ignored, because an ID from before a provider or
 // service restart must not block an upload to the same destination.
-func (m *Manager) PrepareLogUpload(_ context.Context, _ string, digest string, archiveBytes int64) (LogUploadPreparation, error) {
+func (m *Manager) PrepareLogUpload(_ context.Context, _, digest string, archiveBytes int64) (LogUploadPreparation, error) {
 	if digest == "" {
 		return LogUploadPreparation{}, failure(FailureInvalidArgument, "configuration digest is required")
 	}
