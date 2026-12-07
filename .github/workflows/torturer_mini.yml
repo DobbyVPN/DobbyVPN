@@ -261,8 +261,12 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then
             remove=(sudo -n "${remove[@]}")
           fi
-          err=$(mktemp "$RUNNER_TEMP/mini-cleanup.XXXXXX")
-          trap 'rm -f -- "$err"' EXIT
+          if err=$(mktemp "$RUNNER_TEMP/mini-cleanup.XXXXXX" 2>/dev/null); then
+            trap 'rm -f -- "$err"' EXIT
+          else
+            echo "::warning::Could not create mini cleanup diagnostics file; removal will still be attempted"
+            err=/dev/null
+          fi
           for attempt in 1 2 3; do
             if LC_ALL=C "${remove[@]}" torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-* > /dev/null 2> "$err"; then
               exit 0
@@ -270,9 +274,11 @@ jobs:
               status=$?
             fi
             echo "::warning::Mini cleanup attempt $attempt/3 failed with exit status $status"
-            # Publish only known reasons, never arbitrary stderr (including multiline filenames).
-            reasons=$(sed -En 's/^.*: (Permission denied|Operation not permitted|Device or resource busy|Directory not empty|Read-only file system|Input\/output error|No such file or directory|Invalid argument|File name too long|Text file busy|Not a directory)$/\1/p' "$err" | sort | uniq -c | sed -n '1,5p')
-            printf '%s\n' "${reasons:-No recognized error reason; raw stderr withheld.}"
+            if [ "$err" != /dev/null ]; then
+              # Publish only known reasons, never arbitrary stderr (including multiline filenames).
+              reasons=$(sed -En 's/^.*: (Permission denied|Operation not permitted|Device or resource busy|Directory not empty|Read-only file system|Input\/output error|No such file or directory|Invalid argument|File name too long|Text file busy|Not a directory)$/\1/p' "$err" | sort | uniq -c | sed -n '1,5p')
+              printf '%s\n' "${reasons:-No recognized error reason; raw stderr withheld.}"
+            fi
             if [ "$attempt" -lt 3 ]; then sleep 2; fi
           done
           exit "$status"
