@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Run pinned private checks with runner-local diagnostics and fixed public status."""
+"""Run pinned private checks with runner-local diagnostics, a fixed public status line and,
+for failed Core checks only, bounded redacted failure excerpts."""
 from __future__ import annotations
 
 import argparse
+import base64
+import collections
 import ctypes
+import ipaddress
 import json
 import math
 import os
@@ -15,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 
 WINDOWS = os.name == "nt"
 ACL_CONTEXT = r'''$ErrorActionPreference = 'Stop'
@@ -196,7 +201,7 @@ def failure_details(stream) -> dict[str, str]:
 
 
 def failure_reason(stream) -> str:
-    """Map known diagnostics to constants; never publish any captured bytes.
+    """Map known diagnostics to constants; this status token never contains captured bytes.
 
     Treat output as untrusted (including forged codes and workflow commands).
     Read a bounded tail, and return only literals owned by this launcher.
@@ -234,6 +239,1009 @@ def failure_reason(stream) -> str:
         (b"Gradle build daemon disappeared unexpectedly", "GRADLE_DAEMON_LOST"),
     )
     return next((code for signature, code in signatures if signature in data), "COMMAND_EXECUTION")
+
+# Public failure details ------------------------------------------------------
+#
+# Core children receive no credentials and no server profile. When a Core check
+# fails, the launcher prints the failed test names and a short redacted tail of
+# each failure. Hosted labels (candidate, mini, hetzner-*) never get details.
+# Every published line is redacted as one whole logical line and only then cut
+# (a prefix of a long secret cannot survive the cut). The assembled report is
+# also checked against the values of CI secrets this launcher removes from the
+# child environment; a matching entry is withheld as a whole.
+PUBLIC_DETAILS_VERSION = 1
+PUBLIC_DETAIL_LABELS = frozenset({
+    "go-tests", "go-race", "go-native-runtime", "python-tests", "local-protocol",
+    "windows-mutations", "swift-unit", "swift-mutations", "android-unit", "android-mutations",
+})
+EXCERPT_LINES = 25
+ANCHOR_LINES = 30
+ANCHOR_TAIL = 5
+INCOMPLETE_LINES = 10
+BUILD_LINES = 20
+DETAILED_FAILURES = 10
+LISTED_FAILURES = 50
+LINE_CHARS = 240
+REPORT_LINES = 300
+REPORT_BYTES = 48 * 1024
+HARNESS_LINES = 15
+HARNESS_LINES_ALONE = 40
+PARSE_SECONDS = 30
+PARSE_BYTES = 512 * 1024 * 1024
+RECORD_BYTES = 1024 * 1024
+STORED_LINE_CHARS = 16 * 1024
+PARTIAL_LINE_CHARS = 64 * 1024
+TRACKED_TESTS = 2000
+PEM_LINES = 200
+CI_SECRET_GRAM = 8
+EXCERPT_PREFIX = "[torturer]   | "
+LONG_LINE = "[long line omitted]"
+WITHHELD_LINE = "[line withheld]"
+
+_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-Z\\-_]")
+_INVISIBLE = re.compile("[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
+_CONTROLS = re.compile(r"[\x00-\x08\x0a-\x0c\x0e-\x1f\x7f-\x9f]")  # tab and CR are handled later
+_URL = re.compile(r"(?i)(?<![a-z0-9+.\-])([a-z][a-z0-9+.\-]{0,31})(?::(?://|\\/\\/)|%3a%2f%2f)(?:\\[^\s]|[^\s\"'<>\\`])+")
+_HEADER = re.compile(r"(?i)\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)(\s*[:=]\s*)\S.*$")
+_ASSIGNMENT = re.compile(r"""(?<![\w-])(--?)?(["']?)([A-Za-z][A-Za-z0-9_-]{0,40})\2(\s*[:=]\s*)("(?:[^"\\]|\\.){0,4096}"|'[^']{0,4096}'|\[[^\]\s]{1,64}\](?::\d{1,5})?|[^\s,;&})\]]+)""")
+_CLI_VALUE = re.compile(r"(?<![\w-])(--?)([A-Za-z][A-Za-z0-9_-]{0,40})(\s+)([^\s-]\S*)")
+_SECRET_KEYS = frozenset((
+    "password passwd pass pwd secret token apikey accesskey secretkey privatekey publickey pbk psk presharedkey "
+    "key uuid id user username auth credential credentials cookie session sessionid sid shortid").split())
+_HOST_KEYS = frozenset("host hostname server serveraddress address addr endpoint peer remote domain sni servername".split())
+_URL_KEYS = frozenset("url link subscription sub suburl".split())
+_TOKENS = (
+    re.compile(r"\beyJ[\w-]{5,}\.[\w-]{5,}\.[\w-]*"), re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),
+    re.compile(r"\bgithub_pat_\w{20,}"), re.compile(r"\bxox[abprs]-[\w-]+"), re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bsk-[\w-]{20,}"), re.compile(r"\bglpat-[\w-]{20,}"),
+)
+_SSH_KEY = re.compile(r"\b(ssh-(?:ed25519|rsa|dss)|(?:ssh-)?ecdsa-sha2-nistp\d+) AAAA[\w+/=]+")
+_UUID = re.compile(r"\b[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b")
+_USERINFO = re.compile(r"(?<![\w.+-])[^\s:/@\[\]\"'(]+:[^\s/@\"']+@")
+_EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+_HEX = re.compile(r"(?<![0-9A-Za-z_])[0-9a-fA-F]{16,}(?![0-9A-Za-z_])")
+# A token right after "=" (any key=value) is checked as well.
+_OPAQUE = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{20,}={0,2}(?![A-Za-z0-9+/_=-])")
+_HUMPS = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
+_BRACKET_IPV6 = re.compile(r"\[([0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*)(%[A-Za-z0-9_.\-]+)?\]")
+_IPV6_TOKEN = re.compile(r"[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?")
+_MAC = re.compile(r"\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b")
+# An address glued to a word ("host95.216.10.20") still redacts.
+_IPV4 = re.compile(r"(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?!\d|\.\d)")
+_HOST = re.compile(r"(?<![\w.\-])(?:[^\W_]|-)+(?:\.(?:[^\W_]|-)+)+\.?(?![\w\-]|\.[\w\-])")
+_TLD = re.compile(r"[^\W\d_]{2,24}|[Xx][Nn]--[A-Za-z0-9-]+")
+_TYPE_NAME = re.compile(r"(?:[A-Z][A-Za-z]*)?(?:Error|Exception)")
+_LONG_RUN = re.compile(r"\S{64,}")
+_WITHHOLD = re.compile(r"(?i)://|:\\/\\/|%3a%2f%2f|-----BEGIN|PRIVATE KEY|@(?:[^\W_]|-)+\.(?:[^\W_]|-)")
+_RESERVED_LABELS = frozenset({"test", "example", "invalid", "localhost", "local", "internal"})
+_RESERVED_DOMAINS = ("example.com", "example.net", "example.org")
+_CODE_EXTENSIONS = frozenset((
+    "go s c h cc cpp hpp m mm swift kt kts java json jsonl toml yaml yml txt log xml plist gradle mod sum exe dll "
+    "dylib a o obj lib pdb ps1 psm1 bat cmd mjs cjs csv tmp bak lock cfg ini conf pem crt cer der p12 pfx jks aar "
+    "xcconfig xcodeproj xcworkspace csproj sln props targets resx xaml nupkg").split())
+_TLD_EXTENSIONS = frozenset("py sh md rs pl so cs ps zip mov app dev".split())
+_PUBLIC_MODULE_HOSTS = frozenset({"github.com", "golang.org", "google.golang.org", "gopkg.in"})
+# Decision D2: these ranges cannot route on the public internet, so they never
+# identify a server a hosted runner can reach.
+_KEPT_NETWORKS = tuple(ipaddress.ip_network(value) for value in (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+    "192.0.2.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4",
+    "255.255.255.255/32", "::/128", "::1/128", "fe80::/10", "fc00::/7", "2001:db8::/32", "ff00::/8"))
+
+
+def _address(text):
+    try:
+        return ipaddress.ip_address(text.split("%", 1)[0])
+    except ValueError:
+        return None
+
+
+def _kept_address(address):
+    address = getattr(address, "ipv4_mapped", None) or address
+    return any(address in network for network in _KEPT_NETWORKS if network.version == address.version)
+
+
+def _ip_literal(value):
+    match = re.fullmatch(r"\[([^\]]+)\](?::\d{1,5})?", value)
+    if match:
+        value = match[1]
+    elif value.count(":") == 1:
+        value = value.split(":", 1)[0]
+    return _address(value.rstrip(".")) is not None
+
+
+def _reserved_host(name):
+    name = name.rstrip(".").lower()
+    return (name == "localhost" or name.rsplit(".", 1)[-1] in _RESERVED_LABELS
+            or any(name == domain or name.endswith("." + domain) for domain in _RESERVED_DOMAINS))
+
+
+def _identifier(token):
+    """True when a long base64-alphabet run reads as code (a name or a path)."""
+    if "+" in token or "=" in token:
+        return False
+    segments = []
+    for part in re.split(r"[/_.\-]+", token):
+        pieces = _HUMPS.findall(part)
+        if "".join(pieces) != part:
+            return False
+        segments += pieces
+    if not segments:
+        return True  # separators only, such as a line of dashes
+    singles = digits = short = 0
+    for segment in segments:
+        if segment.isdigit():
+            if len(segment) > 4:
+                return False
+            digits += 1
+        elif len(segment) == 1:
+            singles += 1
+        elif segment.isupper() and len(segment) > 6:
+            return False
+        elif len(segment) == 2:
+            short += 1
+    count = len(segments)
+    return singles * 4 <= count and digits * 3 <= count and short * 2 <= count
+
+
+class Redactor:
+    """Redaction rules R0-R11 with fail-closed fallbacks, for one logical line at a time."""
+
+    def __init__(self, paths=(), module_hosts=()):
+        self.paths = []
+        seen = set()
+        for path, placeholder in sorted(((str(path), placeholder) for path, placeholder in paths if path),
+                                        key=lambda item: -len(item[0])):
+            path = path.rstrip("/\\")
+            if len(path) < 4 or path.lower() in seen:
+                continue
+            seen.add(path.lower())
+            pattern = "".join(r"[/\\]" if character in "/\\" else re.escape(character) for character in path)
+            self.paths.append((re.compile(pattern + r"(?=[/\\\"'\s:;,)]|$)", re.IGNORECASE), placeholder))
+        self.module_hosts = _PUBLIC_MODULE_HOSTS | {host.lower() for host in module_hosts}
+
+    def apply(self, text, counts):
+        for pattern, placeholder in self.paths:                                   # R0
+            text = pattern.sub(placeholder.replace("\\", "\\\\"), text)
+        text = re.sub(r"<work>[/\\][^/\\\s\"']+", "<stage>", text)
+
+        def count(kind, replacement):
+            def replace(match):
+                counts[kind] = counts.get(kind, 0) + 1
+                return replacement(match) if callable(replacement) else replacement
+            return replace
+        text = _URL.sub(count("url", lambda match: match[1] + "://[url]"), text)    # R2
+        text = _HEADER.sub(count("key", lambda match: match[1] + match[2] + "[secret]"), text)  # R3
+        text = _ASSIGNMENT.sub(lambda match: self._assignment(match, counts), text)  # R4
+        text = _CLI_VALUE.sub(lambda match: self._assignment(match, counts, cli=True), text)
+        for pattern in _TOKENS:                                                     # R5
+            text = pattern.sub(count("key", "[token]"), text)
+        text = _SSH_KEY.sub(count("key", lambda match: match[1] + " [key]"), text)
+        text = _UUID.sub(count("key", "[uuid]"), text)                              # R6
+        text = _USERINFO.sub(count("key", "[secret]@"), text)                       # R7
+        text = _EMAIL.sub(count("key", "[email]"), text)
+        text = _HEX.sub(lambda match: self._hex(match, counts), text)               # R8
+        text = _OPAQUE.sub(lambda match: match[0] if _identifier(match[0]) else count("opaque", "[opaque]")(match), text)  # R9
+        text = self._addresses(text, counts)                                        # R10
+        text = _HOST.sub(lambda match: self._host(match, counts), text)             # R11
+        return _LONG_RUN.sub(lambda match: self._long(match, counts), text)         # F1
+
+    @staticmethod
+    def _hex(match, counts):
+        value = match[0]
+        if len(value) >= 32 or (re.search(r"\d", value) and re.search(r"[A-Fa-f]", value)):
+            counts["key"] = counts.get("key", 0) + 1
+            return "[hex]"
+        return value
+
+    @staticmethod
+    def _long(match, counts):
+        run = match[0]
+        if "/" in run or "\\" in run or len(set(run)) < 8:
+            return run
+        counts["opaque"] = counts.get("opaque", 0) + 1
+        return "[long]"
+
+    def _assignment(self, match, counts, cli=False):
+        if cli:
+            dashes, key, separator, value = match.groups()
+            quote = ""
+        else:
+            dashes, quote, key, separator, value = match.groups()
+        normalized = key.replace("_", "").replace("-", "").lower()
+        if normalized in _SECRET_KEYS:
+            kind = "secret"
+        elif normalized in _HOST_KEYS:
+            kind = "host"
+        elif normalized in _URL_KEYS:
+            kind = "url"
+        else:
+            return match[0]
+        wrapper = value[0] if len(value) > 1 and value[0] in "\"'" and value[-1] == value[0] else ""
+        inner = value[len(wrapper):len(value) - len(wrapper)]
+        if re.fullmatch(r"\[[a-z]+\]", inner) or not inner:
+            return match[0]
+        port = ""
+        if kind == "host":
+            if (_ip_literal(inner) or _reserved_host(inner.split(":", 1)[0])
+                    or re.fullmatch(r"0x[0-9a-fA-F]+|\d+", inner)):  # pointers and counts, not hosts
+                return match[0]
+            split = re.fullmatch(r"(.*?)(:\d{1,5})", inner)
+            if split:
+                inner, port = split[1], split[2]
+                if _reserved_host(inner):
+                    return match[0]
+        counts["key" if kind == "secret" else kind] = counts.get("key" if kind == "secret" else kind, 0) + 1
+        return f"{dashes or ''}{quote}{key}{quote}{separator}{wrapper}[{kind}]{port}{wrapper}"
+
+    @staticmethod
+    def _addresses(text, counts):
+        def bracketed(match):
+            address = _address(match[1])
+            if address is None or _kept_address(address):
+                return match[0]
+            counts["ip"] = counts.get("ip", 0) + 1
+            return "[ip]"
+        text = _BRACKET_IPV6.sub(bracketed, text)
+        pieces, last = [], 0
+        for match in _IPV6_TOKEN.finditer(text):
+            start, end = match.span()
+            if start > 0 and (text[start - 1].isalnum() or text[start - 1] in ":._-"):
+                continue
+            if end < len(text) and (text[end].isalnum() or text[end] in ":._-"):
+                continue
+            token = match[0]
+            stripped = token.rstrip(".")
+            address = _address(stripped)
+            if address is None or _kept_address(address):
+                continue
+            counts["ip"] = counts.get("ip", 0) + 1
+            pieces += [text[last:start], "[ip]" + token[len(stripped):]]
+            last = end
+        text = "".join(pieces) + text[last:]
+        text = _MAC.sub(lambda match: (counts.__setitem__("ip", counts.get("ip", 0) + 1), "[mac]")[1], text)
+
+        def ipv4(match):
+            address = _address(match[0])
+            if address is None or _kept_address(address):
+                return match[0]
+            counts["ip"] = counts.get("ip", 0) + 1
+            return "[ip]"
+        return _IPV4.sub(ipv4, text)
+
+    def _host(self, match, counts):
+        token = match[0]
+        text, start, end = match.string, match.start(), match.end()
+        name = token.rstrip(".")
+        last = name.rsplit(".", 1)[-1]
+        lower = last.lower()
+        before = text[start - 1] if start else ""
+        after = text[end:]
+        if (not _TLD.fullmatch(last) or _TYPE_NAME.fullmatch(last) or re.search(r"[a-z][A-Z]", last)
+                or after.startswith("(") or _reserved_host(name) or lower in _CODE_EXTENSIONS
+                or (lower in _TLD_EXTENSIONS and (before in ("/", "\\") or re.match(r':\d|", line', after)))
+                or (after.startswith("/") and name.lower() in self.module_hosts)):
+            return token
+        counts["host"] = counts.get("host", 0) + 1
+        return "[host]" + token[len(name):]
+
+
+_DEFAULT_REDACTOR = Redactor()
+
+
+def _escape(text):
+    return "".join(character if character.isascii() else f"\\u{ord(character):04x}" if ord(character) < 0x10000
+                   else f"\\U{ord(character):08x}" for character in text)
+
+
+def redact_line(text, redactor=None):
+    """Redact one whole logical line. Returns (ASCII text, replacement counts)."""
+    counts = {}
+    try:
+        if text and text.count("\ufffd") * 4 >= len(text):
+            return "[binary]", counts                                              # P2
+        text = _CONTROLS.sub("", _INVISIBLE.sub("", _ANSI.sub("", text)))           # P1
+        text = (redactor or _DEFAULT_REDACTOR).apply(text, counts)
+        if _WITHHOLD.search(text.replace("://[url]", "")):                         # F2
+            counts["withheld"] = counts.get("withheld", 0) + 1
+            return WITHHELD_LINE, counts
+    except Exception:                                                               # F3
+        counts["withheld"] = counts.get("withheld", 0) + 1
+        return WITHHELD_LINE, counts
+    return _escape(text), counts
+
+
+def public_excerpt_line(text, redactor=None, counts=None):
+    """Redact the complete logical line first (rule R-A); only then drop
+    progress-bar text before the last CR and cut the line to LINE_CHARS."""
+    redacted, line_counts = redact_line(text, redactor)
+    if counts is not None:
+        for key, value in line_counts.items():
+            counts[key] = counts.get(key, 0) + value
+    redacted = redacted.rsplit("\r", 1)[-1].replace("\t", "  ").rstrip()
+    if len(redacted) > LINE_CHARS:
+        redacted = redacted[:LINE_CHARS] + f" ...[+{len(redacted) - LINE_CHARS} chars]"
+    return redacted
+
+
+_TOP_TEST = re.compile(r"(?:Test|Example|Fuzz|Benchmark)[A-Za-z0-9_]{0,120}")
+_CLEAN_COMPONENT = re.compile(r"[A-Za-z0-9_\-#=,+]{1,80}")
+
+
+def _data_bearing(component):
+    """Rule R-C: a subtest component built from data is never shown, not even redacted."""
+    if not _CLEAN_COMPONENT.fullmatch(component) or redact_line(component)[0] != component:
+        return True
+    return any(not _identifier(run) for run in re.findall(r"[A-Za-z0-9]{16,}", component))
+
+
+class TestNames:
+    """Go test names per package. Subtests built from data become <subtest-N>,
+    N being the stable position of that case among its parent's subtests."""
+
+    def __init__(self):
+        self.known = {}
+        self.children = {}
+
+    def _parent(self, package, name):
+        names, parent = self.known.get(package, ()), None
+        index = name.find("/")
+        while index != -1:
+            if name[:index] in names:
+                parent = name[:index]
+            index = name.find("/", index + 1)
+        if parent is None and "/" in name:
+            parent = name.split("/", 1)[0]
+        return parent
+
+    def add(self, package, name):
+        names = self.known.setdefault(package, set())
+        if name in names or len(names) >= TRACKED_TESTS:
+            return
+        parent = self._parent(package, name)
+        if parent is not None and parent not in names:
+            self.add(package, parent)
+        names.add(name)
+        if parent is not None:
+            siblings = self.children.setdefault((package, parent), [])
+            component = name[len(parent) + 1:]
+            if component not in siblings:
+                siblings.append(component)
+
+    def display(self, package, name):
+        if not isinstance(name, str):
+            return "[unnamed test]"
+        self.add(package, name)
+        parent = self._parent(package, name)
+        if parent is None:
+            return name if _TOP_TEST.fullmatch(name) else "[unnamed test]"
+        head = self.display(package, parent)
+        component = name[len(parent) + 1:]
+        siblings = self.children.setdefault((package, parent), [])
+        if component not in siblings:
+            siblings.append(component)
+        shown = f"<subtest-{siblings.index(component) + 1}>" if _data_bearing(component) else component
+        result = f"{head}/{shown}"
+        return result if len(result) <= 200 else f"{head}/<subtest-{siblings.index(component) + 1}>"
+
+
+def _package_name(package):
+    if (isinstance(package, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,159}", package)
+            and ".." not in package and redact_line(package)[0] == package):
+        return package
+    return "[package]"
+
+
+class _Note(str):
+    """Launcher-owned excerpt text (omission notes); never captured output."""
+
+
+_ANCHOR = re.compile(r"^\s*(?:panic: |fatal error: |WARNING: DATA RACE|Exception 0x[0-9a-fA-F]+)")
+_GOROUTINE = re.compile(r"^goroutine \d+ \[")
+_FRAMING = re.compile(r"^(?:=== (?:RUN|PAUSE|CONT|NAME|ATTR)\b|\s*--- (?:PASS|FAIL|SKIP|BENCH):|(?:PASS|FAIL)\s*$"
+                      r"|ok\s+\S+|FAIL\s+\S+|\?\s+\S+\s+\[no test files\]|coverage: |-{20,}\s*$|={20,}\s*$)")
+_COMPILER = re.compile(r"^\s*(?:\S+\.go:\d+(?::\d+)?: |(?:go|vet): )")
+
+
+class _Buffer:
+    """Bounded lines of one test or package: the tail plus the first anchor block."""
+
+    def __init__(self, keep=EXCERPT_LINES):
+        self.tail = collections.deque(maxlen=keep)
+        self.anchor = []
+        self.count = 0
+
+    def add(self, line):
+        if _FRAMING.match(line):
+            return
+        if len(line) > STORED_LINE_CHARS:
+            line = _Note(LONG_LINE)
+        index, self.count = self.count, self.count + 1
+        self.tail.append((index, line))
+        if self.anchor:
+            if len(self.anchor) < ANCHOR_LINES:
+                self.anchor.append((index, line))
+        elif not isinstance(line, _Note) and _ANCHOR.match(line):
+            self.anchor.append((index, line))
+
+    def excerpt(self, limit=EXCERPT_LINES):
+        selected = list(self.tail)[-limit:]
+        if self.anchor:
+            block, goroutines = [], 0
+            for index, line in self.anchor:
+                if _GOROUTINE.match(line):
+                    goroutines += 1
+                    if goroutines == 2:
+                        break
+                block.append((index, line))
+            if goroutines == 2:
+                return self._number(block) + [_Note("... other goroutines omitted")]
+            selected = block + [item for item in list(self.tail)[-ANCHOR_TAIL:] if item[0] > block[-1][0]]
+        return self._number(selected)
+
+    def _number(self, selected):
+        lines, previous = [], -1
+        for index, line in selected:
+            gap = index - previous - 1
+            if gap > 0:
+                lines.append(_Note(f"... {gap} earlier lines omitted" if previous < 0 else f"... {gap} lines omitted"))
+            lines.append(line)
+            previous = index
+        return lines
+
+
+class _Guard:
+    """Closed-code guards G1-G3 and stateful PEM rule R1 for one output stream."""
+
+    def __init__(self):
+        self.traceback = False
+        self.heredoc = None
+        self.pem = 0
+        self.pending = None
+
+    def push(self, line):
+        out = []
+        if self.pem:
+            self.pem += 1
+            if re.search(r"-----END [A-Z0-9 ]+-----", line) and self.pem <= PEM_LINES:
+                self.pem = 0
+            return out  # without END in PEM_LINES lines, the rest of the stream stays withheld
+        if self.heredoc is not None:
+            if line.strip() == self.heredoc:
+                self.heredoc = None
+            return out
+        if isinstance(line, _Note):
+            return self._emit(line)
+        stripped = line.strip()
+        heredoc = re.match(r"^cat >.*<<\s*'?(\w+)'?", stripped)
+        if heredoc:
+            self.heredoc = heredoc[1]
+            return out
+        if (stripped.startswith(("WORK=", "mkdir -p ", "cd ", "rm -r", "cp ", "packagefile ", "importmap ", "# import config"))
+                or "$WORK" in line or "/pkg/tool/" in line or "\\pkg\\tool\\" in line):
+            return out
+        if re.search(r"-----BEGIN [A-Z0-9 ]+-----", line):
+            self.pem = 0 if re.search(r"-----BEGIN [A-Z0-9 ]+-----.*-----END [A-Z0-9 ]+-----", line) else 1
+            return self._emit(_Note("[pem]"))
+        if line.startswith("Traceback (most recent call last):"):
+            self.traceback = True
+        elif self.traceback:
+            if line.startswith(" ") and not line.startswith("  File "):
+                return out  # source echo and caret lines of a Python traceback
+            if not line.startswith("  File "):
+                self.traceback = False
+        if re.match(r"^\s*\d+\s*\|", line) or re.match(r"^\s*\|", line):
+            return out  # compiler source context
+        if re.fullmatch(r"\s*[~^]+\s*", line) and stripped:
+            self.pending = None  # a caret line and the source line above it
+            return out
+        return self._emit(line)
+
+    def _emit(self, line):
+        previous, self.pending = self.pending, line
+        return [] if previous is None else [previous]
+
+    def flush(self):
+        previous, self.pending = self.pending, None
+        return [] if previous is None else [previous]
+
+
+class _Failure:
+    def __init__(self, kind, group, name=None, elapsed=None, lines=None, buffer=None, limit=EXCERPT_LINES):
+        self.kind, self.group, self.name, self.elapsed = kind, group, name, elapsed
+        self.lines, self.buffer, self.limit = lines, buffer, limit
+
+    def excerpt(self):
+        if self.lines is not None:
+            return list(self.lines)
+        return self.buffer.excerpt(self.limit) if self.buffer is not None else []
+
+    def header(self):
+        group = self.group
+        parts = [self.kind]
+        if group is not None and group.package is not None:
+            parts.append(_package_name(group.package))
+        if self.name is not None:
+            parts.append(group.names.display("", self.name) if group is not None else self.name)
+        if self.kind == "PANIC":
+            parts.append("(no test name)")
+        elif self.elapsed is not None:
+            parts.append(f"({self.elapsed}s)")
+        return " ".join(parts)
+
+
+class _Test:
+    def __init__(self):
+        self.buffer = _Buffer()
+        self.terminal = None
+
+
+class _Group:
+    """One Go package: a JSON Package, or a text-mode package before its result line."""
+
+    def __init__(self, package=None):
+        self.package = package
+        self.tests = {}
+        self.names = TestNames()
+        self.buffer = _Buffer()
+        self.failures = []
+        self.timeout = None
+        self.collecting = None
+        self.build = None
+        self.current = None
+        self.finished = False
+
+    def test(self, name):
+        state = self.tests.get(name)
+        if state is None:
+            if len(self.tests) >= TRACKED_TESTS:
+                return None
+            state = self.tests[name] = _Test()
+            self.names.add("", name)
+        return state
+
+    def watch_timeout(self, line):
+        if line.startswith("panic: test timed out after"):
+            self.timeout, self.collecting = [], "panic"
+        elif self.collecting == "panic" and re.match(r"^\s+running tests:\s*$", line):
+            self.collecting = "names"
+        elif self.collecting == "names":
+            match = re.match(r"^\s+(\S+) \([^)]*\)\s*$", line)
+            if match:
+                self.timeout.append(match[1])
+            else:
+                self.collecting = None
+
+
+_MARKERS = (
+    (re.compile(r"^(?:FAIL|ERROR): (\w+) \(([\w.]+)\)"), "python"),
+    (re.compile(r"^Test Case '-\[(\S+) (\S+)\]' failed"), "objc"),
+    (re.compile(r"^Test Case '(\S+)' failed"), "xctest"),
+    (re.compile(r"^(\S+) > (\S+).* FAILED$"), "gradle"),
+)
+_GO_STATE = re.compile(r"^=== (RUN|PAUSE|CONT|NAME)\s+(\S+)")
+_GO_TERMINAL = re.compile(r"^\s*--- (FAIL|PASS|SKIP): (\S+) \(([0-9.]+)s\)")
+_GO_PACKAGE = re.compile(r"^(ok|FAIL|\?)\s+([\w./-]+)(?:\s+(?:\(cached\)|[0-9.]+s|\[[^\]]*\]).*)?$")
+_GO_BUILD = re.compile(r"^# ([\w.\-]+(?:/[\w.\-]+)*)(?: \[[^\]]+\])?$")
+
+
+def _marker_name(kind, match):
+    if kind == "python":
+        parts = match[2].split(".")
+        if parts[-1] == match[1]:
+            parts = parts[:-1]
+        name = f"{parts[-1]}.{match[1]}" if parts else match[1]
+    elif kind in ("objc", "gradle"):
+        name = f"{match[1].rsplit('.', 1)[-1]}.{match[2]}"
+    else:
+        name = match[1]
+    name = re.sub(r"\(\)$", "", name)
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,120}(?:[./][A-Za-z_][A-Za-z0-9_]{0,120}){0,3}", name) and \
+            redact_line(name)[0] == name:
+        return name
+    return "[unnamed test]"
+
+
+class _Parser:
+    def __init__(self):
+        self.packages = {}
+        self.text = _Group()
+        self.text_groups = [self.text]
+        self.failures = []
+        self.harness = collections.deque(maxlen=HARNESS_LINES_ALONE)
+        self.guards = {}
+        self.partial = {}
+        self.builds = {}
+        self.marker = None
+        self.skipped = 0
+        self.lines = 0
+        self.deadline_seen = False
+
+    def guard(self, key):
+        guard = self.guards.get(key)
+        if guard is None:
+            if len(self.guards) >= TRACKED_TESTS * 2:
+                key = None
+            guard = self.guards.setdefault(key, _Guard())
+        return guard
+
+    def feed(self, raw):
+        self.lines += 1
+        text = raw.decode("utf-8", "replace").rstrip("\r\n")
+        if text.startswith("{"):
+            try:
+                record = json.loads(text)
+            except (ValueError, RecursionError):
+                record = None
+            if isinstance(record, dict) and isinstance(record.get("Action"), str):
+                self.event(record)
+                return
+        for line in self.guard("text").push(text):
+            self.text_line(line)
+
+    def long_record(self, raw_start):
+        self.skipped += 1
+        if not raw_start.startswith(b"{"):
+            for line in self.guard("text").push(_Note(LONG_LINE)):
+                self.text_line(line)
+
+    # Go JSON events -------------------------------------------------------
+    def event(self, record):
+        action = record["Action"]
+        if action in ("build-output", "build-fail"):
+            path = record.get("ImportPath")
+            if isinstance(path, str) and action == "build-output" and isinstance(record.get("Output"), str):
+                self.output(("build", path), record["Output"])
+            return
+        package = record.get("Package")
+        if not isinstance(package, str):
+            return
+        group = self.packages.get(package)
+        if group is None:
+            if len(self.packages) >= TRACKED_TESTS:
+                return
+            group = self.packages[package] = _Group(package)
+        test = record.get("Test")
+        if test is not None and not isinstance(test, str):
+            test = repr(test)
+        if action == "run" and test:
+            group.test(test)
+        elif action == "output" and isinstance(record.get("Output"), str):
+            self.output(("test", package, test), record["Output"])
+        elif action in ("pass", "skip", "fail") and test:
+            self.flush_key(("test", package, test))
+            for key in [key for key in self.partial if key[:1] == ("test",) and key[1] == package
+                        and isinstance(key[2], str) and key[2].startswith(test + "/")]:
+                self.flush_key(key)
+            state = group.test(test)
+            if state is None:
+                return
+            state.terminal = action
+            if action == "fail":
+                elapsed = record.get("Elapsed")
+                elapsed = f"{elapsed:.2f}" if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool) else None
+                self.record(group, _Failure("FAIL", group, test, elapsed, buffer=state.buffer))
+            else:
+                state.buffer = None
+        elif action in ("pass", "fail") and not test:
+            for key in [key for key in {*self.partial, *self.guards}
+                        if isinstance(key, tuple) and key[:2] == ("test", package)]:
+                self.flush_key(key)
+            group.finished = True
+            if action == "fail":
+                failed_build = record.get("FailedBuild")
+                if isinstance(failed_build, str):
+                    self.flush_key(("build", failed_build))
+                    lines = [line for line in self.builds.get(failed_build, []) if _COMPILER.match(line)]
+                    group.package = failed_build.split(" ", 1)[0]
+                    self.record(group, _Failure("BUILD", group, lines=lines[:BUILD_LINES]))
+                else:
+                    self.package_failed(group)
+
+    def output(self, key, text):
+        parts, overflow = self.partial.get(key, ([], False))
+        pieces = text.split("\n")
+        for index, piece in enumerate(pieces):
+            if index < len(pieces) - 1:
+                line = "".join(parts) + piece
+                parts = []
+                # R-A: never split a logical line; an oversized one is omitted whole.
+                self.line(key, _Note(LONG_LINE) if overflow else line.rstrip("\r"))
+                overflow = False
+            elif piece:
+                if overflow or sum(map(len, parts)) + len(piece) > PARTIAL_LINE_CHARS:
+                    parts, overflow = [], True
+                else:
+                    parts.append(piece)
+        self.partial[key] = (parts, overflow)
+
+    def flush_key(self, key):
+        parts, overflow = self.partial.pop(key, ([], False))
+        if parts or overflow:
+            self.line(key, _Note(LONG_LINE) if overflow else "".join(parts))
+        guard = self.guards.get(key)
+        if guard is not None:
+            for line in guard.flush():
+                self.attribute(key, line)
+
+    def line(self, key, text):
+        for line in self.guard(key).push(text):
+            self.attribute(key, line)
+
+    def attribute(self, key, line):
+        if key[0] == "build":
+            stored = self.builds.setdefault(key[1], [])
+            if len(stored) < 200 and not isinstance(line, _Note):
+                stored.append(line)
+            return
+        _, package, test = key
+        group = self.packages.get(package)
+        if group is None:
+            return
+        if not isinstance(line, _Note):
+            group.watch_timeout(line)
+            self.watch_deadline(line)
+        state = group.test(test) if test else None
+        (state.buffer if state is not None and state.buffer is not None else group.buffer).add(line)
+
+    # Text output -----------------------------------------------------------
+    def text_line(self, line):
+        note = isinstance(line, _Note)
+        if not note:
+            self.watch_deadline(line)
+            for pattern, kind in _MARKERS:
+                match = pattern.match(line)
+                if match:
+                    self.marker = _Failure("FAIL", None, _marker_name(kind, match), lines=[])
+                    self.failures.append(self.marker)
+                    return
+            if self.marker is not None and len(self.marker.lines) < EXCERPT_LINES and not _FRAMING.match(line):
+                self.marker.lines.append(line)
+        group = self.text
+        match = None if note else _GO_STATE.match(line)
+        if match:
+            state = group.test(match[2])
+            if match[1] != "PAUSE":
+                group.current = match[2] if state is not None else None
+            group.build = None
+            return
+        match = None if note else _GO_TERMINAL.match(line)
+        if match:
+            state = group.test(match[2])
+            if state is not None:
+                state.terminal = match[1].lower()
+                if match[1] == "FAIL":
+                    self.record(group, _Failure("FAIL", group, match[2], match[3], buffer=state.buffer))
+                else:
+                    state.buffer = None
+            return
+        match = None if note else _GO_PACKAGE.match(line)
+        if match:
+            self.finish_text(match[1], match[2])
+            return
+        match = None if note else _GO_BUILD.match(line)
+        if match:
+            group.build = (match[1], [])
+            group.current = None
+            return
+        if group.build is not None:
+            if not note and len(group.build[1]) < 200:
+                group.build[1].append(line)
+            return
+        if not note:
+            group.watch_timeout(line)
+        state = group.tests.get(group.current) if group.current else None
+        if state is not None and state.buffer is not None:
+            state.buffer.add(line)
+            return
+        group.buffer.add(line)
+        if not _FRAMING.match(line):
+            self.harness.append(line)
+
+    def finish_text(self, result, package):
+        group = self.text
+        group.package = package
+        group.finished = True
+        if result == "FAIL":
+            if group.build is not None:
+                lines = [line for line in group.build[1] if _COMPILER.match(line)]
+                group.package = group.build[0]
+                self.record(group, _Failure("BUILD", group, lines=lines[:BUILD_LINES]))
+            else:
+                self.package_failed(group)
+        self.text = _Group()
+        self.text_groups.append(self.text)
+
+    def package_failed(self, group):
+        failed = bool(group.failures)
+        if group.timeout:
+            for name in group.timeout:
+                state = group.test(name)
+                if state is not None:
+                    state.terminal = "timeout"
+                    self.record(group, _Failure("TIMEOUT", group, name, buffer=state.buffer, limit=INCOMPLETE_LINES))
+            return
+        if failed:
+            return
+        anchored = group.buffer if group.buffer.anchor else next(
+            (state.buffer for state in group.tests.values()
+             if state.terminal is None and state.buffer is not None and state.buffer.anchor), None)
+        if anchored is not None:
+            self.record(group, _Failure("PANIC", group, buffer=anchored))
+        else:
+            self.record(group, _Failure("PACKAGE", group, buffer=group.buffer))
+
+    def record(self, group, failure):
+        if group is not None:
+            group.failures.append(failure)
+        self.failures.append(failure)
+
+    def watch_deadline(self, line):
+        if "[windows-go-test-exec] inherited command deadline expired" in line:
+            self.deadline_seen = True
+
+    def finish(self):
+        for key in [key for key in {*self.partial, *self.guards} if isinstance(key, tuple)]:
+            self.flush_key(key)
+        for line in self.guard("text").flush():
+            self.text_line(line)
+        failures = list(self.failures)
+        for group in [*self.packages.values(), *self.text_groups]:
+            for name, state in group.tests.items():
+                if state.terminal is None and state.buffer is not None:
+                    failures.append(_Failure("INCOMPLETE", group, name, buffer=state.buffer, limit=INCOMPLETE_LINES))
+        # Leaf rule: a parent whose subtest is listed is not listed separately.
+        named = {(id(failure.group), failure.name) for failure in failures if failure.name and failure.group is not None}
+        result = []
+        for failure in failures:
+            if failure.group is not None and failure.name and any(
+                    key == id(failure.group) and other.startswith(failure.name + "/") for key, other in named):
+                continue
+            result.append(failure)
+        return result
+
+
+def _secret_grams(values):
+    grams = set()
+    for value in values:
+        forms = {value, urllib.parse.quote(value, safe=""), urllib.parse.quote_plus(value)}
+        data = value.encode("utf-8", "replace")
+        for offset in range(3):
+            if data[offset:]:
+                forms.add(base64.b64encode(data[offset:]).decode().rstrip("="))
+                forms.add(base64.urlsafe_b64encode(data[offset:]).decode().rstrip("="))
+        for form in forms:
+            grams.update(form[index:index + CI_SECRET_GRAM] for index in range(len(form) - CI_SECRET_GRAM + 1))
+    return grams
+
+
+def ci_secret_values(environment):
+    """Rule R-B: values of the CI secrets child_environment removes, snapshotted
+    before removal. Values shorter than the match window are ignored."""
+    values = []
+    for key, value in environment.items():
+        upper = key.upper()
+        if not isinstance(value, str) or len(value) < CI_SECRET_GRAM or upper.endswith("_URL"):
+            continue
+        if (upper in {"GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE_TOKEN"} or upper.startswith(("TORTURER_", "HETZNER_"))
+                or (upper.startswith(("GIT_", "SSH_", "ACTIONS_"))
+                    and re.search(r"TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL", upper))):
+            values.append(value)
+    return values
+
+
+def public_failure_report(stream, label, *, redactor=None, secrets=()):
+    """Return bounded, redacted public lines describing a failed Core check."""
+    started = time.monotonic()
+    parser = _Parser()
+    budget_hit = False
+    stream.seek(0)
+    consumed = 0
+    while raw := stream.readline(RECORD_BYTES + 1):
+        consumed += len(raw)
+        if len(raw) > RECORD_BYTES:
+            start = raw[:1]
+            while not raw.endswith(b"\n"):
+                raw = stream.readline(RECORD_BYTES + 1)
+                consumed += len(raw)
+                if not raw:
+                    break
+            parser.long_record(start)
+        else:
+            parser.feed(raw)
+        if consumed > PARSE_BYTES or (parser.lines % 4096 == 0 and time.monotonic() - started > PARSE_SECONDS):
+            budget_hit = True
+            break
+    failures = parser.finish()
+    counts = {}
+    prefix = f"[torturer] {label}: "
+
+    def render(lines):
+        published, withheld, real = [], 0, 0
+        for line in lines:
+            if isinstance(line, _Note):
+                published.append(EXCERPT_PREFIX + line)
+                continue
+            real += 1
+            text = public_excerpt_line(line, redactor, counts)
+            withheld += text == WITHHELD_LINE
+            published.append(EXCERPT_PREFIX + text)
+        return published, real and withheld * 2 > real                          # F4
+
+    listed = failures[:LISTED_FAILURES]
+    harness_size = HARNESS_LINES if failures else HARNESS_LINES_ALONE
+    harness = list(parser.harness)[-harness_size:]
+    if not failures and not harness:
+        return []
+    fixed = 2 + len(listed) + (len(failures) > len(listed)) + (len(harness) + 1 if harness else 0) + 1
+    room = max(0, REPORT_LINES - fixed)
+    entries = []
+    for index, failure in enumerate(listed):
+        header = prefix + failure.header()
+        lines = []
+        if index < DETAILED_FAILURES:
+            lines, withheld = render(failure.excerpt()[:room])
+            if withheld:
+                header, lines = header + " [details withheld]", []
+            room -= len(lines)
+        entries.append([header, *lines])
+    if len(failures) > len(listed):
+        entries.append([prefix + f"... and {len(failures) - len(listed)} more failures"])
+    if harness:
+        lines, withheld = render(harness)
+        title = "harness tail" if failures else "no test failure recognised; harness tail"
+        entries.append([prefix + title + (" [details withheld]" if withheld else ""), *([] if withheld else lines)])
+    grams = _secret_grams(secrets)
+    notice = prefix + "details withheld (matched a CI secret value)"
+    if grams:
+        entries = [[notice] if any(line[index:index + CI_SECRET_GRAM] in grams for line in entry
+                                   for index in range(len(line) - CI_SECRET_GRAM + 1)) else entry
+                   for entry in entries]
+    summary = ([prefix + f"{len(failures)} failures found, details for {min(len(listed), DETAILED_FAILURES)}"]
+               if failures else [])
+    totals = " ".join(f"{key}={counts.get(key, 0)}" for key in ("url", "ip", "host", "key", "opaque", "withheld"))
+    footer = (prefix + f"redaction {totals}; omitted {max(0, len(failures) - DETAILED_FAILURES)} failures, "
+              f"{parser.skipped} oversized records; parsed {parser.lines} lines in {time.monotonic() - started:.1f}s"
+              + ("; parse budget exceeded" if budget_hit else ""))
+    report, size = [], len(footer) + 1
+    for line in summary + [line for entry in entries for line in entry]:
+        if len(report) + 2 > REPORT_LINES or size + len(line) + 1 > REPORT_BYTES - 128:
+            report.append(prefix + "report truncated")
+            break
+        report.append(line)
+        size += len(line) + 1
+    return report + [footer]
+
+
+def failure_report_lines(stream, label, *, redactor=None, secrets=()):
+    """Never let the report change the outcome: any internal error prints one fixed line."""
+    try:
+        return public_failure_report(stream, label, redactor=redactor, secrets=secrets)
+    except (KeyboardInterrupt, InterruptedError):
+        raise
+    except BaseException:
+        return [f"[torturer] {label}: failure details unavailable (reporter error)"]
+
+
+def report_redactor(product, torturer, work_dir, runner_temp, environment):
+    paths = [(product, "<product>"), (torturer, "<torturer>"), (work_dir, "<work>"), (runner_temp, "<runner-temp>"),
+             (environment.get("GITHUB_WORKSPACE"), "<workspace>"), (environment.get("RUNNER_TOOL_CACHE"), "<tool-cache>"),
+             (environment.get("HOME"), "~"), (environment.get("USERPROFILE"), "~")]
+    expanded = []
+    for path, placeholder in paths:
+        if path:
+            expanded.append((str(path), placeholder))
+            try:
+                expanded.append((str(Path(path).resolve()), placeholder))
+            except OSError:
+                pass
+    hosts = []
+    try:
+        text = (product / "core/go.mod").read_text(errors="replace")
+        hosts = re.findall(r"(?m)^\s*(?:require\s+)?([a-z0-9.-]+\.[a-z]{2,})/\S+\s+v", text)
+    except OSError:
+        pass
+    return Redactor(expanded, hosts)
 
 
 def verify_checkout(product: Path, torturer: Path, environment: dict[str, str]) -> None:
@@ -464,6 +1472,10 @@ def main(argv: list[str] | None = None) -> int:
     reason = "CHECKOUT_VERIFICATION"
     token = secrets.token_hex(32)
     print(f"::stop-commands::{token}", flush=True)
+    # Rule R-B: snapshot CI secret values before child_environment removes them.
+    ci_secrets = ci_secret_values(dict(os.environ))
+    report = []
+    cancelled = False
     scenario = stage = None
     details = {}
     previous = {}
@@ -540,9 +1552,17 @@ def main(argv: list[str] | None = None) -> int:
                 if code:
                     details = failure_details(log)
                     reason = details.get("failure_code") or failure_reason(log)
+            except (KeyboardInterrupt, InterruptedError):
+                cancelled = True
+                raise
             finally:
                 if code:
                     scenario, stage = failure_context(log)
+                # Core children hold no credentials or profiles; hosted labels never publish details.
+                if code and not cancelled and args.label in PUBLIC_DETAIL_LABELS:
+                    report = failure_report_lines(
+                        log, args.label, secrets=ci_secrets,
+                        redactor=report_redactor(product, torturer, work_dir, runner_temp, dict(os.environ)))
     except subprocess.TimeoutExpired:
         code = 124
         reason = "COMMAND_TIMEOUT"
@@ -565,6 +1585,9 @@ def main(argv: list[str] | None = None) -> int:
             for key in ("substep", "protocol", "routing_phase"):
                 if key in details:
                     status += f" {key}={details[key]}"
+        if code and code != 130:
+            for line in report:
+                print(line, flush=True)
         print(f"[torturer] {args.label}: {status}", flush=True)
         print(f"::{token}::", flush=True)
     return code if 0 <= code <= 255 else 1

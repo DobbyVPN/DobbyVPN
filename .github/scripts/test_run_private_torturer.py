@@ -1,17 +1,21 @@
 """Exercise the private launcher boundary with real child processes and Git checkouts."""
+import base64
 from contextlib import redirect_stdout, redirect_stderr
+import hashlib
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import urllib.parse
 from unittest.mock import Mock, patch
 
 SYNTHETIC = "test-credential"
@@ -21,7 +25,7 @@ launcher = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(launcher)
 
 
-class PrivateLauncherTests(unittest.TestCase):
+class LauncherFixture(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
@@ -61,9 +65,17 @@ class PrivateLauncherTests(unittest.TestCase):
         lines = stdout.getvalue().splitlines()
         self.assertRegex(lines[0], r"^::stop-commands::[0-9a-f]{64}$")
         self.assertEqual(lines[-1], "::" + lines[0].split("::")[-1] + "::")
-        self.assertEqual(len(lines), 3)
-        self.assertRegex(lines[1], rf"^\[torturer\] {re.escape(label)}: (PASS \([0-9.]+s\)|FAIL \(exit=[0-9-]+, [0-9.]+s, reason=[A-Z_]+\)(?: scenario=functional\.[a-z0-9-]+)?(?: stage=[a-z0-9-]+)?(?: substep=[a-z0-9_-]+)?(?: protocol=[A-Z_]+)?(?: routing_phase=[a-z]+)?)$")
+        if code == 0 or label not in getattr(launcher, "PUBLIC_DETAIL_LABELS", ()):
+            # Hosted labels and passing checks keep exactly the fixed contract.
+            self.assertEqual(len(lines), 3)
+        for line in lines[1:-1]:
+            # A fixed prefix keeps captured text from starting a workflow command.
+            self.assertTrue(line.startswith("[torturer] "), line)
+        self.assertRegex(lines[-2], rf"^\[torturer\] {re.escape(label)}: (PASS \([0-9.]+s\)|FAIL \(exit=[0-9-]+, [0-9.]+s, reason=[A-Z_]+\)(?: scenario=functional\.[a-z0-9-]+)?(?: stage=[a-z0-9-]+)?(?: substep=[a-z0-9_-]+)?(?: protocol=[A-Z_]+)?(?: routing_phase=[a-z]+)?)$")
         return code, stdout.getvalue()
+
+
+class PrivateLauncherTests(LauncherFixture):
 
     def test_bundle_retains_complete_output_and_each_candidate_invocation(self):
         directory = self.runner / "torturer-mini"
@@ -131,51 +143,53 @@ except ValueError as cause:
                 self.assertFalse(marker.exists())
                 self.assertFalse(directory.exists())
 
-    def test_private_test_names_and_adjacent_diagnostics_never_escape(self):
+    def test_failed_test_names_are_published_with_redacted_excerpts(self):
         payload = '\n'.join((
-            json.dumps({"Action": "fail", "Test": "TestFoo", "Package": "/secret/path",
-                        "Output": "synthetic-secret-value ::error::injected"}),
-            "    --- FAIL: TestBar/sub-case_1.2 (0.01s)",
+            json.dumps({"Action": "run", "Package": "core/routing", "Test": "TestFoo"}),
+            json.dumps({"Action": "output", "Package": "core/routing", "Test": "TestFoo",
+                        "Output": "    routing_test.go:42: dial vpn.qzleak-host.ru:443 ::error::injected\n"}),
+            json.dumps({"Action": "fail", "Package": "core/routing", "Test": "TestFoo", "Elapsed": 0.5}),
             "FAIL: test_python (__main__.Suite.test_python)",
+            "Traceback (most recent call last):",
+            '  File "/work/private_suite.py", line 12, in test_python',
+            "    self.assertEqual(private_source_snippet(), 3)",
+            "AssertionError: 2 != 3",
             "Test Case 'TestSwift/test_case' failed (0.002 seconds).",
             "Test Case '-[Suite.Class test_objc]' failed (0.003 seconds).",
-            "synthetic-secret-value", "/secret/path:42: private_source_snippet",
-            "::error::injected", "Traceback (most recent call last):",
+            "::error::injected",
         ))
         code, output = self.invoke(f"print({payload!r}); raise SystemExit(1)")
         self.assertEqual(code, 1)
-        self.assertNotIn("tests=", output)
-        self.assertNotIn("TestFoo", output)
-        self.assertNotIn("test_python", output)
-        for secret in ("synthetic-secret-value", "/secret/path", "private_source_snippet", "::error::", "Traceback", "Suite.Class"):
-            self.assertNotIn(secret, output)
-        self.assertEqual(self.invoke(f"print({payload!r})")[0], 0)
-        self.assertNotIn("tests=", self.invoke(f"print({payload!r})")[1])
+        for name in ("FAIL core/routing TestFoo (0.50s)", "FAIL Suite.test_python", "FAIL TestSwift/test_case",
+                     "FAIL Class.test_objc", "routing_test.go:42: dial [host]:443", 'line 12, in test_python'):
+            self.assertIn(name, output)
+        for private in ("qzleak-host", "private_source_snippet", "\n::error::"):
+            self.assertNotIn(private, output)
+        self.assertEqual(len(self.invoke(f"print({payload!r})")[1].splitlines()), 3)
 
     def test_malformed_failure_names_and_same_line_commands_are_never_reported(self):
-        invalid = ("synthetic-secret-value", "/secret/path", "C:/secret/path", "not_a_test",
+        invalid = ("qz-secret-value", "/secret/path", "C:/secret/path", "not_a_test",
                    "TestFoo: secret", "TestFoo error message", "TestFoo,TestSecret", "TestFoo\n::error::secret",
-                   "TestFoo::error::secret", "TestFoo\x1b[31m", "TestFooλ", "Test" + "x" * 93,
-                   "", None, 42, ["TestSecret"])
-        records = [json.dumps({"Action": "fail", "Test": name}) for name in invalid]
+                   "TestFoo::error::secret", "TestFoo\x1b[31m", "TestFooλ", "Test" + "x" * 121)
+        records = [json.dumps({"Action": "fail", "Package": "core/x", "Test": name}) for name in invalid]
         records.extend((
-            '--- FAIL: TestGo (0.00s) ::error::synthetic-secret-value',
-            'FAIL: test_python (__main__.Suite.test_python) ::error::synthetic-secret-value',
-            "Test Case 'TestSwift' failed (0.001 seconds). ::error::synthetic-secret-value",
-            '{"Action":"fail","Test":"TestJSON"} ::error::synthetic-secret-value',
-            'private/path.go:42: --- FAIL: TestEmbedded (0.00s)',
-            '::error::--- FAIL: TestEmbedded (0.00s)',
-            json.dumps({"Action": "output", "Test": "TestOutput", "Output": "--- FAIL: TestForged (0.00s)"}),
-            json.dumps({"Action": "pass", "Test": "TestPassed"}),
+            json.dumps({"Action": "fail", "Package": "core/x", "Test": None}),
+            json.dumps({"Action": "fail", "Package": "core/x", "Test": 42}),
+            json.dumps({"Action": "fail", "Package": "core/x", "Test": ["TestSecret"]}),
+            json.dumps({"Action": "output", "Package": "core/x", "Test": "TestOutput", "Output": "--- FAIL: TestForged (0.00s)\n"}),
+            json.dumps({"Action": "pass", "Package": "core/x", "Test": "TestPassed"}),
             json.dumps({"Action": "fail", "Package": "/secret/path"}),
             '{broken json}', '[' * 1000,
         ))
         payload = '\n'.join(records)
         code, output = self.invoke(f"print({payload!r}); raise SystemExit(1)")
         self.assertEqual(code, 1)
-        self.assertNotIn("tests=", output)
-        for secret in ("Test", "test_python", "synthetic-secret-value", "/secret/path", "::error::"):
-            self.assertNotIn(secret, output)
+        self.assertIn("FAIL core/x [unnamed test]", output)
+        self.assertIn("[package]", output)
+        for private in ("TestForged", "TestPassed", "TestSecret", "qz-secret-value", "/secret/path",
+                        "TestFoo:", "TestFoo,", "TestFoo error", "\x1b"):
+            self.assertNotIn(private, output)
+        self.assertFalse(any(line.startswith("::error") for line in output.splitlines()))
 
     def test_only_failed_scenario_and_innermost_known_stage_escape(self):
         records = [
@@ -187,13 +201,13 @@ except ValueError as cause:
             {"kind": "dobbyvpn.local_vm.progress", "event": "phase-finish", "phase": "run", "status": "failed"},
         ]
         payload = "\n".join(json.dumps(record) for record in records)
-        code, output = self.invoke(f"print({payload!r}); raise SystemExit(1)")
+        code, output = self.invoke(f"print({payload!r}); raise SystemExit(1)", label="mini")
         self.assertEqual(code, 1)
         self.assertIn(" scenario=functional.core-connection stage=service-ready-pipe\n", output)
         for value in ("synthetic-secret-value", "/secret/path", "::error::", "functional.configure"):
             self.assertNotIn(value, output)
-        self.assertNotIn(" scenario=", self.invoke(f"print({payload!r})")[1])
-        self.assertNotIn(" stage=", self.invoke(f"print({payload!r})")[1])
+        self.assertNotIn(" scenario=", self.invoke(f"print({payload!r})", label="mini")[1])
+        self.assertNotIn(" stage=", self.invoke(f"print({payload!r})", label="mini")[1])
 
     def test_primary_operation_failure_exposes_only_fixed_contract_tokens(self):
         record = {"kind": "dobbyvpn.functional.progress", "event": "operation-error",
@@ -202,13 +216,13 @@ except ValueError as cause:
                   "error": "synthetic-secret-value /secret/path ::error::injected"}
         later = {**record, "code": "CONNECT_FAILED", "routing_phase": "tunneled"}
         payload = "\n".join(json.dumps(item) for item in (record, later))
-        code, output = self.invoke(f"print({payload!r}); raise SystemExit(1)")
+        code, output = self.invoke(f"print({payload!r}); raise SystemExit(1)", label="mini")
         self.assertEqual(code, 1)
         self.assertIn("reason=ROUTING_OBSERVATION_FAILED)", output)
         self.assertIn(" substep=connect protocol=OUTLINE routing_phase=blocked\n", output)
         for secret in ("synthetic-secret-value", "/secret/path", "::error::", "CONNECT_FAILED", "tunneled"):
             self.assertNotIn(secret, output)
-        self.assertNotIn("substep=", self.invoke(f"print({payload!r})")[1])
+        self.assertNotIn("substep=", self.invoke(f"print({payload!r})", label="mini")[1])
 
     def test_failed_scenario_reports_structured_assertion_code_and_protocol(self):
         record = {"kind": "dobbyvpn.functional.progress", "event": "scenario-finish",
@@ -255,15 +269,16 @@ except ValueError as cause:
         payload = "\n".join(records)
         code, output = self.invoke(f"print({payload!r}); raise SystemExit(1)")
         self.assertEqual(code, 1)
-        self.assertNotIn(" scenario=", output)
-        self.assertNotIn(" stage=", output)
+        status = output.splitlines()[-2]
+        self.assertNotIn(" scenario=", status)
+        self.assertNotIn(" stage=", status)
         stream = Mock()
         stream.seek.side_effect = OSError("private file error")
         self.assertEqual(launcher.failure_context(stream), (None, None))
 
     def test_legacy_local_vm_errors_publish_only_allowlisted_stage(self):
         payload = "torturer_runner.local_vm_runtime.LocalVMError: service-start: synthetic-secret-value /secret/path ::error::injected"
-        code, output = self.invoke(f"print({payload!r}); raise SystemExit(1)")
+        code, output = self.invoke(f"print({payload!r}); raise SystemExit(1)", label="mini")
         self.assertEqual(code, 1)
         self.assertIn(" stage=service-start\n", output)
         self.assertNotIn("synthetic-secret-value", output)
@@ -274,7 +289,7 @@ except ValueError as cause:
             with self.subTest(prefix=prefix):
                 payload = ("synthetic-secret-value /secret/path ::error::injected\n"
                            + prefix + "LocalVMError: service-start: invalid command")
-                code, output = self.invoke(f"print({payload!r}); raise SystemExit(1)")
+                code, output = self.invoke(f"print({payload!r}); raise SystemExit(1)", label="mini")
                 self.assertEqual(code, 1)
                 self.assertIn("reason=COMMAND_INVALID) stage=service-start\n", output)
                 for private in ("synthetic-secret-value", "/secret/path", "::error::", "LocalVMError"):
@@ -297,8 +312,10 @@ except ValueError as cause:
                    + "\n" + "private diagnostic\n" * 10000)
         self.assertEqual(launcher.failure_context(io.BytesIO(payload.encode())), ("functional.start-stop-start", None))
 
-    def test_compiler_traceback_secrets_and_workflow_commands_never_escape(self):
-        payload = 'compiler private_file.go:42: private_source_snippet\nTraceback (most recent call last):\nsynthetic-secret-value\n::error::injected\n::set-output name=leak::private'
+    def test_compiler_traceback_and_workflow_commands_are_filtered_and_raw_log_keeps_all(self):
+        payload = ('compiler private_file.go:42: undefined: qzHelper\nTraceback (most recent call last):\n'
+                   '  File "/w/private_tool.py", line 9, in run\n    private_source_snippet(token)\nRuntimeError: boom\n'
+                   '::error::injected\n::set-output name=leak::private')
         script = f'''import os,sys
 print({payload!r})
 print({payload!r},file=sys.stderr)
@@ -308,8 +325,10 @@ raise SystemExit(7)
 '''
         code, output = self.invoke(script)
         self.assertEqual(code, 7)
+        self.assertIn("private_file.go:42: undefined: qzHelper", output)
+        self.assertIn('line 9, in run', output)
         self.assertNotIn("private_source_snippet", output)
-        self.assertNotIn("synthetic-secret-value", output)
+        self.assertFalse(any(line.startswith("::") for line in output.splitlines()[1:-1]))
         logs = list(self.runner.glob("torturer-logs-*/raw.log"))
         self.assertEqual(len(logs), 1)
         if os.name != "nt":
@@ -359,9 +378,10 @@ assert subprocess.run(['git','config','--local','--get-regexp','extraheader'], c
             with self.subTest(reason=reason):
                 code, output = self.invoke(f"print({diagnostic!r}); raise SystemExit(1)")
                 self.assertEqual(code, 1)
-                self.assertIn(f"reason={reason}", output)
-                self.assertNotIn("private", output)
-                self.assertNotIn("INVENTED_PRIVATE_CODE", output)
+                status = output.splitlines()[-2]
+                self.assertIn(f"reason={reason}", status)
+                self.assertNotIn("private", status)
+                self.assertNotIn("INVENTED_PRIVATE_CODE", status)
 
     @unittest.skipIf(os.name == "nt", "POSIX log path replacement")
     def test_reason_uses_retained_descriptor_after_child_replaces_log_with_fifo(self):
@@ -376,7 +396,8 @@ raise SystemExit(1)
 ''')
         self.assertEqual(code, 1)
         self.assertIn("reason=MISSING_JAVA", output)
-        self.assertNotIn("TestRetainedDescriptor", output)
+        # Names come from the retained descriptor, not the replaced pathname.
+        self.assertIn("FAIL TestRetainedDescriptor (0.00s)", output)
 
     def test_child_deadline_is_bounded_and_preserves_a_shorter_job_budget(self):
         for remaining in (5, 600):
@@ -422,7 +443,11 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
                 if case == "checkout": (self.private / "saved-git").rename(self.private / ".git")
 
     def test_timeout_and_start_failure_are_sanitized(self):
-        self.assertEqual(self.invoke("import time; print('private timeout'); time.sleep(10)", timeout=1)[0], 124)
+        code, output = self.invoke("import time; print('waiting for vpn.qztimeout-host.ru', flush=True); time.sleep(10)", timeout=1)
+        self.assertEqual(code, 124)
+        self.assertIn("waiting for [host]", output)
+        self.assertNotIn("qztimeout-host", output)
+        self.assertLessEqual(len(output.splitlines()), 302)
         with patch.object(launcher.subprocess, "Popen", side_effect=OSError("secret start failure")):
             self.assertEqual(self.invoke("pass")[0], 2)
 
@@ -622,6 +647,593 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
         child = launcher.child_environment(self.environment, "hetzner-up", self.runner)
         self.assertEqual(child["HETZNER_API_TOKEN"], SYNTHETIC)
         self.assertNotIn("TORTURER_READ_KEY", child)
+
+
+def event(action, test=None, output=None, package="core/x", **extra):
+    record = {"Action": action, "Package": package}
+    if test is not None:
+        record["Test"] = test
+    if output is not None:
+        record["Output"] = output
+    record.update(extra)
+    return json.dumps(record)
+
+
+def go_json_test(name, lines, *, package="core/x", result="fail", elapsed=0.42):
+    """Events of one Go test as `go test -json` reports them."""
+    events = [event("run", name, package=package), event("output", name, f"=== RUN   {name}\n", package)]
+    events += [event("output", name, line + "\n", package) for line in lines]
+    if result:
+        events.append(event("output", name, f"--- {result.upper()}: {name} ({elapsed:.2f}s)\n", package))
+        events.append(event(result, name, package=package, Elapsed=elapsed))
+    return events
+
+
+def fragments(value, size=6):
+    value = str(value)
+    if len(value) <= size:
+        return {value}
+    return {value[index:index + size] for index in range(len(value) - size + 1)}
+
+
+WIREGUARD_KEY = base64.b64encode(bytes(range(7, 39))).decode()           # 44 characters with '='
+REALITY_KEY = base64.urlsafe_b64encode(bytes(range(91, 123))).decode().rstrip("=")  # 43 characters
+SUBSCRIPTION = base64.b64encode(("\n".join(
+    f"vless://5e0c{index:04d}-9a1b-4c2d-8e3f-a0b1c2d3e4f5@qzsub{index}-host.ru:443?pbk={REALITY_KEY}#node{index}"
+    for index in range(3)) + "\n").encode()).decode()
+SUBSCRIPTION_LINES = [SUBSCRIPTION[index:index + 76] for index in range(0, 76 * 3, 76)]
+PEM_BODY = [base64.b64encode(bytes((index * 7 + offset * 13) % 256 for offset in range(48))).decode() for index in range(3)]
+OPENSSH_BODY = ["b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW",
+                "QyNTUxOQAAACBqZXJhbmRvbXF6b3BlbnNzaGJvZHl2YWx1ZTEyMzQ1Njc4OTBhYmNkZWZn"]
+HETZNER_TOKEN = "Zq7Rk2Lm9Xc4Vb8Nt1Hy6Jp3Wd5Fs0Ge" * 2
+VMESS = base64.b64encode(json.dumps({"add": "qzvmess-host.com", "id": "0d9c7b6a-5f4e-4d3c-9b2a-1f0e9d8c7b6a",
+                                     "port": 443, "ps": "qzvmessname"}).encode()).decode()
+SS_USERINFO = base64.urlsafe_b64encode(b"chacha20-ietf-poly1305:qzSsPassword9").decode().rstrip("=")
+GITHUB_STYLE_TOKEN = "ghp_Qz12ab34CD56ef78GH90ij12KL34mn56OP78"
+
+# Each form is (lines a failing test prints, secret parts that must not appear).
+SECRET_FORMS = {
+    "https link": (["source=https://sub.qzvpn-host.ru/api/v1/client/subscribe?token=QzTokVal8812xx"],
+                   ["qzvpn-host", "QzTokVal8812xx", "client/subscribe"]),
+    "http link": (["fetch http://qzplain-host.net:8080/path/qzsecretpath failed"], ["qzplain-host", "qzsecretpath"]),
+    "vless link": ([f"vless://3f1c9a2e-5b7d-4e8f-9a0b-1c2d3e4f5a6b@95.216.10.20:443?security=reality&pbk={REALITY_KEY}&sid=a1b2c3d4e5f60718#qzname"],
+                   ["3f1c9a2e-5b7d", "95.216.10.20", REALITY_KEY, "a1b2c3d4e5f60718", "qzname"]),
+    "vmess link": ([f"vmess://{VMESS}"], [VMESS]),
+    "trojan link": (["trojan://qzTrjPass77@qztrj-host.org:443"], ["qzTrjPass77", "qztrj-host"]),
+    "shadowsocks link": ([f"ss://{SS_USERINFO}@1.2.3.4:8388#qztag"], [SS_USERINFO, "1.2.3.4", "qztag"]),
+    "ssconf link": (["ssconf://qzsscf-host.com/qzkeyfile.json"], ["qzsscf-host", "qzkeyfile"]),
+    "hysteria2 link": (["hysteria2://qzHyPass@qzhy-host.net:443/?sni=qzsni-name.com"], ["qzHyPass", "qzhy-host", "qzsni-name"]),
+    "hy2 link": (["hy2://qzHy2Pass@203.0.114.9:443"], ["qzHy2Pass", "203.0.114.9"]),
+    "tuic link": (["tuic://7a6b5c4d-3e2f-4a1b-9c8d-7e6f5a4b3c2d:qzTuicPw@qztuic-host.net:443"], ["7a6b5c4d-3e2f", "qzTuicPw", "qztuic-host"]),
+    "socks5 link": (["proxy socks5://qzuser:qzSocksPw@qzsocks-host.com:1080 refused"], ["qzSocksPw", "qzsocks-host"]),
+    "trusttunnel link": (["tt://qzTtUser:qzTtPw@qztt-host.com:443"], ["qzTtUser", "qzTtPw", "qztt-host"]),
+    "wireguard link": ([f"wireguard://{WIREGUARD_KEY}@qzwg-host.com:51820"], [WIREGUARD_KEY, "qzwg-host"]),
+    "json escaped link": (['{"url":"https:\\/\\/qzjson-host.com\\/sub?token=qzJsonTok55"}'], ["qzjson-host", "qzJsonTok55"]),
+    "unicode escaped query": (["got https://qzamp-host.com/s?a=1\\u0026token=qzAmpTok66"], ["qzamp-host", "qzAmpTok66"]),
+    "go quoted link": (['got "https://qzquote-host.com/x?token=qzQuoteTok7", want ""'], ["qzquote-host", "qzQuoteTok7"]),
+    "percent encoded link": (["link=https%3A%2F%2Fqzpct-host.com%2Fsub%3Ftoken%3DqzPctTok88"], ["qzpct-host", "qzPctTok88"]),
+    "subscription body": (SUBSCRIPTION_LINES, SUBSCRIPTION_LINES),
+    "wireguard key": ([f"private key {WIREGUARD_KEY} rejected"], [WIREGUARD_KEY]),
+    "reality key": ([f"public {REALITY_KEY} mismatch"], [REALITY_KEY]),
+    "short id": (["short a1b2c3d4e5f60718 rejected"], ["a1b2c3d4e5f60718"]),
+    "uuid": (["client 3f1c9a2e-5b7d-4e8f-9a0b-1c2d3e4f5a6b unknown"], ["3f1c9a2e-5b7d-4e8f-9a0b-1c2d3e4f5a6b"]),
+    "jwt": (["bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJxeiJ9.qzSigPart1234567 expired"], ["eyJhbGciOiJIUzI1NiJ9", "qzSigPart1234567"]),
+    "github token": ([f"using {GITHUB_STYLE_TOKEN} now"], [GITHUB_STYLE_TOKEN]),
+    "hetzner token": ([f"api {HETZNER_TOKEN} denied"], [HETZNER_TOKEN]),
+    "token after an unlisted key": ([f"settings={HETZNER_TOKEN[:40]}"], [HETZNER_TOKEN[:40]]),
+    "authorization header": (["Authorization: Bearer qzBearerTok99"], ["qzBearerTok99"]),
+    "password assignment": (["password=qzPwValue1 retry"], ["qzPwValue1"]),
+    "json password": (['{"password": "qzPwJson2"}'], ["qzPwJson2"]),
+    "toml password": (['password = "qzPwToml3"'], ["qzPwToml3"]),
+    "yaml uuid": (["uuid: qzYamlUuidVal4"], ["qzYamlUuidVal4"]),
+    "cli token": (["run --token=qzCliTok5 --verbose"], ["qzCliTok5"]),
+    "pem private key": (["-----BEGIN PRIVATE KEY-----", *PEM_BODY, "-----END PRIVATE KEY-----", "after pem"], PEM_BODY),
+    "openssh private key": (["-----BEGIN OPENSSH PRIVATE KEY-----", *OPENSSH_BODY, "-----END OPENSSH PRIVATE KEY-----"], OPENSSH_BODY),
+    "ssh public key": (["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIQzSshPubKeyBody0123456789abcdefXYZ qz@laptop"],
+                       ["AAAAC3NzaC1lZDI1NTE5AAAAIQzSshPubKeyBody"]),
+    "public ipv4": (["dial 95.216.10.20 failed"], ["95.216.10.20"]),
+    "public ipv4 with port": (["resolver 8.8.8.8:53 timeout"], ["8.8.8.8"]),
+    "full ipv6": (["peer 2a01:04f8:0c17:1a2b:0000:0000:0000:0001 down"], ["2a01:04f8:0c17:1a2b"]),
+    "compressed ipv6": (["peer 2a01:4f8:c17:1a2b::1 down"], ["2a01:4f8:c17:1a2b"]),
+    "bracketed ipv6": (["dial [2a01:4f8::1]:443 refused"], ["2a01:4f8::1"]),
+    "mapped public ipv6": (["peer ::ffff:95.216.10.21 down"], ["95.216.10.21"]),
+    "hostname with port": (["dial vpn.qzprovider.ru:443 refused"], ["qzprovider"]),
+    "uppercase hostname": (["lookup VPN.QZPROVIDER.COM failed"], ["QZPROVIDER"]),
+    "capitalised suffix": (["lookup customer-token.Com: no such host"], ["customer-token"]),
+    "trailing dot fqdn": (["lookup qzfqdn-host.net. failed"], ["qzfqdn-host"]),
+    "punycode host": (["lookup qzidn.xn--p1ai failed"], ["qzidn"]),
+    "email": (["owner qzuser@qzmail-host.com"], ["qzuser", "qzmail-host"]),
+    "userinfo": (["dial qzui:qzUiPass@qzui-host.com:443"], ["qzUiPass", "qzui-host"]),
+}
+
+OVERSIZED_SCRIPT = r'''import json,sys
+w=sys.stdout.write
+def ev(a,t=None,o=None,**x):
+    r={"Action":a,"Package":"core/x"}
+    if t: r["Test"]=t
+    if o is not None: r["Output"]=o
+    r.update(x); w(json.dumps(r)+"\n")
+ev("run","TestHuge")
+for i in range(200000): ev("output","TestHuge",f"    huge_test.go:1: line {i}\n")
+ev("output","TestHuge","    huge_test.go:2: " + "x"*(2*1024*1024) + "\n")
+ev("fail","TestHuge",Elapsed=1.0)
+for n in range(120):
+    ev("run",f"TestMany{n:03d}"); ev("output",f"TestMany{n:03d}","    many_test.go:9: "+"word "*80+"\n"); ev("fail",f"TestMany{n:03d}",Elapsed=0.1)
+ev("fail",Elapsed=9.0)
+sys.stdout.flush()
+raise SystemExit(1)
+'''
+
+REAL_GO_TESTS = '''package realgo
+
+import (
+    "testing"
+    "time"
+)
+
+func TestRealFail(t *testing.T) { t.Errorf("dial 95.216.10.20:443 for vpn.qzreal-host.ru: refused") }
+
+func TestRealTable(t *testing.T) {
+    t.Run("vless://qzuser@95.216.10.21:443", func(t *testing.T) { t.Error("bad link") })
+    t.Run("plain_case", func(t *testing.T) {})
+}
+
+func TestRealPanic(t *testing.T) {
+    var value *int
+    _ = *value
+}
+
+func TestRealHang(t *testing.T) { time.Sleep(time.Minute) }
+'''
+
+
+class PublicFailureDetailsTests(LauncherFixture):
+    def publish(self, lines, *, code=1, label="go-native-runtime", environment=None, timeout=15, before_exit=""):
+        data = self.root / f"fixture-{len(list(self.root.glob('fixture-*')))}.bin"
+        payload = lines if isinstance(lines, bytes) else ("\n".join(lines) + "\n").encode()
+        data.write_bytes(payload)
+        script = (f"import sys,time; sys.stdout.buffer.write(open({str(data)!r},'rb').read()); sys.stdout.flush(); "
+                  f"{before_exit}raise SystemExit({code})")
+        result, output = self.invoke(script, label=label, environment=environment, timeout=timeout)
+        return result, output, output.splitlines()[1:-2]
+
+    def assertNoFragments(self, output, secret, size=6):
+        found = sorted(fragment for fragment in fragments(secret, size) if fragment in output)
+        self.assertEqual(found, [], f"fragments of {secret!r} were published")
+
+    def raw_log(self):
+        log, = self.runner.glob("torturer-logs-*/raw.log")
+        return log.read_text(errors="replace")
+
+    def test_go_json_failing_test_publishes_name_and_tail(self):
+        lines = [f"    session_test.go:{index}: step {index} ok" for index in range(40)]
+        lines.append('    session_test.go:99: status = "stopping", want "stopped"')
+        code, output, details = self.publish([event("start"), *go_json_test("TestStartStop", lines),
+                                              event("output", output="FAIL\tcore/x\t0.5s\n"), event("fail", Elapsed=0.5)])
+        self.assertEqual(code, 1)
+        self.assertIn("[torturer] go-native-runtime: FAIL core/x TestStartStop (0.42s)", details)
+        excerpt = [line for line in details if line.startswith("[torturer]   | ")]
+        self.assertEqual(excerpt[-1], '[torturer]   |     session_test.go:99: status = "stopping", want "stopped"')
+        self.assertIn("earlier lines omitted", output)
+        self.assertNotIn("step 0 ok", output)
+        self.assertLessEqual(len(excerpt), 26)
+        self.assertNotIn("=== RUN", output)
+        self.assertNotIn("--- FAIL", output)
+        self.assertEqual(details[0], "[torturer] go-native-runtime: 1 failures found, details for 1")
+
+    def test_go_text_failing_test_publishes_name_and_tail(self):
+        code, output, details = self.publish([
+            "[source-checks] $ go test -v -count=1 ./x", "=== RUN   TestParA", "=== PAUSE TestParA",
+            "=== RUN   TestParB", "=== PAUSE TestParB", "=== CONT  TestParA", "    p_test.go:3: a1",
+            "=== CONT  TestParB", "    p_test.go:4: b1", "    p_test.go:4: b2", "--- PASS: TestParB (0.01s)",
+            "=== NAME  TestParA", "    p_test.go:3: a-fail", "--- FAIL: TestParA (0.02s)", "FAIL",
+            "FAIL\tcore/x\t0.184s", "FAIL"])
+        self.assertEqual(code, 1)
+        self.assertIn("[torturer] go-native-runtime: FAIL core/x TestParA (0.02s)", details)
+        self.assertIn("[torturer]   |     p_test.go:3: a1", details)
+        self.assertIn("[torturer]   |     p_test.go:3: a-fail", details)
+        published = "\n".join(details)
+        self.assertNotIn("b1", published)
+        self.assertNotIn("TestParB", published)
+
+    def test_failing_subtest_reports_leaf_and_hides_data_bearing_name(self):
+        name = f"TestParse/vless://3f1c9a2e-5b7d-4e8f-9a0b-1c2d3e4f5a6b@95.216.10.20:443?pbk={REALITY_KEY}#n"
+        events = [event("run", "TestParse"), event("output", "TestParse", "=== RUN   TestParse\n")]
+        events += go_json_test("TestParse/valid_case", [], result="pass")
+        events += go_json_test(name, ["    parse_test.go:30: rejected"])
+        events += [event("output", "TestParse", "--- FAIL: TestParse (0.42s)\n"), event("fail", "TestParse", Elapsed=0.42)]
+        code, output, details = self.publish(events)
+        self.assertIn("[torturer] go-native-runtime: FAIL core/x TestParse/<subtest-2> (0.42s)", details)
+        self.assertFalse(any(line.endswith(" TestParse (0.42s)") for line in details))
+        for secret in ("3f1c9a2e", "95.216.10.20", REALITY_KEY, "vless"):
+            self.assertNoFragments(output, secret)
+
+    def test_data_bearing_subtest_names_get_stable_ordinals(self):
+        # R-C: table cases named after data show their table position, never a redacted name.
+        children = ["valid_case", "https://qzsub-host.ru/s?token=qzTok1", "95.216.10.20:443", "192.168.1.1",
+                    "qzcase-host.ru", "example.com", "token_" + HETZNER_TOKEN[:24], "short_name"]
+        events = [event("run", "TestTable")]
+        for child in children:
+            events += go_json_test(f"TestTable/{child}", ["    table_test.go:9: mismatch"],
+                                   result="pass" if child == "valid_case" else "fail")
+        events.append(event("fail", "TestTable", Elapsed=0.42))
+        text = ["=== RUN   TestText", *[f"=== RUN   TestText/{child}" for child in children[:3]],
+                "--- FAIL: TestText (0.00s)", "    --- PASS: TestText/valid_case (0.00s)",
+                f"    --- FAIL: TestText/{children[1]} (0.00s)", f"    --- FAIL: TestText/{children[2]} (0.00s)",
+                "FAIL\tcore/y\t0.1s"]
+        code, output, details = self.publish(events + text)
+        headers = [line for line in details if " FAIL " in line]
+        self.assertEqual(headers, [
+            "[torturer] go-native-runtime: FAIL core/x TestTable/<subtest-2> (0.42s)",
+            "[torturer] go-native-runtime: FAIL core/x TestTable/<subtest-3> (0.42s)",
+            "[torturer] go-native-runtime: FAIL core/x TestTable/<subtest-4> (0.42s)",
+            "[torturer] go-native-runtime: FAIL core/x TestTable/<subtest-5> (0.42s)",
+            "[torturer] go-native-runtime: FAIL core/x TestTable/<subtest-6> (0.42s)",
+            "[torturer] go-native-runtime: FAIL core/x TestTable/<subtest-7> (0.42s)",
+            "[torturer] go-native-runtime: FAIL core/x TestTable/short_name (0.42s)",
+            "[torturer] go-native-runtime: FAIL core/y TestText/<subtest-2> (0.00s)",
+            "[torturer] go-native-runtime: FAIL core/y TestText/<subtest-3> (0.00s)",
+        ])
+        for secret in ("qzsub-host", "qzTok1", "95.216.10.20", "192.168.1.1", "qzcase-host", HETZNER_TOKEN[:24]):
+            self.assertNoFragments(output, secret)
+
+    def test_panic_inside_test_shows_panic_head_and_first_goroutine_only(self):
+        lines = ["    engine_test.go:10: starting", "panic: runtime error: invalid memory address or nil pointer dereference",
+                 "[signal SIGSEGV: segmentation violation code=0x2 addr=0x0 pc=0x102a602c4]", "",
+                 "goroutine 42 [running]:", "core/x.(*Engine).Close(...)", "\t/w/core/x/engine.go:211 +0x1c",
+                 "core/x.TestClose(0x4c6511fe6248?)", "\t/w/core/x/engine_test.go:12 +0x4", ""]
+        for number in range(30):
+            lines += [f"goroutine {100 + number} [select]:", f"core/x.worker{number}()", "\t/w/core/x/worker.go:5 +0x10", ""]
+        code, output, details = self.publish(go_json_test("TestClose", lines))
+        self.assertIn("[torturer] go-native-runtime: FAIL core/x TestClose (0.42s)", details)
+        self.assertIn("[torturer]   | panic: runtime error: invalid memory address or nil pointer dereference", details)
+        self.assertIn("[torturer]   | goroutine 42 [running]:", details)
+        self.assertIn("[torturer]   |   /w/core/x/engine.go:211 +0x1c", details)
+        self.assertIn("other goroutines omitted", output)
+        self.assertNotIn("goroutine 101 [", output)
+
+    def test_panic_outside_any_test_is_package_panic(self):
+        code, output, details = self.publish([
+            event("start"), event("output", output="panic: init failed: missing fixture\n"),
+            event("output", output="\n"), event("output", output="goroutine 1 [running]:\n"),
+            event("output", output="core/x.init.0()\n"), event("output", output="FAIL\tcore/x\t0.01s\n"),
+            event("fail", Elapsed=0.01)], code=1)
+        self.assertIn("[torturer] go-native-runtime: PANIC core/x (no test name)", details)
+        self.assertIn("[torturer]   | panic: init failed: missing fixture", details)
+
+    def test_go_timeout_names_running_tests(self):
+        events = go_json_test("TestOther", ["    other_test.go:4: waiting"], result=None)
+        events += go_json_test("TestHang", ["panic: test timed out after 2m0s", "\trunning tests:",
+                                            "\t\tTestHang (2m0s)", "\t\tTestOther (1m59s)", "",
+                                            "goroutine 35 [running]:", "testing.(*M).startAlarm.func1()"], result=None)
+        events += [event("output", output="FAIL\tcore/x\t120.1s\n"), event("fail", Elapsed=120.1)]
+        code, output, details = self.publish(events)
+        self.assertIn("[torturer] go-native-runtime: TIMEOUT core/x TestHang", details)
+        self.assertIn("[torturer] go-native-runtime: TIMEOUT core/x TestOther", details)
+        self.assertIn("[torturer]   | panic: test timed out after 2m0s", details)
+        self.assertNotIn("INCOMPLETE", output)
+
+    def test_launcher_deadline_reports_incomplete_tests_from_partial_log(self):
+        lines = [event("start"), *go_json_test("TestFast", [], result="pass"),
+                 *go_json_test("TestSlow", ["    slow_test.go:8: waiting for 95.216.10.20"], result=None)]
+        code, output, details = self.publish(lines, code=0, timeout=1, before_exit="time.sleep(30); ")
+        self.assertEqual(code, 124)
+        self.assertIn("[torturer] go-native-runtime: INCOMPLETE core/x TestSlow", details)
+        self.assertIn("[torturer]   |     slow_test.go:8: waiting for [ip]", details)
+        self.assertNotIn("TestFast", output)
+        self.assertIn("reason=COMMAND_TIMEOUT", output.splitlines()[-2])
+
+    def test_windows_exec_wrapper_deadline_is_recognised(self):
+        lines = [*go_json_test("TestWindowsCacheRefresh", ["    cache_test.go:88: refreshing"], result=None),
+                 "[windows-go-test-exec] inherited command deadline expired; Go test child was terminated after 12.0 seconds",
+                 "Traceback (most recent call last):",
+                 '  File "C:\\a\\torturer\\source_tests\\windows_go_test_exec.py", line 67, in main',
+                 "    result = subprocess.run(", "             ^^^^^^^^^^^^^^^",
+                 "subprocess.TimeoutExpired: Command '['x.test.exe']' timed out after 12 seconds"]
+        code, output, details = self.publish(lines, code=124, label="windows-mutations")
+        self.assertIn("[torturer] windows-mutations: INCOMPLETE core/x TestWindowsCacheRefresh", details)
+        self.assertIn("inherited command deadline expired", output)
+        self.assertIn('windows_go_test_exec.py", line 67, in main', output)
+        self.assertNotIn("subprocess.run(", output)
+        self.assertNotIn("^^^", output)
+
+    def test_build_failure_json_and_text(self):
+        build = "core/b [core/b.test]"
+        json_lines = [json.dumps({"ImportPath": "", "Action": "build-output", "Output": "WORK=/tmp/go-build1\n"}),
+                      json.dumps({"ImportPath": build, "Action": "build-output",
+                                  "Output": "cat >/tmp/go-build1/b123/importcfg << 'EOF' # internal\n# import config\npackagefile testing=/x/testing.a\nEOF\n"}),
+                      json.dumps({"ImportPath": build, "Action": "build-output", "Output": "cd /w/core/b\n"}),
+                      json.dumps({"ImportPath": build, "Action": "build-output", "Output": "/usr/local/go/pkg/tool/darwin_arm64/compile -o $WORK/b123/_pkg_.a\n"}),
+                      json.dumps({"ImportPath": build, "Action": "build-output", "Output": "# core/b [core/b.test]\n"}),
+                      json.dumps({"ImportPath": build, "Action": "build-output", "Output": "./b_test.go:3:31: declared and not used: x\n"}),
+                      json.dumps({"ImportPath": build, "Action": "build-fail"}),
+                      event("start", package="core/b"), event("output", output="FAIL\tcore/b [build failed]\n", package="core/b"),
+                      event("fail", package="core/b", Elapsed=0, FailedBuild=build)]
+        text_lines = ["# core/c [core/c.test]", "./c_test.go:7:2: undefined: helper",
+                      "FAIL\tcore/c [build failed]", "FAIL"]
+        code, output, details = self.publish(json_lines + text_lines)
+        self.assertIn("[torturer] go-native-runtime: BUILD core/b", details)
+        self.assertIn("[torturer]   | ./b_test.go:3:31: declared and not used: x", details)
+        self.assertIn("[torturer] go-native-runtime: BUILD core/c", details)
+        self.assertIn("[torturer]   | ./c_test.go:7:2: undefined: helper", details)
+        for trace in ("importcfg", "packagefile", "WORK=", "/pkg/tool/", "cd /w"):
+            self.assertNotIn(trace, output)
+
+    def test_race_report_head_is_kept(self):
+        lines = ["==================", "WARNING: DATA RACE", "Write at 0x00c000123456 by goroutine 7:",
+                 "  core/x.(*Cache).Set()", "      /w/core/x/cache.go:40 +0x64", "",
+                 "Previous read at 0x00c000123456 by goroutine 8:", "  core/x.(*Cache).Get()", "==================",
+                 *[f"    cache_test.go:{index}: iteration" for index in range(40)],
+                 "    testing.go:1490: race detected during execution of test"]
+        code, output, details = self.publish(go_json_test("TestCacheRace", lines))
+        self.assertIn("[torturer] go-native-runtime: FAIL core/x TestCacheRace (0.42s)", details)
+        self.assertIn("[torturer]   | WARNING: DATA RACE", details)
+        self.assertIn("[torturer]   | Write at 0x00c000123456 by goroutine 7:", details)
+        self.assertIn("[torturer]   |     testing.go:1490: race detected during execution of test", details)
+
+    def test_package_failure_without_failing_test(self):
+        code, output, details = self.publish([*go_json_test("TestA", [], result="pass"),
+                                              event("output", output="setup: fixture missing, exiting\n"),
+                                              event("output", output="FAIL\tcore/x\t0.02s\n"), event("fail", Elapsed=0.02)])
+        self.assertIn("[torturer] go-native-runtime: PACKAGE core/x", details)
+        self.assertIn("[torturer]   | setup: fixture missing, exiting", details)
+
+    def test_every_secret_form_is_redacted_in_public_output_but_kept_in_raw_log(self):
+        for name, (lines, secrets_) in SECRET_FORMS.items():
+            with self.subTest(form=name):
+                for log in self.runner.glob("torturer-logs-*"):
+                    shutil.rmtree(log)
+                code, output, details = self.publish(go_json_test("TestSecretForm", [f"    form_test.go:7: {line}" for line in lines]))
+                self.assertIn("FAIL core/x TestSecretForm", output)
+                raw = "\n".join(json.loads(record).get("Output", "") for record in self.raw_log().splitlines())
+                for secret in secrets_:
+                    self.assertNoFragments(output, secret)
+                    self.assertIn(secret, raw)
+        code, output, _ = self.publish(go_json_test("TestZoned", ["    zone_test.go:3: link fe80::1%eth0 up"]))
+        self.assertIn("link fe80::1%eth0 up", output)
+
+    def test_operational_text_survives_redaction(self):
+        kept = ("TestWindowsUnderlyingDNSWithNetworkGuard", "core/sessionapi/runtime/internal", "routing_test.go:42",
+                "<torturer>/source_tests/checks.py:702", "source_tests/windows_go_test_exec",
+                "/Applications/DobbyVPN.app/Contents", "errors_test.go", "context.DeadlineExceeded", "net.OpError",
+                "java.io.IOException", "version 1.26.10", "127.0.0.1:8080", "[::1]:53", "10.0.0.2/24", "198.18.0.1",
+                "example.com", "api.test", "0xc000123456", "12:30:45", "duration=1.5s", "+0x1c", "fe80::1%eth0",
+                "connection refused", "got 3, want 4", "exit status 1", "testing.tRunner(0xc000123456, 0x1)")
+        for text in kept:
+            with self.subTest(text=text):
+                self.assertEqual(launcher.redact_line(text)[0], text)
+
+    def test_ported_product_redaction_cases(self):
+        # core/log/redact_test.go TestRedactText. Differences are deliberate:
+        # typed placeholders, kept schemes, kept private/special/reserved
+        # addresses (decision D2), kept file names and secret-looking keys.
+        cases = (
+            ("Loading subscription revision=104 source=https://example.test/sub?token=SYNTHETIC_SECRET&id=7",
+             "Loading subscription revision=104 source=https://[url]"),
+            ("peer=2001:db8::", "peer=2001:db8::"), ("peer=fe80::1.", "peer=fe80::1."), ("peer=3fff::1", "peer=[ip]"),
+            ("peer=[fe80::1]:443", "peer=[fe80::1]:443"), ("loopback ::1", "loopback ::1"),
+            ("link-local fe80::1%eth0", "link-local fe80::1%eth0"), ("[fe80::1%eth0]:443", "[fe80::1%eth0]:443"),
+            ("tcp:10.20.30.40:443", "tcp:10.20.30.40:443"), ("tcp:95.216.10.20:443", "tcp:[ip]:443"),
+            ("server=tunnel.example.net:443", "server=tunnel.example.net:443"),
+            ("server=tunnel.qz-provider.net:443", "server=[host]:443"),
+            ("server=tunnel.example.xn--p1ai:443", "server=[host]:443"),
+            ("server=tunnel.example.XN--P1AI:443", "server=[host]:443"), ("mac=aa:bb:cc:dd:ee:ff", "mac=[mac]"),
+            ("lookup customer-token.Com: no such host (DNS_ERROR)", "lookup [host]: no such host (DNS_ERROR)"),
+            ("TLS x509: certificate is valid for cert-secret.Org, not customer-token.Com (TLS_ERROR)",
+             "TLS x509: certificate is valid for [host], not [host] (TLS_ERROR)"),
+            ("server=customer-token.COM:443", "server=[host]:443"),
+            ("net.OpError: lookup customer-token.Com: no such host (DNS_ERROR)",
+             "net.OpError: lookup [host]: no such host (DNS_ERROR)"),
+            ("net.Error java.lang.Exception pkg.IOError", "net.Error java.lang.Exception pkg.IOError"),
+            ("net.OpError: dial tcp: connection refused", "net.OpError: dial tcp: connection refused"),
+            ("java.net.UnknownHostException", "java.net.UnknownHostException"),
+            ("java.io.IOException", "java.io.IOException"),
+            ("javax.net.ssl.SSLHandshakeException", "javax.net.ssl.SSLHandshakeException"),
+            ("12:30:45", "12:30:45"), ("ratio 1:2:3", "ratio 1:2:3"), ("version 1.26.10", "version 1.26.10"),
+            ("duration=1.5s", "duration=1.5s"), ("config.json", "config.json"),
+            ("phase=connect generation=2 session=abc123", "phase=connect generation=2 session=[secret]"),
+            ("mapped ::ffff:192.168.0.1", "mapped ::ffff:192.168.0.1"), ("mapped ::ffff:95.216.10.20", "mapped [ip]"),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(launcher.redact_line(text)[0], expected)
+
+    def test_long_logical_line_is_redacted_whole_before_it_is_cut(self):
+        # R-A: a secret that starts before the 240-character cut must not leave its prefix.
+        pad = "    cut_test.go:5: " + "context " * 27
+        secrets_ = {"github token": GITHUB_STYLE_TOKEN, "opaque key": WIREGUARD_KEY, "public ip": "95.216.10.20",
+                    "host": "qzcut-host.ru", "link": "https://qzcutlink-host.ru/" + "p" * 80 + "?token=qzCutTok"}
+        for name, secret in secrets_.items():
+            for shift in range(0, 12, 3):
+                with self.subTest(form=name, shift=shift):
+                    line = pad[:len(pad) - shift] + secret + " tail " + "x " * 30
+                    self.assertGreater(len(line), 240)
+                    published = launcher.public_excerpt_line(line)
+                    self.assertLessEqual(len(published), 240 + len(" ...[+0000 chars]"))
+                    self.assertRegex(published, r" \.\.\.\[\+[0-9]+ chars\]$")
+                    self.assertNoFragments(published, secret.split("://")[-1])
+        # Output fragments of one logical line are joined before redaction.
+        code, output, _ = self.publish([
+            event("run", "TestSplit"), event("output", "TestSplit", "    split_test.go:4: key " + GITHUB_STYLE_TOKEN[:14]),
+            event("output", "TestSplit", GITHUB_STYLE_TOKEN[14:] + " end\n"), event("fail", "TestSplit", Elapsed=0.42)])
+        self.assertIn("split_test.go:4: key [token] end", output)
+        self.assertNoFragments(output, GITHUB_STYLE_TOKEN)
+
+    def test_ci_secret_values_printed_by_tests_withhold_the_entry(self):
+        # R-B: a CI secret value that survives the pattern rules still never reaches the log.
+        values = {"GITHUB_TOKEN": "plainwordsecretvalue", "TORTURER_READ_KEY": "qz key/with+chars&more",
+                  "HETZNER_API_TOKEN": "qzshortval1", "HETZNER_SSH_KEY": "", "GH_TOKEN": "abc",
+                  "HETZNER_LOCATION": "fsn1"}
+        environment = {**self.environment, **values}
+        printed = {"TestRaw": "token is plainwordsecretvalue",
+                   "TestUrlEncoded": "rejected " + urllib.parse.quote(values["TORTURER_READ_KEY"], safe=""),
+                   "TestBase64": "basic " + base64.b64encode(values["HETZNER_API_TOKEN"].encode()).decode(),
+                   "TestSubstring": "fragment wordsecr end", "TestClean": "abc fsn1 ordinary failure"}
+        events = []
+        for name, text in printed.items():
+            events += go_json_test(name, [f"    ci_test.go:3: {text}"])
+        code, output, details = self.publish(events, environment=environment)
+        self.assertEqual(code, 1)
+        self.assertEqual(output.count("details withheld (matched a CI secret value)"), 4)
+        self.assertIn("FAIL core/x TestClean", output)
+        self.assertIn("abc fsn1 ordinary failure", output)
+        for name in ("TestRaw", "TestUrlEncoded", "TestBase64", "TestSubstring"):
+            self.assertNotIn(name, output)
+        for value in ("plainwordsecretvalue", "qz%20key", "cXpzaG9ydHZhbDE", "wordsecr"):
+            self.assertNotIn(value, output)
+        clean = self.publish(go_json_test("TestOnly", ["    a_test.go:1: abc"]), environment=environment)[1]
+        self.assertNotIn("withheld (matched", clean)
+
+    def test_ci_secret_snapshot_covers_every_stripped_secret(self):
+        environment = {"GITHUB_TOKEN": "g" * 20, "GH_TOKEN": "h" * 20, "GH_ENTERPRISE_TOKEN": "e" * 20,
+                       "TORTURER_READ_KEY": "t" * 20, "TORTURER_OTHER": "o" * 20, "HETZNER_API_TOKEN": "z" * 20,
+                       "HETZNER_ANYTHING": "y" * 20, "ACTIONS_RUNTIME_TOKEN": "r" * 20,
+                       "ACTIONS_ID_TOKEN_REQUEST_URL": "https://example.invalid/token", "SSH_AUTH_SOCK": "/tmp/agent",
+                       "GIT_ASKPASS_TOKEN": "a" * 20, "SHORT_SECRET": "x", "PATH": "/usr/bin"}
+        self.assertEqual(set(launcher.ci_secret_values(environment)),
+                         {"g" * 20, "h" * 20, "e" * 20, "t" * 20, "o" * 20, "z" * 20, "y" * 20, "r" * 20, "a" * 20})
+
+    def test_oversized_output_is_bounded(self):
+        started = time.monotonic()
+        code, output = self.invoke(OVERSIZED_SCRIPT, label="go-tests", timeout=120)
+        self.assertLess(time.monotonic() - started, 60)
+        details = output.splitlines()[1:-2]
+        self.assertLessEqual(len(details), 300)
+        self.assertLessEqual(len("\n".join(details).encode()), 48 * 1024)
+        self.assertTrue(all(len(line) <= 280 for line in details))
+        self.assertTrue(output.isascii())
+        self.assertIn("FAIL core/x TestHuge (1.00s)", output)
+        self.assertIn("121 failures found, details for 10", output)
+        headers = [line for line in details if " FAIL core/x Test" in line]
+        self.assertLessEqual(len(headers), 50)
+        self.assertNotIn("x" * 300, output)
+        self.assertRegex(output, r"\.\.\. and [0-9]+ more failures|report truncated")
+
+    def test_workflow_commands_and_terminal_controls_are_inert(self):
+        lines = ["::error::injected", "::add-mask::x", "::set-output name=a::b", "::stop-commands::abc",
+                 "::" + "0" * 64 + "::", "   ::warning::leading", "\x1b[31mred\x1b[0m text", "progress 10%\rprogress 100%",
+                 "bidi \u202eevil\u202c text", "nul \x00 byte", "zero\u200bwidth", "caf\u00e9"]
+        events = go_json_test("TestControls", [f"    ctl_test.go:1: {line}" for line in lines])
+        raw = ("\n".join(events) + "\n").encode() + b"invalid \xff\xfe utf8\n" + b"::error::raw\n"
+        code, output, details = self.publish(raw)
+        self.assertTrue(output.isascii())
+        for line in output.splitlines()[1:-1]:
+            self.assertFalse(line.lstrip().startswith("::"), line)
+            self.assertFalse(re.search(r"[\x00-\x08\x0b-\x1f\x7f]", line), repr(line))
+        self.assertIn("red text", output)
+        self.assertIn("progress 100%", output)
+        self.assertNotIn("progress 10%", output)
+        self.assertIn("caf\\u00e9", output)
+
+    def test_hosted_labels_still_publish_only_fixed_tokens(self):
+        events = go_json_test("TestHosted", ["    hosted_test.go:1: qzhosted detail"])
+        for label in ("candidate", "mini", "hetzner-fetch"):
+            with self.subTest(label=label):
+                code, output, details = self.publish(events, label=label)
+                self.assertEqual(code, 1)
+                self.assertEqual(details, [])
+                self.assertNotIn("TestHosted", output)
+
+    def test_reporter_error_never_changes_exit_code_or_status(self):
+        events = go_json_test("TestBroken", ["    broken_test.go:1: detail"])
+        with patch.object(launcher, "public_failure_report", side_effect=RuntimeError("private reporter bug")):
+            code, output, details = self.publish(events, code=3)
+        self.assertEqual(code, 3)
+        self.assertEqual(details, ["[torturer] go-native-runtime: failure details unavailable (reporter error)"])
+        self.assertRegex(output.splitlines()[-2], r"FAIL \(exit=3, [0-9.]+s, reason=COMMAND_EXECUTION\)$")
+        self.assertNotIn("private reporter bug", output)
+
+    def test_python_unittest_failure_names_and_traceback_without_source(self):
+        lines = ["test_y (pkg.mod.Suite.test_y) ... ok", "test_x (pkg.mod.Suite.test_x) ... FAIL", "",
+                 "=" * 70, "FAIL: test_x (pkg.mod.Suite.test_x)", "-" * 70, "Traceback (most recent call last):",
+                 '  File "/w/stage/.github/scripts/release/test_private.py", line 12, in test_x',
+                 "    self.assertEqual(private_fixture_call(), 3)", "    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
+                 "AssertionError: 2 != 3", "", "-" * 70, "Ran 2 tests in 0.010s", "", "FAILED (failures=1)"]
+        code, output, details = self.publish(lines, label="python-tests")
+        self.assertIn("[torturer] python-tests: FAIL Suite.test_x", details)
+        self.assertIn('test_private.py", line 12, in test_x', output)
+        self.assertIn("AssertionError: 2 != 3", output)
+        self.assertNotIn("private_fixture_call", output)
+
+    def test_compiler_source_context_is_dropped(self):
+        lines = ["/w/Sources/Foo.swift:12:9: error: cannot find 'k2' in scope", "10 |   func a() {",
+                 '11 |     let k = "qzSwiftSourceSecret"', "12 |     print(k2)",
+                 "   |           `- error: cannot find 'k2' in scope", "Foo.swift:20:5: error: old style",
+                 '    let k = "qzOldStyleSource"', "        ^", "** BUILD FAILED **"]
+        code, output, details = self.publish(lines, label="swift-unit", code=65)
+        self.assertIn("Foo.swift:12:9: error: cannot find 'k2' in scope", output)
+        self.assertIn("Foo.swift:20:5: error: old style", output)
+        for source in ("qzSwiftSourceSecret", "qzOldStyleSource", "func a()", "print(k2)"):
+            self.assertNotIn(source, output)
+
+    def test_pem_without_end_withholds_rest_of_excerpt(self):
+        code, output, details = self.publish(go_json_test("TestPem", [
+            "    pem_test.go:3: loading", "-----BEGIN PRIVATE KEY-----", *PEM_BODY, "qzAfterPemLine detail"]))
+        self.assertIn("[torturer]   | [pem]", details)
+        self.assertNotIn("qzAfterPemLine", output)
+        for body in PEM_BODY:
+            self.assertNoFragments(output, body)
+
+    def test_withheld_majority_drops_excerpt(self):
+        lines = [f"    leak_test.go:{index}: PRIVATE KEY material {index}" for index in range(8)] + ["    leak_test.go:9: ok"]
+        code, output, details = self.publish(go_json_test("TestLeaky", lines))
+        self.assertIn("[torturer] go-native-runtime: FAIL core/x TestLeaky (0.42s) [details withheld]", details)
+        self.assertNotIn("material", output)
+
+    def test_unchanged_status_line_grammar_is_last(self):
+        code, output, details = self.publish(go_json_test("TestLast", ["    last_test.go:1: x"]), code=9)
+        lines = output.splitlines()
+        self.assertRegex(lines[-2], r"^\[torturer\] go-native-runtime: FAIL \(exit=9, [0-9.]+s, reason=COMMAND_EXECUTION\)$")
+        self.assertRegex(lines[-3], r"^\[torturer\] go-native-runtime: redaction url=[0-9]+ ip=[0-9]+ host=[0-9]+ "
+                                    r"key=[0-9]+ opaque=[0-9]+ withheld=[0-9]+; ")
+
+    def test_digest_pins_match_launcher(self):
+        root = Path(__file__).resolve().parents[2]
+        digest = hashlib.sha256((root / ".github/scripts/run_private_torturer.py").read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+        pins = []
+        for relative in (".github/workflows/torturer_core.yml", ".github/workflows/torturer_mini.yml",
+                         ".github/actions/private-torturer/action.yml"):
+            text = (root / relative).read_text()
+            pins += re.findall(r"(?:'run_private_torturer\.py': '|launcher-sha256: |TORTURER_BOOTSTRAP_SHA256: )([0-9a-f]{64})", text)
+        self.assertEqual(len(pins), 7)
+        self.assertEqual(set(pins), {digest})
+
+    def test_real_go_toolchain_formats(self):
+        go = shutil.which("go")
+        if go is None:
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                self.fail("go is required on CI runners")
+            self.skipTest("go is not installed")
+        module = self.root / "gomodule"
+        module.mkdir()
+        (module / "go.mod").write_text("module core/realgo\n\ngo 1.21\n")
+        (module / "real_test.go").write_text(REAL_GO_TESTS)
+        broken = self.root / "gobroken"
+        broken.mkdir()
+        (broken / "go.mod").write_text("module core/realbroken\n\ngo 1.21\n")
+        (broken / "broken_test.go").write_text('package realbroken\n\nimport "testing"\n\nfunc TestBroken(t *testing.T) { var x int = "s" }\n')
+        environment = {**self.environment, "GOTOOLCHAIN": "local", "GOFLAGS": "-mod=mod", "GOPROXY": "off",
+                       "GOPATH": str(self.root / "gopath")}
+        for flags in (["-json", "-x"], ["-v"]):
+            with self.subTest(flags=flags):
+                runs = [(module, ["-run", "TestRealFail|TestRealTable|TestRealPanic"]),
+                        (module, ["-timeout", "2s", "-run", "TestRealHang"]), (broken, [])]
+                script = "import subprocess,sys\ncode=0\n"
+                for directory, extra in runs:
+                    script += (f"code |= subprocess.run([{go!r}, 'test', '-count=1', *{flags!r}, *{extra!r}, '.'], "
+                               f"cwd={str(directory)!r}, stdout=sys.stdout, stderr=subprocess.STDOUT).returncode\n")
+                script += "raise SystemExit(code)\n"
+                code, output = self.invoke(script, label="go-native-runtime", environment=environment, timeout=240)
+                self.assertNotEqual(code, 0)
+                self.assertRegex(output, r"FAIL core/realgo TestRealFail \([0-9.]+s\)")
+                self.assertRegex(output, r"FAIL core/realgo TestRealTable/<subtest-1> \([0-9.]+s\)")
+                self.assertRegex(output, r"FAIL core/realgo TestRealPanic \([0-9.]+s\)")
+                self.assertIn("panic: runtime error: invalid memory address or nil pointer dereference", output)
+                self.assertIn("TIMEOUT core/realgo TestRealHang", output)
+                self.assertIn("BUILD core/realbroken", output)
+                self.assertIn("broken_test.go:5:", output)
+                for secret in ("95.216.10.2", "qzreal-host", "qzuser", "importcfg", "packagefile"):
+                    self.assertNotIn(secret, output)
 
 
 class MainPushEnvironmentTests(unittest.TestCase):
