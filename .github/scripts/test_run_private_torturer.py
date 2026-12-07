@@ -1428,6 +1428,41 @@ class PublicFailureDetailsTests(LauncherFixture):
             with self.subTest(line=line):
                 self.assertEqual(launcher.redact_line(line)[0], launcher.WITHHELD_LINE)
 
+    def test_escaped_or_glued_closing_quote_makes_the_credential_boundary_ambiguous(self):
+        # An escaped final quote, a backslash before a single-quote close, or text glued to the
+        # closing quote leave the end of the value unknown: the line is withheld.
+        values = ['"alpha\\" beta gamma', "'alpha\\' beta gamma'", '"alpha"beta gamma', "'alpha'beta gamma"]
+        for value in values:
+            for form in ("--password {}", "--token {}", "password={}", "secret: {}", '"token": {}'):
+                line = "connect " + form.format(value) + " done"
+                for framing in ("text", "json"):
+                    with self.subTest(line=line, framing=framing):
+                        self.assertEqual(launcher.redact_line(line)[0], launcher.WITHHELD_LINE)
+                        published = self.report(line + "\n" if framing == "text" else self.go_probe([line + "\n"]))
+                        for word in ("alpha", "beta", "gamma"):
+                            self.assertNotIn(word, published)
+        # A properly closed value, escaped quotes inside included, is still redacted precisely.
+        for line, expected in (('connect --password "alpha\\" beta" done', 'connect --password "[secret]" done'),
+                               ("connect password='alpha beta', done", "connect password='[secret]', done"),
+                               ('{"token": "alpha beta"}', '{"token": "[secret]"}')):
+            with self.subTest(line=line):
+                self.assertEqual(launcher.redact_line(line)[0], expected)
+
+    def test_parse_budget_stop_drops_the_held_back_source_line(self):
+        # The budget ends after a source line and before its caret line.
+        head = "Foo.swift:20:5: error: old style\n    let k = \"qzOldStyleSource\"\n"
+        with patch.object(launcher, "PARSE_BYTES", len(head)):
+            published = self.report(head + "        ^\n")
+        self.assertIn("parse budget exceeded", published)
+        self.assertNotIn("qzOldStyleSource", published)
+        records = self.go_probe(["Foo.swift:20:5: error: old style\n", '    let k = "qzOldStyleSource"\n',
+                                 "        ^\n"]).splitlines()
+        budget = len("\n".join(records[:3]) + "\n")
+        with patch.object(launcher, "PARSE_BYTES", budget):
+            published = self.report("\n".join(records) + "\n")
+        self.assertIn("parse budget exceeded", published)
+        self.assertNotIn("qzOldStyleSource", published)
+
     def test_bracketed_value_under_a_secret_key_is_redacted(self):
         for framing in ("text", "json"):
             with self.subTest(framing=framing):
@@ -1502,18 +1537,20 @@ class PublicFailureDetailsTests(LauncherFixture):
                    json.dumps({"Action": "output", "Package": "core/x", "Test": "TestBudget",
                                "Output": "    b_test.go:1: complete line\n"}),
                    json.dumps({"Action": "output", "Package": "core/x", "Test": "TestBudget",
+                               "Output": "    b_test.go:1: held for its caret check\n"}),
+                   json.dumps({"Action": "output", "Package": "core/x", "Test": "TestBudget",
                                "Output": "    b_test.go:2: key " + GITHUB_STYLE_TOKEN[:14]}),
                    json.dumps({"Action": "output", "Package": "core/x", "Test": "TestBudget",
                                "Output": GITHUB_STYLE_TOKEN[14:] + " end\n"})]
         data = "\n".join(records) + "\n"
-        budget = len("\n".join(records[:3]) + "\n")
+        budget = len("\n".join(records[:4]) + "\n")
         with patch.object(launcher, "PARSE_BYTES", budget):
             published = self.report(data)
         self.assertIn("parse budget exceeded", published)
         self.assertIn("complete line", published)
         self.assertNotIn(GITHUB_STYLE_TOKEN[:8], published)
         # At a real end of input an unterminated final line is still shown.
-        published = self.report("\n".join(records[:3]) + "\n")
+        published = self.report("\n".join(records[:4]) + "\n")
         self.assertIn("b_test.go:2: key", published)
 
     def test_kept_host_values_in_subtest_names_get_ordinals(self):

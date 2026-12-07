@@ -289,6 +289,7 @@ _URL = re.compile(r"(?i)(?<![a-z0-9+.\-])([a-z][a-z0-9+.\-]{0,31})(?::(?://|\\/\
 _HEADER = re.compile(r"(?i)\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)(\s*[:=]\s*)\S.*$")
 _ASSIGNMENT = re.compile(r"""(?<![\w-])(--?)?(["']?)([A-Za-z][A-Za-z0-9_-]{0,40})\2(\s*[:=]\s*)("(?:[^"\\]|\\.){0,4096}"|'[^']{0,4096}'|\[[^\]\s]{1,64}\](?::\d{1,5})?|[^\s,;&})\]]+)""")
 _CLI_VALUE = re.compile(r"""(?<![\w-])(--?)([A-Za-z][A-Za-z0-9_-]{0,40})(\s+)("(?:[^"\\]|\\.){0,4096}"|'[^']{0,4096}'|[^\s-]\S*)""")
+_CLOSED_QUOTE = {'"': re.compile(r'"(?:[^"\\]|\\.)*"'), "'": re.compile(r"'[^'\\]*'")}
 _SECRET_KEYS = frozenset((
     "password passwd pass pwd secret token apikey accesskey secretkey privatekey publickey pbk psk presharedkey "
     "key uuid id user username auth credential credentials cookie session sessionid sid shortid").split())
@@ -472,9 +473,14 @@ class Redactor:
             kind = "url"
         else:
             return match[0]
-        wrapper = value[0] if len(value) > 1 and value[0] in "\"'" and value[-1] == value[0] else ""
-        if value[:1] in "\"'" and not wrapper:
-            counts["ambiguous"] = 1  # an unterminated quote: where the value ends is unknown
+        wrapper = value[0] if value[:1] in "\"'" else ""
+        following = match.string[match.end():match.end() + 1]
+        if wrapper and not (_CLOSED_QUOTE[wrapper].fullmatch(value) and (not following or following.isspace()
+                                                                          or following in ",;&)}]\"'")):
+            # Unterminated, closed by an escaped quote, or text glued to the closing quote:
+            # where the value ends is unknown, so the line is withheld.
+            counts["ambiguous"] = 1
+            wrapper = ""
         inner = value[len(wrapper):len(value) - len(wrapper)]
         if inner in ("[secret]", "[host]", "[url]") or not inner:
             return match[0]  # already a launcher-owned marker
@@ -1339,6 +1345,7 @@ def public_failure_report(stream, label, *, redactor=None, secrets=()):
         parser.feed(raw)
     if budget_hit:
         parser.partial.clear()  # their continuation was never read; only a real end of input flushes them
+        parser.guard.pending = None  # its caret line was never read either
     render_deadline = started + PARSE_SECONDS + RENDER_SECONDS
     failures = parser.finish(render_deadline)
     budget_hit = budget_hit or parser.budget_hit
