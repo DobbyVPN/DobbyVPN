@@ -295,9 +295,12 @@ _KEY = re.compile(r"""(?<![\w-])(?:(--?)?(["']?)([A-Za-z][A-Za-z0-9_-]{0,40})\2\
 _QUOTED = r""""(?:[^"\\]|\\.)*"|'[^'\\]*'"""
 _ONE_QUOTED = re.compile(_QUOTED)
 _FRAGMENT = _QUOTED + r"""|`[^`\\]*`|\$\([^()]*\)|\$\{[^{}]*\}|\\.|(?!\$[({])"""
-_VALUE = re.compile(r"\[[^\]\s]{1,64}\](?::\d{1,5})?|(?:" + _FRAGMENT + r"""[^\s"'`\\,;&})\]])+""")
+_VALUE = re.compile(r"(?:\[[^\]\s]{1,64}\]|" + _FRAGMENT + r"""[^\s"'`\\,;&})\]])+""")
 _CLI_ARGUMENT = re.compile(r"(?:" + _FRAGMENT + r"""[^\s"'`\\])+""")
-_OPEN = re.compile(r"""["'`\\]|\$[({]""")  # a quote or substitution the argument rule could not close
+# A value ends only at whitespace, the end of the line or (key=value) a separator.
+# Anything else there is a quote or substitution the value rule could not close.
+_VALUE_END = re.compile(r"[\s,;&})\]]|$")
+_ARGUMENT_END = re.compile(r"\s|$")
 _SPACES = re.compile(r"[ \t]*")
 _SECRET_KEYS = frozenset((
     "password passwd pass pwd secret token apikey accesskey secretkey privatekey publickey pbk psk presharedkey "
@@ -484,23 +487,23 @@ class Redactor:
     def _credentials(text, counts):
         """Redact the whole argument under a protected key. The value of any other key
         is not consumed, so an option nested in it (--command "curl --password x") is
-        still found. If a protected value runs into a quote or substitution that does
-        not close, or a backslash it cannot place, its end is unknown and the line is
-        withheld."""
+        still found. If a protected value is followed by anything but whitespace or a
+        separator (a quote or substitution that does not close, a backslash it cannot
+        place), its end is unknown and the line is withheld."""
         parts, copied, position = [], 0, 0
         while (match := _KEY.search(text, position)) is not None:
             position = match.end()
             kind = _key_kind(match[3] or match[4])
             if kind is None:
                 continue
-            reader = _CLI_ARGUMENT if match[4] else _VALUE
+            reader, ending = (_CLI_ARGUMENT, _ARGUMENT_END) if match[4] else (_VALUE, _VALUE_END)
             value = reader.match(text, position)
             end = value.end() if value else position
             if value and value[0].lower() in _AUTH_SCHEMES:  # "Bearer <token>": the token goes too
                 start = _SPACES.match(text, end).end()
                 following = reader.match(text, start)
-                end = following.end() if following else start if _OPEN.match(text, start) else end
-            if _OPEN.match(text, end):
+                end = following.end() if following else start
+            if not ending.match(text, end):
                 counts["ambiguous"] = 1
                 return text
             replacement = Redactor._value(kind, text[position:end], counts)

@@ -1438,15 +1438,20 @@ class PublicFailureDetailsTests(LauncherFixture):
         # Command substitutions are one argument too.
         joined = ['"alpha"\'beta gamma\'', '"alpha"beta', '\'alpha\'"beta gamma"', 'alpha"beta gamma"',
                   "alpha'beta gamma'", '"alpha beta gamma"', "'alpha beta gamma'", "alpha\\ beta",
-                  "$(cat alpha beta)", "`cat alpha beta`", "${alpha}beta", '"alpha"$(beta gamma)']
+                  "$(cat alpha beta)", "`cat alpha beta`", "${alpha}beta", '"alpha"$(beta gamma)',
+                  # Text glued after any fragment kind is the same argument.
+                  "[alpha]beta", '[alpha]"beta gamma"', "[alpha]:443beta", "$(alpha)beta", "`alpha`beta",
+                  '"alpha"[beta]']
         # An auth scheme word: the scheme and the argument after it are redacted together.
         schemes = ["Bearer alphabeta", "basic alpha", 'Token "alpha beta"', "DIGEST alpha$(beta gamma)",
-                   "Negotiate 'alpha beta'"]
+                   "Negotiate 'alpha beta'", "Bearer [alpha]beta", 'Basic "alpha"beta', "Token $(alpha)beta"]
         # Where the argument ends is unknown: an unterminated quote, an escaped final quote, or a
         # backslash inside single quotes (shell and repr read it differently). The line is withheld.
         ambiguous = ['"alpha\\" beta gamma', "'alpha\\' beta gamma'", '"alpha beta gamma', "alpha'beta gamma",
                      '"alpha"\'beta gamma', "$(cat alpha beta", "`cat alpha beta", "${alpha beta",
-                     "$(echo $(alpha) beta)", 'Bearer "alpha beta', "Basic $(cat alpha beta"]
+                     "$(echo $(alpha) beta)", 'Bearer "alpha beta', "Basic $(cat alpha beta",
+                     '[alpha]"beta gamma', "[alpha]$(beta gamma", "`alpha`'beta gamma", 'Bearer alpha"beta gamma',
+                     "Bearer [alpha]'beta gamma"]
         for form in forms:
             for value in joined + schemes + ambiguous:
                 line = "connect " + form.format(value) + " done"
