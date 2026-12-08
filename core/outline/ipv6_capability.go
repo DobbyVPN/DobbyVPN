@@ -20,6 +20,7 @@ const (
 	// unreachable, so a stream of IPv6 connects does not keep dialing it.
 	ipv6InconclusiveRetry = 15 * time.Second
 	ipv6ProbeRequest      = "HEAD / HTTP/1.0\r\n\r\n"
+	ipv6ElapsedKey        = "elapsed_ms"
 )
 
 // A reply from an IPv6 target proves that the server forwards IPv6; a stream
@@ -109,7 +110,7 @@ func (c *ipv6Capability) run(probe func() (supported, conclusive bool), done cha
 		}
 		log.Debug(Category, "ipv6_probe_result", map[string]any{
 			"supported": supported, "conclusive": conclusive,
-			"elapsed_ms": time.Since(started).Milliseconds(), "targets_answered": answered,
+			ipv6ElapsedKey: time.Since(started).Milliseconds(), "targets_answered": answered,
 		})
 		c.mu.Lock()
 		if conclusive {
@@ -175,7 +176,7 @@ func (d *OutlineDevice) probeIPv6() (supported, conclusive bool) {
 			result := false
 			defer func() {
 				log.Debug(Category, "ipv6_probe_target", map[string]any{
-					"target_index": index, "answered": result, "elapsed_ms": time.Since(started).Milliseconds(),
+					"target_index": index, "answered": result, ipv6ElapsedKey: time.Since(started).Milliseconds(),
 				})
 				results <- result
 			}()
@@ -187,7 +188,7 @@ func (d *OutlineDevice) probeIPv6() (supported, conclusive bool) {
 	controlStarted := time.Now()
 	control := d.probeTarget(ctx, ipv4ProbeTarget)
 	log.Debug(Category, "ipv6_probe_target", map[string]any{
-		"target_index": len(ipv6ProbeTargets), "answered": control, "elapsed_ms": time.Since(controlStarted).Milliseconds(),
+		"target_index": len(ipv6ProbeTargets), "answered": control, ipv6ElapsedKey: time.Since(controlStarted).Milliseconds(),
 	})
 	for range ipv6ProbeTargets {
 		if <-results {
