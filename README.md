@@ -115,6 +115,12 @@ IPv4 and IPv6 application traffic are supported independently of the gateway's
 address family. IPv6 destinations require IPv6 connectivity at the VPN exit. Xray configurations retain their protocol and transport settings,
 including Trojan and Hysteria2.
 
+Outline checks the server's IPv6 forwarding before reporting a connection ready,
+including after profile switches. If IPv4 works but IPv6 does not, the tunnel
+refuses IPv6 connections immediately so dual-stack applications can use IPv4.
+An inconclusive check does not disable IPv6; the existing capability retry policy
+still applies.
+
 On Android, allowing notifications lets you retry a protected failure or
 disconnect from the VPN notification. You can still connect if you decline
 notification permission. Android supports the system's **Always-on VPN** and
