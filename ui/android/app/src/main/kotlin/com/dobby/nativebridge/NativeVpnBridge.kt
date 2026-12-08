@@ -10,6 +10,7 @@ import android.util.Base64
 import android.util.Log
 import com.dobby.ui.MainActivity
 import com.dobby.presentation.ConsentLaunchQueue
+import com.dobby.presentation.versionLine
 import com.dobby.presentation.DiagnosticRedaction
 import com.dobby.presentation.ServiceReadinessQueue
 import com.dobby.presentation.PreparationDelivery
@@ -365,10 +366,12 @@ object NativeVpnBridge {
     private fun diagnosticsDirectory(context: Context): File =
         File(context.applicationContext.filesDir, DIAGNOSTIC_DIRECTORY).also { it.mkdirs() }
 
+    /** This build's line, as the version line under the logs shows it. */
+    internal fun buildLine(): String =
+        versionLine(com.dobby.vpn.BuildConfig.VERSION_NAME, com.dobby.vpn.BuildConfig.PROJECT_REPOSITORY_COMMIT)
+
     internal fun recordAppStarted(context: Context) {
-        val version = com.dobby.vpn.BuildConfig.VERSION_NAME
-        val commit = com.dobby.vpn.BuildConfig.PROJECT_REPOSITORY_COMMIT.take(8)
-        recordDiagnostic(context, "app.started", "app started · doBBYVPN $version · $commit")
+        recordDiagnostic(context, "app.started", "app started · " + buildLine())
     }
 
     internal fun recordServiceDiagnostic(context: Context, event: String, message: String, failure: Throwable? = null, level: String = "INFO") =
