@@ -319,7 +319,10 @@ func (d *OutlineDevice) Close() error {
 		log.Infof(Category, "Outline close phase=connection-close finished index=%d count=%d type=%T elapsed=%s activeWorkers=%d error=%v", i+1, len(connections), conn.Conn, time.Since(phaseStarted), d.activeWorkers.Load(), err)
 	}
 	if result != nil {
-		log.Infof(Category, "Outline close finished elapsed=%s activeWorkers=%d error=%v", time.Since(started), d.activeWorkers.Load(), result)
+		d.ipv6.mu.Lock()
+		acceptedWhileUnknown := d.ipv6.acceptedWhileUnknown
+		d.ipv6.mu.Unlock()
+		log.Infof(Category, "Outline close finished elapsed=%s activeWorkers=%d ipv6_accepted_while_unknown=%d error=%v", time.Since(started), d.activeWorkers.Load(), acceptedWhileUnknown, result)
 		return result
 	}
 	setPhase("worker-drain")
@@ -344,6 +347,9 @@ func (d *OutlineDevice) Close() error {
 		log.Infof(Category, "Outline close phase=late-connection-close item finished index=%d count=%d type=%T elapsed=%s activeWorkers=%d error=%v", i+1, len(connections), conn.Conn, time.Since(phaseStarted), d.activeWorkers.Load(), err)
 	}
 	setPhase("complete")
-	log.Infof(Category, "Outline close finished elapsed=%s activeWorkers=%d error=%v", time.Since(started), d.activeWorkers.Load(), result)
+	d.ipv6.mu.Lock()
+	acceptedWhileUnknown := d.ipv6.acceptedWhileUnknown
+	d.ipv6.mu.Unlock()
+	log.Infof(Category, "Outline close finished elapsed=%s activeWorkers=%d ipv6_accepted_while_unknown=%d error=%v", time.Since(started), d.activeWorkers.Load(), acceptedWhileUnknown, result)
 	return result
 }

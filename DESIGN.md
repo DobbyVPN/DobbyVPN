@@ -212,8 +212,11 @@ The hard-coded targets in `core/probe/probe.go:httpProbeURLs` are:
 A quorum of successful HTTP responses is required; exact acceptance, attempts,
 timing and failure thresholds are in Section 8. Reachability of these external
 services can determine connection failure/failover even when other tunnel
-traffic works. TrustTunnel additionally waits for native transport readiness
-(`core/sessionapi/runtime/lifecycle.go`).
+traffic works. Outline first completes its shared IPv6 capability observation;
+only a conclusive negative result enables immediate IPv6 refusal. Unknown and
+inconclusive results retain the existing optimistic policy. TrustTunnel also
+waits for native transport readiness. Both use the optional protocol readiness
+hook before tunnel attachment (`core/sessionapi/runtime/lifecycle.go`).
 
 A connected-health failure re-runs selection for Auto connect and can choose a
 different profile. Explicit selection retries the same profile. The immediate
