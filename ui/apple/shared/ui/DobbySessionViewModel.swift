@@ -626,6 +626,13 @@ extension DobbySessionViewModel {
     }
 }
 
+/// An upload preparation the backend refused with a message meant for the user.
+struct DobbyUploadRefusal: LocalizedError, Sendable {
+    let code: String
+    let message: String
+    var errorDescription: String? { "\(message) (\(code))" }
+}
+
 extension DobbySessionViewModel {
     func startLogsUpload() {
         guard uploadTask == nil, snapshot.logsUploadAvailable else { return }
@@ -666,10 +673,15 @@ extension DobbySessionViewModel {
                 guard issues.isEmpty else { throw DobbyClientError.diagnostics(issues) }
                 let size = try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber
                 let archiveBytes = size?.int64Value ?? 0
-                let preparation = try await Task.detached {
-                    try DobbyResponse.result(from: client.call("PrepareLogUpload", parameters: [
-                        "session_id": sessionID, "digest": digest, "archive_bytes": archiveBytes,
-                    ]), as: DobbyUploadPreparation.self)
+                let preparation = try await Task.detached { () throws -> DobbyUploadPreparation in
+                    do {
+                        return try DobbyResponse.result(from: client.call("PrepareLogUpload", parameters: [
+                            "session_id": sessionID, "digest": digest, "archive_bytes": archiveBytes,
+                        ]), as: DobbyUploadPreparation.self)
+                    } catch let DobbyClientError.command(code, message) where code == "CONFLICT" || code == "NOT_CONFIGURED" {
+                        // The backend words these refusals for the user.
+                        throw DobbyUploadRefusal(code: code, message: message)
+                    }
                 }.value
                 try await uploadDiagnostics(preparation, file: file)
                 let result = DobbyUploadReference(reference: preparation.reference, completed: Date(), provider: preparation.provider)
@@ -681,8 +693,11 @@ extension DobbySessionViewModel {
                 catch { self.recordError("Could not save latest upload reference: \(String(reflecting: error))") }
                 #endif
             } catch {
-                self.uploadError = "Log upload failed: \(error.localizedDescription)"
-                self.recordError(self.uploadError)
+                // Codes and technical details go to diagnostics only. "Didn't finish":
+                // after a lost response the logs may already be on the server.
+                self.recordError("Log upload failed: \(error.localizedDescription)")
+                self.uploadError = (error as? DobbyUploadRefusal)?.message
+                    ?? "Log upload didn't finish. Try again, or export logs to share them."
             }
         }
     }
