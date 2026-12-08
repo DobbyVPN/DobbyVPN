@@ -85,7 +85,9 @@ public final class VpnManagerImpl: NSObject {
         return setupFailure
     }
 
-    public let disconnectHistory = IOSDisconnectHistory()
+    public let disconnectHistory = IOSDisconnectHistory(
+        userDefaults: UserDefaults(suiteName: appGroupIdentifier) ?? UserDefaults.standard
+    )
     private let diagnosticSampler = IOSCommandLogSampler()
     private var observer: NSObjectProtocol?
 
