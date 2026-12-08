@@ -94,6 +94,7 @@ public sealed partial class MainWindow : Window
         var commit = assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
             .FirstOrDefault(item => item.Key == "DobbySourceCommit")?.Value;
         _commit = commit ?? "N/A";
+        VersionText.Text = VersionLine;
         SourceEditor.TextChanged += (_, _) =>
         {
             if (_lifetime.IsClosing || _updatingSource || SourceEditor.Text == _programmaticSourceText) return;
@@ -279,12 +280,18 @@ public sealed partial class MainWindow : Window
         AppWindow.Move(new PointInt32(area.X + (area.Width - AppWindow.Size.Width) / 2, area.Y + (area.Height - AppWindow.Size.Height) / 2));
     }
 
-    private void RecordAppStarted()
+    /// <summary>"doBBYVPN &lt;version&gt; · &lt;first 8 of the commit&gt;": the last line of the window and the startup record.</summary>
+    private string VersionLine
     {
-        var commit = _commit == "N/A" ? "" : _commit[..Math.Min(8, _commit.Length)];
-        var line = string.Join(" · ", new[] { "app started", $"doBBYVPN {_version}", commit }.Where(part => part.Length > 0));
-        _diagnostics.RecordInfo("app.started", line, new { version = _version, commit = _commit });
+        get
+        {
+            var commit = _commit.Trim();
+            return commit is "" or "N/A" ? $"doBBYVPN {_version}" : $"doBBYVPN {_version} · {commit[..Math.Min(8, commit.Length)]}";
+        }
     }
+
+    private void RecordAppStarted() =>
+        _diagnostics.RecordInfo("app.started", "app started · " + VersionLine, new { version = _version, commit = _commit });
 
     private void ClearFocus()
     {
@@ -337,8 +344,9 @@ public sealed partial class MainWindow : Window
                 result.Profiles = previous.Profiles;
             }
             _snapshot = result;
-            UploadLogsItem.Visibility = result.LogsUploadAvailable ? Visibility.Visible : Visibility.Collapsed;
-            UploadLogsItem.IsEnabled = _logUploadCancellation is null;
+            // Without upload the Upload button is hidden and Send over… takes the whole row.
+            UploadLogsButton.Visibility = result.LogsUploadAvailable ? Visibility.Visible : Visibility.Collapsed;
+            Grid.SetColumnSpan(SendLogsButton, result.LogsUploadAvailable ? 1 : 2);
             _diagnostics.Record(result.LastFailure is null ? "" : $"{result.LastFailure.Message} ({result.LastFailure.Code})", "backend.failure");
             if (!_subscriptionLoad.SourceDirty && SourceEditor.FocusState == FocusState.Unfocused &&
                 (!_sourceInitialized || string.Equals(NormalizeSource(SourceEditor.Text), _renderedSource, StringComparison.Ordinal)))
@@ -700,7 +708,8 @@ public sealed partial class MainWindow : Window
     /// <summary>
     /// The tray is as tall as on macOS (trayHeight in DobbyRootView.swift, whose points are these units): room for four
     /// rows, less in a short window so that the log keeps a quarter of its height. The log's minimum comes first: when
-    /// the controls and the upload line leave less, the tray shrinks below its own, down to nothing, and its list
+    /// the controls, the upload line, the log buttons and the version line leave less, the tray shrinks below its
+    /// own, down to nothing, and its list
     /// scrolls in what is left. A long address (IPv6) that wraps the public IP line takes its extra lines from the
     /// log's minimum, not from the tray. Runs after every layout pass and writes only a changed height.
     /// </summary>
@@ -710,14 +719,16 @@ public sealed partial class MainWindow : Window
         if (height <= 0) return;
         var rowHeight = ProfileList.Children.OfType<FrameworkElement>().Select(row => row.ActualHeight).DefaultIfEmpty(0).Max();
         var fourRows = 4 * Math.Max(rowHeight, 42) + 5 * 6;
-        var tray = Math.Max(Math.Min(height - 135 - height / 4, fourRows), 54);
+        // The rows under the log stay whole: the tray gives way first (decided 08.12).
+        var budget = height - LogButtonsRow.ActualHeight - VersionRow.ActualHeight;
+        var tray = Math.Max(Math.Min(budget - 135 - budget / 4, fourRows), 54);
         var margins = ConnectionsTray.Margin.Top + ConnectionsTray.Margin.Bottom;
         var wrapped = PublicIPPanel.Visibility == Visibility.Visible
             ? Math.Max(PublicIPPanel.ActualHeight - PublicIPArrow.ActualHeight, 0)
             : 0;
         var logFloor = Math.Max(LogMinHeight - wrapped, 0);
         if (Math.Abs(LogRow.MinHeight - logFloor) > 0.5) LogRow.MinHeight = logFloor;
-        var room = height - ControlsRow.ActualHeight - SeparatorRow.ActualHeight - UploadRow.ActualHeight - logFloor;
+        var room = budget - ControlsRow.ActualHeight - SeparatorRow.ActualHeight - UploadRow.ActualHeight - logFloor;
         var wanted = Math.Max(Math.Min(tray + margins, room), 0);
         if (Math.Abs(TrayRow.Height.Value - wanted) > 0.5) TrayRow.Height = new GridLength(wanted);
     }
@@ -1491,6 +1502,22 @@ public sealed partial class MainWindow : Window
 
     private void UploadLogs_Click(object sender, RoutedEventArgs e) => StartWindowWork(UploadLogsAsync);
     private void DismissUpload_Click(object sender, RoutedEventArgs e) => UploadStatusPanel.Visibility = Visibility.Collapsed;
+    private void DismissUploadError_Click(object sender, RoutedEventArgs e) => UploadErrorPanel.Visibility = Visibility.Collapsed;
+
+    /// <summary>A disabled log button keeps its place with muted text and the light Rule border.</summary>
+    private void SetLogButtonEnabled(Button button, bool enabled)
+    {
+        button.IsEnabled = enabled;
+        button.Foreground = (Brush)Root.Resources[enabled ? "Ink" : "Muted"];
+        button.BorderBrush = (Brush)Root.Resources[enabled ? "Ink" : "Rule"];
+    }
+
+    private void SetUploading(bool uploading)
+    {
+        UploadLogsLabel.Text = uploading ? "Uploading…" : "Upload";
+        AutomationProperties.SetName(UploadLogsButton, uploading ? "Uploading logs" : "Upload logs");
+        SetLogButtonEnabled(UploadLogsButton, !uploading);
+    }
     private void CopyUpload_Click(object sender, RoutedEventArgs e)
     {
         if (_lastLogReference.Length == 0) return;
@@ -1504,12 +1531,10 @@ public sealed partial class MainWindow : Window
         if (_logUploadCancellation is not null || _snapshot is not { LogsUploadAvailable: true } snapshot) return;
         using var upload = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _logUploadCancellation = upload;
-        UploadLogsItem.IsEnabled = false;
-        UploadLogsItem.Text = "Uploading logs…";
-        UploadStatusText.Text = "Uploading logs…";
-        UploadStatusPanel.Visibility = Visibility.Visible;
-        UploadCopyButton.Visibility = Visibility.Collapsed;
-        UploadDismissButton.Visibility = Visibility.Collapsed;
+        // While an upload runs only the Upload button changes; the line above the logs stays empty.
+        SetUploading(true);
+        UploadStatusPanel.Visibility = Visibility.Collapsed;
+        UploadErrorPanel.Visibility = Visibility.Collapsed;
         string? temporary = null;
         string? privateDirectory = null;
         FileStream? lease = null;
@@ -1543,8 +1568,7 @@ public sealed partial class MainWindow : Window
             confirmed = true;
             _lastLogReference = prepared.Reference;
             UploadStatusText.Text = "Uploaded: " + prepared.Reference;
-            UploadCopyButton.Visibility = Visibility.Visible;
-            UploadDismissButton.Visibility = Visibility.Visible;
+            UploadStatusPanel.Visibility = Visibility.Visible;
             FrameworkElementAutomationPeer.CreatePeerForElement(UploadStatusText)?.RaiseNotificationEvent(
                 AutomationNotificationKind.ActionCompleted, AutomationNotificationProcessing.MostRecent,
                 "Logs uploaded " + prepared.Reference, "logs.upload.result");
@@ -1568,10 +1592,15 @@ public sealed partial class MainWindow : Window
         catch (OperationCanceledException) when (upload.IsCancellationRequested) { UploadStatusPanel.Visibility = Visibility.Collapsed; }
         catch (Exception error) when (!_lifetime.IsClosing)
         {
+            // Diagnostics only when the upload was confirmed: the number is shown, only dobby-cli's copy failed.
             RecordError(error.ToString());
-            _exportError = confirmed ? "Logs were uploaded, but the reference could not be saved." : "Logs could not be uploaded.";
-            if (!confirmed) UploadStatusPanel.Visibility = Visibility.Collapsed;
-            RenderError();
+            if (!confirmed)
+            {
+                // The upload error is the line above the logs with ×, not the error pop-up (decided 08.12).
+                UploadStatusPanel.Visibility = Visibility.Collapsed;
+                UploadErrorText.Text = "Logs could not be uploaded.";
+                UploadErrorPanel.Visibility = Visibility.Visible;
+            }
         }
         finally
         {
@@ -1582,11 +1611,7 @@ public sealed partial class MainWindow : Window
             }
             catch (Exception error) { _diagnostics.Record(error.ToString(), "logs.upload.cleanup"); }
             _logUploadCancellation = null;
-            if (!_lifetime.IsClosing)
-            {
-                UploadLogsItem.Text = "Upload logs";
-                UploadLogsItem.IsEnabled = true;
-            }
+            if (!_lifetime.IsClosing) SetUploading(false);
         }
     }
 
@@ -1597,7 +1622,7 @@ public sealed partial class MainWindow : Window
         if (_lifetime.IsClosing || cancellationToken.IsCancellationRequested) return;
         if (_exportingLogs) return;
         _exportingLogs = true;
-        SendLogsItem.IsEnabled = false;
+        SetLogButtonEnabled(SendLogsButton, false);
         global::Windows.Foundation.IAsyncInfo? pickerOperation = null;
         try
         {
@@ -1647,7 +1672,7 @@ public sealed partial class MainWindow : Window
                 RecordSavePickerOperationState("await-finally", pickerOperation);
             _savePickerOperation = null;
             _exportingLogs = false;
-            if (!_lifetime.IsClosing) SendLogsItem.IsEnabled = true;
+            if (!_lifetime.IsClosing) SetLogButtonEnabled(SendLogsButton, true);
         }
     }
 }

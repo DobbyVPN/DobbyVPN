@@ -71,6 +71,20 @@
         <Setter Property="FontWeight" Value="SemiBold" />
         <Setter Property="CornerRadius" Value="6" />
       </Style>
+      <!-- The log buttons: outlined, 36 epx; a disabled button gets the muted text and the light Rule border in code. -->
+      <Style x:Key="LogButton" TargetType="Button" BasedOn="{StaticResource OutlinedButton}">
+        <Setter Property="Background" Value="{StaticResource Surface}" />
+        <Setter Property="MinHeight" Value="36" />
+        <Setter Property="Padding" Value="6,3" />
+        <Setter Property="VerticalAlignment" Value="Stretch" />
+      </Style>
+      <!-- Copy and close icons beside the upload line: 14 epx symbols in a 32 epx target. -->
+      <Style x:Key="IconButton" TargetType="Button" BasedOn="{StaticResource PlainButton}">
+        <Setter Property="Width" Value="32" />
+        <Setter Property="Height" Value="32" />
+        <Setter Property="Foreground" Value="{StaticResource Ink}" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+      </Style>
     </Grid.Resources>
 
     <ContentControl x:Name="FocusSink" Width="1" Height="1" Opacity="0" IsTabStop="False" UseSystemFocusVisuals="False"
@@ -87,6 +101,8 @@
         <RowDefinition x:Name="SeparatorRow" Height="Auto" />
         <RowDefinition x:Name="UploadRow" Height="Auto" />
         <RowDefinition x:Name="LogRow" Height="*" MinHeight="120" />
+        <RowDefinition x:Name="LogButtonsRow" Height="Auto" />
+        <RowDefinition x:Name="VersionRow" Height="Auto" />
       </Grid.RowDefinitions>
       <StackPanel Padding="9,6,9,0" Spacing="6">
         <Border x:Name="SourceField" MinHeight="33" Padding="9,0,9,0" CornerRadius="6" BorderThickness="1.5"
@@ -188,29 +204,51 @@
                 <Setter Property="Background" Value="#F6F3EE" />
               </Style>
             </MenuFlyout.MenuFlyoutPresenterStyle>
-            <MenuFlyoutItem x:Name="UploadLogsItem" Text="Upload logs" Visibility="Collapsed" Click="UploadLogs_Click" AutomationProperties.AutomationId="logs.upload" />
-            <MenuFlyoutItem x:Name="SendLogsItem" Text="Send logs" Click="SendLogs_Click" AutomationProperties.AutomationId="logs.export" />
             <MenuFlyoutItem Text="Clear" Click="ClearLogs_Click" AutomationProperties.AutomationId="logs.clear" />
           </MenuFlyout>
         </ScrollViewer.ContextFlyout>
         <StackPanel x:Name="LogEntries" Padding="9,4.5,9,4.5" />
       </ScrollViewer>
-      <Border x:Name="UploadStatusPanel" Grid.Row="3" Background="{StaticResource Surface}" Padding="9,6" Visibility="Collapsed">
-        <!-- One line above the logs: the text wraps, Copy and Close stay beside it as underlined words. -->
-        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
+      <!-- One line above the logs: the upload number or the upload error; the text wraps, the icons stay beside it. -->
+      <Border x:Name="UploadStatusPanel" Grid.Row="3" Background="{StaticResource Surface}" Padding="9,6,3,6" Visibility="Collapsed">
+        <Grid ColumnDefinitions="*,Auto,Auto">
           <TextBlock x:Name="UploadStatusText" TextWrapping="Wrap" VerticalAlignment="Center"
                      Foreground="{StaticResource Ink}" AutomationProperties.AutomationId="logs.upload.status" />
-          <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
-            <Button x:Name="UploadCopyButton" Style="{StaticResource PlainButton}" HorizontalAlignment="Left" Click="CopyUpload_Click" Visibility="Collapsed"
-                    AutomationProperties.Name="Copy upload number" AutomationProperties.AutomationId="logs.upload.result.copy">
-              <TextBlock Text="Copy" FontSize="10.2" FontWeight="SemiBold" TextDecorations="Underline" Foreground="{StaticResource Ink}" />
-            </Button>
-            <Button x:Name="UploadDismissButton" Style="{StaticResource PlainButton}" HorizontalAlignment="Left" Click="DismissUpload_Click" Visibility="Collapsed"
-                    AutomationProperties.Name="Close upload result" AutomationProperties.AutomationId="logs.upload.result.close">
-              <TextBlock Text="Close" FontSize="10.2" FontWeight="SemiBold" TextDecorations="Underline" Foreground="{StaticResource Ink}" />
-            </Button>
-          </StackPanel>
+          <Button Grid.Column="1" Style="{StaticResource IconButton}" Click="CopyUpload_Click"
+                  AutomationProperties.Name="Copy upload number" AutomationProperties.AutomationId="logs.upload.result.copy">
+            <Viewbox Width="14" Height="14"><SymbolIcon Symbol="Copy" /></Viewbox>
+          </Button>
+          <Button Grid.Column="2" Style="{StaticResource IconButton}" Click="DismissUpload_Click"
+                  AutomationProperties.Name="Close upload result" AutomationProperties.AutomationId="logs.upload.result.close">
+            <Viewbox Width="14" Height="14"><SymbolIcon Symbol="Cancel" /></Viewbox>
+          </Button>
         </Grid>
+      </Border>
+      <Border x:Name="UploadErrorPanel" Grid.Row="3" Background="{StaticResource Surface}" Padding="9,6,3,6" Visibility="Collapsed">
+        <Grid ColumnDefinitions="*,Auto">
+          <TextBlock x:Name="UploadErrorText" TextWrapping="Wrap" VerticalAlignment="Center"
+                     Foreground="{StaticResource Ink}" AutomationProperties.AutomationId="logs.upload.error" />
+          <Button Grid.Column="1" Style="{StaticResource IconButton}" Click="DismissUploadError_Click"
+                  AutomationProperties.Name="Close upload error" AutomationProperties.AutomationId="logs.upload.error.close">
+            <Viewbox Width="14" Height="14"><SymbolIcon Symbol="Cancel" /></Viewbox>
+          </Button>
+        </Grid>
+      </Border>
+
+      <!-- Under the logs: Send over… and, when the configuration allows it, Upload; then the version line. -->
+      <Grid Grid.Row="5" Background="{StaticResource Surface}" Padding="9,6,9,3" ColumnDefinitions="*,*" ColumnSpacing="6">
+        <Button x:Name="SendLogsButton" Grid.ColumnSpan="2" Style="{StaticResource LogButton}" Click="SendLogs_Click"
+                AutomationProperties.Name="Send logs over…" AutomationProperties.AutomationId="logs.export">
+          <TextBlock Text="Send over…" TextWrapping="Wrap" TextAlignment="Center" />
+        </Button>
+        <Button x:Name="UploadLogsButton" Grid.Column="1" Style="{StaticResource LogButton}" Click="UploadLogs_Click" Visibility="Collapsed"
+                AutomationProperties.Name="Upload logs" AutomationProperties.AutomationId="logs.upload">
+          <TextBlock x:Name="UploadLogsLabel" Text="Upload" TextWrapping="Wrap" TextAlignment="Center" />
+        </Button>
+      </Grid>
+      <Border Grid.Row="6" Background="{StaticResource Surface}" Padding="8,2,8,6">
+        <TextBlock x:Name="VersionText" FontSize="9.35" TextWrapping="Wrap" TextAlignment="Center"
+                   Foreground="{StaticResource Muted}" AutomationProperties.AutomationId="app.version" />
       </Border>
       </Grid>
       </UserControl>
