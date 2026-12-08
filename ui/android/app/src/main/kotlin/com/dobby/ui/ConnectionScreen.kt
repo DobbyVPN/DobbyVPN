@@ -123,6 +123,8 @@ private val ButtonShape = RoundedCornerShape(10.dp)
 private val MaxTrayHeight = 264.dp
 private val MinTrayHeight = 72.dp
 private val ControlsHeight = 180.dp
+private val MinLogHeight = 48.dp
+private val TrayGap = 8.dp
 
 private data class ProfileScrollRequest(
     val foregroundEpoch: Int,
@@ -147,13 +149,19 @@ internal fun DobbyApp(controller: SessionController) {
                 .semantics { testTagsAsResourceId = true },
         ) {
             // Four connections when there is room; on short screens the logs keep a quarter of the height.
-            // The log buttons and the version line come out of the tray's budget, so the tray gives way first.
+            // The log buttons and the version line come out of the tray's budget, so the tray gives way first:
+            // on a short window or at large text the connection list shrinks, even below its usual minimum,
+            // before the logs go below theirs. The measured heights do not depend on the tray, so this settles.
             var logFooterHeight by remember { mutableStateOf(0.dp) }
+            var controlsHeight by remember { mutableStateOf(0.dp) }
             val budget = maxHeight - logFooterHeight
             val trayHeight = (budget - ControlsHeight - budget / 4).coerceIn(MinTrayHeight, MaxTrayHeight)
+                .coerceAtMost((budget - controlsHeight - MinLogHeight).coerceAtLeast(0.dp))
+            val density = LocalDensity.current
             Column(Modifier.fillMaxSize()) {
                 Column(
-                    Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                    Modifier.onSizeChanged { with(density) { controlsHeight = it.height.toDp() - trayHeight - TrayGap } }
+                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                         .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 12.dp)
                         .testTag("connection.controls")
                         .semantics { contentDescription = MainActivity.CONNECTION_CONTROLS_DESCRIPTION },
@@ -169,7 +177,7 @@ internal fun DobbyApp(controller: SessionController) {
                     }
                     MainActions(controller)
                     PublicIPLine(controller)
-                    Connections(controller, Modifier.padding(top = 8.dp).height(trayHeight))
+                    Connections(controller, Modifier.padding(top = TrayGap).height(trayHeight))
                 }
                 Logs(controller, Modifier.weight(1f), onFooterHeight = { logFooterHeight = it })
             }
@@ -578,8 +586,8 @@ private fun Logs(controller: SessionController, modifier: Modifier, onFooterHeig
                 fontSize = 11.sp,
                 textAlign = TextAlign.Center,
             )
+            Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
         }
-        Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
     }
 }
 
