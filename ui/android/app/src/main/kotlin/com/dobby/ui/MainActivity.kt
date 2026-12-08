@@ -421,7 +421,7 @@ class MainActivity : ComponentActivity() {
                     .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 share.clipData = ClipData.newUri(contentResolver, "DobbyVPN logs", uri)
                 owner.exportLaunched = true
-                exportLauncher.launch(Intent.createChooser(share, "Export logs"))
+                exportLauncher.launch(Intent.createChooser(share, "Send over…"))
                 NativeVpnBridge.recordDiagnostic(this, "logs.export_started", "Diagnostic export share chooser opened")
             } catch (failure: Exception) {
                 NativeVpnBridge.recordDiagnostic(this, "logs.export_failed", "Diagnostic export chooser failed", failure)
@@ -772,7 +772,8 @@ internal class SessionController(
         private set
 
     private fun errorsWith(sessionFailure: String) =
-        listOf(state.loadError, state.error, sessionFailure, state.logsError, state.uploadError).filter(String::isNotEmpty).distinct()
+        // Upload errors show on the line above the logs, not in this dialog (decided 08.12).
+        listOf(state.loadError, state.error, sessionFailure, state.logsError).filter(String::isNotEmpty).distinct()
 
     val rawErrors: List<String> get() = errorsWith(state.session.failure)
 
@@ -1500,9 +1501,7 @@ internal class SessionController(
     }
 
     fun reportInterruptedUpload() {
-        val message = "Log upload was interrupted. Upload logs again."
-        dismissedErrors = dismissedErrors - message  // an earlier, closed interruption must not hide this one
-        state = state.copy(uploadError = message)
+        state = state.copy(uploadError = "Log upload was interrupted. Upload logs again.")
     }
 
 
@@ -1570,6 +1569,10 @@ internal class SessionController(
     fun dismissUploadSuccess() {
         forgetUploadResult()
         state = state.copy(uploadedReference = "")
+    }
+    fun dismissUploadError() {
+        forgetUploadResult()
+        state = state.copy(uploadError = "")
     }
     fun copyUploadReference() { clipboard.setPrimaryClip(ClipData.newPlainText("DobbyVPN logs", state.uploadedReference)) }
 

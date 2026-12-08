@@ -5,7 +5,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.rememberScrollState
@@ -63,11 +62,13 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -105,6 +106,7 @@ import androidx.core.view.ViewCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.dobby.presentation.shownError
+import com.dobby.nativebridge.NativeVpnBridge
 import com.dobby.vpn.R
 import kotlinx.coroutines.flow.first
 
@@ -143,7 +145,10 @@ internal fun DobbyApp(controller: SessionController) {
                 .semantics { testTagsAsResourceId = true },
         ) {
             // Four connections when there is room; on short screens the logs keep a quarter of the height.
-            val trayHeight = (maxHeight - ControlsHeight - maxHeight / 4).coerceIn(MinTrayHeight, MaxTrayHeight)
+            // The log buttons and the version line come out of the tray's budget, so the tray gives way first.
+            var logFooterHeight by remember { mutableStateOf(0.dp) }
+            val budget = maxHeight - logFooterHeight
+            val trayHeight = (budget - ControlsHeight - budget / 4).coerceIn(MinTrayHeight, MaxTrayHeight)
             Column(Modifier.fillMaxSize()) {
                 Column(
                     Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
@@ -164,7 +169,7 @@ internal fun DobbyApp(controller: SessionController) {
                     PublicIPLine(controller)
                     Connections(controller, Modifier.padding(top = 8.dp).height(trayHeight))
                 }
-                Logs(controller, Modifier.weight(1f))
+                Logs(controller, Modifier.weight(1f), onFooterHeight = { logFooterHeight = it })
             }
         }
         ErrorDialog(controller)
@@ -528,11 +533,10 @@ private fun protocolName(protocol: String): String? = when (protocol) {
 }
 
 @Composable
-private fun Logs(controller: SessionController, modifier: Modifier) {
+private fun Logs(controller: SessionController, modifier: Modifier, onFooterHeight: (Dp) -> Unit) {
     val state = controller.state
     val density = LocalDensity.current
     var menuAt by remember { mutableStateOf<IntOffset?>(null) }
-    val uploadAction = remember { intArrayOf(-1) }
     Column(modifier.fillMaxWidth().background(Surface)) {
         Box(Modifier.fillMaxWidth().height(1.5.dp).background(Ink))
         // The upload line may take at most half of this area, so the logs always keep room.
@@ -546,17 +550,12 @@ private fun Logs(controller: SessionController, modifier: Modifier) {
                             controller.createLogView(context).apply {
                                 with(density) { setPadding(12.dp.roundToPx(), 6.dp.roundToPx(), 12.dp.roundToPx(), 0) }
                                 onDoubleTap = { x, y -> menuAt = IntOffset(x, y) }
-                                ViewCompat.addAccessibilityAction(this, "Send logs") { _, _ -> controller.exportLogs(); true }
+                                // Send over… and Upload are buttons below; TalkBack keeps only Clear here.
                                 ViewCompat.addAccessibilityAction(this, "Clear") { _, _ -> controller.clearLogs(); true }
                             }
                         },
                         modifier = Modifier.fillMaxSize().clipToBounds(),
                         update = {
-                            if (uploadAction[0] != -1) ViewCompat.removeAccessibilityAction(it, uploadAction[0])
-                            uploadAction[0] = -1
-                            if (state.session.logsUploadAvailable && !state.uploadingLogs) {
-                                uploadAction[0] = ViewCompat.addAccessibilityAction(it, "Upload logs") { _, _ -> controller.uploadLogs(); true }
-                            }
                             it.update(state.logs, state.clearRevision)
                             controller.restoreRetainedLogView(it)
                         },
@@ -567,12 +566,65 @@ private fun Logs(controller: SessionController, modifier: Modifier) {
                 }
             }
         }
+        // The two log buttons, then the build line as the last line of the screen.
+        Column(Modifier.fillMaxWidth().onSizeChanged { with(density) { onFooterHeight(it.height.toDp()) } }) {
+            LogButtons(controller)
+            Text(
+                NativeVpnBridge.buildLine(),
+                Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 3.dp, bottom = 6.dp).testTag("app.version"),
+                color = Muted,
+                fontSize = 11.sp,
+                textAlign = TextAlign.Center,
+            )
+        }
         Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
     }
 }
 
-// "Uploading logs…", then "Uploaded: <number>" with Copy and Close: one line above the logs
-// in the app's text style. Nothing covers the screen; the logs and the main button stay usable.
+// Send over… on the left and, when the configuration allows it, Upload on the right; without
+// upload, Send over… takes the whole row. While uploading only the Upload button changes.
+@Composable
+private fun LogButtons(controller: SessionController) {
+    val state = controller.state
+    Row(
+        Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 4.dp).height(IntrinsicSize.Min),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        LogButton("Send over…", "Send logs over…", "logs.export", enabled = !state.exportingLogs, Modifier.weight(1f)) {
+            controller.exportLogs()
+        }
+        if (state.session.logsUploadAvailable) {
+            val uploading = state.uploadingLogs
+            LogButton(
+                if (uploading) "Uploading…" else "Upload",
+                if (uploading) "Uploading logs" else "Upload logs",
+                "logs.upload",
+                enabled = !uploading,
+                Modifier.weight(1f),
+            ) { controller.uploadLogs() }
+        }
+    }
+}
+
+// Outlined, so the main VPN button stays the only filled one; disabled text is muted with a light border.
+@Composable
+private fun LogButton(title: String, label: String, tag: String, enabled: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    Box(
+        modifier.fillMaxHeight().heightIn(min = 48.dp).testTag(tag)
+            .clip(ButtonShape)
+            .background(Surface)
+            .border(1.5.dp, if (enabled) Ink else Rule, ButtonShape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = label }
+            .padding(horizontal = 6.dp, vertical = 3.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(title, color = if (enabled) Ink else Muted, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
+    }
+}
+
+// After an upload, one line above the logs: "Uploaded: <number>" with copy and close icons, or the
+// error with a close icon. Nothing covers the screen; the logs and the main button stay usable.
 @Composable
 private fun UploadLine(controller: SessionController, maxHeight: Dp) {
     val state = controller.state
@@ -585,58 +637,69 @@ private fun UploadLine(controller: SessionController, maxHeight: Dp) {
             view.announceForAccessibility("Logs uploaded $reference")
         }
     }
-    val line = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
-    val capped = Modifier.heightIn(max = maxHeight)
-    if (state.uploadingLogs) {
-        Text("Uploading logs…", capped.then(line).verticalScroll(rememberScrollState()).testTag("logs.upload.progress"), color = Ink, fontSize = 13.sp)
-    } else if (reference.isNotEmpty()) {
-        val number = @Composable { modifier: Modifier ->
-            Text("Uploaded: $reference", modifier.testTag("logs.upload.success"), color = Ink, fontSize = 13.sp)
-        }
-        val actions = @Composable {
-            UploadAction("Copy", "Copy upload number", "logs.upload.success.copy") { controller.copyUploadReference() }
-            UploadAction("Close", "Close upload result", "logs.upload.success.close") { controller.dismissUploadSuccess() }
-        }
-        if (LocalDensity.current.fontScale >= 1.3f) {
-            // Large text: Copy and Close keep their full height in one row beside the number;
-            // only the number is limited to the line's share and scrolls inside it.
-            // Less vertical padding here, so a short window keeps room for the logs.
-            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                number(Modifier.weight(1f).heightIn(max = (maxHeight - 4.dp).coerceAtLeast(0.dp))
-                    .verticalScroll(rememberScrollState()))
-                actions()
-            }
+    if (state.uploadingLogs) return
+    val text: String
+    val tag: String
+    if (reference.isNotEmpty()) {
+        text = "Uploaded: $reference"
+        tag = "logs.upload.success"
+    } else if (state.uploadError.isNotEmpty()) {
+        text = state.uploadError
+        tag = "logs.upload.error"
+    } else {
+        return
+    }
+    // The icons keep their full size beside the text at every font size; only the text is
+    // limited to the line's share and scrolls inside it.
+    Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            text,
+            Modifier.weight(1f).heightIn(max = (maxHeight - 4.dp).coerceAtLeast(0.dp))
+                .verticalScroll(rememberScrollState()).padding(vertical = 4.dp).testTag(tag),
+            color = Ink,
+            fontSize = 13.sp,
+        )
+        if (reference.isNotEmpty()) {
+            ResultIcon(CopyIcon, "Copy upload number", "logs.upload.success.copy") { controller.copyUploadReference() }
+            ResultIcon(CloseIcon, "Close upload result", "logs.upload.success.close") { controller.dismissUploadSuccess() }
         } else {
-            FlowRow(capped.then(line).verticalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(14.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                number(Modifier)
-                actions()
+            ResultIcon(CloseIcon, "Close upload error", "logs.upload.error.close") { controller.dismissUploadError() }
+        }
+    }
+}
+
+// The mockup's stroke icons on a 24-unit grid.
+private val CopyIcon = PathParser().parsePathString(
+    "M10.5 8.5 H17.5 A2 2 0 0 1 19.5 10.5 V17.5 A2 2 0 0 1 17.5 19.5 H10.5 A2 2 0 0 1 8.5 17.5 V10.5 A2 2 0 0 1 10.5 8.5 Z " +
+        "M15.5 8.5 V6.5 A2 2 0 0 0 13.5 4.5 H6.5 A2 2 0 0 0 4.5 6.5 V13.5 A2 2 0 0 0 6.5 15.5 H8.5",
+).toPath()
+private val CloseIcon = PathParser().parsePathString("M6.5 6.5 L17.5 17.5 M17.5 6.5 L6.5 17.5").toPath()
+
+@Composable
+private fun ResultIcon(icon: androidx.compose.ui.graphics.Path, label: String, tag: String, onClick: () -> Unit) {
+    // The icon grows with the font, up to twice its size; the touch target stays at least 48 dp.
+    val iconSize = 18.dp * LocalDensity.current.fontScale.coerceIn(1f, 2f)
+    Box(
+        Modifier.size(48.dp).testTag(tag)
+            .clickable(role = Role.Button, onClickLabel = label, onClick = onClick)
+            .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.size(iconSize)) {
+            scale(size.width / 24f, pivot = Offset.Zero) {
+                drawPath(icon, Ink, style = Stroke(1.9f, cap = StrokeCap.Round, join = StrokeJoin.Round))
             }
         }
     }
 }
 
-@Composable
-private fun UploadAction(title: String, label: String, tag: String, onClick: () -> Unit) {
-    Text(
-        title,
-        color = Ink,
-        fontSize = 12.sp,
-        fontWeight = FontWeight.SemiBold,
-        textDecoration = TextDecoration.Underline,
-        modifier = Modifier.testTag(tag).clickable(role = Role.Button, onClickLabel = label, onClick = onClick)
-            .semantics { contentDescription = label }.padding(vertical = 4.dp),
-    )
-}
-
-// The logs menu opens at the double-tap point as one panel in the app's button style:
-// the optional Upload logs row on top, then Clear and Send logs edge to edge.
+// The logs menu opens at the double-tap point as one panel in the app's button style.
+// Send over… and Upload are buttons under the logs, so Clear is its only action.
 @Composable
 private fun LogsMenu(controller: SessionController, position: IntOffset, close: () -> Unit) {
-    val state = controller.state
     val shape = RoundedCornerShape(14.dp)
     val margin = with(LocalDensity.current) { 12.dp.roundToPx() }
-    // A large font, a long reference or a short window can make the menu taller than the window.
+    // A large font or a short window can make the menu taller than the window.
     val maxHeight = (LocalConfiguration.current.screenHeightDp - 24).coerceAtLeast(120).dp
     Popup(
         popupPositionProvider = remember(position, margin) { TapPositionProvider(position, margin) },
@@ -652,14 +715,7 @@ private fun LogsMenu(controller: SessionController, position: IntOffset, close: 
                 .border(1.5.dp, Ink, shape)
                 .verticalScroll(rememberScrollState()),
         ) {
-            if (state.session.logsUploadAvailable) {
-                MenuRow(if (state.uploadingLogs) "Uploading logs…" else "Upload logs", "logs.upload", enabled = !state.uploadingLogs) { close(); controller.uploadLogs() }
-                MenuDivider()
-            }
-            Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).height(IntrinsicSize.Min)) {
-                MenuHalf("Clear", "logs.clear", filled = false, Modifier.weight(1f)) { close(); controller.clearLogs() }
-                MenuHalf("Send logs", "logs.export", filled = true, Modifier.weight(1f), enabled = !state.exportingLogs) { close(); controller.exportLogs() }
-            }
+            MenuRow("Clear", "logs.clear") { close(); controller.clearLogs() }
         }
     }
 }
@@ -676,28 +732,6 @@ private fun MenuRow(title: String, tag: String, enabled: Boolean = true, onClick
     }
 }
 
-@Composable
-private fun MenuDivider() = Box(Modifier.fillMaxWidth().height(1.5.dp).background(Ink))
-
-@Composable
-private fun MenuHalf(title: String, tag: String, filled: Boolean, modifier: Modifier, enabled: Boolean = true, onClick: () -> Unit) {
-    Box(
-        modifier.fillMaxHeight().testTag(tag)
-            .then(if (filled) Modifier.background(Ink) else Modifier)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        // Disabled text stays readable on both fills (about 6:1 on Ink) while looking dimmed.
-        val color = when {
-            filled && !enabled -> Surface.copy(alpha = 0.55f)
-            filled -> Surface
-            !enabled -> Muted
-            else -> Ink
-        }
-        Text(title, color = color, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
-    }
-}
 
 // Places the menu at the tap point like a dropdown: below it when it fits, otherwise above,
 // kept inside the window with a small margin.
