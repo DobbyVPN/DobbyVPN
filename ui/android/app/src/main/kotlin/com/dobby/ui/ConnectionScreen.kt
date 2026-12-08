@@ -82,6 +82,8 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.testTagsAsResourceId
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -607,6 +609,8 @@ private fun LogButtons(controller: SessionController) {
 }
 
 // Outlined, so the main VPN button stays the only filled one; disabled text is muted with a light border.
+// Compose drops the description of a clickable node that merges a Text child, so the button
+// replaces its child semantics: TalkBack reads the label, and the visible title stays its text.
 @Composable
 private fun LogButton(title: String, label: String, tag: String, enabled: Boolean, modifier: Modifier, onClick: () -> Unit) {
     Box(
@@ -615,7 +619,10 @@ private fun LogButton(title: String, label: String, tag: String, enabled: Boolea
             .background(Surface)
             .border(1.5.dp, if (enabled) Ink else Rule, ButtonShape)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .semantics { contentDescription = label }
+            .clearAndSetSemantics {
+                contentDescription = label
+                text = AnnotatedString(title)
+            }
             .padding(horizontal = 6.dp, vertical = 3.dp),
         contentAlignment = Alignment.Center,
     ) {
