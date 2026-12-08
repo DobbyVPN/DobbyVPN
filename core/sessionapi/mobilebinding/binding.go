@@ -45,6 +45,7 @@ type managerAPI interface {
 	Configure(context.Context, string, uint64, []byte) (sessionapi.ConfigureResult, error)
 	Start(context.Context, string, uint64, sessionapi.StartTarget) (sessionapi.StartResult, error)
 	Stop(context.Context, string, uint64) (sessionapi.StopResult, error)
+	StopActivation(context.Context, string, uint64, uint64) (sessionapi.StopResult, error)
 	Snapshot(context.Context, string) (sessionapi.SnapshotResult, error)
 	PrepareLogUpload(context.Context, string, string, int64) (sessionapi.LogUploadPreparation, error)
 	NetworkEvent(context.Context, string, string) error
@@ -123,7 +124,7 @@ func (b *Binding) Restore(onlyPreviouslyEnabled bool) string {
 	if err != nil {
 		return failed(err)
 	}
-	return success(wire.Generation{Generation: result.Generation, Sequence: result.Sequence})
+	return success(wire.Generation{Generation: result.Generation, Sequence: result.Sequence, ActivationID: result.ActivationID})
 }
 
 // PrepareServiceRestore is used only by the desktop service at startup. It
@@ -239,7 +240,7 @@ func (b *Binding) startContext(ctx context.Context, sessionID string, expectedSe
 	if err != nil {
 		return failed(err)
 	}
-	return success(wire.Generation{Generation: result.Generation, Sequence: result.Sequence})
+	return success(wire.Generation{Generation: result.Generation, Sequence: result.Sequence, ActivationID: result.ActivationID})
 }
 
 // Stop stops only the requested generation. Repeating a completed stop is
@@ -253,6 +254,20 @@ func (b *Binding) StopContext(ctx context.Context, sessionID string, generation 
 		return failed(&sessionapi.Error{Code: sessionapi.FailureStaleGeneration, Message: "generation must be positive"})
 	}
 	result, err := b.manager.Stop(ctx, sessionID, uint64(generation))
+	if err != nil {
+		return failed(err)
+	}
+	return success(wire.Generation{Generation: result.Generation, Sequence: result.Sequence})
+}
+
+func (b *Binding) stopActivationContext(ctx context.Context, sessionID string, generation, activationID int64) string {
+	if generation <= 0 {
+		return failed(&sessionapi.Error{Code: sessionapi.FailureStaleGeneration, Message: "generation must be positive"})
+	}
+	if activationID <= 0 {
+		return failed(&sessionapi.Error{Code: sessionapi.FailureInvalidArgument, Message: "activation_id must be positive"})
+	}
+	result, err := b.manager.StopActivation(ctx, sessionID, uint64(generation), uint64(activationID))
 	if err != nil {
 		return failed(err)
 	}
@@ -348,6 +363,7 @@ func (b *Binding) CallJSONWithConfiguration(
 		Link             string  `json:"link"`
 		ExpectedSequence int64   `json:"expected_sequence"`
 		Generation       int64   `json:"generation"`
+		ActivationID     *int64  `json:"activation_id"`
 		Source           *string `json:"source"`
 		Mode             string  `json:"mode"`
 		Index            int32   `json:"index"`
@@ -393,6 +409,9 @@ func (b *Binding) CallJSONWithConfiguration(
 		}
 		return b.startContext(ctx, value.SessionID, value.ExpectedSequence, value.Mode, value.Index, value.ReplaceCurrent, value.Digest)
 	case "Stop":
+		if value.ActivationID != nil {
+			return b.stopActivationContext(ctx, value.SessionID, value.Generation, *value.ActivationID)
+		}
 		return b.StopContext(ctx, value.SessionID, value.Generation)
 	case "NetworkEvent":
 		if err := b.NetworkEvent(ctx, value.SessionID, value.Reason); err != nil {

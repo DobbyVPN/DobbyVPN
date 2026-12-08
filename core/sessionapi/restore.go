@@ -124,7 +124,7 @@ func (m *Manager) restoreAttempt(ctx context.Context, onlyPreviouslyEnabled bool
 	s := m.session
 	s.mu.Lock()
 	if s.vpnActive && !s.stopRequested && !s.closing {
-		result := StartResult{Generation: s.generation, Sequence: s.sequence}
+		result := StartResult{Generation: s.generation, Sequence: s.sequence, ActivationID: s.activationID}
 		s.mu.Unlock()
 		return result, nil
 	}

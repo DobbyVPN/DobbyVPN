@@ -277,8 +277,17 @@ shell history: `printf '%s\n' "$SUBSCRIPTION_URL" | dobby-cli configure -`.
 Stdin accepts a URL or TOML only, never a file path; to configure from a file
 whose name is `-`, write `./-`.
 `dobby-cli start --profile <index> --session-id <id> --config-digest <digest>`
-starts one accepted profile; `stop --session-id <id> --generation <number>`
-ends that generation. Session commands always emit JSON.
+starts one accepted profile and switches through the existing connection when
+already connected; no extra replacement flag or separate Stop is needed.
+`stop --session-id <id> --generation <number>` ends that generation.
+Start waits only for its accepted activation: an outside Stop returns a
+nonzero `CANCELED` result with a stopped message, including when Configure
+follows completed cleanup. A superseding activation returns a conflict
+instead of another caller's success. Retrying a saved selection uses its
+active inventory even when a different inventory has been loaded; explicit
+configuration guards still check the loaded inventory. Session commands
+always emit one final JSON result; failed or canceled Start cleanup cannot
+stop a newer activation.
 
 `dobby-cli` exits with one of these codes, so scripts can tell the cases apart:
 
