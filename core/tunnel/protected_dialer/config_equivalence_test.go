@@ -326,7 +326,7 @@ func (n *equivalenceNetwork) read(conn net.Conn) (string, error) {
 			sni = hello.ServerName
 			return nil, errEquivalenceStop
 		}})
-		if err := server.Handshake(); !errors.Is(err, errEquivalenceStop) {
+		if err := server.HandshakeContext(context.Background()); !errors.Is(err, errEquivalenceStop) {
 			return "", fmt.Errorf("TLS handshake: %w", err)
 		}
 		return "tls sni=" + sni, nil
