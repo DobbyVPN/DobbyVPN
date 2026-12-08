@@ -107,7 +107,7 @@ start acceptance does not directly observe that listener's readiness;
 through-proxy readiness is checked by the runtime.
 
 `core/go.mod` explicitly replaces `golang.getoutline.org/sdk` and its `/x`
-module with `DobbyVPN/outline-sdk-fork` modules, and `trusttunnel-go` with
+module with `DobbyVPN/outline-sdk-dbby` modules, and `trusttunnel-go` with
 `DobbyVPN/go-go-tunnel`. A blanket claim that engines are never forked would
 be inaccurate. Dependency changes must be reviewed against the actual module
 replacements and adapter contracts. Rate limits or stream resets alone do not

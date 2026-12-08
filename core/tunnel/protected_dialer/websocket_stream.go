@@ -17,9 +17,9 @@ import (
 
 // Keep the SDK's framing and half-close behavior. Its endpoint discards failed
 // HTTP upgrade responses, so observe the status line at its plaintext boundary.
-func registerOutlineWebsocketStreams(providers *configurl.ProviderContainer) {
-	providers.StreamDialers.RegisterType("ws", func(ctx context.Context, config *configurl.Config) (transport.StreamDialer, error) {
-		base, err := providers.StreamDialers.NewInstance(ctx, config.BaseConfig)
+func registerOutlineWebsocketStreams(registry configurl.MutableRegistry) {
+	configurl.Register(registry, "ws", func(ctx context.Context, r configurl.Registry, config *configurl.Config) (transport.StreamDialer, error) {
+		base, err := configurl.NewFromConfig[transport.StreamDialer](ctx, r, config.BaseConfig)
 		if err != nil {
 			return nil, err
 		}

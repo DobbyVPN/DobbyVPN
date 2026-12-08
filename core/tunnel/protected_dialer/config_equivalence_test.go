@@ -18,6 +18,7 @@ import (
 
 	"golang.getoutline.org/sdk/transport"
 	"golang.getoutline.org/sdk/transport/shadowsocks"
+	"golang.getoutline.org/sdk/x/configurl"
 
 	"core/dnscache"
 )
@@ -120,9 +121,11 @@ func TestOutlineConfigParsingIsStable(t *testing.T) {
 			wantPacket: "error: unsupported WebSocket option x",
 		},
 		{
+			// The registry API names the requested dialer type. normalizeOutlineURL
+			// never builds an unregistered type, so this text is not user-visible.
 			name: "unknown type", config: "h9://example.net",
-			wantStream: "error: config type 'h9' is not registered",
-			wantPacket: "error: config type 'h9' is not registered",
+			wantStream: "error: transport.StreamDialer config type \"h9\" is not registered",
+			wantPacket: "error: transport.PacketDialer config type \"h9\" is not registered",
 		},
 		{
 			name: "bad url", config: "ss://%zz",
@@ -156,17 +159,22 @@ func TestOutlineConfigParsingIsStable(t *testing.T) {
 // with network as the base stream and packet dialer.
 
 func equivalenceStreamDialer(ctx context.Context, config string, network *equivalenceNetwork) (transport.StreamDialer, error) {
-	providers := NewOutlineProviders(ctx, dnscache.New(), nil)
-	providers.StreamDialers.BaseInstance = network
-	providers.PacketDialers.BaseInstance = network
-	return providers.NewStreamDialer(ctx, config)
+	return configurl.New[transport.StreamDialer](ctx, equivalenceRegistry(ctx, network), config)
 }
 
 func equivalencePacketDialer(ctx context.Context, config string, network *equivalenceNetwork) (transport.PacketDialer, error) {
-	providers := NewOutlineProviders(ctx, dnscache.New(), nil)
-	providers.StreamDialers.BaseInstance = network
-	providers.PacketDialers.BaseInstance = network
-	return providers.NewPacketDialer(ctx, config)
+	return configurl.New[transport.PacketDialer](ctx, equivalenceRegistry(ctx, network), config)
+}
+
+func equivalenceRegistry(ctx context.Context, network *equivalenceNetwork) configurl.MutableRegistry {
+	registry := NewOutlineProviders(ctx, dnscache.New(), nil)
+	configurl.RegisterBase(registry, func(context.Context, configurl.Registry, *configurl.Config) (transport.StreamDialer, error) {
+		return network, nil
+	})
+	configurl.RegisterBase(registry, func(context.Context, configurl.Registry, *configurl.Config) (transport.PacketDialer, error) {
+		return network, nil
+	})
+	return registry
 }
 
 func observeStream(t *testing.T, config string, network *equivalenceNetwork) string {
