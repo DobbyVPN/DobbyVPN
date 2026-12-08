@@ -160,8 +160,9 @@ type pendingStart struct {
 }
 
 type StartResult struct {
-	Generation uint64
-	Sequence   uint64
+	ActivationID uint64
+	Generation   uint64
+	Sequence     uint64
 }
 
 type StopResult struct {
@@ -184,6 +185,7 @@ type SnapshotResult struct {
 	SessionID           string
 	Sequence            uint64
 	Generation          uint64
+	ActivationID        uint64
 	NetworkGeneration   uint64
 	VPNActive           bool
 	CanRetry            bool
@@ -380,6 +382,7 @@ type session struct {
 	id           string
 	state        State
 	generation   uint64
+	activationID uint64
 	attemptID    string
 	loaded       profileInventory
 	logsEndpoint string
@@ -799,6 +802,7 @@ func (m *Manager) start(requestCtx context.Context, sessionID string, expectedSe
 		return StartResult{}, err
 	}
 	s.acceptStartLocked(restoreEpoch)
+	s.activationID++
 	// On macOS the user can retry an unsuccessful first activation with
 	// ordinary internet restored. Retained and restored networks stay guarded.
 	_, rollback := m.protection.(FirstStartProtection)
@@ -840,7 +844,7 @@ func (m *Manager) start(requestCtx context.Context, sessionID string, expectedSe
 	s.publicIP = &PublicIP{Before: PublicIPMeasurement{State: before}}
 	s.state = StateProbing
 	m.appendLocked(s)
-	result = StartResult{Generation: generation, Sequence: s.sequence}
+	result = StartResult{Generation: generation, Sequence: s.sequence, ActivationID: s.activationID}
 	s.mu.Unlock()
 	go m.runStart(ctx, s, attempt, generation, target) // #nosec G118 -- generation work intentionally outlives the initiating request and owns its cancel function.
 	return result, nil
@@ -876,12 +880,14 @@ func (m *Manager) retryLocked(requestCtx context.Context, s *session, target Sta
 	if err := m.saveActivationLocked(requestCtx, s.activeInventory, s.activeTarget); err != nil {
 		return StartResult{}, err
 	}
+	s.activationID++
+	s.switchOriginGeneration = 0
 	m.resetAutoRetryLocked(s)
 	// A user Retry starts a fresh record; the automatic retry below keeps the
 	// record of the connection it continues.
 	s.publicIP = &PublicIP{Before: PublicIPMeasurement{State: PublicIPMeasuring}}
 	generation := m.restartFailedLocked(s)
-	return StartResult{Generation: generation, Sequence: s.sequence}, nil
+	return StartResult{Generation: generation, Sequence: s.sequence, ActivationID: s.activationID}, nil
 }
 
 // restartFailedLocked starts a new attempt for the saved selection on the
@@ -895,19 +901,42 @@ func (m *Manager) restartFailedLocked(s *session) uint64 {
 }
 
 func (m *Manager) replaceLocked(ctx context.Context, s *session, target StartTarget) (StartResult, error) {
-	if !target.ReplaceCurrent || !canSwitch(s) {
-		return StartResult{}, failure(FailureConflict, "previous generation has not completed cleanup")
+	reason := ""
+	switch {
+	case !target.ReplaceCurrent:
+		reason = "a session is active; request a switch with replace_current"
+	case s.cleanupFailed:
+		reason = "previous generation has not completed cleanup"
+	case s.pending != nil:
+		reason = "a profile switch is already pending"
+	case s.recovering:
+		reason = "session is recovering; wait before switching profiles"
+	case s.state == StateStopping:
+		reason = "previous generation has not completed cleanup"
+	case !canSwitch(s):
+		reason = "session cannot switch in its current state"
+	}
+	if reason != "" {
+		log.Warn("SESSION", "start_rejected", map[string]any{
+			"replace_current": target.ReplaceCurrent, "can_switch": canSwitch(s),
+			"state": s.state, "pending": s.pending != nil, "recovering": s.recovering,
+			"cleanup_failed": s.cleanupFailed, "session_id": s.id,
+			"generation": s.generation, "activation_id": s.activationID, "reason": reason,
+		})
+		return StartResult{}, failure(FailureConflict, reason)
 	}
 	if err := m.saveActivationLocked(ctx, s.loaded, target); err != nil {
 		return StartResult{}, err
 	}
+	s.activationID++
+	m.resetAutoRetryLocked(s)
 	s.pending = &pendingStart{target: target, inventory: s.loaded}
 	s.switchOriginGeneration = s.generation
 	s.state = StateStopping
 	s.cleanupBudget.begin()
 	s.cancel()
 	m.appendLocked(s)
-	return StartResult{Generation: s.generation, Sequence: s.sequence}, nil
+	return StartResult{Generation: s.generation, Sequence: s.sequence, ActivationID: s.activationID}, nil
 }
 
 func retryableCleanup(s *session) bool {
@@ -937,13 +966,31 @@ func (m *Manager) acknowledgeStoppedLocked(s *session, generation uint64) (StopR
 	return StopResult{}, err
 }
 
-func (m *Manager) Stop(ctx context.Context, sessionID string, generation uint64) (result StopResult, err error) {
+func (m *Manager) Stop(ctx context.Context, sessionID string, generation uint64) (StopResult, error) {
+	return m.stop(ctx, sessionID, generation, 0)
+}
+
+// StopActivation stops only the accepted activation, including its continuations.
+func (m *Manager) StopActivation(ctx context.Context, sessionID string, generation, activationID uint64) (StopResult, error) {
+	if activationID == 0 {
+		return StopResult{}, failure(FailureInvalidArgument, "activation_id must be positive")
+	}
+	return m.stop(ctx, sessionID, generation, activationID)
+}
+
+func (m *Manager) stop(ctx context.Context, sessionID string, generation, activationID uint64) (result StopResult, err error) {
 	s, err := m.get(sessionID)
 	if err != nil {
 		return StopResult{}, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if activationID != 0 {
+		if s.activationID != activationID {
+			return StopResult{}, failure(FailureConflict, "activation was replaced")
+		}
+		generation = s.generation
+	}
 	if !acceptsStop(s, generation) {
 		return StopResult{}, failure(FailureStaleGeneration, "generation is not active for this session")
 	}
@@ -1619,7 +1666,7 @@ func snapshotLocked(s *session) SnapshotResult {
 		pending = &Selection{Digest: s.pending.inventory.digest, Mode: s.pending.target.Mode, Index: s.pending.target.Index}
 	}
 	return SnapshotResult{
-		SessionID: s.id, Sequence: s.sequence, Generation: s.generation, State: s.state,
+		SessionID: s.id, Sequence: s.sequence, Generation: s.generation, ActivationID: s.activationID, State: s.state,
 		VPNActive: s.vpnActive, NetworkGeneration: s.networkGeneration, CanRetry: canRetry(s),
 		Configured: s.loaded.digest != "", LogsUploadAvailable: s.logsEndpoint != "", Digest: s.loaded.digest, SourceKind: s.loaded.sourceKind, SourceURL: s.loaded.sourceURL, SourceError: s.sourceError,
 		ActiveDigest: s.activeInventory.digest, ActiveMode: s.activeTarget.Mode, ActiveIndex: s.activeTarget.Index, PendingTarget: pending, CanSwitch: canSwitch(s),

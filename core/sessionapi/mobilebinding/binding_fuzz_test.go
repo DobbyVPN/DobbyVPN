@@ -27,6 +27,10 @@ func (fakeManager) Stop(context.Context, string, uint64) (sessionapi.StopResult,
 	return sessionapi.StopResult{}, nil
 }
 
+func (fakeManager) StopActivation(context.Context, string, uint64, uint64) (sessionapi.StopResult, error) {
+	return sessionapi.StopResult{}, nil
+}
+
 func (fakeManager) Snapshot(context.Context, string) (sessionapi.SnapshotResult, error) {
 	return sessionapi.SnapshotResult{}, nil
 }
