@@ -85,6 +85,7 @@ public struct DobbyRootView: View {
 #endif
     @AccessibilityFocusState private var logsFocused: Bool
     @FocusState private var sourceFocused: Bool
+    @State private var sourceEditorText = ""
     @State private var canPaste = false
     @State private var followingLogs = true
     @State private var exportedLogsURL: URL?
@@ -163,7 +164,9 @@ public struct DobbyRootView: View {
         .frame(minWidth: 320, minHeight: 460)
         .navigationTitle("doBBYVPN")
 #endif
-        .onAppear { model.setLogsVisible(true); refreshClipboard() }
+        .onAppear { renderSourceEditor(); model.setLogsVisible(true); refreshClipboard() }
+        .onChange(of: model.sourceText) { _ in renderSourceEditor() }
+        .onChange(of: sourceFocused) { _ in renderSourceEditor() }
         .onDisappear { model.setLogsVisible(false) }
         .onChange(of: model.status) { announceStatus($0) }
         .onChange(of: showingError) { if $0 { sourceFocused = false } else { announceUpload() } }
@@ -171,11 +174,15 @@ public struct DobbyRootView: View {
         .onChange(of: model.pendingImport == nil) { if $0 { announceUpload() } }
         .onChange(of: model.vpnSetupExplanationVisible) { if !$0 { announceUpload() } }
         .onChange(of: scenePhase) { phase in
+            if phase != .active { sourceFocused = false; sourceEditorText = model.sourceDisplayText }
             model.setLogsVisible(phase == .active)
             refreshClipboard()
             announceUpload()
         }
 #if os(macOS)
+        .onChange(of: controlActiveState) { state in
+            if state == .inactive { sourceFocused = false; sourceEditorText = model.sourceDisplayText }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshClipboard()
             announceUpload()
@@ -219,6 +226,7 @@ public struct DobbyRootView: View {
                     .dobbyFont(15)
                     .foregroundColor(.ink)
                     .focused($sourceFocused)
+                    .onSubmit { sourceFocused = false }
                     .accessibilityIdentifier("Connection configuration")
                     .accessibilityLabel("Subscription URL")
 #if os(iOS)
@@ -277,7 +285,15 @@ public struct DobbyRootView: View {
     }
 
     private var sourceBinding: Binding<String> {
-        Binding(get: { model.sourceText }, set: { model.sourceChanged($0) })
+        Binding(get: { sourceEditorText }, set: {
+            guard sourceFocused else { return }
+            sourceEditorText = $0
+            model.sourceChanged($0)
+        })
+    }
+
+    private func renderSourceEditor() {
+        sourceEditorText = sourceFocused ? model.sourceText : model.sourceDisplayText
     }
 
     @ViewBuilder

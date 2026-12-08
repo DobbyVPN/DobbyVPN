@@ -57,6 +57,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -105,6 +106,7 @@ import androidx.core.view.ViewCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.dobby.presentation.shownError
+import com.dobby.presentation.subscriptionSourceDisplay
 import com.dobby.vpn.R
 import kotlinx.coroutines.flow.first
 
@@ -189,12 +191,15 @@ private fun ImportDialog(controller: SessionController) {
 private fun SubscriptionField(controller: SessionController) {
     val state = controller.state
     val focus = LocalFocusManager.current
+    var focused by remember { mutableStateOf(false) }
+    val display = remember(state.source) { subscriptionSourceDisplay(state.source) }
     val showPaste = state.source.isEmpty() && !state.loading && state.canPaste
     BasicTextField(
-        value = state.source,
-        onValueChange = { controller.sourceChanged(it) },
+        value = if (focused) state.source else display,
+        onValueChange = { if (focused) controller.sourceChanged(it) },
         modifier = Modifier.fillMaxWidth()
             .testTag("subscription.url")
+            .onFocusChanged { focused = it.isFocused }
             .semantics { contentDescription = "Connection configuration" },
         singleLine = true,
         textStyle = TextStyle(color = Ink, fontSize = 15.sp),
@@ -334,6 +339,8 @@ private fun StopButton(controller: SessionController, modifier: Modifier = Modif
 private fun Connections(controller: SessionController, modifier: Modifier) {
     val session = controller.state.session
     val orphan = controller.orphanProfile
+    val reason = controller.state.validationError.ifEmpty { controller.state.loadError }
+    val feedbackOffset = if (reason.isNotEmpty()) 1 else 0
     // Keep the saveable position even while an empty/error placeholder replaces the list.
     val listState = rememberLazyListState()
     val dragged by listState.interactionSource.collectIsDraggedAsState()
@@ -358,8 +365,8 @@ private fun Connections(controller: SessionController, modifier: Modifier) {
         eligible(controller.profileStatus(it.index))
     }
     val targetPosition = when {
-        orphanActive -> 0
-        activeIndex >= 0 -> activeIndex + if (orphan != null) 1 else 0
+        orphanActive -> feedbackOffset
+        activeIndex >= 0 -> feedbackOffset + activeIndex + if (orphan != null) 1 else 0
         else -> -1
     }
     val targetKey = remember(orphanActive, orphanKey, session.digest, session.profiles, activeIndex) {
@@ -372,7 +379,7 @@ private fun Connections(controller: SessionController, modifier: Modifier) {
     val request = remember(foregroundEpoch, session.sessionId, session.digest) {
         ProfileScrollRequest(foregroundEpoch, session.sessionId, session.digest)
     }
-    val itemCount = session.profiles.size + if (orphan != null) 1 else 0
+    val itemCount = session.profiles.size + (if (orphan != null) 1 else 0) + feedbackOffset
     LaunchedEffect(foreground, request, session.profiles, orphanKey, targetKey, targetPosition, itemCount, dragged) {
         if (!foreground || targetKey == null || targetPosition < 0 || consumedRequest == request) {
             return@LaunchedEffect
@@ -388,8 +395,9 @@ private fun Connections(controller: SessionController, modifier: Modifier) {
                 info.viewportEndOffset > info.viewportStartOffset &&
                 info.visibleItemsInfo.isNotEmpty() &&
                 info.visibleItemsInfo.all { item ->
-                    val profilePosition = item.index - if (orphan != null) 1 else 0
-                    val expected = if (orphan != null && item.index == 0) orphanKey
+                    val profilePosition = item.index - feedbackOffset - if (orphan != null) 1 else 0
+                    val expected = if (feedbackOffset == 1 && item.index == 0) "subscription-feedback"
+                    else if (orphan != null && item.index == feedbackOffset) orphanKey
                     else session.profiles.getOrNull(profilePosition)?.let {
                         "profile:${session.digest}:${it.index}"
                     }
@@ -410,23 +418,9 @@ private fun Connections(controller: SessionController, modifier: Modifier) {
     }
     Box(modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Tray)
         .testTag("connection.profiles")) {
-        if (session.profiles.isEmpty() && orphan == null && controller.state.loadError.isNotEmpty()) {
-            Column(
-                Modifier.align(Alignment.Center),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                SockIcon(holey = true, width = 40.dp)
-                Text("Couldn't load the subscription", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                Box(
-                    Modifier.heightIn(min = 40.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Ink)
-                        .clickable(role = Role.Button, onClick = controller::retryLoad)
-                        .testTag("tray.retry")
-                        .padding(horizontal = 22.dp),
-                    contentAlignment = Alignment.Center,
-                ) { Text("Retry", color = Surface, fontSize = 15.sp, fontWeight = FontWeight.SemiBold) }
+        if (session.profiles.isEmpty() && orphan == null && reason.isNotEmpty()) {
+            Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), contentAlignment = Alignment.Center) {
+                SubscriptionFeedback(controller, reason)
             }
         } else if (session.profiles.isEmpty() && orphan == null) {
             SockIcon(
@@ -441,11 +435,34 @@ private fun Connections(controller: SessionController, modifier: Modifier) {
                 contentPadding = PaddingValues(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (reason.isNotEmpty()) item(key = "subscription-feedback") { SubscriptionFeedback(controller, reason) }
                 if (orphan != null) item(key = orphanKey!!) { OrphanRow(controller, orphan) }
                 items(session.profiles, key = { "profile:${session.digest}:${it.index}" }) {
                     ConnectionRow(controller, it, session.digest)
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun SubscriptionFeedback(controller: SessionController, reason: String) {
+    Column(
+        Modifier.fillMaxWidth().padding(12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        SockIcon(holey = true, width = 40.dp)
+        Text("Couldn't load the subscription", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+        Text(reason, color = Ink, fontSize = 14.sp, textAlign = TextAlign.Center,
+            modifier = Modifier.testTag("tray.input-reason"))
+        if (controller.state.validationError.isEmpty() && controller.state.loadError.isNotEmpty()) {
+            Box(
+                Modifier.heightIn(min = 40.dp).clip(RoundedCornerShape(8.dp)).background(Ink)
+                    .clickable(role = Role.Button, onClick = controller::retryLoad)
+                    .testTag("tray.retry").padding(horizontal = 22.dp, vertical = 10.dp),
+                contentAlignment = Alignment.Center,
+            ) { Text("Retry", color = Surface, fontSize = 15.sp, fontWeight = FontWeight.SemiBold) }
         }
     }
 }

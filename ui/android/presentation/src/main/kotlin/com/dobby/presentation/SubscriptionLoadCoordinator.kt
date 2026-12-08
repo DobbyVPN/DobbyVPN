@@ -18,8 +18,9 @@ class SubscriptionLoadCoordinator(
     private val schedule: (Long, () -> Unit) -> (() -> Unit),
     private val sessionReady: () -> Boolean,
     private val start: (SubscriptionRequest) -> Unit,
+    private val invalid: (Long) -> Unit,
 ) {
-    private data class Timer(val request: SubscriptionRequest, var cancel: () -> Unit = {})
+    private data class Timer(val request: SubscriptionRequest, val validation: Boolean, var cancel: () -> Unit = {})
 
     @Volatile private var revisionValue = 0L
     private var closed = false
@@ -31,7 +32,7 @@ class SubscriptionLoadCoordinator(
 
     val revision: Long get() = revisionValue
     val inFlight: Boolean get() = active != null
-    val hasWork: Boolean get() = timer != null || queued != null || active != null
+    val hasWork: Boolean get() = timer?.validation == false || queued != null || active != null
 
     fun change(
         source: String,
@@ -44,9 +45,10 @@ class SubscriptionLoadCoordinator(
         timer?.cancel?.invoke()
         timer = null
         queued = null
-        if (valid && !alreadyAccepted) {
+        val validation = !valid && source.isNotBlank() && trigger == LoadTrigger.TYPED
+        if (validation || valid && !alreadyAccepted) {
             val request = SubscriptionRequest(source, revisionValue)
-            val nextTimer = Timer(request)
+            val nextTimer = Timer(request, validation)
             timer = nextTimer
             nextTimer.cancel = schedule(trigger.delayMillis) { timerElapsed(nextTimer) }
         }
@@ -54,7 +56,7 @@ class SubscriptionLoadCoordinator(
     }
 
     fun hasOutstanding(source: String): Boolean =
-        timer?.request?.source == source || queued?.source == source || active?.source == source
+        timer?.let { !it.validation && it.request.source == source } == true || queued?.source == source || active?.source == source
 
     /** A current successful configure can be newer than the next backend snapshot. */
     fun isAlreadyAccepted(source: String, snapshotConfigured: Boolean, snapshotSource: String): Boolean =
@@ -80,8 +82,13 @@ class SubscriptionLoadCoordinator(
     private fun timerElapsed(expected: Timer) {
         if (closed || timer !== expected) return
         timer = null
-        if (expected.request.revision == revisionValue) queued = expected.request
-        startQueued()
+        if (expected.request.revision != revisionValue) return
+        if (expected.validation) {
+            invalid(expected.request.revision)
+        } else {
+            queued = expected.request
+            startQueued()
+        }
     }
 
     private fun startQueued() {

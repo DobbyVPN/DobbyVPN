@@ -162,13 +162,12 @@
                          Foreground="{StaticResource Muted}" HorizontalAlignment="Center" TextAlignment="Center"
                          TextWrapping="Wrap" Margin="12,0" AutomationProperties.AutomationId="tray.empty-hint" />
             </StackPanel>
-            <StackPanel x:Name="LoadFailed" Spacing="7.5" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed">
-              <local:HoleySockIcon Width="30" Height="37.5" HorizontalAlignment="Center" AutomationProperties.AccessibilityView="Raw" />
-              <TextBlock Text="Couldn't load the subscription" FontSize="12.75" FontWeight="Medium"
-                         Foreground="{StaticResource Ink}" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" />
-              <Button Content="Retry" Style="{StaticResource FilledButton}" HorizontalAlignment="Center" MinHeight="30"
-                      Padding="16.5,0" Click="Retry_Click" AutomationProperties.AutomationId="tray.retry" />
-            </StackPanel>
+            <ScrollViewer x:Name="LoadFailedScroll" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
+              <StackPanel x:Name="LoadFailed" Spacing="7.5" Margin="12" VerticalAlignment="Center">
+                <TextBlock x:Name="LoadFailedReason" TextWrapping="Wrap" AutomationProperties.AutomationId="tray.input-reason" />
+                <Button x:Name="LoadFailedRetry" Content="Retry" AutomationProperties.AutomationId="tray.retry" />
+              </StackPanel>
+            </ScrollViewer>
             <ScrollViewer x:Name="ProfilesScroll" VerticalScrollBarVisibility="Auto" Visibility="Collapsed"
                           AutomationProperties.AutomationId="Profile list viewport">
               <StackPanel x:Name="ProfileList" Padding="6" Spacing="6" />

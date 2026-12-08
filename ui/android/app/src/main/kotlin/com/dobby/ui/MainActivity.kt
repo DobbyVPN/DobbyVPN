@@ -61,6 +61,8 @@ private const val SOURCE_TEXT = "source"
 private const val SOURCE_DIRTY = "dirty"
 private const val SOURCE_LOAD_ERROR = "load_error"
 private const val SOURCE_LOAD_PENDING = "load_pending"
+private const val SOURCE_VALIDATION_ERROR = "validation_error"
+private const val SOURCE_LOAD_ERROR_IS_MODAL = "load_error_is_modal"
 
 internal data class FrozenLogViewState(
     val entries: List<LogEntry>,
@@ -731,6 +733,8 @@ internal data class ScreenState(
     val sourceDirty: Boolean = false,
     val loading: Boolean = false,
     val loadError: String = "",
+    val validationError: String = "",
+    val loadErrorIsModal: Boolean = false,
     val canPaste: Boolean = false,
     val busy: Boolean = false,
     val error: String = "",
@@ -768,11 +772,19 @@ internal class SessionController(
         source = restoredSourceEditorState?.getString(SOURCE_TEXT).orEmpty(),
         sourceDirty = restoredSourceEditorState?.getBoolean(SOURCE_DIRTY) == true,
         loadError = DiagnosticRedaction.redact(restoredSourceEditorState?.getString(SOURCE_LOAD_ERROR).orEmpty()),
+        validationError = restoredSourceEditorState?.getString(SOURCE_VALIDATION_ERROR).orEmpty(),
+        loadErrorIsModal = restoredSourceEditorState?.getBoolean(SOURCE_LOAD_ERROR_IS_MODAL) == true,
     ))
         private set
 
     private fun errorsWith(sessionFailure: String) =
-        listOf(state.loadError, state.error, sessionFailure, state.logsError, state.uploadError).filter(String::isNotEmpty).distinct()
+        listOf(
+            state.loadError.takeIf { state.loadErrorIsModal }.orEmpty(),
+            state.session.sourceError.takeIf {
+                !state.sourceDirty && state.validationError.isEmpty() && state.loadError.isEmpty()
+            }.orEmpty(),
+            state.error, sessionFailure, state.logsError, state.uploadError,
+        ).filter(String::isNotEmpty).distinct()
 
     val rawErrors: List<String> get() = errorsWith(state.session.failure)
 
@@ -819,6 +831,7 @@ internal class SessionController(
         },
         sessionReady = { latest.sessionId.isNotEmpty() },
         start = ::startSourceLoad,
+        invalid = ::publishSourceValidation,
     )
     private var restoredLoad = ""
     private var acceptedSequence = 0L
@@ -858,6 +871,15 @@ internal class SessionController(
         NativeVpnBridge.recordDiagnostic(activity, "startup.diagnostic_store_ready", "Android diagnostic store resolved")
         logWorker.scheduleWithFixedDelay({ if (visible) readLogs() }, 0, 750, TimeUnit.MILLISECONDS)
         consentRecovery.resumeInterrupted()
+        if (state.sourceDirty && state.source.isNotBlank() && !isHttpsSubscription(state.source.trim()) &&
+            state.validationError.isEmpty()) {
+            sourceLoads.change(state.source.trim(), LoadTrigger.TYPED, valid = false)
+        }
+    }
+    private fun publishSourceValidation(revision: Long) {
+        if (revision == sourceLoads.revision && !closed) {
+            state = state.copy(validationError = "Enter an HTTPS subscription URL with a host.")
+        }
     }
 
     fun sourceChanged(value: String, trigger: LoadTrigger = LoadTrigger.TYPED) {
@@ -867,6 +889,7 @@ internal class SessionController(
             permissionTarget = null
             AppInUse.claim {
                 state = state.copy(source = value, sourceDirty = true, loading = false, busy = false,
+                    validationError = "", loadErrorIsModal = trigger != LoadTrigger.TYPED,
                     loadError = backendUnavailableMessage.ifBlank { "Go backend is unavailable" })
             }
             return
@@ -884,17 +907,21 @@ internal class SessionController(
             if (permissionTarget != null) state = state.copy(busy = false)
             permissionTarget = null
             state = state.copy(
-                source = source,
+                source = value,
                 sourceDirty = false,
                 loading = false,
                 loadError = "",
-                error = "",
+                validationError = "",
+                loadErrorIsModal = false,
             )
             return
         }
         if (permissionTarget != null) state = state.copy(busy = false)
         permissionTarget = null
-        AppInUse.claim { state = state.copy(source = value, sourceDirty = true, error = "", loadError = "") }
+        AppInUse.claim {
+            state = state.copy(source = value, sourceDirty = true, loadError = "", validationError = "",
+                loadErrorIsModal = trigger != LoadTrigger.TYPED)
+        }
     }
 
     private fun startSourceLoad(request: SubscriptionRequest) {
@@ -934,7 +961,7 @@ internal class SessionController(
                         state = state.copy(loading = false)
                         if (current && outcome.isSuccess) acceptedSequence = maxOf(acceptedSequence, outcome.getOrThrow())
                         if (current) {
-                            state = if (outcome.isSuccess) state.copy(sourceDirty = false, loadError = "")
+                            state = if (outcome.isSuccess) state.copy(sourceDirty = false, loadError = "", validationError = "", loadErrorIsModal = false)
                             else {
                                 val accepted = state.session.sourceUrl
                                 val sameSource = state.session.configured && accepted.isNotEmpty() && accepted == request.source
@@ -987,13 +1014,16 @@ internal class SessionController(
     }.getOrNull()
 
     fun saveSourceEditorState(): Bundle? {
-        if (!state.sourceDirty) return null
+        if (!state.sourceDirty && state.loadError.isEmpty() && state.validationError.isEmpty()) return null
         return Bundle().apply {
             putString(SOURCE_TEXT, state.source)
-            putBoolean(SOURCE_DIRTY, true)
+            putBoolean(SOURCE_DIRTY, state.sourceDirty)
             putString(SOURCE_LOAD_ERROR, state.loadError)
+            putString(SOURCE_VALIDATION_ERROR, state.validationError)
+            putBoolean(SOURCE_LOAD_ERROR_IS_MODAL, state.loadErrorIsModal)
             putBoolean(SOURCE_LOAD_PENDING,
-                state.loadError.isEmpty() && (restoredPendingSource != null || sourceLoads.hasWork))
+                state.loadError.isEmpty() && isHttpsSubscription(state.source.trim()) &&
+                    (restoredPendingSource != null || sourceLoads.hasOutstanding(state.source.trim())))
         }
     }
 
@@ -1433,7 +1463,7 @@ internal class SessionController(
         if (noOutstandingLoad && state.loadError.isEmpty() &&
             sourceLoads.isAlreadyAccepted(source, latest.configured, latest.sourceUrl)
         ) {
-            state = state.copy(source = source, sourceDirty = false, loadError = "", error = "")
+            state = state.copy(source = source, sourceDirty = false, loadError = "", validationError = "", loadErrorIsModal = false)
             return
         }
         sourceChanged(value, trigger)
@@ -1630,7 +1660,6 @@ internal class SessionController(
                     session = displayedSession,
                     source = if (state.sourceDirty || current.sourceUrl.isEmpty()) state.source else current.sourceUrl,
                     error = when {
-                        current.sourceError.isNotEmpty() -> current.sourceError
                         reattached || (state.session.sessionId.isNotEmpty() && current.sessionId != state.session.sessionId) -> ""
                         else -> state.error
                     },

@@ -11,30 +11,14 @@ struct DobbyProfileList: View {
         let orphan = model.orphanProfile
         return ZStack {
             Color.tray.onTapGesture { dismissSourceFocus() }
-            if snapshot.profiles.isEmpty && orphan == nil && !model.loadError.isEmpty {
-                scrollableNotice {
-                    VStack(spacing: pt(10)) {
-                        SockIcon(holey: true).frame(width: pt(40), height: pt(50))
-                        Text("Couldn't load the subscription")
-                            .dobbyFont(15, .medium)
-                            .foregroundColor(.ink)
-                        Button { model.retryLoad() } label: {
-                            Text("Retry")
-                                .dobbyFont(15, .semibold)
-                                .foregroundColor(.surface)
-                                .padding(.horizontal, pt(22))
-                                .frame(minHeight: pt(40))
-                                .background(Color.ink, in: RoundedRectangle(cornerRadius: pt(8)))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("tray.retry")
-                    }
-                }
+            if snapshot.profiles.isEmpty && orphan == nil && !inputReason.isEmpty {
+                scrollableNotice { inputNotice }
             } else if snapshot.profiles.isEmpty && orphan == nil {
                 scrollableNotice { EmptyTray() }
             } else {
                 ScrollView(showsIndicators: false) {
                     LazyVStack(spacing: pt(8)) {
+                        if !inputReason.isEmpty { inputNotice }
                         if let orphan {
                             let orphanConnected = snapshot.state == "CONNECTED" && snapshot.pendingTarget == nil
                             ConnectionButton(
@@ -66,6 +50,38 @@ struct DobbyProfileList: View {
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: pt(14)))
+    }
+
+    private var inputReason: String {
+        model.validationError.isEmpty ? model.loadError : model.validationError
+    }
+
+    private var inputNotice: some View {
+        VStack(spacing: pt(10)) {
+            SockIcon(holey: true).frame(width: pt(40), height: pt(50))
+            Text("Couldn't load the subscription")
+                .dobbyFont(15, .medium)
+                .foregroundColor(.ink)
+            Text(inputReason)
+                .dobbyFont(15)
+                .foregroundColor(.ink)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("tray.input-reason")
+            if !model.loadError.isEmpty && model.validationError.isEmpty {
+                Button { dismissSourceFocus(); model.retryLoad() } label: {
+                    Text("Retry")
+                        .dobbyFont(15, .semibold)
+                        .foregroundColor(.surface)
+                        .padding(.horizontal, pt(22))
+                        .frame(minHeight: pt(40))
+                        .background(Color.ink, in: RoundedRectangle(cornerRadius: pt(8)))
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("tray.retry")
+            }
+        }
+        .padding(pt(12))
+        .frame(maxWidth: .infinity)
     }
 
     private func scrollableNotice<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {

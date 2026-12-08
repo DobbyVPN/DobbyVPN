@@ -2,6 +2,29 @@ using System;
 
 namespace DobbyVPN.Windows;
 
+internal static class SubscriptionSourcePresentation
+{
+    internal static string UnfocusedSource(string raw)
+    {
+        var source = raw.Trim();
+        if (source.Length == 0) return "";
+        if (!Uri.TryCreate(source, UriKind.Absolute, out var uri) ||
+            uri.Scheme != "https" || uri.Host.Length == 0) return "…";
+        var host = uri.Host.Trim('[', ']');
+        if (uri.HostNameType == UriHostNameType.IPv6) host = "[" + host + "]";
+        // Authority retains an explicitly supplied default port, unlike Uri.Port.
+        var authorityStart = source.IndexOf("://", StringComparison.Ordinal) + 3;
+        var authorityLength = source.AsSpan(authorityStart).IndexOfAny('/', '?', '#');
+        var authority = authorityLength < 0 ? source.AsSpan(authorityStart) : source.AsSpan(authorityStart, authorityLength);
+        authority = authority[(authority.LastIndexOf('@') + 1)..];
+        var portStart = authority.StartsWith("[", StringComparison.Ordinal)
+            ? authority[(authority.IndexOf(']') + 1)..].IndexOf(':')
+            : authority.LastIndexOf(':');
+        var port = portStart >= 0 ? ":" + uri.Port.ToString(System.Globalization.CultureInfo.InvariantCulture) : "";
+        return host + port + "/…";
+    }
+}
+
 internal enum SubscriptionInputKind
 {
     Typed,
@@ -33,6 +56,7 @@ internal sealed class SubscriptionLoadState
     private Request? _latestRequest;
     private string? _latestEditorSource;
     private string? _acceptedSource;
+    private TimeSpan? _invalidInputDue;
 
     internal long Revision => _revision;
     internal bool SourceDirty { get; private set; }
@@ -42,6 +66,8 @@ internal sealed class SubscriptionLoadState
     internal EditResult Edit(string source, bool valid, SubscriptionInputKind kind, TimeSpan now)
     {
         _latestEditorSource = source;
+        _invalidInputDue = !valid && source.Length > 0 && kind == SubscriptionInputKind.Typed
+            ? now + TimeSpan.FromMilliseconds(DebounceMilliseconds) : null;
 
         // A duplicate typed edit for the latest intent (e.g. a spurious TextChanged) must not
         // supersede an in-flight or queued load (#331). It also drops any queued request for a
@@ -110,6 +136,10 @@ internal sealed class SubscriptionLoadState
         string.Equals(source, acceptedSource, StringComparison.Ordinal);
 
     internal bool IsCurrent(Request request) => ReferenceEquals(request, _latestRequest);
+
+    internal string ValidationReason(TimeSpan now) =>
+        _invalidInputDue is { } due && now >= due
+            ? "Enter an HTTPS subscription URL with a host." : "";
 
     internal Request? BeginReady(TimeSpan now)
     {

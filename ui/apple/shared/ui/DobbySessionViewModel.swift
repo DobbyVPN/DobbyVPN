@@ -74,16 +74,20 @@ public final class DobbySessionViewModel: ObservableObject {
     @Published public var sourceText = "" {
         didSet {
             sourceIsDirty = sourceText != acceptedSource
+            if oldValue != sourceText { sourceDisplayText = subscriptionSourceDisplay(sourceText) }
         }
     }
+    private(set) var sourceDisplayText = ""
 
     @Published public private(set) var loading = false
     @Published public private(set) var loadError = ""
+    @Published public private(set) var validationError = ""
+    @Published public private(set) var modalLoadError = ""
     @Published private var dismissedFailures = Set<String>()
     private let loadWorker = DispatchQueue(label: "com.dobbyvpn.native-ui.configuration")
     private var loadInFlight = false
     private var loadRevision = 0
-    private var pendingLoad: (source: String, automaticOwner: String?)?
+    private var pendingLoad: (source: String, automaticOwner: String?, modalEligible: Bool)?
     private let debounceScheduler: any DobbySessionDebounceScheduling
     private var debounce: (any DobbySessionScheduledWork)?
     private var restoredLoad = ""
@@ -281,7 +285,7 @@ public final class DobbySessionViewModel: ObservableObject {
     }
 
     private func loadNext() {
-        guard !loadInFlight, let (source, automaticOwner) = pendingLoad, !snapshot.sessionID.isEmpty else { return }
+        guard !loadInFlight, let (source, automaticOwner, modalEligible) = pendingLoad, !snapshot.sessionID.isEmpty else { return }
         pendingLoad = nil
         loadInFlight = true
         loading = true
@@ -312,7 +316,7 @@ public final class DobbySessionViewModel: ObservableObject {
                         self.sourceIsDirty = false
                     case let .failure(failure) where DobbyVPNSetupFlow.report(failure, client: client) != nil:
                         // The VPN profile is gone; keep the subscription until setup succeeds.
-                        if self.pendingLoad == nil { self.pendingLoad = (source, automaticOwner) }
+                        if self.pendingLoad == nil { self.pendingLoad = (source, automaticOwner, modalEligible) }
                     case let .failure(failure):
                         let accepted = self.snapshot.sourceURL
                         let sameSource = self.snapshot.configured && !accepted.isEmpty && accepted == source
@@ -321,6 +325,7 @@ public final class DobbySessionViewModel: ObservableObject {
                             ? " Showing profiles from the previously accepted subscription." : ""
                         let detail = DobbyDiagnosticRedaction.redact(failure.localizedDescription)
                         self.loadError = "Could not load the subscription link: \(detail).\(owner)"
+                        self.modalLoadError = modalEligible ? self.loadError : ""
                     }
                 }
                 self.refreshSnapshot()
@@ -523,7 +528,11 @@ public final class DobbySessionViewModel: ObservableObject {
             lastSourceErrorIdentity = identity
             recordError("Source snapshot error for session \(sessionID): \(message)")
         }
-        guard !sourceIsDirty else { return }
+        guard !sourceIsDirty, validationError.isEmpty, loadError.isEmpty else {
+            clearError(from: .sourceSnapshot)
+            return
+        }
+        guard error.isEmpty || errorOrigin == .sourceSnapshot else { return }
         setError(message, origin: .sourceSnapshot, record: false)
     }
 
@@ -591,21 +600,27 @@ private extension DobbySessionViewModel {
         if !immediate && value == sourceText { return }
         sourceText = value
         sourceIsDirty = true
-        importError = ""
-        setError("", origin: .other)
+        clearError(from: .sourceSnapshot)
         loadError = ""
+        validationError = ""
+        modalLoadError = ""
         // Typing only forgets the closed failures it cleared; a persistent one must not reopen on every keystroke.
         pruneClosedFailures()
         loadRevision += 1
+        let revision = loadRevision
         pendingLoad = nil
         debounce?.cancel()
         debounce = nil
         let source = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard validSubscription(source) else { return }
+        guard !source.isEmpty else { return }
         let enqueueLoad: @MainActor () -> Void = { [weak self] in
-            guard let self else { return }
+            guard let self, self.loadRevision == revision else { return }
             self.debounce = nil
-            self.pendingLoad = (source, automaticOwner)
+            guard validSubscription(source) else {
+                self.validationError = "Enter an HTTPS subscription URL with a host."
+                return
+            }
+            self.pendingLoad = (source, automaticOwner, immediate)
             // A subscription entered before setup is the user action that starts it.
             self.requestVPNSetup()
             self.loadNext()
@@ -784,7 +799,7 @@ extension DobbySessionViewModel {
 
     private var failures: [String] {
         var seen = Set<String>()
-        return [importError, loadError, disconnectFailure, error, snapshot.lastFailure.map { "\($0.message) (\($0.code))" } ?? "", logsError]
+        return [importError, modalLoadError, disconnectFailure, error, snapshot.lastFailure.map { "\($0.message) (\($0.code))" } ?? "", logsError]
             .filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 
@@ -898,6 +913,16 @@ extension DobbySessionViewModel {
 func validSubscription(_ value: String) -> Bool {
     guard let url = URLComponents(string: value) else { return false }
     return url.scheme?.lowercased() == "https" && !(url.host ?? "").isEmpty
+}
+
+func subscriptionSourceDisplay(_ source: String) -> String {
+    let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return "" }
+    guard validSubscription(trimmed), let components = URLComponents(string: trimmed),
+          let host = components.host else { return "…" }
+    let unbracketed = host.hasPrefix("[") && host.hasSuffix("]") ? String(host.dropFirst().dropLast()) : host
+    let displayHost = unbracketed.contains(":") ? "[\(unbracketed)]" : unbracketed
+    return displayHost + (components.port.map { ":\($0)" } ?? "") + "/…"
 }
 
 private struct DobbyImportLink: Decodable {

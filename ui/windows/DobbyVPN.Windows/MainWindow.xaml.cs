@@ -30,6 +30,8 @@ public sealed partial class MainWindow : Window
     private bool _updatingSource;
     // TextBox may report a programmatic Text assignment after SetSourceText returns.
     private string? _programmaticSourceText;
+    private string _sourceText = "";
+    private string _unfocusedSourceText = "";
     private bool _busy;
     private bool _stopInFlight;
     private bool _snapshotInFlight;
@@ -56,6 +58,8 @@ public sealed partial class MainWindow : Window
     private string _lastSourceError = "";
     private bool _canPaste;
     private string _loadError = "";
+    private string _modalLoadError = "";
+    private string _sourceSnapshotError = "";
     private string _restoredLoad = "";
     private CancellationTokenSource? _debounce;
     private readonly LogViewport _logs;
@@ -73,6 +77,8 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        LoadFailed.Children.Clear();
+        PopulateSubscriptionNotice(LoadFailed, "", true, LoadFailedReason, LoadFailedRetry);
         _logs = new LogViewport(LogsScroll, LogEntries, LogsMenu, Root.Resources, _diagnostics);
         CleanupLogUploads();
         SizeWindow();
@@ -96,10 +102,14 @@ public sealed partial class MainWindow : Window
         _commit = commit ?? "N/A";
         SourceEditor.TextChanged += (_, _) =>
         {
-            if (_lifetime.IsClosing || _updatingSource || SourceEditor.Text == _programmaticSourceText) return;
+            if (_lifetime.IsClosing || _updatingSource || SourceEditor.FocusState == FocusState.Unfocused ||
+                SourceEditor.Text == _programmaticSourceText) return;
             _programmaticSourceText = null;
+            SetSourceText(SourceEditor.Text);
             SourceChanged();
         };
+        SourceEditor.GotFocus += (_, _) => RenderSourceText();
+        SourceEditor.LostFocus += (_, _) => RenderSourceText();
         AppWindow.Closing += MainWindow_Closing;
         Closed += MainWindow_Closed;
         Clipboard.ContentChanged += ClipboardChanged;
@@ -113,8 +123,11 @@ public sealed partial class MainWindow : Window
         StartWindowWork(RefreshSnapshotAsync);
     }
 
-    private void MainWindow_Activated(object sender, WindowActivatedEventArgs args) =>
+    private void MainWindow_Activated(object sender, WindowActivatedEventArgs args)
+    {
+        if (args.WindowActivationState == WindowActivationState.Deactivated) ClearFocus();
         EnqueueUiCallback(RefreshClipboard);
+    }
 
     private void MainWindow_Closing(AppWindow sender, AppWindowClosingEventArgs args)
     {
@@ -341,7 +354,7 @@ public sealed partial class MainWindow : Window
             UploadLogsItem.IsEnabled = _logUploadCancellation is null;
             _diagnostics.Record(result.LastFailure is null ? "" : $"{result.LastFailure.Message} ({result.LastFailure.Code})", "backend.failure");
             if (!_subscriptionLoad.SourceDirty && SourceEditor.FocusState == FocusState.Unfocused &&
-                (!_sourceInitialized || string.Equals(NormalizeSource(SourceEditor.Text), _renderedSource, StringComparison.Ordinal)))
+                (!_sourceInitialized || string.Equals(NormalizeSource(_sourceText), _renderedSource, StringComparison.Ordinal)))
             {
                 string sourceToDisplay;
                 if (!string.IsNullOrEmpty(result.SourceUrl))
@@ -357,11 +370,11 @@ public sealed partial class MainWindow : Window
                 _renderedSource = sourceToDisplay;
                 _sourceInitialized = true;
             }
-            var restoreKey = result.SessionId + "|" + SourceEditor.Text;
+            var restoreKey = result.SessionId + "|" + _sourceText;
             if (result.ServiceRestorePending && (previous?.ServiceRestorePending != true || previous?.SessionId != result.SessionId))
                 _diagnostics.RecordInfo("subscription.restore-pending", "Waiting for the service to restore its saved VPN session",
                     new { sessionId = result.SessionId });
-            if (_subscriptionLoad.CanRestore(SourceEditor.Text, _acceptedInThisWindow, result.Configured, result.ServiceRestorePending)
+            if (_subscriptionLoad.CanRestore(_sourceText, _acceptedInThisWindow, result.Configured, result.ServiceRestorePending)
                 && _restoredLoad != restoreKey)
             {
                 _restoredLoad = restoreKey;
@@ -371,8 +384,10 @@ public sealed partial class MainWindow : Window
             if (_lifetime.IsClosing) return;
             // Report a backend error once, so Close keeps the popup closed between polls.
             if (_errors.RecoverSnapshot()) _lastSourceError = "";
-            if (result.SourceError != _lastSourceError && result.SourceError.Length > 0) SetError(result.SourceError, result.SourceError, "source.failure");
+            if (result.SourceError != _lastSourceError && result.SourceError.Length > 0)
+                _diagnostics.Record(result.SourceError, "source.failure");
             else if (result.SourceError.Length == 0) _diagnostics.Record("", "source.failure");
+            _sourceSnapshotError = result.SourceError;
             _lastSourceError = result.SourceError;
             Render();
         }
@@ -432,7 +447,7 @@ public sealed partial class MainWindow : Window
             isStopTarget: IsStopTarget(index),
             stopInFlight: _stopInFlight,
             busy: _busy,
-            hasLoadError: _loadError.Length > 0 && NormalizeSource(SourceEditor.Text) != s.SourceUrl,
+            hasLoadError: _loadError.Length > 0 && NormalizeSource(_sourceText) != s.SourceUrl,
             sequenceCurrent: s.Sequence >= _acceptedSequence,
             configured: s.Configured,
             canStartOrSwitch: s.PrimaryAction == "START" || s.CanSwitch);
@@ -555,7 +570,7 @@ public sealed partial class MainWindow : Window
     private void RenderSourceField()
     {
         var loading = _subscriptionLoad.IsLoading;
-        var showPaste = SourceEditor.Text.Length == 0 && !loading && _canPaste;
+        var showPaste = _sourceText.Length == 0 && !loading && _canPaste;
         LoadingText.Visibility = loading ? Visibility.Visible : Visibility.Collapsed;
         PasteButton.Visibility = showPaste ? Visibility.Visible : Visibility.Collapsed;
         SourceField.Padding = new Thickness(9, 0, showPaste ? 3.75 : 9, 0);
@@ -641,8 +656,14 @@ public sealed partial class MainWindow : Window
         var current = _snapshot;
         var orphan = Orphan;
         var empty = (current?.Profiles.Length ?? 0) == 0 && orphan is null;
-        var failed = empty && _loadError.Length > 0;
-        LoadFailed.Visibility = failed ? Visibility.Visible : Visibility.Collapsed;
+        var validationReason = _subscriptionLoad.ValidationReason(LoadNow);
+        var reason = validationReason.Length > 0 ? validationReason : _loadError;
+        var failed = empty && reason.Length > 0;
+        LoadFailedScroll.Visibility = failed ? Visibility.Visible : Visibility.Collapsed;
+        LoadFailedReason.Text = reason;
+        LoadFailedRetry.Visibility = _loadError.Length > 0 && validationReason.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        AutomationProperties.SetAutomationId(LoadFailedReason, failed ? "tray.input-reason" : "");
+        AutomationProperties.SetAutomationId(LoadFailedRetry, failed ? "tray.retry" : "");
         EmptyState.Visibility = empty && !failed ? Visibility.Visible : Visibility.Collapsed;
         ProfilesScroll.Visibility = empty ? Visibility.Collapsed : Visibility.Visible;
         if (current is null) return;
@@ -671,12 +692,15 @@ public sealed partial class MainWindow : Window
             _subscriptionLoad.IsLoading,
             _subscriptionLoad.Revision,
             _loadError,
+            validationReason,
             _acceptedSequence,
             current.Digest,
         });
         if (trayKey == _trayKey) return;
         _trayKey = trayKey;
         ProfileList.Children.Clear();
+        if (reason.Length > 0 && !empty)
+            ProfileList.Children.Add(CreateSubscriptionNotice(reason, validationReason.Length == 0 && _loadError.Length > 0));
         if (orphan is not null)
         {
             var orphanConnected = current.State == "CONNECTED" && current.PendingTarget is null;
@@ -693,6 +717,46 @@ public sealed partial class MainWindow : Window
                 [ProtocolName(profile.Protocol), status], IsOn(status), title, CanAct(index) && title != "Connected",
                 token => PerformActionAsync(index, false, token)));
         }
+    }
+
+    private StackPanel CreateSubscriptionNotice(string reason, bool retry)
+    {
+        var panel = new StackPanel { Spacing = 7.5, Margin = new Thickness(12) };
+        PopulateSubscriptionNotice(panel, reason, retry);
+        return panel;
+    }
+
+    private void PopulateSubscriptionNotice(StackPanel panel, string reason, bool retry,
+        TextBlock? existingDetail = null, Button? existingRetry = null)
+    {
+        panel.Children.Add(new HoleySockIcon
+        {
+            Width = 30, Height = 37.5, HorizontalAlignment = HorizontalAlignment.Center
+        });
+        var title = new TextBlock
+        {
+            Text = "Couldn't load the subscription", FontSize = 12.75, FontWeight = FontWeights.Medium,
+            Foreground = Palette("Ink"), TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap
+        };
+        panel.Children.Add(title);
+        var detail = existingDetail ?? new TextBlock();
+        detail.Text = reason;
+        detail.FontSize = 12.75;
+        detail.Foreground = Palette("Ink");
+        detail.TextAlignment = TextAlignment.Center;
+        detail.TextWrapping = TextWrapping.Wrap;
+        AutomationProperties.SetAutomationId(detail, "tray.input-reason");
+        panel.Children.Add(detail);
+        if (!retry) return;
+        var button = existingRetry ?? new Button();
+        button.Content = "Retry";
+        button.Style = (Style)Root.Resources["FilledButton"];
+        button.HorizontalAlignment = HorizontalAlignment.Center;
+        button.MinHeight = 30;
+        button.Padding = new Thickness(16.5, 0, 16.5, 0);
+        AutomationProperties.SetAutomationId(button, "tray.retry");
+        button.Click += Retry_Click;
+        panel.Children.Add(button);
     }
 
     private const double LogMinHeight = 120;
@@ -782,7 +846,9 @@ public sealed partial class MainWindow : Window
         get
         {
             var failure = !ShowActiveFailure && _snapshot?.LastFailure is { } value ? $"{value.Message} ({value.Code})" : "";
-            return new[] { _importError, _loadError, _errors.Operation, _errors.Snapshot, failure, _logsError, _clearLogsError, _exportError }
+            var sourceFailure = !_subscriptionLoad.SourceDirty && _loadError.Length == 0 &&
+                _subscriptionLoad.ValidationReason(LoadNow).Length == 0 ? _sourceSnapshotError : "";
+            return new[] { _importError, _modalLoadError, sourceFailure, _errors.Operation, _errors.Snapshot, failure, _logsError, _clearLogsError, _exportError }
                 .Where(text => text.Length > 0).Distinct().ToList();
         }
     }
@@ -1021,7 +1087,7 @@ public sealed partial class MainWindow : Window
     private async Task SourceChangedAsync(SubscriptionInputKind kind, CancellationToken cancellationToken)
     {
         if (_lifetime.IsClosing) return;
-        var source = SourceEditor.Text.Trim();
+        var source = _sourceText.Trim();
         var valid = ValidSubscription(source);
         var edit = _subscriptionLoad.Edit(source, valid, kind, LoadNow);
         var revision = edit.Revision;
@@ -1051,22 +1117,22 @@ public sealed partial class MainWindow : Window
             return;
         }
         _loadError = "";
-        _errors.Operation = "";
-        _importError = "";
+        _modalLoadError = "";
+        _sourceSnapshotError = "";
         _debounce?.Cancel();
         _debounce?.Dispose();
         var debounce = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _debounce = debounce;
         var cancellation = debounce.Token;
         Render();
-        if (!valid) return;
         try
         {
-            if (kind == SubscriptionInputKind.Typed)
+            if (kind == SubscriptionInputKind.Typed && source.Length > 0)
                 await Task.Delay(SubscriptionLoadState.DebounceMilliseconds, cancellation);
             cancellation.ThrowIfCancellationRequested();
-            if (revision != _subscriptionLoad.Revision) return;
-            await LoadNextAsync(cancellationToken);
+            if (_lifetime.IsClosing || revision != _subscriptionLoad.Revision) return;
+            if (valid) await LoadNextAsync(cancellationToken);
+            else Render();
         }
         catch (OperationCanceledException) { }
         finally
@@ -1120,7 +1186,7 @@ public sealed partial class MainWindow : Window
     private void ImportSubscription(string source, SubscriptionInputKind kind)
     {
         if (!ValidSubscription(source)) throw new InvalidOperationException("Enter an HTTPS subscription URL with a host");
-        if (SourceEditor.Text == source && (_subscriptionLoad.IsLoading || !_subscriptionLoad.SourceDirty && _snapshot?.Configured == true)) return;
+        if (_sourceText == source && (_subscriptionLoad.IsLoading || !_subscriptionLoad.SourceDirty && _snapshot?.Configured == true)) return;
         SetSourceText(source);
         SourceChanged(kind);
     }
@@ -1334,6 +1400,7 @@ public sealed partial class MainWindow : Window
                 var owner = _snapshot?.Configured == true && !sameSource && accepted.Length > 0
                     ? " Showing profiles from the previously accepted subscription." : "";
                 _loadError = $"Could not load the subscription link: {DiagnosticRedaction.Redact(error.Message)}.{owner}";
+                _modalLoadError = request.Kind == SubscriptionInputKind.Typed ? "" : _loadError;
                 RecordError(error.ToString());
             }
         }
@@ -1367,6 +1434,18 @@ public sealed partial class MainWindow : Window
 
     private void SetSourceText(string value)
     {
+        if (_sourceText != value)
+        {
+            _sourceText = value;
+            _unfocusedSourceText = SubscriptionSourcePresentation.UnfocusedSource(value);
+        }
+        RenderSourceText();
+    }
+
+    private void RenderSourceText()
+    {
+        var value = SourceEditor.FocusState == FocusState.Unfocused ? _unfocusedSourceText : _sourceText;
+        if (SourceEditor.Text == value) return;
         _updatingSource = true;
         _programmaticSourceText = value;
         try

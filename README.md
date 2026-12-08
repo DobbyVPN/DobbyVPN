@@ -96,6 +96,11 @@ the current connection running. Failed loads offer **Retry**; **Stop** or
 the accepted URL and restores it when the app reopens. The startup log shows the
 version and commit. File and inline configuration remain available in the CLI.
 
+In the native apps, an unfocused subscription field shows only the host and a
+masked suffix. Focus the field to edit the full original link. After a 400 ms
+pause in typing, invalid input or a failed load is explained beneath the sock
+in the profile list; typing does not open a subscription-error dialog.
+
 On Android, returning to the app brings an off-screen active profile into view.
 An already visible active row keeps its position, and ordinary foreground
 scrolling is not pinned to the active row. With no active connection, the list
