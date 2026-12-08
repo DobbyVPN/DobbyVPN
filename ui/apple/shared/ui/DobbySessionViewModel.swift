@@ -83,6 +83,7 @@ public final class DobbySessionViewModel: ObservableObject {
     @Published public private(set) var loadError = ""
     @Published public private(set) var validationError = ""
     @Published public private(set) var modalLoadError = ""
+    @Published private var sourceSnapshotError = ""
     @Published private var dismissedFailures = Set<String>()
     private let loadWorker = DispatchQueue(label: "com.dobbyvpn.native-ui.configuration")
     private var loadInFlight = false
@@ -505,6 +506,7 @@ public final class DobbySessionViewModel: ObservableObject {
     }
 
     private func clearError(from origin: DobbySessionErrorOrigin) {
+        if origin == .sourceSnapshot { sourceSnapshotError = "" }
         guard errorOrigin == origin else { return }
         setError("", origin: origin)
     }
@@ -532,6 +534,8 @@ public final class DobbySessionViewModel: ObservableObject {
             clearError(from: .sourceSnapshot)
             return
         }
+        // Retain this candidate independently so closing unrelated guidance reveals it.
+        sourceSnapshotError = message
         guard error.isEmpty || errorOrigin == .sourceSnapshot else { return }
         setError(message, origin: .sourceSnapshot, record: false)
     }
@@ -799,7 +803,7 @@ extension DobbySessionViewModel {
 
     private var failures: [String] {
         var seen = Set<String>()
-        return [importError, modalLoadError, disconnectFailure, error, snapshot.lastFailure.map { "\($0.message) (\($0.code))" } ?? "", logsError]
+        return [importError, modalLoadError, disconnectFailure, error, sourceSnapshotError, snapshot.lastFailure.map { "\($0.message) (\($0.code))" } ?? "", logsError]
             .filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 
