@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsBottomHeight
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -124,6 +125,8 @@ private val MaxTrayHeight = 264.dp
 private val MinTrayHeight = 72.dp
 private val ControlsHeight = 180.dp
 private val MinLogHeight = 48.dp
+private val MinControlsRoom = 56.dp
+private val LogRuleHeight = 1.5.dp
 private val TrayGap = 8.dp
 
 private data class ProfileScrollRequest(
@@ -149,22 +152,30 @@ internal fun DobbyApp(controller: SessionController) {
                 .semantics { testTagsAsResourceId = true },
         ) {
             // Four connections when there is room; on short screens the logs keep a quarter of the height.
-            // The log buttons and the version line come out of the tray's budget, so the tray gives way first:
-            // on a short window or at large text the connection list shrinks, even below its usual minimum,
-            // before the logs go below theirs. The measured heights do not depend on the tray, so this settles.
+            // The log buttons and the version line come out of the tray's budget, so the tray gives way first,
+            // down to its usual minimum. When the window is still too short (a phone in landscape, very large
+            // text) the top block scrolls: the logs keep their minimum and the buttons and the version line stay
+            // below (decided 09.12). On ordinary heights the block fits and nothing scrolls.
+            // Both measured heights are natural sizes that neither the tray nor the cap changes, so this settles.
             var logFooterHeight by remember { mutableStateOf(0.dp) }
             var controlsHeight by remember { mutableStateOf(0.dp) }
-            val budget = maxHeight - logFooterHeight
-            val trayHeight = (budget - ControlsHeight - budget / 4).coerceIn(MinTrayHeight, MaxTrayHeight)
-                .coerceAtMost((budget - controlsHeight - MinLogHeight).coerceAtLeast(0.dp))
             val density = LocalDensity.current
+            val topInset = with(density) { WindowInsets.safeDrawing.getTop(this).toDp() }
+            val budget = maxHeight - logFooterHeight
+            // With the keyboard open on a landscape phone there is no room for all three; the field stays visible.
+            val controlsRoom = (budget - topInset - LogRuleHeight - MinLogHeight).coerceAtLeast(MinControlsRoom)
+            val trayHeight = (budget - ControlsHeight - budget / 4).coerceIn(MinTrayHeight, MaxTrayHeight)
+                .coerceAtMost((controlsRoom - controlsHeight - TrayGap).coerceAtLeast(MinTrayHeight))
             Column(Modifier.fillMaxSize()) {
                 Column(
-                    Modifier.onSizeChanged { with(density) { controlsHeight = it.height.toDp() - trayHeight - TrayGap } }
-                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
-                        .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 12.dp)
+                    Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                        .heightIn(max = controlsRoom)
                         .testTag("connection.controls")
-                        .semantics { contentDescription = MainActivity.CONNECTION_CONTROLS_DESCRIPTION },
+                        .semantics { contentDescription = MainActivity.CONNECTION_CONTROLS_DESCRIPTION }
+                        .verticalScroll(rememberScrollState())
+                        // Measured inside the scroll, so this is the whole block, not the part on screen.
+                        .onSizeChanged { with(density) { controlsHeight = it.height.toDp() - trayHeight - TrayGap } }
+                        .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     SubscriptionField(controller)
@@ -548,7 +559,7 @@ private fun Logs(controller: SessionController, modifier: Modifier, onFooterHeig
     val density = LocalDensity.current
     var menuAt by remember { mutableStateOf<IntOffset?>(null) }
     Column(modifier.fillMaxWidth().background(Surface)) {
-        Box(Modifier.fillMaxWidth().height(1.5.dp).background(Ink))
+        Box(Modifier.fillMaxWidth().height(LogRuleHeight).background(Ink))
         // The upload line may take at most half of this area, so the logs always keep room.
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
             val lineMaxHeight = maxHeight / 2
@@ -576,8 +587,13 @@ private fun Logs(controller: SessionController, modifier: Modifier, onFooterHeig
                 }
             }
         }
-        // The two log buttons, then the build line as the last line of the screen.
-        Column(Modifier.fillMaxWidth().onSizeChanged { with(density) { onFooterHeight(it.height.toDp()) } }) {
+        // The two log buttons, then the build line as the last line of the screen. Its natural height is
+        // reported even when the window squeezes it, so the reported height never feeds back into the layout.
+        Column(
+            Modifier.fillMaxWidth()
+                .wrapContentHeight(align = Alignment.Top, unbounded = true)
+                .onSizeChanged { with(density) { onFooterHeight(it.height.toDp()) } },
+        ) {
             LogButtons(controller)
             Text(
                 NativeVpnBridge.buildLine(),
