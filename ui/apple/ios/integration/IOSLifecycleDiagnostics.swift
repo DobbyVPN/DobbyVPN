@@ -120,20 +120,28 @@ public final class IOSCommandLogSampler {
 /// provider can be connected even when no VPN session has ever been active.
 public final class IOSDisconnectHistory: @unchecked Sendable {
     private let lock = NSLock()
+    private let userDefaults: UserDefaults
+    private var acknowledgedReplacementLaunchID: String?
     private var revision: UInt64 = 0
     private var armed = false
     private var stopping = false
     private var failure = ""
 
     private var reportedReplacement: String?
-    private var replacementFailure = false
+    private var replacementFailureLaunchID: String?
+
+    public init(userDefaults: UserDefaults) {
+        self.userDefaults = userDefaults
+        acknowledgedReplacementLaunchID = userDefaults.string(forKey: "acknowledgedReplacementLaunchID")
+    }
 
     public func observedReplacement(of previousLaunch: String) {
         lock.lock()
         defer { lock.unlock() }
-        guard reportedReplacement != previousLaunch, !stopping else { return }
+        guard reportedReplacement != previousLaunch,
+              acknowledgedReplacementLaunchID != previousLaunch, !stopping else { return }
         reportedReplacement = previousLaunch
-        replacementFailure = true
+        replacementFailureLaunchID = previousLaunch
         failure = "The VPN extension restarted unexpectedly."
     }
 
@@ -144,7 +152,8 @@ public final class IOSDisconnectHistory: @unchecked Sendable {
             revision &+= 1
             armed = false
             stopping = true
-            replacementFailure = false
+            acknowledgeReplacement()
+            replacementFailureLaunchID = nil
             failure = ""
         } else if method == "Start" {
             revision &+= 1
@@ -170,7 +179,7 @@ public final class IOSDisconnectHistory: @unchecked Sendable {
         armed = recovering || ["PROBING", "PREPARING", "CONNECTED"].contains(state)
         if state == "CONNECTED" && !recovering {
             revision &+= 1
-            if !replacementFailure { failure = "" }
+            if replacementFailureLaunchID == nil { failure = "" }
         }
     }
 
@@ -180,6 +189,7 @@ public final class IOSDisconnectHistory: @unchecked Sendable {
         guard armed else { return nil }
         armed = false
         revision &+= 1
+        replacementFailureLaunchID = nil
         failure = "The VPN extension disconnected unexpectedly."
         return revision
     }
@@ -200,9 +210,17 @@ public final class IOSDisconnectHistory: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard !message.isEmpty, failure == message else { return }
-        replacementFailure = false
+        acknowledgeReplacement()
+        replacementFailureLaunchID = nil
         revision &+= 1
         failure = ""
+    }
+
+    /// Called only while holding the history lock.
+    private func acknowledgeReplacement() {
+        guard let launchID = replacementFailureLaunchID else { return }
+        acknowledgedReplacementLaunchID = launchID
+        userDefaults.set(launchID, forKey: "acknowledgedReplacementLaunchID")
     }
 }
 

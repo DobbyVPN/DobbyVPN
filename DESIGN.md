@@ -295,6 +295,13 @@ rule for any interface. Only Stop disables it. Enable failure is logged without
 gating Start; disable failure is returned as `PLATFORM_FAILED` even after a Go
 Stop response. This native connection intent is part of the lifecycle contract.
 
+The app retains an unexpected provider-replacement notice through healthy
+snapshots until Close or explicit Stop acknowledges it. Only that replacement's
+launch ID is persisted in app-group defaults, so reopening the app does not
+repeat the acknowledged notice; a later replacement still reports normally.
+Generic disconnect failures are not persisted as replacement acknowledgements
+(`IOSLifecycleDiagnostics.swift`).
+
 Swift combines OS memory-pressure events and `os_proc_available_memory` into
 `IOSFlowPressure`. Go pauses new TCP/UDP admission under pressure; critical
 pressure also closes idle flows (`core/tunnel/flow_pressure.go`). Active/pending
