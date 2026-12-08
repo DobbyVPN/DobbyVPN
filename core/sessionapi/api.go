@@ -919,9 +919,9 @@ func (m *Manager) replaceLocked(ctx context.Context, s *session, target StartTar
 	if reason != "" {
 		log.Warn("SESSION", "start_rejected", map[string]any{
 			"replace_current": target.ReplaceCurrent, "can_switch": canSwitch(s),
-			"state": s.state, "pending": s.pending != nil, "recovering": s.recovering,
-			"cleanup_failed": s.cleanupFailed, "session_id": s.id,
-			"generation": s.generation, "activation_id": s.activationID, "reason": reason,
+			logState: s.state, "pending": s.pending != nil, "recovering": s.recovering,
+			"cleanup_failed": s.cleanupFailed, logSessionID: s.id,
+			logGeneration: s.generation, "activation_id": s.activationID, "reason": reason,
 		})
 		return StartResult{}, failure(FailureConflict, reason)
 	}
@@ -1187,7 +1187,7 @@ func (m *Manager) NetworkEvent(_ context.Context, sessionID, reason string) erro
 		s.prober.ProbeNow(reason)
 	}
 	s.mu.Unlock()
-	log.Info("SESSION", "network event", map[string]any{"reason": reason, "state": string(state), logGeneration: generation, "probe": probe})
+	log.Info("SESSION", "network event", map[string]any{"reason": reason, logState: string(state), logGeneration: generation, "probe": probe})
 	return nil
 }
 
@@ -1633,7 +1633,7 @@ func (m *Manager) appendLocked(s *session) {
 	if digest == "" {
 		digest = s.loaded.digest
 	}
-	details := map[string]any{"session_id": s.id, logGeneration: s.generation, "configuration_digest": digest, "loaded_configuration_digest": s.loaded.digest, "sequence": s.sequence, "state": s.state, "cleanup_complete": s.cleanupDone, "vpn_active": s.vpnActive, "network_generation": s.networkGeneration, "recovering": s.recovering, "active_profile": s.active}
+	details := map[string]any{logSessionID: s.id, logGeneration: s.generation, "configuration_digest": digest, "loaded_configuration_digest": s.loaded.digest, "sequence": s.sequence, logState: s.state, "cleanup_complete": s.cleanupDone, "vpn_active": s.vpnActive, "network_generation": s.networkGeneration, "recovering": s.recovering, "active_profile": s.active}
 	if !s.lastTransitionAt.IsZero() {
 		details["previous_state_duration_ms"] = now.Sub(s.lastTransitionAt).Milliseconds()
 	}
@@ -1689,6 +1689,8 @@ func canRetry(s *session) bool {
 
 const primaryActionStop = "STOP"
 const logGeneration = "generation"
+const logState = "state"
+const logSessionID = "session_id"
 
 func primaryActionLocked(s *session) string {
 	if canRetry(s) {

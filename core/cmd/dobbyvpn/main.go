@@ -329,6 +329,11 @@ func (options startOptions) start(ctx context.Context, client controljson.Client
 	if current.ActivationID == nil {
 		return writeJSONFailure(&controljson.CallError{Code: string(sessionapi.FailureConflict), Message: wire.RestartMessage})
 	}
+	digest := current.Digest
+	if current.CanRetry && options.mode == current.ActiveMode &&
+		(options.mode != string(sessionapi.ProfileIndex) || int(options.index) == current.ActiveIndex) {
+		digest = current.ActiveDigest
+	}
 	var started wire.Generation
 	err = client.Call(ctx, "Start", struct {
 		SessionID        string `json:"session_id"`
@@ -337,7 +342,7 @@ func (options startOptions) start(ctx context.Context, client controljson.Client
 		Index            int32  `json:"index"`
 		Digest           string `json:"digest"`
 		ReplaceCurrent   bool   `json:"replace_current"`
-	}{current.SessionID, current.Sequence, options.mode, options.index, current.Digest, !current.CanRetry}, &started)
+	}{current.SessionID, current.Sequence, options.mode, options.index, digest, !current.CanRetry}, &started)
 	if err != nil {
 		return writeJSONFailure(err)
 	}
@@ -355,18 +360,7 @@ func waitForConnection(ctx context.Context, client controljson.Client, sessionID
 				reportCLIError("failed connection session cleanup failed", cleanupErr)
 			}
 		}
-		if applicationlog.IsInitialized() {
-			var observedActivation uint64
-			if observed.ActivationID != nil {
-				observedActivation = *observed.ActivationID
-			}
-			applicationlog.Info("CLI", "start_wait_completed", map[string]any{
-				"activation_id": started.ActivationID, "generation": started.Generation,
-				"observed_activation_id": observedActivation, "observed_generation": observed.Generation,
-				"state": observed.State, "cleanup_complete": observed.CleanupComplete,
-				"elapsed_ms": time.Since(began).Milliseconds(), "reason": reason,
-			})
-		}
+		logStartWaitCompletion(started, &observed, began, reason)
 	}()
 	if started.ActivationID == 0 {
 		return writeJSONFailure(&controljson.CallError{Code: string(sessionapi.FailureConflict), Message: wire.RestartMessage})
@@ -400,7 +394,7 @@ func waitForConnection(ctx context.Context, client controljson.Client, sessionID
 		case string(sessionapi.StateFailed):
 			reason = "failed"
 			return writeJSONFailure(failureError(snapshot.LastFailure))
-		case string(sessionapi.StateIdle):
+		case string(sessionapi.StateIdle), string(sessionapi.StateConfigured):
 			if snapshot.CleanupComplete {
 				reason = "stopped"
 				return writeJSONFailure(&controljson.CallError{Code: string(sessionapi.FailureCanceled), Message: "connection was stopped"})
@@ -416,6 +410,22 @@ func waitForConnection(ctx context.Context, client controljson.Client, sessionID
 		case <-ticker.C:
 		}
 	}
+}
+
+func logStartWaitCompletion(started wire.Generation, observed *wire.Snapshot, began time.Time, reason string) {
+	if !applicationlog.IsInitialized() {
+		return
+	}
+	var observedActivation uint64
+	if observed.ActivationID != nil {
+		observedActivation = *observed.ActivationID
+	}
+	applicationlog.Info("CLI", "start_wait_completed", map[string]any{
+		"activation_id": started.ActivationID, "generation": started.Generation,
+		"observed_activation_id": observedActivation, "observed_generation": observed.Generation,
+		"state": observed.State, "cleanup_complete": observed.CleanupComplete,
+		"elapsed_ms": time.Since(began).Milliseconds(), "reason": reason,
+	})
 }
 
 func takeOptionValue(args []string) (value string, remaining []string, found bool) {
@@ -601,24 +611,7 @@ func cleanupSession(client controljson.Client, sessionID string, generation, act
 	}
 	stopped, err := callStop(ctx, client, sessionID, generation, activationID)
 	if err != nil {
-		var remote *controljson.CallError
-		if errors.As(err, &remote) {
-			if remote.Code == string(sessionapi.FailureConflict) && remote.Message == "activation was replaced" {
-				return nil
-			}
-			if remote.Code == string(sessionapi.FailureStaleGeneration) {
-				current, snapshotErr := callSnapshot(ctx, client, sessionID)
-				if snapshotErr == nil && current.ActivationID != nil {
-					if *current.ActivationID != activationID {
-						return nil
-					}
-					if current.CleanupComplete {
-						return cleanupFailure(&current)
-					}
-				}
-			}
-		}
-		return fmt.Errorf("stop cleanup session: %w", err)
+		return cleanupStopError(ctx, client, sessionID, activationID, err)
 	}
 	generation = stopped.Generation
 	ticker := time.NewTicker(100 * time.Millisecond)
@@ -646,6 +639,31 @@ func cleanupSession(client controljson.Client, sessionID string, generation, act
 			return nil
 		}
 	}
+}
+
+func cleanupStopError(ctx context.Context, client controljson.Client, sessionID string, activationID uint64, stopErr error) error {
+	const stopCleanupErrorFormat = "stop cleanup session: %w"
+	var remote *controljson.CallError
+	if !errors.As(stopErr, &remote) {
+		return fmt.Errorf(stopCleanupErrorFormat, stopErr)
+	}
+	if remote.Code == string(sessionapi.FailureConflict) && remote.Message == "activation was replaced" {
+		return nil
+	}
+	if remote.Code != string(sessionapi.FailureStaleGeneration) {
+		return fmt.Errorf(stopCleanupErrorFormat, stopErr)
+	}
+	current, err := callSnapshot(ctx, client, sessionID)
+	if err != nil || current.ActivationID == nil {
+		return fmt.Errorf(stopCleanupErrorFormat, stopErr)
+	}
+	if *current.ActivationID != activationID {
+		return nil
+	}
+	if current.CleanupComplete {
+		return cleanupFailure(&current)
+	}
+	return fmt.Errorf(stopCleanupErrorFormat, stopErr)
 }
 
 func cleanupFailure(snapshot *wire.Snapshot) error {

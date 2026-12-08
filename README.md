@@ -281,8 +281,11 @@ starts one accepted profile and switches through the existing connection when
 already connected; no extra replacement flag or separate Stop is needed.
 `stop --session-id <id> --generation <number>` ends that generation.
 Start waits only for its accepted activation: an outside Stop returns a
-nonzero `CANCELED` result with a stopped message, and a superseding activation
-returns a conflict instead of another caller's success. Session commands
+nonzero `CANCELED` result with a stopped message, including when Configure
+follows completed cleanup. A superseding activation returns a conflict
+instead of another caller's success. Retrying a saved selection uses its
+active inventory even when a different inventory has been loaded; explicit
+configuration guards still check the loaded inventory. Session commands
 always emit one final JSON result; failed or canceled Start cleanup cannot
 stop a newer activation.
 
