@@ -536,6 +536,8 @@ def _build_flags(platform: str, configuration: str, source_sha: str, version: st
 def _toolchain_document(
     platform: str, environment: dict[str, str], wix_version: str | None = None,
 ) -> dict[str, str]:
+    import desktop_build
+
     probes = TOOLCHAIN_PROBES[platform]
     captured: dict[str, str] = {}
     developer_dir = environment.get("DEVELOPER_DIR")
@@ -545,7 +547,7 @@ def _toolchain_document(
         try:
             result = subprocess.run(
                 command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, check=False, env=environment, timeout=120,
+                text=True, check=False, env=desktop_build.child_environment(command, environment), timeout=120,
             )
         except (OSError, subprocess.SubprocessError) as error:
             raise DesktopPlatformError(f"toolchain probe failed: {name}: {error}") from error
