@@ -29,7 +29,7 @@ class LauncherFixture(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
         self.product, self.private, self.runner = (self.root / name for name in ("product", "private", "runner"))
         self.runner.mkdir()
         for root in (self.product, self.private):
@@ -647,6 +647,41 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
         child = launcher.child_environment(self.environment, "hetzner-up", self.runner)
         self.assertEqual(child["HETZNER_API_TOKEN"], SYNTHETIC)
         self.assertNotIn("TORTURER_READ_KEY", child)
+
+
+class TemporaryRootAliasTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "POSIX temporary-root symlink")
+    def test_fixture_checks_use_canonical_temporary_roots(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            real = root / "real"
+            real.mkdir()
+            alias = root / "alias"
+            alias.symlink_to(real, target_is_directory=True)
+            for name in (
+                "test_existing_cache_verifies_only_root_without_rewriting_acl",
+                "test_bundle_retains_complete_output_and_each_candidate_invocation",
+                "test_bundle_rejects_credential_bearing_labels_and_paths_outside_runner_temp",
+                "test_workspace_temp_is_rejected",
+            ):
+                with self.subTest(case=name):
+                    case = PrivateLauncherTests(name)
+                    result = unittest.TestResult()
+                    with patch.object(tempfile, "tempdir", str(alias)):
+                        case.run(result)
+                    self.assertEqual(result.testsRun, 1)
+                    self.assertEqual(result.errors, [])
+                    self.assertEqual(result.failures, [])
+                    self.assertEqual(result.skipped, [])
+                    temporary = Path(case.temporary.name)
+                    self.assertEqual(temporary.parent, alias)
+                    self.assertEqual(case.root, temporary.resolve())
+                    self.assertNotEqual(temporary, case.root)
+                    self.assertFalse(temporary.exists())
+                    self.assertFalse(case.root.exists())
+                    self.assertTrue(real.is_dir())
+                    self.assertTrue(alias.is_symlink())
+                    self.assertEqual(list(real.iterdir()), [])
 
 
 def event(action, test=None, output=None, package="core/x", **extra):
