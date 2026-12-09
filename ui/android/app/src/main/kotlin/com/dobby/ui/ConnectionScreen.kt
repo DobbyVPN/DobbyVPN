@@ -159,17 +159,21 @@ internal fun DobbyApp(controller: SessionController) {
             // down to its usual minimum. When the window is still too short (a phone in landscape, very large
             // text) the top block scrolls: the logs keep their minimum and the buttons and the version line stay
             // below (decided 09.12). On ordinary heights the block fits and nothing scrolls.
-            // Both measured heights are natural sizes that neither the tray nor the cap changes, so this settles.
+            // The footer and the part of the block above the tray are natural sizes that neither the tray nor the
+            // cap changes, so this settles. The part above the tray is the block minus the tray, both in whole
+            // pixels: subtracting the tray's own dp value would let its rounding move the result every frame.
             var logFooterHeight by remember { mutableStateOf(0.dp) }
-            var controlsHeight by remember { mutableStateOf(0.dp) }
+            var blockPx by remember { mutableStateOf(0) }
+            var trayPx by remember { mutableStateOf(0) }
             val density = LocalDensity.current
+            val controlsHeight = with(density) { (blockPx - trayPx).toDp() }
             val topInset = with(density) { WindowInsets.safeDrawing.getTop(this).toDp() }
             val budget = maxHeight - logFooterHeight
             // With the keyboard open on a landscape phone there is no room for all three; the field stays visible.
             val minLogArea = if (controller.state.showsUploadLine()) MinLogAreaWithLine else MinLogHeight
             val controlsRoom = (budget - topInset - LogRuleHeight - minLogArea).coerceAtLeast(MinControlsRoom)
             val trayHeight = (budget - ControlsHeight - budget / 4).coerceIn(MinTrayHeight, MaxTrayHeight)
-                .coerceAtMost((controlsRoom - controlsHeight - TrayGap).coerceAtLeast(MinTrayHeight))
+                .coerceAtMost((controlsRoom - controlsHeight).coerceAtLeast(MinTrayHeight))
             Column(Modifier.fillMaxSize()) {
                 Column(
                     Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
@@ -178,7 +182,7 @@ internal fun DobbyApp(controller: SessionController) {
                         .semantics { contentDescription = MainActivity.CONNECTION_CONTROLS_DESCRIPTION }
                         .verticalScroll(rememberScrollState())
                         // Measured inside the scroll, so this is the whole block, not the part on screen.
-                        .onSizeChanged { with(density) { controlsHeight = it.height.toDp() - trayHeight - TrayGap } }
+                        .onSizeChanged { blockPx = it.height }
                         .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -192,7 +196,8 @@ internal fun DobbyApp(controller: SessionController) {
                     }
                     MainActions(controller)
                     PublicIPLine(controller)
-                    Connections(controller, Modifier.padding(top = TrayGap).height(trayHeight))
+                    // Measured with its gap, so the block minus this is everything above the tray.
+                    Connections(controller, Modifier.onSizeChanged { trayPx = it.height }.padding(top = TrayGap).height(trayHeight))
                 }
                 Logs(controller, Modifier.weight(1f), onFooterHeight = { logFooterHeight = it })
             }
