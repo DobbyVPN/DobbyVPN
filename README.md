@@ -107,6 +107,10 @@ retries the saved selection automatically. **Retry** starts the next attempt
 immediately. **Stop** cancels scheduled attempts and releases VPN protection.
 Existing application connections may need to reconnect after a transport failure.
 
+On Windows, protected-failure details scroll within a bounded area. **Stop**
+remains separate from those details during failure and retry. **Copy** beside
+the details copies the complete message; diagnostic exports retain it too.
+
 VPN DNS uses the IPv4 resolvers `9.9.9.9` and `1.1.1.1` on every platform;
 they also answer AAAA queries. Gateway hostnames use the underlying network's DNS.
 If that resolver temporarily fails, DobbyVPN can reuse a recent address for

@@ -762,7 +762,7 @@ public sealed partial class MainWindow : Window
     private readonly record struct FailureLayoutMeasurement(
         long Generation, string State, int FailureCharacterCount,
         double AvailableHeight, double PanelHeight, double DetailHeight, double ViewportHeight, double ScrollableHeight,
-        string StopAutomationId, Visibility StopVisibility, bool StopEnabled, global::Windows.Foundation.Rect StopBounds,
+        string StopAutomationId, bool StopIsSeparate, Visibility StopVisibility, bool StopEnabled, global::Windows.Foundation.Rect StopBounds,
         int WindowWidth, int WindowHeight, double ClientWidth, double ClientHeight, double Dpi, double TextScale);
 
     private void ScheduleActiveFailureLayoutDiagnostic()
@@ -797,7 +797,7 @@ public sealed partial class MainWindow : Window
             Round(FailurePanelAvailableHeight), Round(ConnectionControlsPanel.ActualHeight),
             Round(ActiveFailureText.ActualHeight), Round(ActiveFailureViewport.ActualHeight),
             Round(ActiveFailureViewport.ScrollableHeight),
-            stop is null ? "" : AutomationProperties.GetAutomationId(stop),
+            stop is null ? "" : AutomationProperties.GetAutomationId(stop), stop == StopActiveButton,
             stop?.Visibility ?? Visibility.Collapsed, stop?.IsEnabled ?? false, bounds,
             size.Width, size.Height, Round(Root.ActualWidth), Round(Root.ActualHeight),
             Round(96 * xamlRoot.RasterizationScale), _uiSettings.TextScaleFactor);
@@ -814,6 +814,7 @@ public sealed partial class MainWindow : Window
             error_detail_viewport_height = measurement.ViewportHeight,
             error_detail_scrollable_height = measurement.ScrollableHeight,
             stop_automation_id = measurement.StopAutomationId,
+            stop_is_separate = measurement.StopIsSeparate,
             stop_visibility = measurement.StopVisibility.ToString(),
             stop_enabled = measurement.StopEnabled,
             stop_bounds = new { x = bounds.X, y = bounds.Y, width = bounds.Width, height = bounds.Height },
