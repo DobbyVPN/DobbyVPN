@@ -53,6 +53,12 @@ public sealed partial class MainWindow : Window
     private string? _renderedErrorDetail;
     private int _errorDetailParagraphCount;
     private string _errorDetailOriginal = "";
+    private string? _activeFailureMessage;
+    private string? _activeFailureCode;
+    private string _activeFailureOriginal = "";
+    private readonly global::Windows.UI.ViewManagement.UISettings _uiSettings = new();
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _failureLayoutTimer;
+    private FailureLayoutMeasurement? _lastFailureLayout;
     private string _lastSourceError = "";
     private bool _canPaste;
     private string _loadError = "";
@@ -73,6 +79,10 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        _failureLayoutTimer = DispatcherQueue.CreateTimer();
+        _failureLayoutTimer.Interval = TimeSpan.FromSeconds(1);
+        _failureLayoutTimer.IsRepeating = false;
+        _failureLayoutTimer.Tick += (_, _) => RecordActiveFailureLayout();
         _logs = new LogViewport(LogsScroll, LogEntries, LogsMenu, Root.Resources, _diagnostics);
         CleanupLogUploads();
         SizeWindow();
@@ -84,7 +94,12 @@ public sealed partial class MainWindow : Window
             if (ErrorShown) KeepFocusInError();
             else ClearFocus();
         };
-        Root.LayoutUpdated += (_, _) => SizeTray();
+        Root.LayoutUpdated += (_, _) =>
+        {
+            ConstrainActiveFailureDetails();
+            SizeTray();
+            ScheduleActiveFailureLayoutDiagnostic();
+        };
         SourceEditor.KeyDown += (_, args) =>
         {
             if (args.Key == global::Windows.System.VirtualKey.Enter) ClearFocus();
@@ -130,6 +145,7 @@ public sealed partial class MainWindow : Window
         }
         args.Cancel = true;
         if (!_lifetime.BeginClosing()) return;
+        _failureLayoutTimer.Stop();
         _diagnostics.RecordInfo("window.close-requested", "The Windows frontend began draining before close", new
         {
             process_id = Environment.ProcessId,
@@ -447,8 +463,8 @@ public sealed partial class MainWindow : Window
     private static bool CanStopActive(Snapshot? snapshot) =>
         snapshot?.PrimaryAction == "STOP" || HasUnfinishedActiveVpn(snapshot);
 
-    private bool ShowActiveFailure => _snapshot is
-        { State: "FAILED", VpnActive: true, CleanupComplete: false };
+    private bool ShowActiveFailure => HasUnfinishedActiveVpn(_snapshot) &&
+        (_snapshot?.State == "FAILED" || _snapshot?.LastFailure is not null);
 
     private bool ShowSeparateStop => HasUnfinishedActiveVpn(_snapshot) && _snapshot?.PrimaryAction != "STOP";
 
@@ -587,9 +603,18 @@ public sealed partial class MainWindow : Window
         }
 
         ActiveFailurePanel.Visibility = ShowActiveFailure ? Visibility.Visible : Visibility.Collapsed;
-        ActiveFailureText.Text = _snapshot?.LastFailure is { } failure
-            ? $"{failure.Message} ({failure.Code})"
-            : "Connection failed.";
+        var failure = _snapshot?.LastFailure;
+        if (_activeFailureOriginal.Length == 0 || _activeFailureMessage != failure?.Message ||
+            _activeFailureCode != failure?.Code)
+        {
+            _activeFailureMessage = failure?.Message;
+            _activeFailureCode = failure?.Code;
+            _activeFailureOriginal = failure is not null
+                ? $"{failure.Message} ({failure.Code})"
+                : "Connection failed.";
+            ActiveFailureText.Text = _activeFailureOriginal;
+            ActiveFailureViewport.ChangeView(null, 0, null, disableAnimation: true);
+        }
         StopActiveButton.Visibility = ShowSeparateStop ? Visibility.Visible : Visibility.Collapsed;
         StopActiveButton.IsEnabled = !Busy;
 
@@ -720,6 +745,86 @@ public sealed partial class MainWindow : Window
         var room = height - ControlsRow.ActualHeight - SeparatorRow.ActualHeight - UploadRow.ActualHeight - logFloor;
         var wanted = Math.Max(Math.Min(tray + margins, room), 0);
         if (Math.Abs(TrayRow.Height.Value - wanted) > 0.5) TrayRow.Height = new GridLength(wanted);
+    }
+
+    private double FailurePanelAvailableHeight =>
+        Math.Max(0, Root.ActualHeight - SeparatorRow.ActualHeight - UploadRow.ActualHeight - LogRow.MinHeight);
+
+    private void ConstrainActiveFailureDetails()
+    {
+        if (Root.ActualHeight <= 0 || ActiveFailurePanel.Visibility != Visibility.Visible) return;
+        var fixedControls = Math.Max(0, ConnectionControlsPanel.ActualHeight - ActiveFailureViewport.ActualHeight);
+        var wanted = Math.Min(160, Math.Max(0, FailurePanelAvailableHeight - fixedControls));
+        if (Math.Abs(ActiveFailureViewport.MaxHeight - wanted) > 0.5)
+            ActiveFailureViewport.MaxHeight = wanted;
+    }
+
+    private readonly record struct FailureLayoutMeasurement(
+        long Generation, string State, int FailureCharacterCount,
+        double AvailableHeight, double PanelHeight, double DetailHeight, double ViewportHeight, double ScrollableHeight,
+        string StopAutomationId, bool StopIsSeparate, Visibility StopVisibility, bool StopEnabled, global::Windows.Foundation.Rect StopBounds,
+        int WindowWidth, int WindowHeight, double ClientWidth, double ClientHeight, double Dpi, double TextScale);
+
+    private void ScheduleActiveFailureLayoutDiagnostic()
+    {
+        if (_lifetime.IsClosing || !ShowActiveFailure)
+        {
+            _failureLayoutTimer.Stop();
+            _lastFailureLayout = null;
+            return;
+        }
+        if (Root.IsLoaded && !_failureLayoutTimer.IsRunning) _failureLayoutTimer.Start();
+    }
+
+    private void RecordActiveFailureLayout()
+    {
+        if (_lifetime.IsClosing || !ShowActiveFailure || Root.XamlRoot is not { } xamlRoot ||
+            Root.ActualHeight <= 0 || _snapshot is not { } snapshot) return;
+        static double Round(double value) => Math.Round(value, 1);
+        var stop = StopActiveButton.Visibility == Visibility.Visible ? StopActiveButton :
+            snapshot.PrimaryAction == "STOP" ? ConnectionButton : null;
+        var bounds = new global::Windows.Foundation.Rect();
+        if (stop is { IsLoaded: true, Visibility: Visibility.Visible })
+        {
+            var measured = stop.TransformToVisual(Root).TransformBounds(
+                new global::Windows.Foundation.Rect(0, 0, stop.ActualWidth, stop.ActualHeight));
+            bounds = new global::Windows.Foundation.Rect(
+                Round(measured.X), Round(measured.Y), Round(measured.Width), Round(measured.Height));
+        }
+        var size = AppWindow.Size;
+        var measurement = new FailureLayoutMeasurement(
+            snapshot.Generation, snapshot.State, snapshot.LastFailure?.Message.Length ?? 0,
+            Round(FailurePanelAvailableHeight), Round(ConnectionControlsPanel.ActualHeight),
+            Round(ActiveFailureText.ActualHeight), Round(ActiveFailureViewport.ActualHeight),
+            Round(ActiveFailureViewport.ScrollableHeight),
+            stop is null ? "" : AutomationProperties.GetAutomationId(stop), stop == StopActiveButton,
+            stop?.Visibility ?? Visibility.Collapsed, stop?.IsEnabled ?? false, bounds,
+            size.Width, size.Height, Round(Root.ActualWidth), Round(Root.ActualHeight),
+            Round(96 * xamlRoot.RasterizationScale), _uiSettings.TextScaleFactor);
+        if (_lastFailureLayout == measurement) return;
+        _lastFailureLayout = measurement;
+        _diagnostics.RecordDebug("ui.connection.failure-layout", "Measured protected failure layout", new
+        {
+            generation = measurement.Generation,
+            snapshot_state = measurement.State,
+            failure_character_count = measurement.FailureCharacterCount,
+            connection_panel_available_height = measurement.AvailableHeight,
+            connection_panel_rendered_height = measurement.PanelHeight,
+            error_detail_rendered_height = measurement.DetailHeight,
+            error_detail_viewport_height = measurement.ViewportHeight,
+            error_detail_scrollable_height = measurement.ScrollableHeight,
+            stop_automation_id = measurement.StopAutomationId,
+            stop_is_separate = measurement.StopIsSeparate,
+            stop_visibility = measurement.StopVisibility.ToString(),
+            stop_enabled = measurement.StopEnabled,
+            stop_bounds = new { x = bounds.X, y = bounds.Y, width = bounds.Width, height = bounds.Height },
+            window_width = measurement.WindowWidth,
+            window_height = measurement.WindowHeight,
+            client_width = measurement.ClientWidth,
+            client_height = measurement.ClientHeight,
+            dpi = measurement.Dpi,
+            text_scale = measurement.TextScale,
+        });
     }
 
     private Button CreateRow(string id, string name, string?[] details, bool on, string action, bool enabled, Func<CancellationToken, Task> click)
@@ -888,6 +993,14 @@ public sealed partial class MainWindow : Window
     {
         var package = new DataPackage();
         package.SetText(_errorDetailOriginal);
+        try { Clipboard.SetContent(package); }
+        catch (Exception error) { RecordError(error.ToString()); }
+    }
+
+    private void CopyActiveFailure_Click(object sender, RoutedEventArgs e)
+    {
+        var package = new DataPackage();
+        package.SetText(_activeFailureOriginal);
         try { Clipboard.SetContent(package); }
         catch (Exception error) { RecordError(error.ToString()); }
     }

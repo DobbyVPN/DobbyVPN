@@ -6,17 +6,22 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
+	"github.com/gorilla/websocket"
 	"golang.getoutline.org/sdk/transport"
 	"golang.getoutline.org/sdk/x/configurl"
-	"golang.getoutline.org/sdk/x/websocket"
 )
 
-// Keep the SDK's framing and half-close behavior. Its endpoint discards failed
-// HTTP upgrade responses, so observe the status line at its plaintext boundary.
+// Own stream shutdown here: the SDK adapter changes reader/writer state from
+// Close without synchronizing with active I/O.
 func registerOutlineWebsocketStreams(providers *configurl.ProviderContainer) {
 	providers.StreamDialers.RegisterType("ws", func(ctx context.Context, config *configurl.Config) (transport.StreamDialer, error) {
 		base, err := providers.StreamDialers.NewInstance(ctx, config.BaseConfig)
@@ -44,26 +49,150 @@ func registerOutlineWebsocketStreams(providers *configurl.ProviderContainer) {
 			return nil, errors.New("must specify tcp_path")
 		}
 		return transport.FuncStreamDialer(func(ctx context.Context, address string) (transport.StreamConn, error) {
-			response := &websocketResponseStatus{}
-			endpoint := transport.FuncStreamEndpoint(func(ctx context.Context) (transport.StreamConn, error) {
-				conn, err := base.DialStream(ctx, address)
-				if err != nil {
-					return nil, err
-				}
-				return transport.WrapConn(conn, io.TeeReader(conn, response), conn), nil
-			})
-			wsURL := url.URL{Scheme: "ws", Host: address, Path: path}
-			connect, err := websocket.NewStreamEndpoint(wsURL.String(), endpoint)
-			if err != nil {
-				return nil, err
-			}
-			conn, err := connect(ctx)
-			if err != nil {
-				return nil, fmt.Errorf("WebSocket stream upgrade response=%q: %w", response.status(), err)
-			}
-			return conn, nil
+			return dialWebsocketStream(ctx, base, address, path)
 		}), nil
 	})
+}
+
+func dialWebsocketStream(ctx context.Context, stream transport.StreamDialer, address, path string) (transport.StreamConn, error) {
+	responseStatus := &websocketResponseStatus{}
+	var wire *packetWebsocketWire
+	dialer := websocket.Dialer{NetDialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		conn, err := stream.DialStream(ctx, address)
+		if err != nil {
+			return nil, err
+		}
+		wire = &packetWebsocketWire{Conn: transport.WrapConn(conn, io.TeeReader(conn, responseStatus), conn)}
+		return wire, nil
+	}}
+	endpoint := url.URL{Scheme: "ws", Host: address, Path: path}
+	headers := http.Header{"User-Agent": {fmt.Sprintf("Outline (%s; %s; %s)", runtime.GOOS, runtime.GOARCH, runtime.Version())}}
+	conn, response, err := dialer.DialContext(ctx, endpoint.String(), headers)
+	if err != nil {
+		if response != nil && response.Body != nil {
+			_ = response.Body.Close()
+		}
+		return nil, fmt.Errorf("WebSocket stream upgrade response=%q: %w", responseStatus.status(), err)
+	}
+	// Match the SDK's stream EOF behavior without a handler changing read state.
+	conn.SetCloseHandler(func(int, string) error { return nil })
+	return &websocketStreamConn{websocket: conn, wire: wire}, nil
+}
+
+type websocketStreamConn struct {
+	websocket       *websocket.Conn
+	wire            *packetWebsocketWire
+	readMu, writeMu sync.Mutex
+	readDeadlineMu  sync.Mutex
+	pendingReader   io.Reader
+	readClosed      atomic.Bool
+	writeClosed     atomic.Bool
+}
+
+var _ transport.StreamConn = (*websocketStreamConn)(nil)
+
+func (c *websocketStreamConn) Read(buffer []byte) (int, error) {
+	if len(buffer) == 0 {
+		return 0, nil
+	}
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	for {
+		if c.readClosed.Load() {
+			return 0, net.ErrClosed
+		}
+		if c.pendingReader != nil {
+			n, err := c.pendingReader.Read(buffer)
+			if c.readClosed.Load() {
+				return n, net.ErrClosed
+			}
+			if errors.Is(err, io.EOF) {
+				c.pendingReader = nil
+				if n == 0 {
+					continue
+				}
+				return n, nil
+			}
+			return n, err
+		}
+		kind, reader, err := c.websocket.NextReader()
+		if c.readClosed.Load() {
+			return 0, net.ErrClosed
+		}
+		if err != nil {
+			var closed *websocket.CloseError
+			if errors.As(err, &closed) {
+				return 0, io.EOF
+			}
+			return 0, err
+		}
+		if kind != websocket.BinaryMessage {
+			return 0, errors.New("read message is not binary")
+		}
+		c.pendingReader = reader
+	}
+}
+
+func (c *websocketStreamConn) Write(buffer []byte) (int, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.writeClosed.Load() {
+		return 0, net.ErrClosed
+	}
+	if err := c.websocket.WriteMessage(websocket.BinaryMessage, buffer); err != nil {
+		if c.writeClosed.Load() {
+			return 0, net.ErrClosed
+		}
+		return 0, err
+	}
+	return len(buffer), nil
+}
+
+func (c *websocketStreamConn) LocalAddr() net.Addr  { return c.wire.LocalAddr() }
+func (c *websocketStreamConn) RemoteAddr() net.Addr { return c.wire.RemoteAddr() }
+
+func (c *websocketStreamConn) SetReadDeadline(deadline time.Time) error {
+	c.readDeadlineMu.Lock()
+	defer c.readDeadlineMu.Unlock()
+	if c.readClosed.Load() {
+		deadline = time.Now()
+	}
+	return c.wire.SetReadDeadline(deadline)
+}
+
+func (c *websocketStreamConn) SetWriteDeadline(deadline time.Time) error {
+	return c.wire.setApplicationWriteDeadline(deadline)
+}
+
+func (c *websocketStreamConn) SetDeadline(deadline time.Time) error {
+	return errors.Join(c.SetReadDeadline(deadline), c.SetWriteDeadline(deadline))
+}
+
+func (c *websocketStreamConn) CloseRead() error {
+	c.readDeadlineMu.Lock()
+	defer c.readDeadlineMu.Unlock()
+	if c.readClosed.Swap(true) {
+		return nil
+	}
+	_ = c.wire.SetReadDeadline(time.Now())
+	return nil
+}
+
+func (c *websocketStreamConn) CloseWrite() error {
+	if c.writeClosed.Swap(true) {
+		return nil
+	}
+	_ = c.websocket.WriteControl(websocket.CloseMessage,
+		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+	_ = c.wire.setApplicationWriteDeadline(time.Now())
+	return nil
+}
+
+func (c *websocketStreamConn) Close() error {
+	c.readClosed.Store(true)
+	c.writeClosed.Store(true)
+	// Never wait for I/O locks: closing the socket is what releases their owners.
+	return c.websocket.Close()
 }
 
 // Retain only the status line, without buffering or inspecting application data.

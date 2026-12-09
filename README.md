@@ -107,6 +107,10 @@ retries the saved selection automatically. **Retry** starts the next attempt
 immediately. **Stop** cancels scheduled attempts and releases VPN protection.
 Existing application connections may need to reconnect after a transport failure.
 
+On Windows, protected-failure details scroll within a bounded area. **Stop**
+remains separate from those details during failure and retry. **Copy** beside
+the details copies the complete message; diagnostic exports retain it too.
+
 VPN DNS uses the IPv4 resolvers `9.9.9.9` and `1.1.1.1` on every platform;
 they also answer AAAA queries. Gateway hostnames use the underlying network's DNS.
 If that resolver temporarily fails, DobbyVPN can reuse a recent address for
@@ -120,6 +124,8 @@ including after profile switches. If IPv4 works but IPv6 does not, the tunnel
 refuses IPv6 connections immediately so dual-stack applications can use IPv4.
 An inconclusive check does not disable IPv6; the existing capability retry policy
 still applies.
+Stopping an Outline WebSocket connection interrupts pending stream I/O without
+waiting for a blocked application write.
 
 On Android, allowing notifications lets you retry a protected failure or
 disconnect from the VPN notification. You can still connect if you decline
