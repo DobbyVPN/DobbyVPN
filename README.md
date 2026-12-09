@@ -124,6 +124,8 @@ including after profile switches. If IPv4 works but IPv6 does not, the tunnel
 refuses IPv6 connections immediately so dual-stack applications can use IPv4.
 An inconclusive check does not disable IPv6; the existing capability retry policy
 still applies.
+Stopping an Outline WebSocket connection interrupts pending stream I/O without
+waiting for a blocked application write.
 
 On Android, allowing notifications lets you retry a protected failure or
 disconnect from the VPN notification. You can still connect if you decline
