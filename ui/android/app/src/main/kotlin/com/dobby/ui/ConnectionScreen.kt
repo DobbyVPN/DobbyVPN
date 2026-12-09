@@ -125,6 +125,9 @@ private val MaxTrayHeight = 264.dp
 private val MinTrayHeight = 72.dp
 private val ControlsHeight = 180.dp
 private val MinLogHeight = 48.dp
+// The upload line (48 dp icons and 2 dp padding above and below) takes at most half of the logs area,
+// so while it is shown the area keeps twice its height and the logs keep the other half.
+private val MinLogAreaWithLine = 104.dp
 private val MinControlsRoom = 56.dp
 private val LogRuleHeight = 1.5.dp
 private val TrayGap = 8.dp
@@ -163,7 +166,8 @@ internal fun DobbyApp(controller: SessionController) {
             val topInset = with(density) { WindowInsets.safeDrawing.getTop(this).toDp() }
             val budget = maxHeight - logFooterHeight
             // With the keyboard open on a landscape phone there is no room for all three; the field stays visible.
-            val controlsRoom = (budget - topInset - LogRuleHeight - MinLogHeight).coerceAtLeast(MinControlsRoom)
+            val minLogArea = if (controller.state.showsUploadLine()) MinLogAreaWithLine else MinLogHeight
+            val controlsRoom = (budget - topInset - LogRuleHeight - minLogArea).coerceAtLeast(MinControlsRoom)
             val trayHeight = (budget - ControlsHeight - budget / 4).coerceIn(MinTrayHeight, MaxTrayHeight)
                 .coerceAtMost((controlsRoom - controlsHeight - TrayGap).coerceAtLeast(MinTrayHeight))
             Column(Modifier.fillMaxSize()) {
@@ -654,6 +658,10 @@ private fun LogButton(title: String, label: String, tag: String, enabled: Boolea
     }
 }
 
+// The line above the logs: the upload number, or the upload error; nothing while an upload runs.
+private fun ScreenState.showsUploadLine() =
+    !uploadingLogs && (uploadedReference.isNotEmpty() || uploadError.isNotEmpty())
+
 // After an upload, one line above the logs: "Uploaded: <number>" with copy and close icons, or the
 // error with a close icon. Nothing covers the screen; the logs and the main button stay usable.
 @Composable
@@ -668,17 +676,15 @@ private fun UploadLine(controller: SessionController, maxHeight: Dp) {
             view.announceForAccessibility("Logs uploaded $reference")
         }
     }
-    if (state.uploadingLogs) return
+    if (!state.showsUploadLine()) return
     val text: String
     val tag: String
     if (reference.isNotEmpty()) {
         text = "Uploaded: $reference"
         tag = "logs.upload.success"
-    } else if (state.uploadError.isNotEmpty()) {
+    } else {
         text = state.uploadError
         tag = "logs.upload.error"
-    } else {
-        return
     }
     // The icons keep their full size beside the text at every font size; only the text is
     // limited to the line's share and scrolls inside it.
