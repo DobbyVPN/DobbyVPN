@@ -26,6 +26,8 @@ import tarfile
 import tempfile
 from typing import Any, Callable, Iterable, Sequence
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "desktop"))
+
 SCHEMA = 1
 KIND = "dobbyvpn-build-identity"
 SHA40 = re.compile(r"[0-9a-f]{40}\Z")
@@ -96,10 +98,12 @@ def sha256_of(path: Path) -> str:
 
 
 def _run(command: Sequence[str], *, runner: Callable[..., Any] = subprocess.run) -> subprocess.CompletedProcess:
+    from desktop_build import child_environment
+
     try:
         return runner(
             list(command), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, check=False, timeout=120,
+            text=True, check=False, timeout=120, env=child_environment(list(command)),
         )
     except (OSError, subprocess.SubprocessError) as error:
         raise SymbolManifestError(f"could not run {command[0]}: {error}") from error
