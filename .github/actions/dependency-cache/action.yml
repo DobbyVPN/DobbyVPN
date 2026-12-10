@@ -10,7 +10,7 @@ inputs:
     required: false
     default: 'true'
   gradle:
-    description: Cache Gradle module metadata and downloaded artifacts.
+    description: Cache Gradle downloaded artifacts and raw metadata.
     required: false
     default: 'false'
   gradle-extra-dependency-files:
@@ -43,7 +43,7 @@ runs:
           mkdir -p "$module_cache/cache/download"
         fi
         if [[ "$CACHE_GRADLE" == true ]]; then
-          mkdir -p "$HOME/.gradle/caches/modules-2"
+          mkdir -p "$HOME/.gradle/caches/modules-2/files-2.1"
         fi
         if [[ "$CACHE_PINNED_TOOLS" == true ]]; then
           mkdir -p "$HOME/.cache/dobbyvpn/pinned-tool-archives"
@@ -59,11 +59,12 @@ runs:
       if: inputs.gradle == 'true'
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
+        # Keep binary resolution metadata, negative lookups and lock/GC state runner-local.
         path: |
-          ~/.gradle/caches/modules-2
-        key: dobbyvpn-gradle-v3-${{ runner.os }}-${{ runner.arch }}-gradle-${{ hashFiles('ui/android/gradle/wrapper/gradle-wrapper.properties', 'ui/android/gradle/wrapper/gradle-wrapper.jar', 'ui/android/**/*.gradle', 'ui/android/**/*.gradle.kts', 'ui/android/**/gradle.lockfile', 'ui/android/**/libs.versions.toml', 'ui/android/gradle.properties', 'ui/android/gradle/verification-metadata.xml', '.github/scripts/android/resolve_dependencies.gradle') }}-${{ hashFiles(inputs.gradle-extra-dependency-files) || 'none' }}
+          ~/.gradle/caches/modules-2/files-2.1
+        key: dobbyvpn-gradle-v4-${{ runner.os }}-${{ runner.arch }}-gradle-${{ hashFiles('ui/android/gradle/wrapper/gradle-wrapper.properties', 'ui/android/gradle/wrapper/gradle-wrapper.jar', 'ui/android/**/*.gradle', 'ui/android/**/*.gradle.kts', 'ui/android/**/gradle.lockfile', 'ui/android/**/libs.versions.toml', 'ui/android/gradle.properties', 'ui/android/gradle/verification-metadata.xml', '.github/scripts/android/resolve_dependencies.gradle') }}-${{ hashFiles(inputs.gradle-extra-dependency-files) || 'none' }}
         restore-keys: |
-          dobbyvpn-gradle-v3-${{ runner.os }}-${{ runner.arch }}-gradle-${{ hashFiles('ui/android/gradle/wrapper/gradle-wrapper.properties', 'ui/android/gradle/wrapper/gradle-wrapper.jar', 'ui/android/**/*.gradle', 'ui/android/**/*.gradle.kts', 'ui/android/**/gradle.lockfile', 'ui/android/**/libs.versions.toml', 'ui/android/gradle.properties', 'ui/android/gradle/verification-metadata.xml', '.github/scripts/android/resolve_dependencies.gradle') }}-
+          dobbyvpn-gradle-v4-${{ runner.os }}-${{ runner.arch }}-gradle-${{ hashFiles('ui/android/gradle/wrapper/gradle-wrapper.properties', 'ui/android/gradle/wrapper/gradle-wrapper.jar', 'ui/android/**/*.gradle', 'ui/android/**/*.gradle.kts', 'ui/android/**/gradle.lockfile', 'ui/android/**/libs.versions.toml', 'ui/android/gradle.properties', 'ui/android/gradle/verification-metadata.xml', '.github/scripts/android/resolve_dependencies.gradle') }}-
     - name: Cache verified pinned tool archives
       if: inputs.pinned-tools == 'true'
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
