@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"time"
 
 	"core/log"
@@ -346,6 +347,17 @@ func (b *Binding) CallJSONWithOperation(ctx context.Context, operationID, method
 	return response
 }
 
+func requireParameterEOF(decoder *json.Decoder) error {
+	err := decoder.Decode(&struct{}{})
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	if err == nil {
+		return errors.New("unexpected data after command parameters")
+	}
+	return err
+}
+
 // CallJSONWithConfiguration dispatches the same method/params request used by
 // desktop control. iOS supplies configuration bytes separately because its
 // NetworkExtension message channel must not carry profile secrets. The
@@ -376,6 +388,9 @@ func (b *Binding) CallJSONWithConfiguration(
 		decoder := json.NewDecoder(bytes.NewReader(params))
 		decoder.DisallowUnknownFields()
 		if err := decoder.Decode(&value); err != nil {
+			return failed(&sessionapi.Error{Code: sessionapi.FailureInvalidArgument, Message: "command parameters are invalid", Cause: err})
+		}
+		if err := requireParameterEOF(decoder); err != nil {
 			return failed(&sessionapi.Error{Code: sessionapi.FailureInvalidArgument, Message: "command parameters are invalid", Cause: err})
 		}
 	}
