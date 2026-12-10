@@ -1068,13 +1068,19 @@ public sealed partial class MainWindow : Window
             return;
         }
         if (_busy || !CanAct(index)) return;
+        var sourceRevision = _subscriptionLoad.Revision;
         _busy = true;
         _errors.Operation = "";
         Render();
         try
         {
+            // Observations such as public IP advance sequence independently of
+            // the rendered connection. Refresh it without retargeting the click.
+            var latest = await ReadSnapshotAsync(cancellationToken);
+            if (_lifetime.IsClosing || sourceRevision != _subscriptionLoad.Revision || _subscriptionLoad.SourceDirty) return;
+            current.RequireUnchangedConnection(latest);
             await _control.CallAsync<JsonElement>("Start", new {
-                session_id = current.SessionId, expected_sequence = current.Sequence,
+                session_id = current.SessionId, expected_sequence = latest.Sequence,
                 mode = index is null ? "AUTO_SELECT" : "PROFILE_INDEX", index = index ?? 0,
                 digest = current.Digest, replace_current = true
             }, cancellationToken);
