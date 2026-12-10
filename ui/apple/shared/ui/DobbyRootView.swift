@@ -519,11 +519,8 @@ extension DobbyRootView {
                         .accessibilityIdentifier("error.detail.scroll")
                         .layoutPriority(-1)
 #endif
-                        Button { copyError(detail, onObservation: model.recordErrorCopy) } label: {
-                            Text("Copy").underline().dobbyFont(12, .semibold).foregroundColor(.ink)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("error.copy")
+                        DobbyErrorCopyButton(detail: detail, onObservation: model.recordErrorCopy)
+                            .id(detail)
                     }
                     .padding(.horizontal, pt(10))
                     .padding(.vertical, pt(8))
@@ -924,6 +921,37 @@ struct ErrorCopyObservation {
     let utf8Count: Int
     let changeCount: Int
     let accepted: Bool?
+}
+
+@MainActor
+private struct DobbyErrorCopyButton: View {
+    let detail: String
+    let onObservation: (ErrorCopyObservation) -> Void
+    @StateObject private var confirmation = DobbyErrorCopyConfirmation()
+
+    var body: some View {
+        Button {
+            copyError(detail) { observation in
+                onObservation(observation)
+                confirmation.observe(observation)
+            }
+        } label: {
+            Text("Copy")
+                .underline()
+                .opacity(confirmation.isCopied ? 0 : 1)
+                .overlay {
+                    if confirmation.isCopied {
+                        Image(systemName: "checkmark").accessibilityHidden(true)
+                    }
+                }
+                .dobbyFont(12, .semibold)
+                .foregroundColor(.ink)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("error.copy")
+        .accessibilityLabel(confirmation.isCopied ? "Copied" : "Copy")
+        .onDisappear { confirmation.reset() }
+    }
 }
 
 #if os(macOS)

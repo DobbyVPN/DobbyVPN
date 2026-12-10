@@ -34,7 +34,7 @@ private final class TaskScheduledWork: DobbySessionScheduledWork {
 }
 
 @MainActor
-private struct SystemSessionDebounceScheduler: DobbySessionDebounceScheduling {
+struct SystemSessionDebounceScheduler: DobbySessionDebounceScheduling {
     func schedule(afterNanoseconds delay: UInt64, action: @escaping @MainActor () -> Void) -> any DobbySessionScheduledWork {
         let work = TaskScheduledWork()
         work.task = Task {
@@ -43,6 +43,38 @@ private struct SystemSessionDebounceScheduler: DobbySessionDebounceScheduling {
             action()
         }
         return work
+    }
+}
+
+@MainActor
+final class DobbyErrorCopyConfirmation: ObservableObject {
+    @Published private(set) var isCopied = false
+    private let scheduler: any DobbySessionDebounceScheduling
+    private var resetWork: (any DobbySessionScheduledWork)?
+    private var revision: UInt64 = 0
+
+    init(scheduler: (any DobbySessionDebounceScheduling)? = nil) {
+        self.scheduler = scheduler ?? SystemSessionDebounceScheduler()
+    }
+
+    func observe(_ observation: ErrorCopyObservation) {
+        guard observation.phase == "completed", observation.accepted != false else { return }
+        resetWork?.cancel()
+        revision &+= 1
+        let currentRevision = revision
+        isCopied = true
+        resetWork = scheduler.schedule(afterNanoseconds: 2_000_000_000) { [weak self] in
+            guard let self, self.revision == currentRevision else { return }
+            self.isCopied = false
+            self.resetWork = nil
+        }
+    }
+
+    func reset() {
+        revision &+= 1
+        resetWork?.cancel()
+        resetWork = nil
+        isCopied = false
     }
 }
 
