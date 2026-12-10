@@ -296,7 +296,6 @@ private fun MainButton(controller: SessionController, modifier: Modifier = Modif
             .clickable(enabled = enabled, role = Role.Button, onClick = controller::mainAction)
             .testTag(if (controller.isProtectedFailure) "connection.retry" else "connection.action")
             .semantics {
-                contentDescription = if (controller.isProtectedFailure) "Retry VPN connection" else "VPN connection action"
                 stateDescription = status
                 liveRegion = LiveRegionMode.Polite
             },
@@ -321,7 +320,6 @@ private fun StopButton(controller: SessionController, modifier: Modifier = Modif
             .clickable(enabled = controller.stopActionEnabled, role = Role.Button, onClick = controller::stop)
             .testTag("connection.stop")
             .semantics {
-                contentDescription = "Stop VPN connection"
                 stateDescription = controller.status
             },
         contentAlignment = Alignment.Center,
@@ -461,8 +459,7 @@ private fun ConnectionRow(controller: SessionController, profile: ProfileData, d
         action = if (title == "Disconnect") "Connected" else if (status == ProfileStatus.CONNECTING || title == "Stop") "Connecting…" else title,
         enabled = title != "Disconnect" && controller.canAct(profile.index),
         onClick = { controller.connectOrDisconnect(profile.index) },
-        modifier = Modifier.testTag("profile.$digest.index.${profile.index}.role.action")
-            .semantics { contentDescription = "Profile ${profile.index + 1} action" },
+        modifier = Modifier.testTag("profile.$digest.index.${profile.index}.role.action"),
     )
 }
 
