@@ -11,8 +11,6 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 
-TORTURER_CORE_SCOPE_VERSION = 1
-
 PAGE_SIZE = 100
 MAX_PULL_REQUEST_FILES = 3000
 API_TIMEOUT_SECONDS = 15
@@ -204,7 +202,7 @@ def _allowed_markdown(path: str) -> bool:
 
 
 def _path_scope(path: str) -> str:
-    if path.startswith((".github/workflows/", ".github/scripts/")) or path == ".github/torturer-revision":
+    if path.startswith((".github/workflows/", ".github/scripts/")):
         return "shared"
     if _allowed_markdown(path):
         return "docs"
@@ -232,7 +230,7 @@ def windows_ui_changed(paths: Iterable[object]) -> bool:
     for path in paths:
         if not isinstance(path, str) or not path:
             return True
-        if path in {"global.json", ".github/torturer-revision"} or path.startswith(("ui/windows/", ".github/workflows/", ".github/scripts/")):
+        if path == "global.json" or path.startswith(("ui/windows/", ".github/workflows/", ".github/scripts/")):
             return True
     return False
 
