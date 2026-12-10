@@ -99,6 +99,7 @@ jobs:
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
           GOPATH: ${{ runner.temp }}/dobbyvpn-android-gopath
+          GRADLE_OPTS: -Dorg.gradle.logging.level=info
         run: |
           set -euo pipefail
           export GO_BIN="$GOROOT/bin/go"
