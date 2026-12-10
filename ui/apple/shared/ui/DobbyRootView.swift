@@ -143,7 +143,7 @@ public struct DobbyRootView: View {
             // never needed a cap for.
             .frame(maxWidth: .infinity)
 #else
-            .frame(maxWidth: 480)
+            .frame(maxWidth: UIDevice.current.userInterfaceIdiom == .pad ? 720 : 480)
             .frame(maxWidth: .infinity)
 #endif
         }
