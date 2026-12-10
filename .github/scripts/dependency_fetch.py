@@ -127,7 +127,7 @@ def run_dependency_command(
         if (
             attempt >= 2
             and command
-            and Path(command[0]).name in {"gradlew", "gradlew.bat"}
+            and Path(command[0]).name in {"gradle", "gradle.bat", "gradlew", "gradlew.bat"}
             and "--refresh-dependencies" not in command
         ):
             attempt_command = [command[0], "--refresh-dependencies", *command[1:]]
