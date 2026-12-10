@@ -66,6 +66,13 @@ _RESET_OR_HTTP2 = re.compile(
     r"curl:\s*\(92\))",
     re.IGNORECASE,
 )
+_GRADLE_TRANSIENT_RESOLUTION = re.compile(
+    r"(?:could not resolve plugin artifact|"
+    r"Could not (?:GET|HEAD) 'https?://|"
+    r"Read timed out|Connect timed out|Connection timed out|"
+    r"Temporary failure in name resolution)",
+    re.IGNORECASE,
+)
 
 
 class ChecksumMismatchError(RuntimeError):
@@ -86,7 +93,7 @@ def retryable_transport_failure(
         return False
     if _THROTTLED.search(detail):
         return True
-    if _SERVER_ERROR.search(detail) or _RESET_OR_HTTP2.search(detail):
+    if _SERVER_ERROR.search(detail) or _RESET_OR_HTTP2.search(detail) or _GRADLE_TRANSIENT_RESOLUTION.search(detail):
         return True
     return False
 
@@ -116,11 +123,19 @@ def run_dependency_command(
     if effective_env is not None and deadline_name not in effective_env and deadline_name in os.environ:
         effective_env[deadline_name] = os.environ[deadline_name]
     for attempt in range(1, MAX_ATTEMPTS + 1):
+        attempt_command = command
+        if (
+            attempt >= 2
+            and command
+            and Path(command[0]).name in {"gradlew", "gradlew.bat"}
+            and "--refresh-dependencies" not in command
+        ):
+            attempt_command = [command[0], "--refresh-dependencies", *command[1:]]
         timeout = command_deadline_remaining(effective_env)
         try:
             if timeout is None:
                 result = subprocess.run(
-                    command,
+                    attempt_command,
                     cwd=cwd,
                     env=effective_env,
                     stdout=subprocess.PIPE,
@@ -129,7 +144,7 @@ def run_dependency_command(
                 )
             else:
                 result = run_finite_capture(
-                    command,
+                    attempt_command,
                     cwd=cwd,
                     env=effective_env,
                     timeout_seconds=timeout,
