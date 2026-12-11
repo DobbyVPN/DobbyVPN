@@ -255,6 +255,22 @@ jobs:
           if-no-files-found: warn
           retention-days: 1
 
+  dependency_scan:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.platform == 'ci' }}
+    name: Early dependency vulnerabilities
+    uses: ./.github/workflows/dependency_scan.yml
+
+  stripped_build_id:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.platform == 'ci' }}
+    name: Stripped GNU build ID determinism
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 .github/scripts/android/check_stripped_build_id.py
+
   security:
     name: Git history secret scan
     needs: ci_scope
@@ -467,6 +483,8 @@ jobs:
     if: ${{ always() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') }}
     needs:
       - ci_scope
+      - dependency_scan
+      - stripped_build_id
       - go_build
       - windows_ui_build
       - android_lint
@@ -481,6 +499,8 @@ jobs:
         env:
           CI_SCOPE: ${{ needs.ci_scope.outputs.scope || 'full' }}
           CI_SCOPE_REASON: ${{ needs.ci_scope.outputs.reason || 'classification-unavailable' }}
+          DEPENDENCY_SCAN_RESULT: ${{ needs.dependency_scan.result }}
+          STRIPPED_BUILD_ID_RESULT: ${{ needs.stripped_build_id.result }}
           CI_SCOPE_RESULT: ${{ needs.ci_scope.result }}
           GO_BUILD_RESULT: ${{ needs.go_build.result }}
           WINDOWS_UI: ${{ needs.ci_scope.outputs.windows_ui || 'true' }}
@@ -503,6 +523,8 @@ jobs:
             fi
           }
           require_common() {
+            require_result 'Early dependency vulnerabilities' success "$DEPENDENCY_SCAN_RESULT"
+            require_result 'Stripped GNU build ID determinism' success "$STRIPPED_BUILD_ID_RESULT"
             require_result 'Git history secret scan' success "$SECURITY_RESULT"
             require_result 'GitHub workflow validation' success "$ACTIONLINT_RESULT"
             # Match windows_ui_build even when an older base classifier returns false.

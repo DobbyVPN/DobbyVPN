@@ -95,9 +95,10 @@ def validate_publish_manifest(
         or payload.get("test_run_number") != test.get("run_number")
         or payload.get("test_result_sha256") != test.get("manifest_sha256")
         or test.get("build_run_id") != build.get("run_id")
-        or test.get("source_sha") != build.get("source_sha")
     ):
         raise PublishSelectionError("Publish result does not match the successful Test for this Build")
+    from product_tree import require_same_product
+    require_same_product(repository, build["source_sha"], test["source_sha"])
     if payload.get("tag") != f"v{build.get('version')}":
         raise PublishSelectionError("Publish result tag does not match the selected Build version")
     if not isinstance(payload.get("assets"), list):

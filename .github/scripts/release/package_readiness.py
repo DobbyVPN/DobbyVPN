@@ -133,7 +133,9 @@ def main():
     scratch = Path(os.environ["RUNNER_TEMP"])
     build, packages = package_snapshot(repository, run_id, scratch / "final-build-manifest")
     version = parse_version(Path("VERSION").read_text())
-    if build["source_sha"] != os.environ["GITHUB_SHA"] or build["version"] != version.version_name:
+    from product_tree import require_same_product
+    require_same_product(repository, build["source_sha"], os.environ["GITHUB_SHA"])
+    if build["version"] != version.version_name:
         raise ValueError("Build and Test source revisions or versions differ")
     if (build["android_version_code"] != version.android_version_code
             or build["apple_build_number"] != version.android_version_code + build["run_number"]):

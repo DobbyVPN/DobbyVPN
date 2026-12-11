@@ -27,6 +27,8 @@ REQUIRED_CI_JOB_NAMES = (
     "GitHub workflow validation",
     "Android product build and native library checks / Compile Android APK artifacts",
     "Android product build and native library checks / Verify Android APK artifacts",
+    "Early dependency vulnerabilities / Scan public Product dependencies",
+    "Stripped GNU build ID determinism",
     "Complete CI",
 )
 # Job success alone also describes an Apple-only run. Require actual full substeps.

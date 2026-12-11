@@ -123,7 +123,7 @@ except ValueError as cause:
 
     def test_bundle_child_environment_dump_has_no_workflow_credentials(self):
         directory = self.runner / "torturer-mini"
-        for label in ("candidate", "mini"):
+        for label in ("candidate", "cli", "mini"):
             self.assertEqual(self.invoke("import os,json; print(json.dumps(dict(os.environ)))",
                                          label=label, diagnostics=directory)[0], 0)
         for log in directory.glob("launcher-*/raw.log"):
@@ -1175,7 +1175,7 @@ class PublicFailureDetailsTests(LauncherFixture):
 
     def test_hosted_labels_still_publish_only_fixed_tokens(self):
         events = go_json_test("TestHosted", ["    hosted_test.go:1: qzhosted detail"])
-        for label in ("candidate", "mini", "hetzner-fetch"):
+        for label in ("candidate", "cli", "mini", "hetzner-fetch"):
             with self.subTest(label=label):
                 code, output, details = self.publish(events, label=label)
                 self.assertEqual(code, 1)
@@ -1720,7 +1720,7 @@ class PublicFailureDetailsTests(LauncherFixture):
         root = Path(__file__).resolve().parents[2]
         digest = hashlib.sha256((root / ".github/scripts/run_private_torturer.py").read_bytes().replace(b"\r\n", b"\n")).hexdigest()
         pins = []
-        for relative in (".github/workflows/torturer_core.yml", ".github/workflows/torturer_mini.yml",
+        for relative in (".github/workflows/torturer_core.yml", ".github/workflows/torturer_cli.yml",
                          ".github/actions/private-torturer/action.yml"):
             text = (root / relative).read_text()
             pins += re.findall(r"(?:'run_private_torturer\.py': '|launcher-sha256: |TORTURER_BOOTSTRAP_SHA256: )([0-9a-f]{64})", text)
