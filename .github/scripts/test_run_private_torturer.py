@@ -29,7 +29,7 @@ class LauncherFixture(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
         self.product, self.private, self.runner = (self.root / name for name in ("product", "private", "runner"))
         self.runner.mkdir()
         for root in (self.product, self.private):
@@ -123,7 +123,7 @@ except ValueError as cause:
 
     def test_bundle_child_environment_dump_has_no_workflow_credentials(self):
         directory = self.runner / "torturer-mini"
-        for label in ("candidate", "mini"):
+        for label in ("candidate", "cli", "mini"):
             self.assertEqual(self.invoke("import os,json; print(json.dumps(dict(os.environ)))",
                                          label=label, diagnostics=directory)[0], 0)
         for log in directory.glob("launcher-*/raw.log"):
@@ -649,6 +649,41 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
         self.assertNotIn("TORTURER_READ_KEY", child)
 
 
+class TemporaryRootAliasTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "POSIX temporary-root symlink")
+    def test_fixture_checks_use_canonical_temporary_roots(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            real = root / "real"
+            real.mkdir()
+            alias = root / "alias"
+            alias.symlink_to(real, target_is_directory=True)
+            for name in (
+                "test_existing_cache_verifies_only_root_without_rewriting_acl",
+                "test_bundle_retains_complete_output_and_each_candidate_invocation",
+                "test_bundle_rejects_credential_bearing_labels_and_paths_outside_runner_temp",
+                "test_workspace_temp_is_rejected",
+            ):
+                with self.subTest(case=name):
+                    case = PrivateLauncherTests(name)
+                    result = unittest.TestResult()
+                    with patch.object(tempfile, "tempdir", str(alias)):
+                        case.run(result)
+                    self.assertEqual(result.testsRun, 1)
+                    self.assertEqual(result.errors, [])
+                    self.assertEqual(result.failures, [])
+                    self.assertEqual(result.skipped, [])
+                    temporary = Path(case.temporary.name)
+                    self.assertEqual(temporary.parent, alias)
+                    self.assertEqual(case.root, temporary.resolve())
+                    self.assertNotEqual(temporary, case.root)
+                    self.assertFalse(temporary.exists())
+                    self.assertFalse(case.root.exists())
+                    self.assertTrue(real.is_dir())
+                    self.assertTrue(alias.is_symlink())
+                    self.assertEqual(list(real.iterdir()), [])
+
+
 def event(action, test=None, output=None, package="core/x", **extra):
     record = {"Action": action, "Package": package}
     if test is not None:
@@ -1140,7 +1175,7 @@ class PublicFailureDetailsTests(LauncherFixture):
 
     def test_hosted_labels_still_publish_only_fixed_tokens(self):
         events = go_json_test("TestHosted", ["    hosted_test.go:1: qzhosted detail"])
-        for label in ("candidate", "mini", "hetzner-fetch"):
+        for label in ("candidate", "cli", "mini", "hetzner-fetch"):
             with self.subTest(label=label):
                 code, output, details = self.publish(events, label=label)
                 self.assertEqual(code, 1)
@@ -1685,7 +1720,7 @@ class PublicFailureDetailsTests(LauncherFixture):
         root = Path(__file__).resolve().parents[2]
         digest = hashlib.sha256((root / ".github/scripts/run_private_torturer.py").read_bytes().replace(b"\r\n", b"\n")).hexdigest()
         pins = []
-        for relative in (".github/workflows/torturer_core.yml", ".github/workflows/torturer_mini.yml",
+        for relative in (".github/workflows/torturer_core.yml", ".github/workflows/torturer_cli.yml",
                          ".github/actions/private-torturer/action.yml"):
             text = (root / relative).read_text()
             pins += re.findall(r"(?:'run_private_torturer\.py': '|launcher-sha256: |TORTURER_BOOTSTRAP_SHA256: )([0-9a-f]{64})", text)

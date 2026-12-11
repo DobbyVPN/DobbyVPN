@@ -24,6 +24,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", required=True)
     parser.add_argument("--source-sha", required=True)
+    parser.add_argument("--release", action="store_true", help="also require exact-commit Core and hosted CLI")
     args = parser.parse_args()
     token = os.environ.get("GH_TOKEN")
     if not token:
@@ -36,6 +37,11 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
+    if args.release:
+        import json, subprocess
+        from require_hosted_suites import require_hosted_suites
+        require_hosted_suites(args.repository, args.source_sha,
+            lambda endpoint: json.loads(subprocess.check_output(["gh", "api", endpoint])))
     print(f"Complete CI run {run_id} passed for {args.source_sha}")
     return 0
 

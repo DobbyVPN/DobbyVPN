@@ -88,7 +88,7 @@
         <RowDefinition x:Name="UploadRow" Height="Auto" />
         <RowDefinition x:Name="LogRow" Height="*" MinHeight="120" />
       </Grid.RowDefinitions>
-      <StackPanel Padding="9,6,9,0" Spacing="6">
+      <StackPanel x:Name="ConnectionControlsPanel" Padding="9,6,9,0" Spacing="6">
         <Border x:Name="SourceField" MinHeight="33" Padding="9,0,9,0" CornerRadius="6" BorderThickness="1.5"
                 BorderBrush="{StaticResource Ink}" Background="{StaticResource Surface}">
           <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
@@ -131,6 +131,10 @@
           <Button.KeyboardAccelerators><KeyboardAccelerator Key="Enter" Modifiers="Control" /></Button.KeyboardAccelerators>
         </Button>
 
+        <Button x:Name="StopActiveButton" Content="Stop" Style="{StaticResource OutlinedButton}" MinHeight="33"
+                Click="StopActive_Click" Visibility="Collapsed"
+                AutomationProperties.AutomationId="connection.stop" />
+
         <!-- One quiet line "before → with VPN"; a long address (IPv6) wraps inside its own half. -->
         <Grid x:Name="PublicIPPanel" ColumnDefinitions="*,Auto,*" ColumnSpacing="4.5" Visibility="Collapsed"
               AutomationProperties.AutomationId="connection.ip">
@@ -142,14 +146,21 @@
                      TextAlignment="Left" VerticalAlignment="Center" Foreground="{StaticResource Muted}" AutomationProperties.AutomationId="connection.ip.after" />
         </Grid>
 
-        <StackPanel x:Name="ActiveFailurePanel" Spacing="6" Visibility="Collapsed"
-                    AutomationProperties.AutomationId="connection.active-failure">
-          <TextBlock x:Name="ActiveFailureText" FontSize="11.9" TextWrapping="Wrap"
-                     Foreground="{StaticResource Ink}" AutomationProperties.AutomationId="connection.failure" />
-          <Button x:Name="StopActiveButton" Content="Stop" Style="{StaticResource OutlinedButton}" MinHeight="33"
-                  Click="StopActive_Click" Visibility="Collapsed"
-                  AutomationProperties.AutomationId="connection.stop" />
-        </StackPanel>
+        <Grid x:Name="ActiveFailurePanel" ColumnDefinitions="*,Auto" ColumnSpacing="6" Visibility="Collapsed"
+              AutomationProperties.AutomationId="connection.active-failure">
+          <ScrollViewer x:Name="ActiveFailureViewport" MaxHeight="160"
+                        VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                        AutomationProperties.AutomationId="connection.failure.viewport">
+            <TextBlock x:Name="ActiveFailureText" FontSize="11.9" TextWrapping="Wrap"
+                       Foreground="{StaticResource Ink}" AutomationProperties.AutomationId="connection.failure" />
+          </ScrollViewer>
+          <Button Grid.Column="1" Style="{StaticResource PlainButton}" VerticalAlignment="Top"
+                  Click="CopyActiveFailure_Click" AutomationProperties.AutomationId="connection.failure.copy"
+                  AutomationProperties.Name="Copy failure details">
+            <TextBlock Text="Copy" FontSize="10.2" FontWeight="SemiBold" TextDecorations="Underline"
+                       Foreground="{StaticResource Ink}" />
+          </Button>
+        </Grid>
 
         </StackPanel>
 

@@ -866,15 +866,28 @@ def clear(api: Any, repository: str, deployment_id: int) -> dict[str, Any]:
             linked_id = _parse_run_url(log_url, repository)
             break
     if linked_id is not None:
-        run = _get_run(api, repository, linked_id, deployment["_candidate"], allow_retried=True)
-        if run.get("status") != "completed":
-            raise ReleaseGuardError("cannot clear a reservation while its Test workflow is running")
-        if (
-            latest is not None and latest.get("state") == "success"
-            and run.get("conclusion") == "success"
-            and _status_attempt(latest) == run.get("run_attempt")
-        ):
-            raise ReleaseGuardError("a successful Test reservation cannot be cleared")
+        try:
+            run = _get_run(api, repository, linked_id, deployment["_candidate"], allow_retried=True)
+        except GitHubHTTPError as error:
+            if error.status != 404:
+                raise
+            if latest is not None and latest.get("state") == "success":
+                raise ReleaseGuardError("a successful Test reservation cannot be cleared") from error
+            active_runs = _active_test_runs(api, repository)
+            if active_runs:
+                identifiers = ", ".join(str(item["id"]) for item in active_runs)
+                raise ReleaseGuardError(
+                    f"cannot clear an expired reservation while Test runs are active ({identifiers})"
+                ) from error
+        else:
+            if run.get("status") != "completed":
+                raise ReleaseGuardError("cannot clear a reservation while its Test workflow is running")
+            if (
+                latest is not None and latest.get("state") == "success"
+                and run.get("conclusion") == "success"
+                and _status_attempt(latest) == run.get("run_attempt")
+            ):
+                raise ReleaseGuardError("a successful Test reservation cannot be cleared")
     else:
         active_runs = _active_test_runs(api, repository)
         if active_runs:
