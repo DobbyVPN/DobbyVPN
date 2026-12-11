@@ -144,9 +144,13 @@ internal fun DobbyApp(controller: SessionController) {
         ) {
             // Four connections when there is room; on short screens the logs keep a quarter of the height.
             val trayHeight = (maxHeight - ControlsHeight - maxHeight / 4).coerceIn(MinTrayHeight, MaxTrayHeight)
+            val controlsMaxHeight = maxHeight * 3 / 4
             Column(Modifier.fillMaxSize()) {
                 Column(
-                    Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                    // Bound the whole controls area, including text and insets: its
+                    // measured height grows with the system font size.
+                    Modifier.heightIn(max = controlsMaxHeight)
+                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                         .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 12.dp)
                         .testTag("connection.controls")
                         .semantics { contentDescription = MainActivity.CONNECTION_CONTROLS_DESCRIPTION },

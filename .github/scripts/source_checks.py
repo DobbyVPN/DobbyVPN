@@ -659,7 +659,7 @@ def lint_android(tools: Tools, *, output_dir: Path | None = None, require_tests:
         android_dependency_inventory(gradle, go, output_directory, require_tests=True)
     primary_error: BaseException | None = None
     try:
-        run([str(gradle), f"-PdobbyGoBinary={go}", ":app:lintRelease", "--no-daemon", "--stacktrace"], cwd=ROOT / "ui" / "android")
+        run_dependency_fetch([str(gradle), f"-PdobbyGoBinary={go}", ":app:lintRelease", "--no-daemon", "--stacktrace"], cwd=ROOT / "ui" / "android")
     except BaseException as error:
         primary_error = error
         raise

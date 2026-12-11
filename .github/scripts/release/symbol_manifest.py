@@ -280,6 +280,49 @@ def elf_sections(path: Path) -> dict[str, int]:
     }
 
 
+def normalize_android_build_id(stripped: Path, symbols: Path) -> str:
+    """Bind both ELF files to shipped bytes, independent of discarded DWARF.
+
+    The linker's SHA-1 includes debug-only inputs, so two otherwise identical
+    stripped libraries can have different IDs. Hash the shipped ELF with its
+    descriptor zeroed, then place that ID in both outputs of the same link.
+    Section layout, executable bytes and all retained symbols stay intact.
+    """
+    payloads = [Path(path).read_bytes() for path in (stripped, symbols)]
+    offsets = []
+    for data in payloads:
+        header = _elf_header(data)
+        if (header is None or header["class"] != 2 or header["endian"] != "<"
+                or struct.unpack_from("<H", data, 16)[0] != 3
+                or struct.unpack_from("<H", data, 18)[0] not in (62, 183)):
+            raise SymbolManifestError("expected an Android ELF64 shared library")
+        notes = [section for section in _elf_sections_raw(data)
+                 if section.get("name") == ".note.gnu.build-id"]
+        if len(notes) != 1 or notes[0]["type"] != 7 or notes[0]["size"] != 36:
+            raise SymbolManifestError("expected one 20-byte GNU build ID")
+        start = notes[0]["offset"]
+        if (start + 36 > len(data)
+                or data[start:start + 16] != struct.pack("<III", 4, 20, 3) + b"GNU\0"):
+            raise SymbolManifestError("malformed GNU build ID note")
+        offsets.append(start + 16)
+    if payloads[0][16:20] != payloads[1][16:20]:
+        raise SymbolManifestError("Android ELF architectures differ")
+    old_ids = [data[offset:offset + 20] for data, offset in zip(payloads, offsets)]
+    if old_ids[0] != old_ids[1]:
+        raise SymbolManifestError("Android symbols do not match the stripped link")
+    if any(section.get("name") in (".debug_info", ".symtab")
+           for section in _elf_sections_raw(payloads[0])):
+        raise SymbolManifestError("Android shipped ELF still contains debug symbols")
+    canonical = bytearray(payloads[0])
+    canonical[offsets[0]:offsets[0] + 20] = bytes(20)
+    build_id = hashlib.sha256(canonical).digest()[:20]
+    for path, offset in zip((stripped, symbols), offsets):
+        with Path(path).open("r+b") as stream:
+            stream.seek(offset)
+            stream.write(build_id)
+    return build_id.hex()
+
+
 def pe_debug_identity(path: Path) -> dict[str, Any] | None:
     """Read the PE CodeView RSDS record: PDB GUID, age, stamp and PDB name."""
     path = Path(path)
@@ -1271,6 +1314,7 @@ def create_release_identity(
 
 
 ANDROID_BUILD_FLAGS = {
+    "build_id": "sha256(stripped ELF with zeroed GNU descriptor)[:20], shared with symbols",
     "go_ldflags": (
         "-buildid= -X core/buildinfo.Version/Commit/Configuration"
         " -checklinkname=0 -extldflags=-static-libstdc++ -Wl,--build-id=sha1"
@@ -1306,6 +1350,11 @@ def android_toolchain(product_root: Path, *, java_version: str | None = None) ->
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    normalize = commands.add_parser(
+        "normalize-android-build-id", help="bind Android symbols to reproducible shipped ELF bytes",
+    )
+    normalize.add_argument("--stripped", type=Path, required=True)
+    normalize.add_argument("--symbols", type=Path, required=True)
     verify = commands.add_parser("verify", help="verify one expanded symbol bundle")
     verify.add_argument("--directory", type=Path, required=True)
     verify.add_argument("--package-sha256")
@@ -1342,7 +1391,9 @@ def main(argv: list[str] | None = None) -> int:
     release.add_argument("--apple-build-number", type=int, required=True)
     args = parser.parse_args(argv)
     try:
-        if args.command == "verify":
+        if args.command == "normalize-android-build-id":
+            print(normalize_android_build_id(args.stripped, args.symbols))
+        elif args.command == "verify":
             document = verify_identity(
                 args.directory, package_sha256=args.package_sha256,
                 allow_pending_diagnostic_variant=args.allow_pending_diagnostic_variant,
