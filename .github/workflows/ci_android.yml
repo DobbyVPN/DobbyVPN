@@ -111,6 +111,13 @@ jobs:
             --output "$release_apk" --local
           echo "release_apk=$release_apk" >> "$GITHUB_OUTPUT"
 
+      - name: Verify Gradle stripped GNU build IDs and packaged libraries
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/android/check_stripped_build_id.py \
+            --build-dir ui/android/app/build \
+            --apk "$RUNNER_TEMP/dobbyvpn-android-ci/DobbyVPN-v${{ steps.version.outputs.version_name }}-unsign.apk"
+
       - name: Compile and package native Debug APK
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}

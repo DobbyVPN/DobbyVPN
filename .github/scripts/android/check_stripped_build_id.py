@@ -1,31 +1,51 @@
 #!/usr/bin/env python3
-"""Fail early if discarded debug data changes the shipped GNU build ID."""
+"""Check Gradle's shipped Android libraries and paired symbols before upload."""
+import argparse
+import hashlib
 from pathlib import Path
-import subprocess
+import shutil
 import sys
 import tempfile
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
-from symbol_manifest import elf_build_id, normalize_android_build_id
+from symbol_manifest import elf_build_id, elf_sections, normalize_android_build_id, sha256_of
+from verify_android_native_payloads import ANDROID_ABIS
+
+
+def verify(build_dir: Path, apk: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="android-build-id-") as temporary, zipfile.ZipFile(apk) as archive:
+        for abi in ANDROID_ABIS:
+            relative = Path(abi) / "libdobby_vpn.so"
+            stripped = build_dir / "generated/go-libs-stripped/release" / relative
+            symbols = build_dir / "generated/go-symbols/release" / relative
+            kept = elf_sections(symbols)
+            if not all(kept.get(section) for section in (".debug_info", ".symtab")):
+                raise ValueError(f"{abi}: retained symbols lack debug information")
+            observed = elf_build_id(stripped)
+            # Recalculate on copies: the check must reject a missing Gradle
+            # normalization step, never repair the outputs it is verifying.
+            probe = Path(temporary)
+            shipped_copy, symbols_copy = probe / "shipped.so", probe / "symbols.so"
+            shutil.copyfile(stripped, shipped_copy)
+            shutil.copyfile(symbols, symbols_copy)
+            expected = normalize_android_build_id(shipped_copy, symbols_copy)
+            if observed != expected:
+                raise ValueError(f"{abi}: Gradle output has an unnormalized GNU build ID")
+            entry = f"lib/{abi}/libdobby_vpn.so"
+            with archive.open(entry) as stream:
+                packaged = hashlib.file_digest(stream, "sha256").hexdigest()
+            if packaged != sha256_of(stripped):
+                raise ValueError(f"{abi}: APK library differs from normalized Gradle output")
+            print(f"{abi}: Gradle symbols and APK share normalized GNU build ID {expected}")
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix="android-build-id-") as temporary:
-        root = Path(temporary)
-        shipped = []
-        for name in ("first", "second"):
-            source = root / (name + ".c")
-            source.write_text("int dobby_build_id_probe(void) { return 7; }\n")
-            symbols, stripped = root / (name + ".so"), root / (name + "-stripped.so")
-            subprocess.run(["cc", "-g", "-shared", "-fPIC", "-Wl,--build-id=sha1", str(source), "-o", str(symbols)], check=True)
-            subprocess.run(["strip", "--strip-all", "-o", str(stripped), str(symbols)], check=True)
-            normalize_android_build_id(stripped, symbols)
-            if elf_build_id(stripped) != elf_build_id(symbols):
-                raise ValueError("stripped and symbol build IDs differ")
-            shipped.append(stripped.read_bytes())
-        if shipped[0] != shipped[1]:
-            raise ValueError("discarded debug inputs changed stripped ELF bytes or GNU build ID")
-    print("Stripped GNU build ID is independent of debug inputs")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build-dir", type=Path, default=Path("ui/android/app/build"))
+    parser.add_argument("--apk", type=Path, required=True)
+    args = parser.parse_args()
+    verify(args.build_dir, args.apk)
     return 0
 
 
