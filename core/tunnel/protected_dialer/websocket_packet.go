@@ -20,9 +20,9 @@ import (
 
 // Packet reads must return one whole WebSocket message, including all of its
 // frames and TCP reads, before Shadowsocks authenticates the datagram.
-func registerOutlineWebsocketPackets(providers *configurl.ProviderContainer) {
-	providers.PacketDialers.RegisterType("ws", func(ctx context.Context, config *configurl.Config) (transport.PacketDialer, error) {
-		stream, err := providers.StreamDialers.NewInstance(ctx, config.BaseConfig)
+func registerOutlineWebsocketPackets(registry configurl.MutableRegistry) {
+	configurl.Register(registry, "ws", func(ctx context.Context, r configurl.Registry, config *configurl.Config) (transport.PacketDialer, error) {
+		stream, err := configurl.NewFromConfig[transport.StreamDialer](ctx, r, config.BaseConfig)
 		if err != nil {
 			return nil, err
 		}
