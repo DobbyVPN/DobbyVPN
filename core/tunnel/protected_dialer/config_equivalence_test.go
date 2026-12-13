@@ -293,6 +293,7 @@ func (n *equivalenceNetwork) read(conn net.Conn) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		prefixOK := string(start) == n.prefix
 		plain := shadowsocks.NewReader(r, n.key)
 		target, err := readEquivalenceAddress(plain)
 		if err != nil {
@@ -302,7 +303,7 @@ func (n *equivalenceNetwork) read(conn net.Conn) (string, error) {
 		if _, err := io.ReadFull(plain, data); err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("ss prefixOK=%v target=%s data=%q", string(start) == n.prefix, target, data), nil
+		return fmt.Sprintf("ss prefixOK=%v target=%s data=%q", prefixOK, target, data), nil
 	case wireSSPacket:
 		packet := make([]byte, 65536)
 		size, err := conn.Read(packet)
