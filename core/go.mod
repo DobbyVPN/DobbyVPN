@@ -12,7 +12,7 @@ require (
 	github.com/google/nftables v0.3.0
 	github.com/gorilla/websocket v1.5.3
 	github.com/mdlayher/netlink v1.11.2
-	github.com/miekg/dns v1.1.73
+	github.com/miekg/dns v1.1.74
 	github.com/sirupsen/logrus v1.10.2
 	github.com/things-go/go-socks5 v0.1.4
 	github.com/vishvananda/netlink v1.3.1
