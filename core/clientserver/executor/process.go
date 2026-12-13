@@ -18,12 +18,75 @@ import (
 // Closing the listener stops new transports. The manager also fences requests
 // already accepted by a handler before it waits for the generation's cleanup.
 func shutdownDesktop(closeControl func() error, serveErr error, owner *mobilebinding.Binding) error {
-	closeErr := closeControl()
-	if errors.Is(closeErr, net.ErrClosed) {
-		closeErr = nil
-	}
+	_, closeErr := filterDesktopCloseError(closeControl())
 	return errors.Join(serveErr, closeErr, owner.StopAndWait(context.Background()))
 }
+
+// Keep unchanged hard subtrees intact. Only routine terminal causes may be
+// removed: matching a wrapper or join could discard an independent failure.
+func filterDesktopCloseError(err error) (changed bool, remaining error) {
+	if err == nil {
+		return false, nil
+	}
+	switch node := err.(type) { //nolint:errorlint // Inspect this node, not a matching descendant.
+	case interface{ Unwrap() []error }:
+		children := node.Unwrap()
+		var kept []error
+		for i, child := range children {
+			if child == nil {
+				continue
+			}
+			childChanged, rest := filterDesktopCloseError(child)
+			if childChanged && !changed {
+				changed = true
+				kept = make([]error, 0, len(children))
+				for _, previous := range children[:i] {
+					if previous != nil {
+						kept = append(kept, previous)
+					}
+				}
+			}
+			if changed && rest != nil {
+				kept = append(kept, rest)
+			}
+		}
+		if !changed {
+			return false, err
+		}
+		switch len(kept) {
+		case 0:
+			return true, nil
+		case 1:
+			return true, kept[0]
+		default:
+			return true, errors.Join(kept...)
+		}
+	case interface{ Unwrap() error }:
+		if child := node.Unwrap(); child != nil {
+			childChanged, rest := filterDesktopCloseError(child)
+			if !childChanged {
+				return false, err
+			}
+			if rest == nil {
+				return true, nil
+			}
+			return true, &desktopCloseErrorContext{original: err, remaining: rest}
+		}
+	}
+	if errors.Is(err, net.ErrClosed) {
+		return true, nil
+	}
+	return false, err
+}
+
+// Retain diagnostic context without exposing the original, unfiltered causes.
+type desktopCloseErrorContext struct {
+	original  error
+	remaining error
+}
+
+func (e *desktopCloseErrorContext) Error() string { return e.original.Error() }
+func (e *desktopCloseErrorContext) Unwrap() error { return e.remaining }
 
 var (
 	processOnce    sync.Once

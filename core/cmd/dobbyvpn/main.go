@@ -326,13 +326,23 @@ func (options startOptions) start(ctx context.Context, client controljson.Client
 	if !current.Configured {
 		return writeJSONFailure(&controljson.CallError{Code: string(sessionapi.FailureNotConfigured), Message: "configure a session before starting it"})
 	}
+	if current.ActivationID == nil {
+		return writeJSONFailure(&controljson.CallError{Code: string(sessionapi.FailureConflict), Message: wire.RestartMessage})
+	}
+	digest := current.Digest
+	if current.CanRetry && options.mode == current.ActiveMode &&
+		(options.mode != string(sessionapi.ProfileIndex) || int(options.index) == current.ActiveIndex) {
+		digest = current.ActiveDigest
+	}
 	var started wire.Generation
 	err = client.Call(ctx, "Start", struct {
 		SessionID        string `json:"session_id"`
 		ExpectedSequence uint64 `json:"expected_sequence"`
 		Mode             string `json:"mode"`
 		Index            int32  `json:"index"`
-	}{current.SessionID, current.Sequence, options.mode, options.index}, &started)
+		Digest           string `json:"digest"`
+		ReplaceCurrent   bool   `json:"replace_current"`
+	}{current.SessionID, current.Sequence, options.mode, options.index, digest, !current.CanRetry}, &started)
 	if err != nil {
 		return writeJSONFailure(err)
 	}
@@ -341,31 +351,81 @@ func (options startOptions) start(ctx context.Context, client controljson.Client
 
 func waitForConnection(ctx context.Context, client controljson.Client, sessionID string, started wire.Generation) int {
 	connected := false
+	began := time.Now()
+	reason := "control_error"
+	var observed wire.Snapshot
 	defer func() {
-		if !connected {
-			if cleanupErr := cleanupSession(client, sessionID, started.Generation); cleanupErr != nil {
+		if !connected && started.ActivationID != 0 {
+			if cleanupErr := cleanupSession(client, sessionID, started.Generation, started.ActivationID); cleanupErr != nil {
 				reportCLIError("failed connection session cleanup failed", cleanupErr)
 			}
 		}
+		logStartWaitCompletion(started, &observed, began, reason)
 	}()
+	if started.ActivationID == 0 {
+		return writeJSONFailure(&controljson.CallError{Code: string(sessionapi.FailureConflict), Message: wire.RestartMessage})
+	}
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		snapshot, snapshotErr := callSnapshot(ctx, client, sessionID)
 		if snapshotErr != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				reason = "timeout"
+			} else if ctx.Err() != nil {
+				reason = "cancelled"
+			}
 			return writeJSONFailure(snapshotErr)
+		}
+		observed = snapshot
+		if snapshot.ActivationID == nil {
+			return writeJSONFailure(&controljson.CallError{Code: string(sessionapi.FailureConflict), Message: wire.RestartMessage})
+		}
+		if *snapshot.ActivationID != started.ActivationID {
+			reason = "superseded"
+			return writeJSONFailure(&controljson.CallError{Code: string(sessionapi.FailureConflict), Message: "activation was replaced"})
 		}
 		switch snapshot.State {
 		case string(sessionapi.StateConnected):
-			connected = true
-			return writeJSONResult(snapshot)
+			if snapshot.PendingTarget == nil {
+				connected, reason = true, "connected"
+				return writeJSONResult(snapshot)
+			}
 		case string(sessionapi.StateFailed):
+			reason = "failed"
 			return writeJSONFailure(failureError(snapshot.LastFailure))
+		case string(sessionapi.StateIdle), string(sessionapi.StateConfigured):
+			if snapshot.CleanupComplete {
+				reason = "stopped"
+				return writeJSONFailure(&controljson.CallError{Code: string(sessionapi.FailureCanceled), Message: "connection was stopped"})
+			}
 		}
 		select {
 		case <-ctx.Done():
+			reason = "cancelled"
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				reason = "timeout"
+			}
 			return writeJSONFailure(fmt.Errorf("wait for connection: %w", ctx.Err()))
-		case <-time.After(100 * time.Millisecond):
+		case <-ticker.C:
 		}
 	}
+}
+
+func logStartWaitCompletion(started wire.Generation, observed *wire.Snapshot, began time.Time, reason string) {
+	if !applicationlog.IsInitialized() {
+		return
+	}
+	var observedActivation uint64
+	if observed.ActivationID != nil {
+		observedActivation = *observed.ActivationID
+	}
+	applicationlog.Info("CLI", "start_wait_completed", map[string]any{
+		"activation_id": started.ActivationID, "generation": started.Generation,
+		"observed_activation_id": observedActivation, "observed_generation": observed.Generation,
+		"state": observed.State, "cleanup_complete": observed.CleanupComplete,
+		"elapsed_ms": time.Since(began).Milliseconds(), "reason": reason,
+	})
 }
 
 func takeOptionValue(args []string) (value string, remaining []string, found bool) {
@@ -434,19 +494,24 @@ func (options stopOptions) stop(ctx context.Context, client controljson.Client) 
 		}
 		return writeJSONResult(snapshot)
 	}
-	stopped, err := callStop(ctx, client, snapshot.SessionID, snapshot.Generation)
+	var activationID uint64
+	if snapshot.ActivationID != nil {
+		activationID = *snapshot.ActivationID
+	}
+	stopped, err := callStop(ctx, client, snapshot.SessionID, snapshot.Generation, activationID)
 	if err != nil {
 		return writeJSONFailure(err)
 	}
 	return waitForDisconnect(ctx, client, snapshot.SessionID, stopped.Generation)
 }
 
-func callStop(ctx context.Context, client controljson.Client, sessionID string, generation uint64) (wire.Generation, error) {
+func callStop(ctx context.Context, client controljson.Client, sessionID string, generation, activationID uint64) (wire.Generation, error) {
 	var stopped wire.Generation
 	err := client.Call(ctx, "Stop", struct {
-		SessionID  string `json:"session_id"`
-		Generation uint64 `json:"generation"`
-	}{sessionID, generation}, &stopped)
+		SessionID    string `json:"session_id"`
+		Generation   uint64 `json:"generation"`
+		ActivationID uint64 `json:"activation_id,omitempty"`
+	}{sessionID, generation, activationID}, &stopped)
 	return stopped, err
 }
 
@@ -522,8 +587,8 @@ func clearApplicationLog(client controljson.Client) int {
 	return exitOK
 }
 
-func cleanupSession(client controljson.Client, sessionID string, generation uint64) error {
-	if generation == 0 {
+func cleanupSession(client controljson.Client, sessionID string, generation, activationID uint64) error {
+	if generation == 0 || activationID == 0 {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), sessionapi.CleanupTimeout)
@@ -532,29 +597,73 @@ func cleanupSession(client controljson.Client, sessionID string, generation uint
 	if err != nil {
 		return fmt.Errorf("read cleanup session snapshot: %w", err)
 	}
-	if current.Generation != generation || current.CleanupComplete {
-		return cleanupFailure(&current)
+	if current.ActivationID == nil {
+		return &controljson.CallError{Code: string(sessionapi.FailureConflict), Message: wire.RestartMessage}
 	}
-	if _, err := callStop(ctx, client, sessionID, generation); err != nil {
-		return fmt.Errorf("stop cleanup session: %w", err)
+	if *current.ActivationID != activationID {
+		return nil
 	}
+	if failure := cleanupFailure(&current); failure != nil {
+		return failure
+	}
+	if current.CleanupComplete {
+		return nil
+	}
+	stopped, err := callStop(ctx, client, sessionID, generation, activationID)
+	if err != nil {
+		return cleanupStopError(ctx, client, sessionID, activationID, err)
+	}
+	generation = stopped.Generation
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("wait for cleanup session: %w", ctx.Err())
-		case <-time.After(100 * time.Millisecond):
+			return fmt.Errorf("wait for cleanup session generation %d: %w", generation, ctx.Err())
+		case <-ticker.C:
 		}
 		current, err := callSnapshot(ctx, client, sessionID)
 		if err != nil {
 			return fmt.Errorf("poll cleanup session snapshot: %w", err)
 		}
-		if current.Generation != generation {
+		if current.ActivationID == nil {
+			return &controljson.CallError{Code: string(sessionapi.FailureConflict), Message: wire.RestartMessage}
+		}
+		if *current.ActivationID != activationID {
 			return nil
 		}
+		if failure := cleanupFailure(&current); failure != nil {
+			return failure
+		}
 		if current.CleanupComplete {
-			return cleanupFailure(&current)
+			return nil
 		}
 	}
+}
+
+func cleanupStopError(ctx context.Context, client controljson.Client, sessionID string, activationID uint64, stopErr error) error {
+	const stopCleanupErrorFormat = "stop cleanup session: %w"
+	var remote *controljson.CallError
+	if !errors.As(stopErr, &remote) {
+		return fmt.Errorf(stopCleanupErrorFormat, stopErr)
+	}
+	if remote.Code == string(sessionapi.FailureConflict) && remote.Message == "activation was replaced" {
+		return nil
+	}
+	if remote.Code != string(sessionapi.FailureStaleGeneration) {
+		return fmt.Errorf(stopCleanupErrorFormat, stopErr)
+	}
+	current, err := callSnapshot(ctx, client, sessionID)
+	if err != nil || current.ActivationID == nil {
+		return fmt.Errorf(stopCleanupErrorFormat, stopErr)
+	}
+	if *current.ActivationID != activationID {
+		return nil
+	}
+	if current.CleanupComplete {
+		return cleanupFailure(&current)
+	}
+	return fmt.Errorf(stopCleanupErrorFormat, stopErr)
 }
 
 func cleanupFailure(snapshot *wire.Snapshot) error {

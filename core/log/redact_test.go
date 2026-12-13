@@ -2,6 +2,7 @@ package log
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -172,6 +173,13 @@ func TestRedactText(t *testing.T) {
 	}
 }
 
+type unsupportedSensitiveValue struct {
+	Text        string
+	Unsupported chan int
+}
+
+func (value unsupportedSensitiveValue) String() string { return value.Text }
+
 func TestRedactValueEncodedJSON(t *testing.T) {
 	const link = "https://example.test/sub?token=SYNTHETIC_SECRET&id=7"
 
@@ -242,13 +250,15 @@ func TestRedactValueEncodedJSON(t *testing.T) {
 		}
 	})
 
-	t.Run("unsupported value falls back to text", func(t *testing.T) {
-		got, ok := redactValue(make(chan int)).(string)
-		if !ok {
-			t.Fatalf("redactValue returned %T, want a string fallback", redactValue(make(chan int)))
+	t.Run("unsupported value redacts sensitive string", func(t *testing.T) {
+		value := unsupportedSensitiveValue{Text: link, Unsupported: make(chan int)}
+		original := value
+		got := fmt.Sprint(redactValue(&value))
+		if strings.Contains(got, "SYNTHETIC_SECRET") {
+			t.Errorf("fallback exposed synthetic secret: %s", got)
 		}
-		if got == "" {
-			t.Error("fallback text is empty")
+		if value != original {
+			t.Error("redactValue changed the original unsupported value")
 		}
 	})
 }

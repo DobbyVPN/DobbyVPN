@@ -18,12 +18,12 @@ require (
 	github.com/vishvananda/netlink v1.3.1
 	github.com/xjasonlyu/tun2socks/v2 v2.6.1-0.20251008121831-8fe75611866e
 	github.com/xtls/xray-core v1.260327.1-0.20260710210335-64fada32b5b9
-	golang.getoutline.org/sdk v0.0.23
-	golang.getoutline.org/sdk/x v0.2.2
-	golang.org/x/net v0.63.0
-	golang.org/x/sys v0.50.0
+	golang.getoutline.org/sdk v0.1.0
+	golang.getoutline.org/sdk/x v0.3.0
+	golang.org/x/net v0.65.0
+	golang.org/x/sys v0.51.0
 	golang.zx2c4.com/wireguard/windows v1.1.1
-	google.golang.org/grpc v1.85.0
+	google.golang.org/grpc v1.85.1
 	trusttunnel-go v0.0.0-00010101000000-000000000000
 )
 
@@ -34,7 +34,7 @@ require (
 	github.com/go-gost/relay v0.5.0 // indirect
 	github.com/google/btree v1.1.3 // indirect
 	github.com/google/uuid v1.6.0
-	github.com/klauspost/compress v1.18.7 // indirect
+	github.com/klauspost/compress v1.20.2 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.0 // indirect
 	github.com/pelletier/go-toml v1.9.5 // indirect
 	github.com/pires/go-proxyproto v0.15.0 // indirect
@@ -49,11 +49,11 @@ require (
 	go.uber.org/multierr v1.11.0 // indirect
 	go.uber.org/zap v1.28.0
 	go4.org/netipx v0.0.0-20231129151722-fdeea329fbba // indirect
-	golang.org/x/mod v0.42.0 // indirect
+	golang.org/x/mod v0.43.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
-	golang.org/x/text v0.44.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
-	golang.org/x/tools v0.52.0 // indirect
+	golang.org/x/tools v0.53.0 // indirect
 	golang.zx2c4.com/wireguard v0.0.0-20250521234502-f333402bd9cb // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260817212433-ac3dfec99bb1 // indirect
 	gopkg.in/yaml.v2 v2.4.0 // indirect
@@ -71,12 +71,12 @@ require (
 	github.com/pion/stun/v3 v3.1.7 // indirect
 	github.com/pion/transport/v4 v4.1.0 // indirect
 	github.com/pion/transport/v5 v5.0.0 // indirect
-	github.com/quic-go/quic-go v0.59.1 // indirect
+	github.com/quic-go/quic-go v0.66.0 // indirect
 	github.com/refraction-networking/utls v1.8.3-0.20260301010127-aa6edf4b11af // indirect
 	github.com/robfig/cron/v3 v3.0.1 // indirect
 	github.com/rogpeppe/go-internal v1.14.1 // indirect
 	github.com/wlynxg/anet v0.0.5 // indirect
-	golang.org/x/crypto v0.59.0 // indirect
+	golang.org/x/crypto v0.61.0 // indirect
 	golang.org/x/exp v0.0.0-20250711185948-6ae5c78190dc // indirect
 	golang.org/x/mobile v0.0.0-20260520154334-0e4426e1883d // indirect
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
@@ -86,7 +86,7 @@ require (
 tool golang.org/x/mobile/cmd/gobind
 
 // Shared DobbyVPN extension; upstream module imports stay unchanged.
-replace golang.getoutline.org/sdk => github.com/DobbyVPN/outline-sdk-fork v0.0.24-dobby.1
+replace golang.getoutline.org/sdk => github.com/DobbyVPN/outline-sdk-dbby v0.1.0-dbby.1
 
 // Approved SDK/x fork with the HTTP/3 API update required by Xray.
-replace golang.getoutline.org/sdk/x => github.com/DobbyVPN/outline-sdk-fork/x v0.2.1-dobby.1
+replace golang.getoutline.org/sdk/x => github.com/DobbyVPN/outline-sdk-dbby/x v0.3.0-dbby.3

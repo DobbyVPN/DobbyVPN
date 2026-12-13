@@ -54,6 +54,9 @@ jobs:
           gradle: 'true'
           pinned-tools: 'true'
 
+      - name: Scan module and tooling dependencies before Android setup
+        run: python3 .github/scripts/source_checks.py trivy-dependencies
+
       - name: Read Android dependency versions
         id: pins
         run: |
@@ -84,7 +87,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           export ANDROID_NDK_HOME="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/ndk/${{ steps.pins.outputs.android_ndk }}"
-          python3 .github/scripts/source_checks.py trivy --output-dir "$RUNNER_TEMP/android-security"
+          python3 .github/scripts/source_checks.py android-security --output-dir "$RUNNER_TEMP/android-security"
 
       - name: Retain public Android dependency inventories and scan
         if: always()

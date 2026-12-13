@@ -50,6 +50,19 @@ internal sealed class Snapshot : IJsonOnDeserialized
         return payload.Deserialize<Snapshot>(Options) ?? throw new JsonException("Missing snapshot.");
     }
 
+    internal void RequireUnchangedConnection(Snapshot latest)
+    {
+        static bool SameTarget(Selection? left, Selection? right) => left is null ? right is null
+            : right is not null && left.Digest == right.Digest && left.Mode == right.Mode && left.Index == right.Index;
+        if (latest.Sequence < Sequence || latest.SessionId != SessionId || latest.Digest != Digest ||
+            latest.Generation != Generation || latest.NetworkGeneration != NetworkGeneration ||
+            latest.VpnActive != VpnActive || latest.State != State || latest.PrimaryAction != PrimaryAction ||
+            latest.ActiveDigest != ActiveDigest || latest.ActiveMode != ActiveMode || latest.ActiveIndex != ActiveIndex ||
+            latest.CleanupComplete != CleanupComplete || latest.Recovering != Recovering ||
+            !SameTarget(PendingTarget, latest.PendingTarget))
+            throw new InvalidOperationException("Connection changed before Start. Refresh and try again.");
+    }
+
     private static readonly JsonSerializerOptions Options = new() { RespectNullableAnnotations = true };
 }
 

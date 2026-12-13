@@ -16,6 +16,8 @@ import (
 	"core/tunnel/protected_dialer"
 
 	M "github.com/xjasonlyu/tun2socks/v2/metadata"
+	"golang.getoutline.org/sdk/transport"
+	"golang.getoutline.org/sdk/x/configurl"
 )
 
 // hangingRouterDNS answers normally until stop is called. After that it does
@@ -58,7 +60,7 @@ func (d *outlineServerDevice) UpstreamIPs() []net.IP {
 
 func outlineServerDeviceFactory(server string) DeviceFactory {
 	return func(ctx context.Context, _ sessionapi.RuntimeProfile, cache *dnscache.Cache) (protocol.ProtocolDevice, error) {
-		dialer, err := protected_dialer.NewOutlineProviders(ctx, cache, nil).NewStreamDialer(ctx, "")
+		dialer, err := configurl.New[transport.StreamDialer](ctx, protected_dialer.NewOutlineProviders(ctx, cache, nil), "")
 		if err != nil {
 			return nil, err
 		}

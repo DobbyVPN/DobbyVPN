@@ -144,9 +144,13 @@ internal fun DobbyApp(controller: SessionController) {
         ) {
             // Four connections when there is room; on short screens the logs keep a quarter of the height.
             val trayHeight = (maxHeight - ControlsHeight - maxHeight / 4).coerceIn(MinTrayHeight, MaxTrayHeight)
+            val controlsMaxHeight = maxHeight * 3 / 4
             Column(Modifier.fillMaxSize()) {
                 Column(
-                    Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                    // Bound the whole controls area, including text and insets: its
+                    // measured height grows with the system font size.
+                    Modifier.heightIn(max = controlsMaxHeight)
+                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                         .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 12.dp)
                         .testTag("connection.controls")
                         .semantics { contentDescription = MainActivity.CONNECTION_CONTROLS_DESCRIPTION },
@@ -296,7 +300,6 @@ private fun MainButton(controller: SessionController, modifier: Modifier = Modif
             .clickable(enabled = enabled, role = Role.Button, onClick = controller::mainAction)
             .testTag(if (controller.isProtectedFailure) "connection.retry" else "connection.action")
             .semantics {
-                contentDescription = if (controller.isProtectedFailure) "Retry VPN connection" else "VPN connection action"
                 stateDescription = status
                 liveRegion = LiveRegionMode.Polite
             },
@@ -321,7 +324,6 @@ private fun StopButton(controller: SessionController, modifier: Modifier = Modif
             .clickable(enabled = controller.stopActionEnabled, role = Role.Button, onClick = controller::stop)
             .testTag("connection.stop")
             .semantics {
-                contentDescription = "Stop VPN connection"
                 stateDescription = controller.status
             },
         contentAlignment = Alignment.Center,
@@ -461,8 +463,7 @@ private fun ConnectionRow(controller: SessionController, profile: ProfileData, d
         action = if (title == "Disconnect") "Connected" else if (status == ProfileStatus.CONNECTING || title == "Stop") "Connecting…" else title,
         enabled = title != "Disconnect" && controller.canAct(profile.index),
         onClick = { controller.connectOrDisconnect(profile.index) },
-        modifier = Modifier.testTag("profile.$digest.index.${profile.index}.role.action")
-            .semantics { contentDescription = "Profile ${profile.index + 1} action" },
+        modifier = Modifier.testTag("profile.$digest.index.${profile.index}.role.action"),
     )
 }
 

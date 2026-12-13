@@ -76,12 +76,12 @@ def restrict(path: Path, *, verify_only: bool = False) -> None:
 LABELS = (
     "go-tests", "go-race", "go-native-runtime", "python-tests", "local-protocol",
     "windows-mutations", "swift-unit", "swift-mutations", "android-unit", "android-mutations",
-    "candidate", "mini", "hetzner-up", "hetzner-fetch", "hetzner-down", "hetzner-reap",
+    "candidate", "cli", "mini", "hetzner-up", "hetzner-fetch", "hetzner-down", "hetzner-reap",
 )
 COMMAND_FILES = ("GITHUB_STEP_SUMMARY", "GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_PATH")
 COMMAND_DEADLINE_ENV = "DOBBYVPN_COMMAND_DEADLINE_MONOTONIC"
 FAILURE_STAGES = frozenset({
-    "mini-bootstrap", "prepare", "run", "cleanup", "candidate-build", "candidate-build-and-test-pair",
+    "cli-bootstrap", "mini-bootstrap", "prepare", "run", "cleanup", "candidate-build", "candidate-build-and-test-pair",
     "desktop-package-build-install", "desktop-package-build", "desktop-package-install",
     "desktop-source-isolate", "desktop-source-restore", "build-control-user-sid",
     "network-interface", "release-stop-service", "service-start", "hosted-scm-start",
@@ -1686,7 +1686,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.diagnostics_dir is not None:
             # Fixture lifecycle children receive cloud/SSH credentials. Only
             # credential-stripped candidate/mini children may enter a bundle.
-            if args.label not in {"candidate", "mini"} or args.diagnostics_dir.is_symlink():
+            if args.label not in {"candidate", "cli", "mini"} or args.diagnostics_dir.is_symlink():
                 raise ValueError("candidate/mini diagnostics directory required")
             log_parent = args.diagnostics_dir.resolve()
             if not log_parent.is_relative_to(runner_temp):

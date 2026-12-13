@@ -107,7 +107,7 @@ start acceptance does not directly observe that listener's readiness;
 through-proxy readiness is checked by the runtime.
 
 `core/go.mod` explicitly replaces `golang.getoutline.org/sdk` and its `/x`
-module with `DobbyVPN/outline-sdk-fork` modules, and `trusttunnel-go` with
+module with `DobbyVPN/outline-sdk-dbby` modules, and `trusttunnel-go` with
 `DobbyVPN/go-go-tunnel`. A blanket claim that engines are never forked would
 be inaccurate. Dependency changes must be reviewed against the actual module
 replacements and adapter contracts. Rate limits or stream resets alone do not
@@ -212,8 +212,11 @@ The hard-coded targets in `core/probe/probe.go:httpProbeURLs` are:
 A quorum of successful HTTP responses is required; exact acceptance, attempts,
 timing and failure thresholds are in Section 8. Reachability of these external
 services can determine connection failure/failover even when other tunnel
-traffic works. TrustTunnel additionally waits for native transport readiness
-(`core/sessionapi/runtime/lifecycle.go`).
+traffic works. Outline first completes its shared IPv6 capability observation;
+only a conclusive negative result enables immediate IPv6 refusal. Unknown and
+inconclusive results retain the existing optimistic policy. TrustTunnel also
+waits for native transport readiness. Both use the optional protocol readiness
+hook before tunnel attachment (`core/sessionapi/runtime/lifecycle.go`).
 
 A connected-health failure re-runs selection for Auto connect and can choose a
 different profile. Explicit selection retries the same profile. The immediate
@@ -291,6 +294,13 @@ Every Start silently attempts to enable Connect On Demand with an always-connect
 rule for any interface. Only Stop disables it. Enable failure is logged without
 gating Start; disable failure is returned as `PLATFORM_FAILED` even after a Go
 Stop response. This native connection intent is part of the lifecycle contract.
+
+The app retains an unexpected provider-replacement notice through healthy
+snapshots until Close or explicit Stop acknowledges it. Only that replacement's
+launch ID is persisted in app-group defaults, so reopening the app does not
+repeat the acknowledged notice; a later replacement still reports normally.
+Generic disconnect failures are not persisted as replacement acknowledgements
+(`IOSLifecycleDiagnostics.swift`).
 
 Swift combines OS memory-pressure events and `os_proc_available_memory` into
 `IOSFlowPressure`. Go pauses new TCP/UDP admission under pressure; critical
