@@ -18,8 +18,8 @@ require (
 	github.com/vishvananda/netlink v1.3.1
 	github.com/xjasonlyu/tun2socks/v2 v2.6.1-0.20251008121831-8fe75611866e
 	github.com/xtls/xray-core v1.260327.1-0.20260710210335-64fada32b5b9
-	golang.getoutline.org/sdk v0.0.23
-	golang.getoutline.org/sdk/x v0.2.2
+	golang.getoutline.org/sdk v0.1.0
+	golang.getoutline.org/sdk/x v0.3.0
 	golang.org/x/net v0.63.0
 	golang.org/x/sys v0.50.0
 	golang.zx2c4.com/wireguard/windows v1.1.1
@@ -71,7 +71,7 @@ require (
 	github.com/pion/stun/v3 v3.1.7 // indirect
 	github.com/pion/transport/v4 v4.1.0 // indirect
 	github.com/pion/transport/v5 v5.0.0 // indirect
-	github.com/quic-go/quic-go v0.59.1 // indirect
+	github.com/quic-go/quic-go v0.66.0 // indirect
 	github.com/refraction-networking/utls v1.8.3-0.20260301010127-aa6edf4b11af // indirect
 	github.com/robfig/cron/v3 v3.0.1 // indirect
 	github.com/rogpeppe/go-internal v1.14.1 // indirect
@@ -86,7 +86,7 @@ require (
 tool golang.org/x/mobile/cmd/gobind
 
 // Shared DobbyVPN extension; upstream module imports stay unchanged.
-replace golang.getoutline.org/sdk => github.com/DobbyVPN/outline-sdk-fork v0.0.24-dobby.1
+replace golang.getoutline.org/sdk => github.com/DobbyVPN/outline-sdk-dbby v0.1.0-dbby.1
 
 // Approved SDK/x fork with the HTTP/3 API update required by Xray.
-replace golang.getoutline.org/sdk/x => github.com/DobbyVPN/outline-sdk-fork/x v0.2.1-dobby.1
+replace golang.getoutline.org/sdk/x => github.com/DobbyVPN/outline-sdk-dbby/x v0.3.0-dbby.3

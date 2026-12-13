@@ -193,15 +193,15 @@ func newWSSDevice(t *testing.T, server *wssServer) (*OutlineDevice, *failedFirst
 		t.Fatal(err)
 	}
 	providers := protected_dialer.NewOutlineProviders(device.ctx, cache, registerPendingStreamConn)
-	providers.StreamDialers.RegisterType("tls", func(ctx context.Context, c *configurl.Config) (transport.StreamDialer, error) {
-		base, baseErr := providers.StreamDialers.NewInstance(ctx, c.BaseConfig)
+	configurl.Register(providers, "tls", func(ctx context.Context, registry configurl.Registry, c *configurl.Config) (transport.StreamDialer, error) {
+		base, baseErr := configurl.NewFromConfig[transport.StreamDialer](ctx, registry, c.BaseConfig)
 		if baseErr != nil {
 			return nil, baseErr
 		}
 		return sdktls.NewStreamDialer(base, sdktls.WithSNI(deadServerHost),
 			sdktls.WithCertVerifier(&sdktls.StandardCertVerifier{CertificateName: deadServerHost, Roots: server.roots}))
 	})
-	dialer, err := providers.NewStreamDialer(context.Background(), config)
+	dialer, err := configurl.New[transport.StreamDialer](context.Background(), providers, config)
 	if err != nil {
 		t.Fatal(err)
 	}

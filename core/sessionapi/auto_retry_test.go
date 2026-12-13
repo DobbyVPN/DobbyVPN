@@ -413,7 +413,11 @@ func TestChangedSubscriptionCancelsARunningAutoRetry(t *testing.T) {
 	runtime.set(nil)
 	_, fire, _ := timers.last()
 	fire()
-	probing := waitForSnapshot(t, m, id, func(s SnapshotResult) bool { return s.State == StateProbing && s.Generation > failed.Generation })
+	// The retry first enters Probing before publishing its active profile.
+	// Use the sequence after that publication while the fake runtime is blocked.
+	probing := waitForSnapshot(t, m, id, func(s SnapshotResult) bool {
+		return s.State == StateProbing && s.Generation > failed.Generation && s.ActiveProfile != nil
+	})
 	changed := retryTestConfig + "[[Outline]]\nServer = 'other.invalid'\nPort = 443\nPassword = 'synthetic'\n\n"
 	if _, err := m.Configure(context.Background(), id, probing.Sequence, []byte(changed)); err != nil {
 		t.Fatal(err)
