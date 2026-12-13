@@ -46,19 +46,22 @@ func (d outlinePacketDialer) DialPacket(ctx context.Context, addr string) (net.C
 	return DialUDPConnWithProtect(WithServerEndpoint(withSocketScope(ctx, d.owner)), d.dnsCache, "udp", addr)
 }
 
-func NewOutlineProviders(owner context.Context, dnsCache *dnscache.Cache, register func(context.Context, net.Conn) error) *configurl.ProviderContainer {
-	providers := &configurl.ProviderContainer{
-		StreamDialers: configurl.NewExtensibleProvider[transport.StreamDialer](outlineStreamDialer{
-			owner:    owner,
-			dnsCache: dnsCache,
-			register: register,
-		}),
-		PacketDialers:   configurl.NewExtensibleProvider[transport.PacketDialer](outlinePacketDialer{dnsCache, owner}),
-		PacketListeners: configurl.NewExtensibleProvider[transport.PacketListener](&transport.UDPListener{}),
-	}
+// NewOutlineProviders returns the config URL registry for Outline. Its base
+// stream and packet dialers are the attempt-scoped protected dialers; the base
+// packet listener is the registry's default &transport.UDPListener{}.
+func NewOutlineProviders(owner context.Context, dnsCache *dnscache.Cache, register func(context.Context, net.Conn) error) configurl.MutableRegistry {
+	registry := configurl.NewRegistry()
+	streamDialer := outlineStreamDialer{owner: owner, dnsCache: dnsCache, register: register}
+	configurl.RegisterBase(registry, func(context.Context, configurl.Registry, *configurl.Config) (transport.StreamDialer, error) {
+		return streamDialer, nil
+	})
+	packetDialer := outlinePacketDialer{dnsCache, owner}
+	configurl.RegisterBase(registry, func(context.Context, configurl.Registry, *configurl.Config) (transport.PacketDialer, error) {
+		return packetDialer, nil
+	})
 	log.Debugf(Category, "[Protect][Outline] SDK providers use attempt-scoped protected stream/packet dialers")
-	configurl.RegisterDefaultProviders(providers)
-	registerOutlineWebsocketStreams(providers)
-	registerOutlineWebsocketPackets(providers)
-	return providers
+	configurl.RegisterDefaultTypes(registry)
+	registerOutlineWebsocketStreams(registry)
+	registerOutlineWebsocketPackets(registry)
+	return registry
 }

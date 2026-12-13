@@ -62,6 +62,10 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Require exact-commit release checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/release/require_ci.py --repository "$GITHUB_REPOSITORY" --source-sha "$GITHUB_SHA" --release
       - name: Resolve and verify the selected Build manifest
         env:
           GH_TOKEN: ${{ github.token }}
@@ -86,9 +90,11 @@ jobs:
             --download-dir "$RUNNER_TEMP/selected-test-result" \
             --output "$RUNNER_TEMP/test.json"
           python3 - "$RUNNER_TEMP/build.json" "$RUNNER_TEMP/test.json" "$GITHUB_OUTPUT" <<'PYTHON'
-          import json, sys
+          import json, os, sys
           build = json.loads(open(sys.argv[1], encoding="utf-8").read())
           test = json.loads(open(sys.argv[2], encoding="utf-8").read())
+          if test["source_sha"] != os.environ["GITHUB_SHA"]:
+              raise SystemExit("Release revision differs from the qualified Test")
           values = {
               "source_sha": build["source_sha"],
               "build_run_number": build["run_number"],

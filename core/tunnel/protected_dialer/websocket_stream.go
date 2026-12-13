@@ -22,9 +22,9 @@ import (
 
 // Own stream shutdown here: the SDK adapter changes reader/writer state from
 // Close without synchronizing with active I/O.
-func registerOutlineWebsocketStreams(providers *configurl.ProviderContainer) {
-	providers.StreamDialers.RegisterType("ws", func(ctx context.Context, config *configurl.Config) (transport.StreamDialer, error) {
-		base, err := providers.StreamDialers.NewInstance(ctx, config.BaseConfig)
+func registerOutlineWebsocketStreams(registry configurl.MutableRegistry) {
+	configurl.Register(registry, "ws", func(ctx context.Context, r configurl.Registry, config *configurl.Config) (transport.StreamDialer, error) {
+		base, err := configurl.NewFromConfig[transport.StreamDialer](ctx, r, config.BaseConfig)
 		if err != nil {
 			return nil, err
 		}

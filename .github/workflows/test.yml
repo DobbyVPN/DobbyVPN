@@ -62,6 +62,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BUILD_RUN_ID: ${{ inputs.build_run_id }}
         run: python3 .github/scripts/release/package_readiness.py
+      - name: Require exact-commit release checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/release/require_ci.py --repository "$GITHUB_REPOSITORY" --source-sha "$GITHUB_SHA" --release
       - name: Claim the exact reserved release verification
         id: claim
         env:
@@ -73,12 +77,12 @@ jobs:
           sys.path.insert(0, ".github/scripts/release")
           import release_guard
           build = json.load(open(sys.argv[1], encoding="utf-8"))
-          if build["source_sha"] != os.environ["GITHUB_SHA"]:
-              raise SystemExit("Test main revision differs from selected Build")
+          from product_tree import require_same_product
+          require_same_product(os.environ["GITHUB_REPOSITORY"], build["source_sha"], os.environ["GITHUB_SHA"])
           candidate = {
               "schema": release_guard.PUBLIC_SCHEMA, "build_run_id": build["run_id"],
               "build_manifest_sha256": build["manifest_sha256"],
-              "product_sha": build["source_sha"],
+              "product_sha": os.environ["GITHUB_SHA"],
           }
           deployment_id = release_guard.reservation_for_test(
               release_guard.GitHubAPI(), os.environ["GITHUB_REPOSITORY"],
@@ -188,11 +192,11 @@ jobs:
               "run_id": int(os.environ["GITHUB_RUN_ID"]),
               "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
               "build_run_id": int(os.environ["BUILD_RUN_ID"]),
-              "source_sha": build.get("source_sha", ""),
+              "source_sha": os.environ["GITHUB_SHA"],
               "build_manifest_sha256": build.get("manifest_sha256", ""),
               "release_attempt_id": int(os.environ["RELEASE_ATTEMPT_ID"]),
               "android_pairing": {
-                  "build_run_id": build["run_id"], "product_sha": build["source_sha"],
+                  "build_run_id": build["run_id"], "product_sha": os.environ["GITHUB_SHA"],
                   "build_manifest_sha256": build["manifest_sha256"],
                   "unsigned_product_apk_sha256": apk_sha,
               },

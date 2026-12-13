@@ -16,6 +16,7 @@ import (
 	socks5 "github.com/things-go/go-socks5"
 	"github.com/things-go/go-socks5/bufferpool"
 	"golang.getoutline.org/sdk/transport"
+	"golang.getoutline.org/sdk/x/configurl"
 
 	"core/auth"
 	"core/common"
@@ -64,13 +65,13 @@ func NewOutlineDevice(ctx context.Context, transportConfig string, dnsCache *dns
 	}
 	providers := protected_dialer.NewOutlineProviders(ctx, dnsCache, registerPendingStreamConn)
 
-	sd, err := providers.NewStreamDialer(ctx, transportConfig)
+	sd, err := configurl.New[transport.StreamDialer](ctx, providers, transportConfig)
 	if err != nil {
 		log.Errorf(Category, "outline client: failed to create stream dialer websocket=%v tcpPath=%v err=%v", strings.Contains(transportConfig, "ws:"), strings.Contains(transportConfig, "tcp_path="), err)
 		return nil, err
 	}
 
-	pd, err := providers.NewPacketDialer(ctx, transportConfig)
+	pd, err := configurl.New[transport.PacketDialer](ctx, providers, transportConfig)
 	if err != nil {
 		log.Errorf(Category, "outline client: failed to create packet dialer websocket=%v udpPath=%v err=%v", strings.Contains(transportConfig, "ws:"), strings.Contains(transportConfig, "udp_path="), err)
 		return nil, err
