@@ -147,7 +147,8 @@ func redactRecordValue(value any, root bool) (any, bool) {
 		return redacted, redacted != typed
 	case map[string]any:
 		for key, child := range typed {
-			if root && (key == "schema" || key == diagnosticEventKey || key == "category") {
+			// Producer build versions can look like IPv4 addresses.
+			if root && (key == "schema" || key == diagnosticEventKey || key == "category" || key == "build") {
 				continue
 			}
 			replacement, childChanged := redactRecordValue(child, false)

@@ -62,7 +62,8 @@ internal static class DiagnosticRedaction
             List<(string Key, JsonNode? Value)>? replacements = null;
             foreach (var property in obj)
             {
-                if (root && property.Key is "schema" or "event" or "category") continue;
+                // Producer build versions can look like IPv4 addresses.
+                if (root && property.Key is "schema" or "event" or "category" or "build") continue;
                 var replacement = RedactNode(property.Value, false, ref changed);
                 if (!ReferenceEquals(replacement, property.Value))
                     (replacements ??= new()).Add((property.Key, replacement));
