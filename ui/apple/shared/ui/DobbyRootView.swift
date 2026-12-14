@@ -96,6 +96,7 @@ public struct DobbyRootView: View {
     @State private var logBottomRowsHeight: CGFloat = 0
 #if os(iOS)
     @State private var logActionsHeight: CGFloat = 0
+    @State private var uploadLayoutSpace = UploadLayoutSpace()
 #endif
 
     public init(model: DobbySessionViewModel) {
@@ -125,7 +126,12 @@ public struct DobbyRootView: View {
                     publicIPLine
                     reconnectLine(identifier: "connection.reconnect")
                     connections
-                        .frame(minHeight: pt(72), maxHeight: trayHeight(geometry.size.height - logBottomRowsHeight))
+                        .frame(minHeight: pt(72), maxHeight: profileTrayLimit(geometry.size.height - logBottomRowsHeight))
+#if os(iOS)
+                        .background(GeometryReader { tray in
+                            Color.clear.preference(key: UploadLayoutSpaceKey.self, value: UploadLayoutSpace(tray: tray.size.height))
+                        })
+#endif
                         .padding(.top, pt(8))
                 }
                 .padding(.horizontal, pt(12))
@@ -186,6 +192,7 @@ public struct DobbyRootView: View {
         .onOpenURL { model.importLink($0) }
         .importConfirmation(model)
 #if os(iOS)
+        .onPreferenceChange(UploadLayoutSpaceKey.self) { uploadLayoutSpace = $0 }
         .sheet(isPresented: $showingExport, onDismiss: {
             model.recordLogsShare(kind: "archive", phase: "dismissed")
             removeExport()
@@ -206,6 +213,29 @@ public struct DobbyRootView: View {
         let fourRows = 4 * max(rowHeight, pt(56)) + 5 * pt(8)
         return min(max(height - pt(180) - height / 4, pt(72)), fourRows)
     }
+
+    private func profileTrayLimit(_ height: CGFloat) -> CGFloat {
+        let usualLimit = trayHeight(height)
+#if os(iOS)
+        if adjustsForUploadNotices {
+            return uploadLayoutSpace.profileLimit(usual: usualLimit, noticeHeight: logActionsHeight,
+                                                   minimumTray: pt(72), minimumLog: pt(60))
+        }
+#endif
+        return usualLimit
+    }
+
+#if os(iOS)
+    private var adjustsForUploadNotices: Bool {
+        sizeCategory.isAccessibilityCategory && (model.uploadResult != nil || !model.uploadError.isEmpty)
+            && logActionsHeight > 0 && uploadLayoutSpace.tray > 0 && uploadLayoutSpace.log > 0
+    }
+
+    private var showNoticeStartsFirst: Bool {
+        adjustsForUploadNotices
+            && logActionsHeight > uploadLayoutSpace.noticeCapacity(minimumTray: pt(72), minimumLog: pt(60))
+    }
+#endif
 
     private var subscriptionField: some View {
         let showPaste = model.sourceText.isEmpty && !model.loading
@@ -408,9 +438,11 @@ public struct DobbyRootView: View {
                     // Scroll them within the space left after reserving real log
                     // content, rather than pushing the connection controls off screen.
                     ScrollView {
-                        DobbyUploadNotices(model: model, copy: copyUploadReference, announce: announce).background(GeometryReader { content in
-                            Color.clear.preference(key: LogActionsHeight.self, value: content.size.height)
-                        })
+                        DobbyUploadNotices(model: model, copy: copyUploadReference, announce: announce,
+                                           showNoticeStartsFirst: showNoticeStartsFirst)
+                            .background(GeometryReader { content in
+                                Color.clear.preference(key: LogActionsHeight.self, value: content.size.height)
+                            })
                     }
                     .frame(height: min(logActionsHeight, max(0, geometry.size.height - pt(60))))
                     .accessibilityIdentifier("logs.actions.viewport")
@@ -423,6 +455,9 @@ public struct DobbyRootView: View {
                 }
             }
             .frame(minHeight: pt(60))
+            .background(GeometryReader { area in
+                Color.clear.preference(key: UploadLayoutSpaceKey.self, value: UploadLayoutSpace(log: area.size.height))
+            })
 #else
             DobbyUploadNotices(model: model, copy: copyUploadReference, announce: announce)
             DobbyLogView(
@@ -720,6 +755,29 @@ private struct LogBottomRowsHeight: PreferenceKey {
 }
 
 #if os(iOS)
+struct UploadLayoutSpace: Equatable {
+    var tray: CGFloat = 0
+    var log: CGFloat = 0
+
+    // The total does not change when the tray gives height to the log area.
+    func noticeCapacity(minimumTray: CGFloat, minimumLog: CGFloat) -> CGFloat {
+        max(0, tray + log - minimumTray - minimumLog)
+    }
+
+    func profileLimit(usual: CGFloat, noticeHeight: CGFloat, minimumTray: CGFloat, minimumLog: CGFloat) -> CGFloat {
+        min(usual, max(minimumTray, tray + log - minimumLog - noticeHeight))
+    }
+}
+
+private struct UploadLayoutSpaceKey: PreferenceKey {
+    static var defaultValue = UploadLayoutSpace()
+    static func reduce(value: inout UploadLayoutSpace, nextValue: () -> UploadLayoutSpace) {
+        let next = nextValue()
+        value.tray = max(value.tray, next.tray)
+        value.log = max(value.log, next.log)
+    }
+}
+
 private struct LogActionsHeight: PreferenceKey {
     static var defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }

@@ -4,20 +4,11 @@ struct DobbyUploadNotices: View {
     @ObservedObject var model: DobbySessionViewModel
     let copy: (String) -> Bool
     let announce: (String) -> Void
+    var showNoticeStartsFirst = false
 
     var body: some View {
         VStack(spacing: 0) {
-            if !model.uploadError.isEmpty {
-                DobbyLogNotice(style: .failure) {
-                    Text(model.uploadError)
-                        .dobbyFont(13)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("logs.upload.error")
-                } actions: {
-                    DobbyLogNoticeButton(symbol: "xmark", label: "Close upload error",
-                                         id: "logs.upload.error.close", action: model.dismissUploadError)
-                }
-            }
+            if !showNoticeStartsFirst { errorNotice }
             if let result = model.uploadResult {
                 DobbyLogNotice(style: .success) {
                     VStack(alignment: .leading, spacing: pt(2)) {
@@ -41,8 +32,24 @@ struct DobbyUploadNotices: View {
                                          id: "logs.upload.close", action: model.closeUploadResult)
                 }
             }
+            if showNoticeStartsFirst { errorNotice }
         }
         .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private var errorNotice: some View {
+        if !model.uploadError.isEmpty {
+            DobbyLogNotice(style: .failure, alignment: showNoticeStartsFirst ? .top : .center) {
+                Text(model.uploadError)
+                    .dobbyFont(13)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("logs.upload.error")
+            } actions: {
+                DobbyLogNoticeButton(symbol: "xmark", label: "Close upload error",
+                                     id: "logs.upload.error.close", action: model.dismissUploadError)
+            }
+        }
     }
 }
 
@@ -69,12 +76,13 @@ struct DobbyLogNoticeStyle {
 /// A stackable row above the log. Each caller owns its content, actions and dismissal.
 struct DobbyLogNotice<Content: View, Actions: View>: View {
     let style: DobbyLogNoticeStyle
+    var alignment: VerticalAlignment = .center
     @ViewBuilder let content: () -> Content
     @ViewBuilder let actions: () -> Actions
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 0) {
+            HStack(alignment: alignment, spacing: 0) {
                 Image(systemName: style.symbol)
                     .font(.system(size: pt(22), weight: .medium))
                     .padding(.trailing, pt(8))
