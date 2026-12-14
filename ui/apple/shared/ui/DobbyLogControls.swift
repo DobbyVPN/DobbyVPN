@@ -8,6 +8,7 @@ struct DobbyUploadNotices: View {
     let copy: (String) -> Bool
     let announce: (String) -> Void
     var showNoticeStartsFirst = false
+    var scrollsErrorText = true
 
     var body: some View {
         VStack(spacing: 0) {
@@ -64,7 +65,7 @@ struct DobbyUploadNotices: View {
     @ViewBuilder
     private var uploadErrorText: some View {
 #if os(iOS)
-        if sizeCategory == .large {
+        if sizeCategory == .large && scrollsErrorText {
             DobbyScrollableUploadError(message: model.uploadError)
                 .id(model.uploadError)
         } else {
@@ -212,6 +213,39 @@ struct DobbyLogButton: View {
 }
 
 #if os(iOS)
+struct DobbyInlineUploadViewport<Content: View>: View {
+    @Environment(\.sizeCategory) private var sizeCategory
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if sizeCategory == .large {
+            content()
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
+                .clipped()
+        } else {
+            ScrollView { content() }
+        }
+    }
+}
+
+struct DobbyCompactUploadViewport: View {
+    @ObservedObject var model: DobbySessionViewModel
+    let copy: (String) -> Bool
+    let announce: (String) -> Void
+
+    var body: some View {
+        // Keep the journal height for the log and scroll the notices in their
+        // own column. A long error has no second scroll view in this layout.
+        ScrollView {
+            DobbyUploadNotices(model: model, copy: copy, announce: announce,
+                               showNoticeStartsFirst: true, scrollsErrorText: false)
+        }
+        .background(Color.surface)
+        .accessibilityIdentifier("logs.actions.viewport")
+    }
+}
+
 private struct DobbyScrollableUploadError: View {
     let message: String
     @State private var heights = UploadErrorTextHeights()
@@ -279,5 +313,40 @@ private struct UploadErrorTextHeightsKey: PreferenceKey {
         value.visible = max(value.visible, next.visible)
         value.full = max(value.full, next.full)
     }
+}
+#endif
+
+struct LogBottomRowsHeight: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+#if os(iOS)
+struct UploadLayoutSpace: Equatable {
+    var tray: CGFloat = 0
+    var log: CGFloat = 0
+
+    // The total does not change when the tray gives height to the log area.
+    func noticeCapacity(minimumTray: CGFloat, minimumLog: CGFloat) -> CGFloat {
+        max(0, tray + log - minimumTray - minimumLog)
+    }
+
+    func profileLimit(usual: CGFloat, noticeHeight: CGFloat, minimumTray: CGFloat, minimumLog: CGFloat) -> CGFloat {
+        min(usual, max(minimumTray, tray + log - minimumLog - noticeHeight))
+    }
+}
+
+struct UploadLayoutSpaceKey: PreferenceKey {
+    static var defaultValue = UploadLayoutSpace()
+    static func reduce(value: inout UploadLayoutSpace, nextValue: () -> UploadLayoutSpace) {
+        let next = nextValue()
+        value.tray = max(value.tray, next.tray)
+        value.log = max(value.log, next.log)
+    }
+}
+
+struct LogActionsHeight: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 #endif

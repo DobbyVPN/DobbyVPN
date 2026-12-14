@@ -679,9 +679,24 @@ struct DobbyUploadRefusal: LocalizedError, Sendable {
     let code: String
     let message: String
     var errorDescription: String? { "\(message) (\(code))" }
+
+    var appleMessage: String {
+        // The shared refusal has no reason field. Match these two complete
+        // messages so another CONFLICT keeps its own guidance.
+        switch (code, message) {
+        case ("NOT_CONFIGURED", "The VPN service hasn't loaded the configuration yet, so logs weren't uploaded. Try again later, or export logs to share them."):
+            return "The VPN service hasn't loaded the configuration yet, so logs weren't uploaded. Try again later, or use Send over… to share them."
+        case ("CONFLICT", "Log upload isn't available for this configuration. Export logs to share them."):
+            return "Log upload isn't available for this configuration. Use Send over… to share them."
+        default:
+            return message
+        }
+    }
 }
 
 extension DobbySessionViewModel {
+    var showsLogUploadButton: Bool { uploading || snapshot.logsUploadAvailable }
+
     func startLogsUpload() {
         guard uploadTask == nil, snapshot.logsUploadAvailable else { return }
         let client = client
@@ -744,7 +759,7 @@ extension DobbySessionViewModel {
                 // Codes and technical details go to diagnostics only. "Didn't finish":
                 // after a lost response the logs may already be on the server.
                 self.recordError("Log upload failed: \(error.localizedDescription)")
-                self.uploadError = (error as? DobbyUploadRefusal)?.message
+                self.uploadError = (error as? DobbyUploadRefusal)?.appleMessage
                     ?? "Log upload didn't finish. Try again, or use Send over… to share them."
             }
         }

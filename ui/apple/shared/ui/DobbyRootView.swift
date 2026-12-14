@@ -95,6 +95,7 @@ public struct DobbyRootView: View {
     @State private var errorDetailHeight: CGFloat = 240
     @State private var logBottomRowsHeight: CGFloat = 0
 #if os(iOS)
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var logActionsHeight: CGFloat = 0
     @State private var logTailExtension: CGFloat = 0
     @State private var uploadLayoutSpace = UploadLayoutSpace()
@@ -223,7 +224,7 @@ public struct DobbyRootView: View {
     private func profileTrayLimit(_ height: CGFloat) -> CGFloat {
         let usualLimit = trayHeight(height)
 #if os(iOS)
-        let needsRoomForUploadError = sizeCategory == .large && !model.uploadError.isEmpty
+        let needsRoomForUploadError = sizeCategory == .large && !usesCompactUploadNotices && !model.uploadError.isEmpty
             && logActionsHeight > 0 && uploadLayoutSpace.tray > 0 && uploadLayoutSpace.log > 0
         if adjustsForUploadNotices || needsRoomForUploadError {
             return uploadLayoutSpace.profileLimit(usual: usualLimit, noticeHeight: logActionsHeight,
@@ -234,6 +235,11 @@ public struct DobbyRootView: View {
     }
 
 #if os(iOS)
+    private var usesCompactUploadNotices: Bool {
+        sizeCategory == .large && verticalSizeClass == .compact &&
+            (model.uploadResult != nil || !model.uploadError.isEmpty)
+    }
+
     private var adjustsForUploadNotices: Bool {
         sizeCategory.isAccessibilityCategory && (model.uploadResult != nil || !model.uploadError.isEmpty)
             && logActionsHeight > 0 && uploadLayoutSpace.tray > 0 && uploadLayoutSpace.log > 0
@@ -441,20 +447,20 @@ public struct DobbyRootView: View {
                     .background(Color.surface)
             }
             GeometryReader { geometry in
+                let noticeWidth = usesCompactUploadNotices ? geometry.size.width * 0.55 : 0
                 VStack(spacing: 0) {
-                    // The upload result and errors can grow with Dynamic Type.
-                    // Scroll them within the space left after reserving real log
-                    // content, rather than pushing the connection controls off screen.
-                    uploadNoticeViewport {
-                        DobbyUploadNotices(model: model, copy: copyUploadReference, announce: announce,
-                                           showNoticeStartsFirst: showNoticeStartsFirst)
-                            .background(GeometryReader { content in
-                                Color.clear.preference(key: LogActionsHeight.self, value: content.size.height)
-                            })
+                    if !usesCompactUploadNotices {
+                        DobbyInlineUploadViewport {
+                            DobbyUploadNotices(model: model, copy: copyUploadReference, announce: announce,
+                                               showNoticeStartsFirst: showNoticeStartsFirst)
+                                .background(GeometryReader { content in
+                                    Color.clear.preference(key: LogActionsHeight.self, value: content.size.height)
+                                })
+                        }
+                        .frame(height: min(logActionsHeight, max(0, geometry.size.height - pt(60))))
+                        .accessibilityIdentifier("logs.actions.viewport")
+                        .onPreferenceChange(LogActionsHeight.self) { logActionsHeight = $0 }
                     }
-                    .frame(height: min(logActionsHeight, max(0, geometry.size.height - pt(60))))
-                    .accessibilityIdentifier("logs.actions.viewport")
-                    .onPreferenceChange(LogActionsHeight.self) { logActionsHeight = $0 }
                     DobbyLogView(entries: model.logEntries, clear: model.clearRevision,
                                  footerClearance: sizeCategory == .large ? pt(8) + footerOffset : 0,
                                  onTailExtensionChange: { logTailExtension = $0 },
@@ -463,6 +469,13 @@ public struct DobbyRootView: View {
                         .accessibilityFocused($logsFocused)
                         .frame(minHeight: pt(60), maxHeight: .infinity)
                         .padding(.bottom, sizeCategory == .large ? -logTailExtension : 0)
+                }
+                .padding(.leading, noticeWidth)
+                .overlay(alignment: .leading) {
+                    if usesCompactUploadNotices {
+                        DobbyCompactUploadViewport(model: model, copy: copyUploadReference, announce: announce)
+                            .frame(width: noticeWidth, height: geometry.size.height)
+                    }
                 }
             }
             .frame(minHeight: pt(60))
@@ -495,28 +508,13 @@ public struct DobbyRootView: View {
         .background(Color.surface.ignoresSafeArea(edges: .bottom))
     }
 
-#if os(iOS)
-    @ViewBuilder
-    private func uploadNoticeViewport<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        if sizeCategory == .large {
-            // The error text is the only scrollable part of the notices at this size.
-            content()
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
-                .clipped()
-        } else {
-            ScrollView { content() }
-        }
-    }
-#endif
-
     /// Send over… and, when the configuration allows it, Upload: one row under the log.
     /// Upload is hidden rather than disabled when it is not allowed.
     private var logButtons: some View {
         HStack(spacing: pt(8)) {
             DobbyLogButton(title: "Send over…", symbol: "square.and.arrow.up",
                            label: "Send logs over…", id: "logs.share", action: sendLogs)
-            if model.snapshot.logsUploadAvailable {
+            if model.showsLogUploadButton {
                 DobbyLogButton(title: model.uploading ? "Uploading…" : "Upload", symbol: "icloud.and.arrow.up",
                                label: model.uploading ? "Uploading logs" : "Upload logs",
                                id: "logs.upload", uploading: model.uploading, action: model.startLogsUpload)
@@ -778,41 +776,6 @@ private struct PlainPasteButton: View {
         .buttonStyle(.plain)
     }
 }
-
-private struct LogBottomRowsHeight: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
-}
-
-#if os(iOS)
-struct UploadLayoutSpace: Equatable {
-    var tray: CGFloat = 0
-    var log: CGFloat = 0
-
-    // The total does not change when the tray gives height to the log area.
-    func noticeCapacity(minimumTray: CGFloat, minimumLog: CGFloat) -> CGFloat {
-        max(0, tray + log - minimumTray - minimumLog)
-    }
-
-    func profileLimit(usual: CGFloat, noticeHeight: CGFloat, minimumTray: CGFloat, minimumLog: CGFloat) -> CGFloat {
-        min(usual, max(minimumTray, tray + log - minimumLog - noticeHeight))
-    }
-}
-
-private struct UploadLayoutSpaceKey: PreferenceKey {
-    static var defaultValue = UploadLayoutSpace()
-    static func reduce(value: inout UploadLayoutSpace, nextValue: () -> UploadLayoutSpace) {
-        let next = nextValue()
-        value.tray = max(value.tray, next.tray)
-        value.log = max(value.log, next.log)
-    }
-}
-
-private struct LogActionsHeight: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
-}
-#endif
 
 private struct ErrorDetailHeight: PreferenceKey {
     static var defaultValue: CGFloat = 0
