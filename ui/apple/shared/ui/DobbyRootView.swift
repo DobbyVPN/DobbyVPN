@@ -143,7 +143,12 @@ public struct DobbyRootView: View {
                 // their height first; the log below gets what is left, so the
                 // public IP line costs log height, not profile rows.
                 .layoutPriority(1)
-            logs.frame(maxHeight: .infinity)
+#if os(iOS)
+                let footerOffset = sizeCategory == .large && geometry.safeAreaInsets.bottom >= pt(34) ? pt(5) : 0
+                logs(footerOffset: footerOffset).frame(maxHeight: .infinity)
+#else
+                logs().frame(maxHeight: .infinity)
+#endif
             }
 #if os(macOS)
             // On macOS the window can be stretched arbitrarily wide; let the content follow it
@@ -420,7 +425,7 @@ public struct DobbyRootView: View {
         DobbyProfileList(model: model, rowHeight: $rowHeight) { sourceFocused = false }
     }
 
-    private var logs: some View {
+    private func logs(footerOffset: CGFloat = 0) -> some View {
         VStack(spacing: 0) {
             Rectangle().fill(Color.ink).frame(height: 1.5)
 #if os(iOS)
@@ -476,6 +481,10 @@ public struct DobbyRootView: View {
                 Color.clear.preference(key: LogBottomRowsHeight.self, value: rows.size.height)
             })
             .onPreferenceChange(LogBottomRowsHeight.self) { logBottomRowsHeight = $0 }
+#if os(iOS)
+            // The version and its top padding leave the button row above the bottom safe edge.
+            .offset(y: footerOffset)
+#endif
         }
         .background(Color.surface.ignoresSafeArea(edges: .bottom))
     }
