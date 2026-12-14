@@ -2,8 +2,7 @@ using System;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Text.Json;
-using System.Text.Json.Nodes;
-using System.Collections.Generic;
+using System.Buffers;
 
 namespace DobbyVPN.Windows;
 
@@ -13,7 +12,7 @@ internal static class DiagnosticRedaction
 {
     private const string Redacted = "[redacted]";
     private const RegexOptions Options = RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.ECMAScript;
-    private static readonly Regex Url = new(@"[A-Za-z][A-Za-z0-9+.\-]*://(?:\\[^\r\n]|[^\s""\\])+", Options);
+    private static readonly Regex Url = new(@"[A-Za-z][A-Za-z0-9+.\-]*:(?:\\?/){2}(?:\\[^\r\n]|[^\s""\\])+", Options);
     private static readonly Regex BracketIpv6 = new(@"\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?\]", Options);
     private static readonly Regex Ipv6Token = new(@"[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?", Options);
     private static readonly Regex MacAddress = new(@"\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b", Options);
@@ -37,49 +36,40 @@ internal static class DiagnosticRedaction
         {
             try
             {
-                var root = JsonNode.Parse(record.Span);
-                var changed = false;
-                root = RedactNode(root, true, ref changed);
-                return changed ? Encoding.UTF8.GetBytes(root!.ToJsonString()) : record;
+                var reader = new Utf8JsonReader(record.Span);
+                ArrayBufferWriter<byte>? output = null;
+                var copied = 0;
+                while (reader.Read())
+                {
+                    if (reader.TokenType == JsonTokenType.PropertyName && reader.CurrentDepth == 1 &&
+                        (reader.ValueTextEquals("schema"u8) || reader.ValueTextEquals("event"u8) ||
+                         reader.ValueTextEquals("category"u8) || reader.ValueTextEquals("build"u8)))
+                    {
+                        // Keep producer envelope values, including dotted build versions.
+                        reader.Read();
+                        reader.Skip();
+                    }
+                    else if (reader.TokenType == JsonTokenType.String)
+                    {
+                        var value = reader.GetString()!;
+                        var replacement = Redact(value);
+                        if (replacement == value) continue;
+                        output ??= new ArrayBufferWriter<byte>();
+                        output.Write(record.Span[copied..checked((int)reader.TokenStartIndex)]);
+                        output.Write("\""u8);
+                        output.Write(JsonEncodedText.Encode(replacement).EncodedUtf8Bytes);
+                        output.Write("\""u8);
+                        copied = checked((int)reader.BytesConsumed);
+                    }
+                }
+                if (output is null) return record;
+                output.Write(record.Span[copied..]);
+                return output.WrittenMemory;
             }
             catch (JsonException) { }
         }
         var redacted = Redact(text);
         return redacted == text ? record : encoding.GetBytes(redacted);
-    }
-
-    private static JsonNode? RedactNode(JsonNode? node, bool root, ref bool changed)
-    {
-        if (node is JsonValue value && value.TryGetValue<string>(out var text))
-        {
-            var redacted = Redact(text);
-            if (redacted == text) return node;
-            changed = true;
-            return JsonValue.Create(redacted);
-        }
-        if (node is JsonObject obj)
-        {
-            List<(string Key, JsonNode? Value)>? replacements = null;
-            foreach (var property in obj)
-            {
-                // Producer build versions can look like IPv4 addresses.
-                if (root && property.Key is "schema" or "event" or "category" or "build") continue;
-                var replacement = RedactNode(property.Value, false, ref changed);
-                if (!ReferenceEquals(replacement, property.Value))
-                    (replacements ??= new()).Add((property.Key, replacement));
-            }
-            if (replacements is not null)
-                foreach (var replacement in replacements) obj[replacement.Key] = replacement.Value;
-        }
-        else if (node is JsonArray array)
-        {
-            for (var index = 0; index < array.Count; index++)
-            {
-                var replacement = RedactNode(array[index], false, ref changed);
-                if (!ReferenceEquals(replacement, array[index])) array[index] = replacement;
-            }
-        }
-        return node;
     }
 
     internal static string Redact(string text)

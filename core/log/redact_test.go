@@ -20,6 +20,26 @@ func TestRedactText(t *testing.T) {
 		want  string
 	}{
 		{
+			name:  "incomplete json escaped query separator",
+			input: `{"message":"https://example.test/sub?id=1\u0026token=SYNTHETIC_SECRET`,
+			want:  `{"message":"[redacted]`,
+		},
+		{
+			name:  "incomplete json escaped url slashes",
+			input: `{"message":"https:\/\/example.test\/sub?token=SYNTHETIC_SECRET`,
+			want:  `{"message":"[redacted]`,
+		},
+		{
+			name:  "quoted url with escaped quote",
+			input: `Get "https://example.test/sub?q=\"&token=SYNTHETIC_SECRET": connection refused`,
+			want:  `Get "[redacted]": connection refused`,
+		},
+		{
+			name:  "quoted url with escaped backslash",
+			input: `Get "https://example.test/sub?q=\\&token=SYNTHETIC_SECRET": connection refused`,
+			want:  `Get "[redacted]": connection refused`,
+		},
+		{
 			name:  "subscription url with query",
 			input: "Loading subscription revision=104 source=https://example.test/sub?token=SYNTHETIC_SECRET&id=7",
 			want:  "Loading subscription revision=104 source=[redacted]",
