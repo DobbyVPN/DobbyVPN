@@ -1,11 +1,14 @@
 using System;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Collections.Generic;
 
 namespace DobbyVPN.Windows;
 
 // Keep the text rules and their order aligned with Android DiagnosticRedaction
-// and core/log/redact.go. Address validation is syntactic, never a DNS lookup.
+// and core/diagnostics/redact.go. Address validation is syntactic, never a DNS lookup.
 internal static class DiagnosticRedaction
 {
     private const string Redacted = "[redacted]";
@@ -18,6 +21,65 @@ internal static class DiagnosticRedaction
     private static readonly Regex DottedName = new(@"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", Options);
     private static readonly Regex TypeConvention = new(@"^(?:[A-Z][A-Za-z]*)?(?:Error|Exception)$", Options);
     private static readonly Regex LettersOnly = new(@"^(?:[A-Za-z]{2,}|[Xx][Nn]--[A-Za-z0-9-]+)$", Options);
+    private static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
+
+    internal static ReadOnlyMemory<byte> RedactRecord(ReadOnlyMemory<byte> record)
+    {
+        string text;
+        Encoding encoding = StrictUtf8;
+        try { text = encoding.GetString(record.Span); }
+        catch (DecoderFallbackException)
+        {
+            encoding = Encoding.Latin1;
+            text = encoding.GetString(record.Span);
+        }
+        if (encoding == StrictUtf8)
+        {
+            try
+            {
+                var root = JsonNode.Parse(record.Span);
+                var changed = false;
+                root = RedactNode(root, true, ref changed);
+                return changed ? Encoding.UTF8.GetBytes(root!.ToJsonString()) : record;
+            }
+            catch (JsonException) { }
+        }
+        var redacted = Redact(text);
+        return redacted == text ? record : encoding.GetBytes(redacted);
+    }
+
+    private static JsonNode? RedactNode(JsonNode? node, bool root, ref bool changed)
+    {
+        if (node is JsonValue value && value.TryGetValue<string>(out var text))
+        {
+            var redacted = Redact(text);
+            if (redacted == text) return node;
+            changed = true;
+            return JsonValue.Create(redacted);
+        }
+        if (node is JsonObject obj)
+        {
+            List<(string Key, JsonNode? Value)>? replacements = null;
+            foreach (var property in obj)
+            {
+                if (root && property.Key is "schema" or "event" or "category") continue;
+                var replacement = RedactNode(property.Value, false, ref changed);
+                if (!ReferenceEquals(replacement, property.Value))
+                    (replacements ??= new()).Add((property.Key, replacement));
+            }
+            if (replacements is not null)
+                foreach (var replacement in replacements) obj[replacement.Key] = replacement.Value;
+        }
+        else if (node is JsonArray array)
+        {
+            for (var index = 0; index < array.Count; index++)
+            {
+                var replacement = RedactNode(array[index], false, ref changed);
+                if (!ReferenceEquals(replacement, array[index])) array[index] = replacement;
+            }
+        }
+        return node;
+    }
 
     internal static string Redact(string text)
     {

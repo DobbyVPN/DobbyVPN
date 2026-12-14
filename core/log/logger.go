@@ -374,7 +374,7 @@ func cloneArguments(arguments map[string]any) map[string]any {
 }
 
 func emitAt(logger *slog.Logger, occurredAt time.Time, level slog.Level, event, category, message string, arguments map[string]any) {
-	message = redactText(message)
+	message = diagnostics.RedactText(message)
 	arguments = redactArguments(arguments)
 	ctx := context.Background()
 	if !logger.Enabled(ctx, level) {

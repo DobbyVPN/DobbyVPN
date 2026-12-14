@@ -1,6 +1,7 @@
 package log
 
 import (
+	"core/diagnostics"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -166,8 +167,8 @@ func TestRedactText(t *testing.T) {
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
-			if got := redactText(test.input); got != test.want {
-				t.Errorf("redactText(%q) = %q, want %q", test.input, got, test.want)
+			if got := diagnostics.RedactText(test.input); got != test.want {
+				t.Errorf("diagnostics.RedactText(%q) = %q, want %q", test.input, got, test.want)
 			}
 		})
 	}
@@ -185,8 +186,8 @@ func TestRedactValueEncodedJSON(t *testing.T) {
 
 	t.Run("map value", func(t *testing.T) {
 		decoded := rawObject(t, redactValue(map[string]any{"source": link, "port": 8443}))
-		if decoded["source"] != redacted {
-			t.Errorf("source = %v, want %q", decoded["source"], redacted)
+		if decoded["source"] != "[redacted]" {
+			t.Errorf("source = %v, want %q", decoded["source"], "[redacted]")
 		}
 		if decoded["port"] != float64(8443) {
 			t.Errorf("port = %v, want 8443", decoded["port"])
@@ -199,8 +200,8 @@ func TestRedactValueEncodedJSON(t *testing.T) {
 			Port   int    `json:"port"`
 		}
 		decoded := rawObject(t, redactValue(policy{Source: link, Port: 8443}))
-		if decoded["source"] != redacted {
-			t.Errorf("source = %v, want %q", decoded["source"], redacted)
+		if decoded["source"] != "[redacted]" {
+			t.Errorf("source = %v, want %q", decoded["source"], "[redacted]")
 		}
 		if decoded["port"] != float64(8443) {
 			t.Errorf("port = %v, want 8443", decoded["port"])
@@ -213,8 +214,8 @@ func TestRedactValueEncodedJSON(t *testing.T) {
 		if !ok {
 			t.Fatalf("detail = %v, want an object", decoded["detail"])
 		}
-		if nested["link"] != redacted {
-			t.Errorf("link = %v, want %q", nested["link"], redacted)
+		if nested["link"] != "[redacted]" {
+			t.Errorf("link = %v, want %q", nested["link"], "[redacted]")
 		}
 	})
 
@@ -228,8 +229,8 @@ func TestRedactValueEncodedJSON(t *testing.T) {
 			t.Errorf("raw message kept the encoded query: %s", value)
 		}
 		decoded := rawObject(t, value)
-		if decoded["source"] != redacted {
-			t.Errorf("source = %v, want %q", decoded["source"], redacted)
+		if decoded["source"] != "[redacted]" {
+			t.Errorf("source = %v, want %q", decoded["source"], "[redacted]")
 		}
 	})
 
@@ -245,8 +246,8 @@ func TestRedactValueEncodedJSON(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := redactValue(*parsed); got != redacted {
-			t.Errorf("redactValue(URL) = %v, want %q", got, redacted)
+		if got := redactValue(*parsed); got != "[redacted]" {
+			t.Errorf("redactValue(URL) = %v, want %q", got, "[redacted]")
 		}
 	})
 
@@ -300,7 +301,7 @@ func TestLoggerRetainsNoQuerySecrets(t *testing.T) {
 	if strings.Contains(text, `\u0026`) {
 		t.Errorf("retained records contain an escaped query separator:\n%s", text)
 	}
-	if !strings.Contains(text, redacted) {
+	if !strings.Contains(text, "[redacted]") {
 		t.Errorf("retained records carry no redaction marker:\n%s", text)
 	}
 	if !strings.Contains(text, "phase=connect") || !strings.Contains(text, "8443") {
@@ -316,10 +317,10 @@ func TestLoggerRetainsNoQuerySecrets(t *testing.T) {
 	retained := string(policyContext["policy"])
 	detail := string(policyContext["bypass"])
 	initMu.Unlock()
-	if strings.Contains(retained, "SYNTHETIC_SECRET") || !strings.Contains(retained, redacted) {
+	if strings.Contains(retained, "SYNTHETIC_SECRET") || !strings.Contains(retained, "[redacted]") {
 		t.Errorf("retained policy = %s", retained)
 	}
-	if strings.Contains(detail, "SYNTHETIC_SECRET") || !strings.Contains(detail, redacted) {
+	if strings.Contains(detail, "SYNTHETIC_SECRET") || !strings.Contains(detail, "[redacted]") {
 		t.Errorf("retained policy detail = %s", detail)
 	}
 }
