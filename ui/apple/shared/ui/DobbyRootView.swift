@@ -222,7 +222,9 @@ public struct DobbyRootView: View {
     private func profileTrayLimit(_ height: CGFloat) -> CGFloat {
         let usualLimit = trayHeight(height)
 #if os(iOS)
-        if adjustsForUploadNotices {
+        let needsRoomForUploadError = sizeCategory == .large && !model.uploadError.isEmpty
+            && logActionsHeight > 0 && uploadLayoutSpace.tray > 0 && uploadLayoutSpace.log > 0
+        if adjustsForUploadNotices || needsRoomForUploadError {
             return uploadLayoutSpace.profileLimit(usual: usualLimit, noticeHeight: logActionsHeight,
                                                    minimumTray: pt(72), minimumLog: pt(60))
         }
@@ -442,7 +444,7 @@ public struct DobbyRootView: View {
                     // The upload result and errors can grow with Dynamic Type.
                     // Scroll them within the space left after reserving real log
                     // content, rather than pushing the connection controls off screen.
-                    ScrollView {
+                    uploadNoticeViewport {
                         DobbyUploadNotices(model: model, copy: copyUploadReference, announce: announce,
                                            showNoticeStartsFirst: showNoticeStartsFirst)
                             .background(GeometryReader { content in
@@ -488,6 +490,21 @@ public struct DobbyRootView: View {
         }
         .background(Color.surface.ignoresSafeArea(edges: .bottom))
     }
+
+#if os(iOS)
+    @ViewBuilder
+    private func uploadNoticeViewport<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        if sizeCategory == .large {
+            // The error text is the only scrollable part of the notices at this size.
+            content()
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
+                .clipped()
+        } else {
+            ScrollView { content() }
+        }
+    }
+#endif
 
     /// Send over… and, when the configuration allows it, Upload: one row under the log.
     /// Upload is hidden rather than disabled when it is not allowed.

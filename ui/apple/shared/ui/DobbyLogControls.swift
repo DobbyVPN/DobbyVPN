@@ -1,6 +1,9 @@
 import SwiftUI
 
 struct DobbyUploadNotices: View {
+#if os(iOS)
+    @Environment(\.sizeCategory) private var sizeCategory
+#endif
     @ObservedObject var model: DobbySessionViewModel
     let copy: (String) -> Bool
     let announce: (String) -> Void
@@ -41,15 +44,33 @@ struct DobbyUploadNotices: View {
     private var errorNotice: some View {
         if !model.uploadError.isEmpty {
             DobbyLogNotice(style: .failure, alignment: showNoticeStartsFirst ? .top : .center) {
-                Text(model.uploadError)
-                    .dobbyFont(13)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("logs.upload.error")
+                uploadErrorText
             } actions: {
                 DobbyLogNoticeButton(symbol: "xmark", label: "Close upload error",
                                      id: "logs.upload.error.close", action: model.dismissUploadError)
             }
         }
+    }
+
+    @ViewBuilder
+    private var uploadErrorText: some View {
+#if os(iOS)
+        if sizeCategory == .large {
+            DobbyScrollableUploadError(message: model.uploadError)
+                .id(model.uploadError)
+        } else {
+            fullUploadErrorText
+        }
+#else
+        fullUploadErrorText
+#endif
+    }
+
+    private var fullUploadErrorText: some View {
+        Text(model.uploadError)
+            .dobbyFont(13)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("logs.upload.error")
     }
 }
 
@@ -180,3 +201,84 @@ struct DobbyLogButton: View {
         .accessibilityIdentifier(id)
     }
 }
+
+#if os(iOS)
+private struct DobbyScrollableUploadError: View {
+    let message: String
+    @State private var heights = UploadErrorTextHeights()
+
+    private var text: some View {
+        Text(message).dobbyFont(13)
+    }
+
+    private var cappedText: some View {
+        text.lineLimit(6)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var canScroll: Bool {
+        heights.visible > 0 && heights.full > heights.visible + 0.5
+    }
+
+    var body: some View {
+        cappedText
+            .background(GeometryReader { proxy in
+                Color.clear.preference(key: UploadErrorTextHeightsKey.self,
+                                       value: UploadErrorTextHeights(visible: proxy.size.height))
+            })
+            .hidden()
+            .accessibilityHidden(true)
+            .overlay(alignment: .topLeading) {
+                text.fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(GeometryReader { proxy in
+                        Color.clear.preference(key: UploadErrorTextHeightsKey.self,
+                                               value: UploadErrorTextHeights(full: proxy.size.height))
+                    })
+                    .hidden()
+                    .accessibilityHidden(true)
+            }
+            .overlay(alignment: .topLeading) {
+                if canScroll {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        text.fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                } else {
+                    cappedText
+                }
+            }
+            .padding(.trailing, pt(14))
+            .overlay(alignment: .trailing) {
+                if canScroll {
+                    Image(systemName: "arrow.up.and.down")
+                        .font(.system(size: pt(10), weight: .semibold))
+                        .padding(.trailing, pt(4))
+                        .accessibilityHidden(true)
+                        .allowsHitTesting(false)
+                }
+            }
+            .onPreferenceChange(UploadErrorTextHeightsKey.self) { heights = $0 }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(message))
+            .accessibilityAddTraits(.isStaticText)
+            .accessibilityIdentifier("logs.upload.error")
+    }
+}
+
+private struct UploadErrorTextHeights: Equatable {
+    var visible: CGFloat = 0
+    var full: CGFloat = 0
+}
+
+private struct UploadErrorTextHeightsKey: PreferenceKey {
+    static let defaultValue = UploadErrorTextHeights()
+
+    static func reduce(value: inout UploadErrorTextHeights, nextValue: () -> UploadErrorTextHeights) {
+        let next = nextValue()
+        value.visible = max(value.visible, next.visible)
+        value.full = max(value.full, next.full)
+    }
+}
+#endif
