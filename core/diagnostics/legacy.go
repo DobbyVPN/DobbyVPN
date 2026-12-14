@@ -153,7 +153,7 @@ func stageLegacyStreams(path, stage string, sources []LegacySource, limit int64,
 			if _, statErr := regularFile(input); statErr != nil {
 				return errors.Join(statErr, input.Close())
 			}
-			header, encodeErr := json.Marshal(map[string]string{"event": "diagnostics.legacy", "source": source.Label, "generation": suffix})
+			header, encodeErr := json.Marshal(map[string]string{diagnosticEventKey: "diagnostics.legacy", "source": source.Label, "generation": suffix})
 			if encodeErr == nil {
 				header = append(header, '\n')
 				if force && len(sources) == 0 {

@@ -1,6 +1,7 @@
 package diagnostics
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"errors"
@@ -127,6 +128,84 @@ func (writer ContextWriter) Write(data []byte) (int, error) {
 	return writer.Writer.Write(data)
 }
 
+// redactingWriter buffers only an incomplete record, independently per section.
+// Counts refer to source bytes, even when redaction changes the output length.
+type redactingWriter struct {
+	ctx     context.Context
+	output  io.Writer
+	pending []byte
+}
+
+func (writer *redactingWriter) writeRecord(record, delimiter []byte) error {
+	if err := writer.ctx.Err(); err != nil {
+		return err
+	}
+	for _, data := range [][]byte{redactRecord(record), delimiter} {
+		if len(data) == 0 {
+			continue
+		}
+		if err := writer.ctx.Err(); err != nil {
+			return err
+		}
+		n, err := writer.output.Write(data)
+		if err != nil {
+			return err
+		}
+		if n != len(data) {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
+}
+
+func (writer *redactingWriter) Write(data []byte) (int, error) {
+	if err := writer.ctx.Err(); err != nil {
+		return 0, err
+	}
+	consumed := 0
+	for len(data) > 0 {
+		if err := writer.ctx.Err(); err != nil {
+			return consumed, err
+		}
+		end := bytes.IndexByte(data, '\n')
+		if end < 0 {
+			writer.pending = append(writer.pending, data...)
+			return consumed + len(data), nil
+		}
+		record := data[:end]
+		if len(writer.pending) > 0 {
+			writer.pending = append(writer.pending, record...)
+			record = writer.pending
+		}
+		delimiter := []byte("\n")
+		if len(record) > 0 && record[len(record)-1] == '\r' {
+			record = record[:len(record)-1]
+			delimiter = []byte("\r\n")
+		}
+		if err := writer.writeRecord(record, delimiter); err != nil {
+			return consumed, err
+		}
+		writer.pending = writer.pending[:0]
+		consumed += end + 1
+		data = data[end+1:]
+	}
+	return consumed, nil
+}
+
+func (writer *redactingWriter) Flush() error {
+	if err := writer.ctx.Err(); err != nil {
+		return err
+	}
+	if len(writer.pending) == 0 {
+		return nil
+	}
+	if err := writer.writeRecord(writer.pending, nil); err != nil {
+		return err
+	}
+	writer.pending = writer.pending[:0]
+	return nil
+}
+
 // ExportGzipContext stops copying at a chunk boundary when ctx is cancelled.
 func ExportGzipContext(ctx context.Context, destination string, inputs []ExportInput, header string) (resultErr error) {
 	var output *os.File
@@ -155,7 +234,11 @@ func ExportGzipContext(ctx context.Context, destination string, inputs []ExportI
 		if _, err := fmt.Fprintf(writer, "\n--- %s ---\n", input.Path); err != nil {
 			return err
 		}
-		if _, err := input.CopyTo(writer); err != nil {
+		section := redactingWriter{ctx: ctx, output: writer}
+		if _, err := input.CopyTo(&section); err != nil {
+			return err
+		}
+		if err := section.Flush(); err != nil {
 			return err
 		}
 	}
