@@ -347,10 +347,20 @@ internal sealed class NativeDiagnostics(string backendPath, string uiPath)
             await using var output = new GZipStream(destination, CompressionLevel.Optimal, leaveOpen: true);
             await output.WriteAsync(Encoding.UTF8.GetBytes(header), cancellationToken);
             var buffer = new byte[65536];
+            var delimiters = "\r\n"u8.ToArray();
             foreach (var (path, input, length) in inputs)
             {
                 await output.WriteAsync(Encoding.UTF8.GetBytes($"\n--- {Path.GetFileName(path)} ---\n"), cancellationToken);
                 var remaining = length;
+                using var pending = new MemoryStream();
+                async Task WriteRecordAsync(ReadOnlyMemory<byte> record, bool newline)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var crlf = newline && record.Length > 0 && record.Span[^1] == (byte)'\r';
+                    await output.WriteAsync(DiagnosticRedaction.RedactRecord(crlf ? record[..^1] : record), cancellationToken);
+                    if (newline)
+                        await output.WriteAsync(delimiters.AsMemory(crlf ? 0 : 1), cancellationToken);
+                }
                 while (remaining > 0)
                 {
                     int count;
@@ -361,9 +371,27 @@ internal sealed class NativeDiagnostics(string backendPath, string uiPath)
                     }
                     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
                     catch (Exception error) { issues.Add($"{path}: {error}"); break; }
-                    await output.WriteAsync(buffer.AsMemory(0, count), cancellationToken);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var start = 0;
+                    for (var index = 0; index < count; index++)
+                    {
+                        if (buffer[index] != (byte)'\n') continue;
+                        if (pending.Length == 0)
+                            await WriteRecordAsync(buffer.AsMemory(start, index - start), true);
+                        else
+                        {
+                            pending.Write(buffer, start, index - start);
+                            await WriteRecordAsync(pending.GetBuffer().AsMemory(0, (int)pending.Length), true);
+                            pending.SetLength(0);
+                        }
+                        start = index + 1;
+                    }
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (start < count) pending.Write(buffer, start, count - start);
                     remaining -= count;
                 }
+                if (pending.Length > 0)
+                    await WriteRecordAsync(pending.GetBuffer().AsMemory(0, (int)pending.Length), false);
             }
             foreach (var (_, input, _) in inputs)
             {
@@ -372,9 +400,10 @@ internal sealed class NativeDiagnostics(string backendPath, string uiPath)
             }
             inputs.Clear();
             if (!string.IsNullOrEmpty(WriteFailure)) issues.Add(WriteFailure);
-            if (issues.Count > 0 && requireComplete) throw new IOException("Diagnostic collection failed: " + string.Join("\n", issues));
+            var collectionErrors = DiagnosticRedaction.Redact(string.Join("\n", issues));
+            if (issues.Count > 0 && requireComplete) throw new IOException("Diagnostic collection failed: " + collectionErrors);
             if (issues.Count > 0)
-                await output.WriteAsync(Encoding.UTF8.GetBytes("\nCollection errors\n" + string.Join("\n", issues) + "\n"), cancellationToken);
+                await output.WriteAsync(Encoding.UTF8.GetBytes("\nCollection errors\n" + collectionErrors + "\n"), cancellationToken);
         }
         catch (Exception error) { original = error; throw; }
         finally

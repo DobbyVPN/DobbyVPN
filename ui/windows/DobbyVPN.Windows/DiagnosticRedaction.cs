@@ -1,16 +1,18 @@
 using System;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Text.Json;
+using System.Buffers;
 
 namespace DobbyVPN.Windows;
 
 // Keep the text rules and their order aligned with Android DiagnosticRedaction
-// and core/log/redact.go. Address validation is syntactic, never a DNS lookup.
+// and core/diagnostics/redact.go. Address validation is syntactic, never a DNS lookup.
 internal static class DiagnosticRedaction
 {
     private const string Redacted = "[redacted]";
     private const RegexOptions Options = RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.ECMAScript;
-    private static readonly Regex Url = new(@"[A-Za-z][A-Za-z0-9+.\-]*://(?:\\[^\r\n]|[^\s""\\])+", Options);
+    private static readonly Regex Url = new(@"[A-Za-z][A-Za-z0-9+.\-]*:(?:\\?/){2}(?:\\[^\r\n]|[^\s""\\])+", Options);
     private static readonly Regex BracketIpv6 = new(@"\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?\]", Options);
     private static readonly Regex Ipv6Token = new(@"[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?", Options);
     private static readonly Regex MacAddress = new(@"\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b", Options);
@@ -18,6 +20,57 @@ internal static class DiagnosticRedaction
     private static readonly Regex DottedName = new(@"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", Options);
     private static readonly Regex TypeConvention = new(@"^(?:[A-Z][A-Za-z]*)?(?:Error|Exception)$", Options);
     private static readonly Regex LettersOnly = new(@"^(?:[A-Za-z]{2,}|[Xx][Nn]--[A-Za-z0-9-]+)$", Options);
+    private static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
+
+    internal static ReadOnlyMemory<byte> RedactRecord(ReadOnlyMemory<byte> record)
+    {
+        string text;
+        Encoding encoding = StrictUtf8;
+        try { text = encoding.GetString(record.Span); }
+        catch (DecoderFallbackException)
+        {
+            encoding = Encoding.Latin1;
+            text = encoding.GetString(record.Span);
+        }
+        if (encoding == StrictUtf8)
+        {
+            try
+            {
+                var reader = new Utf8JsonReader(record.Span);
+                ArrayBufferWriter<byte>? output = null;
+                var copied = 0;
+                while (reader.Read())
+                {
+                    if (reader.TokenType == JsonTokenType.PropertyName && reader.CurrentDepth == 1 &&
+                        (reader.ValueTextEquals("schema"u8) || reader.ValueTextEquals("event"u8) ||
+                         reader.ValueTextEquals("category"u8) || reader.ValueTextEquals("build"u8)))
+                    {
+                        // Keep producer envelope values, including dotted build versions.
+                        reader.Read();
+                        reader.Skip();
+                    }
+                    else if (reader.TokenType == JsonTokenType.String)
+                    {
+                        var value = reader.GetString()!;
+                        var replacement = Redact(value);
+                        if (replacement == value) continue;
+                        output ??= new ArrayBufferWriter<byte>();
+                        output.Write(record.Span[copied..checked((int)reader.TokenStartIndex)]);
+                        output.Write("\""u8);
+                        output.Write(JsonEncodedText.Encode(replacement).EncodedUtf8Bytes);
+                        output.Write("\""u8);
+                        copied = checked((int)reader.BytesConsumed);
+                    }
+                }
+                if (output is null) return record;
+                output.Write(record.Span[copied..]);
+                return output.WrittenMemory;
+            }
+            catch (JsonException) { }
+        }
+        var redacted = Redact(text);
+        return redacted == text ? record : encoding.GetBytes(redacted);
+    }
 
     internal static string Redact(string text)
     {

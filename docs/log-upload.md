@@ -104,6 +104,14 @@ separate signing request, receipt response or automatic retry. The transfer is
 cancellable and has a 15-minute overall deadline. A new manual attempt uses a
 new complete archive and reference.
 
+CLI diagnostic exports/uploads and Windows window exports/uploads also redact
+historical record payloads while building the archive, including records written
+by older versions. Subscription URLs and network addresses become `[redacted]`;
+record schema, event/category identifiers and non-sensitive context remain.
+Escaped URLs are redacted even in incomplete final records. Windows archives
+also retain duplicate JSON properties without aborting or skipping later records.
+Retained source files are not rewritten or deleted by this archive sanitation.
+
 ## Why the upload limit is 150 MB
 
 The limit applies to the **whole compressed archive**, not each input log.

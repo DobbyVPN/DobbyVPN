@@ -202,7 +202,7 @@ func (capture *rawCapture) redirect(file *os.File) error {
 func (capture *rawCapture) writeHeader(file *os.File) error {
 	capture.generation++
 	metadata, err := json.Marshal(map[string]any{
-		"event": "stderr.capture", "timestamp": time.Now().UTC().Format(time.RFC3339Nano),
+		diagnosticEventKey: "stderr.capture", "timestamp": time.Now().UTC().Format(time.RFC3339Nano),
 		"process_id": os.Getpid(), "run_id": capture.run, "capture_generation": capture.generation,
 		"build": buildinfo.Fields(),
 	})
