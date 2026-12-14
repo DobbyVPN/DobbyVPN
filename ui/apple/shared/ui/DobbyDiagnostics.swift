@@ -244,11 +244,19 @@ final class DobbyUploadDirectory {
 private let logSizeEntryBucket = 50
 private let logSizeCharacterBucket = 16_384
 
+/// "doBBYVPN <version> · <first 8 characters of the commit>"; the commit is left out
+/// when the build carries none ("" or "N/A").
+func dobbyBuildLine(version: String, sourceCommit: String) -> String {
+    let commit = sourceCommit == "N/A" ? "" : String(sourceCommit.prefix(8))
+    return ["doBBYVPN \(version)", commit].filter { !$0.isEmpty }.joined(separator: " · ")
+}
+
 extension DobbySessionViewModel {
+    /// The version line under the log buttons.
+    var buildLine: String { dobbyBuildLine(version: client.version, sourceCommit: client.sourceCommit) }
+
     func recordAppStarted() {
-        let commit = client.sourceCommit == "N/A" ? "" : String(client.sourceCommit.prefix(8))
-        let line = ["app started", "doBBYVPN \(client.version)", commit].filter { !$0.isEmpty }.joined(separator: " · ")
-        recordDiagnostic(line, event: "app.started", level: "INFO")
+        recordDiagnostic("app started · " + buildLine, event: "app.started", level: "INFO")
     }
 
     func recordError(_ message: String) {

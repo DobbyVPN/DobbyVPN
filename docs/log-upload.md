@@ -147,19 +147,28 @@ shown as successful.
 
 ## Upload action and support reference
 
-When the provider enables uploads, double-tapping the mobile log view opens
-this action panel, with a full-width Upload button above Clear and Share:
+On iOS and macOS two outlined buttons sit under the log, and the version line
+is the last line on screen:
 
 ```text
-[      Upload     ]
-[ Clear ]  [ Share ]
+[ Send over… ]  [ Upload ]
+   doBBYVPN 1.6.0 · 4f598053
 ```
 
-Share keeps the existing archive-sharing action. Upload sends the archive to
-the configured provider and shows progress while preventing duplicate taps.
-Desktop log context menus expose the same Upload action; Linux uses
-`dobby-cli logs upload`. Upload is absent when
-the provider has not configured an endpoint. Accessible actions remain available.
+Send over…, marked with the system share icon, opens the share sheet (iOS) or
+sharing picker (macOS) with the full log archive. Upload uses a cloud with an
+up arrow and sends the archive to the configured provider. During the transfer,
+the disabled Upload button contains a spinner and reads "Uploading…".
+Upload is
+hidden, not disabled, when the provider has not configured an endpoint, and
+Send over… then takes the full width. The log's own panel (double tap on iOS,
+right click or double click on macOS) holds only Clear. VoiceOver on iOS keeps
+the log's "Show log actions" and "Clear" actions. Linux uses
+`dobby-cli logs upload`. Android and Windows keep their current log menus for
+now.
+
+The version line reads `doBBYVPN <version> · <first 8 characters of the source
+commit>`; the commit is left out when the build carries none.
 
 For each new archive, the app uses a standard UUIDv7 generator. The UUID is
 time-ordered and contains random bits to make collisions negligibly unlikely;
@@ -174,21 +183,24 @@ database. UUIDv7 includes its creation time, but no device ID or account name.
 Create-only storage writes prevent an existing archive from being overwritten.
 A reference alone does not permit downloading the archive.
 
-Only after the server confirms `201 Created`, Logs shows:
+On iOS and macOS, the server's `201 Created` confirmation shows a pale green
+strip above the log with a checkmark, "Logs uploaded", and the reference on a
+single line below the heading. The reference truncates at the end if space is
+limited. VoiceOver reads the full reference. Copy puts it on the clipboard.
+After a confirmed copy, the Copy icon becomes a checkmark for two seconds and
+VoiceOver announces the confirmation. Close dismisses the strip. The window does not show an old
+reference after a restart; on macOS `dobby-cli logs` still shows the latest
+upload. Upload credentials are never stored with the reference. Support looks
+for that reference plus `.gz` in its private storage; a user can paste the
+reference into a public issue. Replacing configuration does not change the
+destination of an upload already prepared.
 
-```text
-Logs uploaded
-Reference: 019a4a6b-7c80-7d21-9f63-248e8b4c5a90
-
-[Copy reference]  [Share]
-```
-
-Copy reference copies the exact reference. Share opens the system share menu
-with exactly `DobbyVPN logs: 019a4a6b-7c80-7d21-9f63-248e8b4c5a90`, without the archive,
-endpoint password or an authenticated URL. The latest successful reference and
-upload time and provider association remain available in Logs after reopening
-the app. Replacing configuration does not change the destination of an upload
-already prepared. Upload credentials are never stored with the reference. Support looks for
-that reference plus `.gz` in its private storage; a user can paste the reference
-into a public issue. Failed or oversized uploads show their error and retain the
-existing manual export option.
+A failed upload shows a red notice above the log with its own Close icon. If the
+server confirmed the upload and temporary cleanup failed, both notices can be
+visible. Closing a notice leaves other notices and the connection unchanged. When the
+VPN service has not loaded the configuration yet, or the configuration has no
+upload endpoint, the service words the message for the user and points to
+Send over…, for example "Log upload isn't available for this configuration.
+Use Send over… to share them." Any other failure reads "Log upload didn't
+finish. Try again, or use Send over… to share them."; after a lost response
+the logs may already be on the server.

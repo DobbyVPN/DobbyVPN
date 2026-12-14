@@ -92,10 +92,12 @@ final class DobbyMacSharePresenter: NSObject, @preconcurrency NSSharingServicePi
 
 #if os(iOS)
 final class DobbyLogTextView: UITextView, UIGestureRecognizerDelegate {
-    var onSendLogs: () -> Void = {}
     var onShowMenu: () -> Void = {}
     var onClear: () -> Void = {}
     var onAccessibilityScroll: () -> Void = {}
+    var footerClearance: CGFloat = 0
+    var onTailExtensionChange: (CGFloat) -> Void = { _ in }
+    private var requestedTailExtension: CGFloat = 0
     var preservesReadingPosition = false
     private(set) var isRestoringReadingPosition = false
     private(set) var readingPositionRestoreCount = 0
@@ -123,9 +125,9 @@ final class DobbyLogTextView: UITextView, UIGestureRecognizerDelegate {
         doubleTap.numberOfTapsRequired = 2
         doubleTap.delegate = self
         addGestureRecognizer(doubleTap)
+        // Send over… and Upload are buttons under the log, so VoiceOver keeps only the log's own actions.
         accessibilityCustomActions = [
             UIAccessibilityCustomAction(name: "Show log actions") { [weak self] _ in self?.onShowMenu(); return true },
-            UIAccessibilityCustomAction(name: "Send logs") { [weak self] _ in self?.onSendLogs(); return true },
             UIAccessibilityCustomAction(name: "Clear") { [weak self] _ in self?.onClear(); return true },
         ]
     }
@@ -244,6 +246,45 @@ final class DobbyLogTextView: UITextView, UIGestureRecognizerDelegate {
         return true
     }
 
+    func updateTailLayout(isFollowing: Bool) {
+        let extensionBudget = max(0, footerClearance - 1)
+        // Leave one more pixel of separation than the 19 px capture at 3×.
+        // Leave the final TextKit line allocation intact.
+        let recovery: CGFloat = 88.0 / 3.0
+        var bottomInset: CGFloat = 0
+        var availableExtension: CGFloat = 0
+        if extensionBudget > 0, textStorage.length > 1 {
+            layoutManager.ensureLayout(for: textContainer)
+            // Exclude the last record delimiter, without altering text storage.
+            let glyph = layoutManager.glyphIndexForCharacter(at: textStorage.length - 2)
+            let line = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+            let lineBottom = textContainerInset.top + line.maxY
+            let blankTail = max(0, contentSize.height - lineBottom)
+            let requestedTrim = max(0, recovery - extensionBudget)
+            // Preserve a margin under the complete final line allocation,
+            // including descenders. A journal that fits stays unchanged.
+            if blankTail >= requestedTrim + 1,
+               contentSize.height - requestedTrim > bounds.height - requestedTailExtension + extensionBudget + 1 {
+                bottomInset = -requestedTrim
+                availableExtension = extensionBudget
+            }
+        }
+        if abs(contentInset.bottom - bottomInset) > 0.5 {
+            var insets = contentInset
+            insets.bottom = bottomInset
+            contentInset = insets
+        }
+        let viewportBottom = contentOffset.y + bounds.height - adjustedContentInset.bottom
+        let isAtEnd = viewportBottom >= contentSize.height - 1
+        let extensionHeight = isFollowing && isAtEnd ? availableExtension : 0
+        guard requestedTailExtension != extensionHeight else { return }
+        requestedTailExtension = extensionHeight
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.requestedTailExtension == extensionHeight else { return }
+            self.onTailExtensionChange(extensionHeight)
+        }
+    }
+
     func restoreScrollExtent(to height: CGFloat) {
         guard height.isFinite, height > contentSize.height + 1 else { return }
         contentSize = CGSize(width: contentSize.width, height: height)
@@ -288,7 +329,8 @@ final class DobbyLogTextView: UITextView, UIGestureRecognizerDelegate {
 struct DobbyLogView: UIViewRepresentable {
     let entries: [DobbyLogEntry]
     let clear: Int
-    let onSendLogs: () -> Void
+    var footerClearance: CGFloat = 0
+    var onTailExtensionChange: (CGFloat) -> Void = { _ in }
     var onShowMenu: () -> Void = {}
     let onClear: () -> Void
 
@@ -313,9 +355,10 @@ struct DobbyLogView: UIViewRepresentable {
     func updateUIView(_ view: UITextView, context: Context) {
         let coordinator = context.coordinator
         if let logView = view as? DobbyLogTextView {
-            logView.onSendLogs = onSendLogs
             logView.onShowMenu = onShowMenu
             logView.onClear = onClear
+            logView.footerClearance = footerClearance
+            logView.onTailExtensionChange = onTailExtensionChange
             logView.onAccessibilityScroll = { [weak coordinator, weak logView] in
                 guard let logView else { return }
                 coordinator?.updateFollowingState(for: logView)
@@ -352,6 +395,7 @@ struct DobbyLogView: UIViewRepresentable {
             // Keep the captured offset unless layoutSubviews already restored a newer character anchor.
             view.setContentOffset(offset, animated: false)
         }
+        (view as? DobbyLogTextView)?.updateTailLayout(isFollowing: coordinator.followingState.isFollowing)
         coordinator.lastClear = clear
         coordinator.updating = false
     }
@@ -405,6 +449,7 @@ struct DobbyLogView: UIViewRepresentable {
             logView.updateFollowingAccessibilityHint(isFollowing: followingState.isFollowing)
             if resumedFollowing { displayLatestEntries(in: logView) }
             if !followingState.isFollowing { logView.captureReadingPosition() }
+            logView.updateTailLayout(isFollowing: followingState.isFollowing)
         }
 
         private func displayLatestEntries(in logView: DobbyLogTextView) {
@@ -473,8 +518,6 @@ struct DobbyLogView: NSViewRepresentable {
     let clear: Int
     /// Off while a popup covers the logs, so the text cursor does not show through it.
     let interactive: Bool
-    let onSendLogs: () -> Void
-    var onUploadLogs: (() -> Void)? = nil
     let onClear: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -541,8 +584,6 @@ struct DobbyLogView: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let view = scroll.documentView as? DobbyLogTextView else { return }
         let coordinator = context.coordinator
-        view.onSendLogs = onSendLogs
-        view.onUploadLogs = onUploadLogs
         view.onClear = { [weak coordinator] in
             coordinator?.resetForClear()
             onClear()
@@ -815,13 +856,13 @@ private let logTimeFormat: DateFormatter = {
 
 let logDisplayEntryLimit = 200
 let logDisplayScalarLimit = 32_768
-let logDisplayTruncationMarker = "\n[Display truncated; the complete record stays in the log files and in Send logs.]"
+let logDisplayTruncationMarker = "\n[Display truncated; the complete record stays in the log files and in Send over….]"
 
 /// The records the log view draws: at most `logDisplayEntryLimit` records and
 /// `logDisplayScalarLimit` message scalars. A newest record longer than the whole
 /// budget is cut on a Character boundary inside the budget and marked. The stored
 /// record and the files are untouched; the full history stays in the log files
-/// and in the `Send logs` export.
+/// and in the `Send over…` export.
 func logDisplayEntries(_ entries: [DobbyLogEntry]) -> [DobbyLogEntry] {
     var kept = Array(entries.suffix(logDisplayEntryLimit))
     var scalars = kept.reduce(0) { $0 + $1.message.unicodeScalars.count }

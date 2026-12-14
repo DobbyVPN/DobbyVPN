@@ -39,8 +39,6 @@ final class MacLogRecordAccessibilityElement: NSObject, NSAccessibilityStaticTex
 }
 
 final class DobbyLogTextView: NSTextView {
-    var onSendLogs: () -> Void = {}
-    var onUploadLogs: (() -> Void)?
     var onClear: () -> Void = {}
     private var recordElements: [String: MacLogRecordAccessibilityElement] = [:]
 
@@ -71,10 +69,9 @@ final class DobbyLogTextView: NSTextView {
         visibleMacLogRecordFragments(in: self)
     }
 
+    /// Send over… and Upload are buttons under the log; the log's own menu holds only Clear.
     var logsMenu: NSMenu {
         let menu = NSMenu()
-        if let onUploadLogs { menu.addItem(LogsMenuItem("Upload logs", handler: onUploadLogs)) }
-        menu.addItem(LogsMenuItem("Send logs") { [weak self] in self?.onSendLogs() })
         menu.addItem(LogsMenuItem("Clear") { [weak self] in self?.onClear() })
         return menu
     }
