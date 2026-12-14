@@ -120,9 +120,11 @@ def validate_result(
         raise TestManifestError("Test result does not qualify the selected Build run")
     if (
         not isinstance(result.get("source_sha"), str) or not SHA_RE.fullmatch(result["source_sha"])
-        or result.get("source_sha") != source_sha or source_sha != build.get("source_sha")
+        or result.get("source_sha") != source_sha
     ):
         raise TestManifestError("Build and Test source revisions do not match")
+    from product_tree import require_same_product
+    require_same_product(repository, build["source_sha"], source_sha)
     manifest_sha = result.get("build_manifest_sha256")
     if not isinstance(manifest_sha, str) or not SHA256_RE.fullmatch(manifest_sha):
         raise TestManifestError("Test result has an invalid Build manifest digest")
@@ -218,8 +220,8 @@ def resolve_test(
     repository: str, run_id: int, build: dict[str, Any], destination: Path,
 ) -> dict[str, Any]:
     run = _selected_test_run(repository, run_id)
-    if run.get("head_sha") != build.get("source_sha"):
-        raise TestManifestError("selected Build and Test source revisions do not match")
+    from product_tree import require_same_product
+    require_same_product(repository, build["source_sha"], run.get("head_sha", ""))
     inventory = _artifact_inventory(repository, run_id)
     artifact = inventory.get(f"{RESULT_ARTIFACT}-attempt-{run['run_attempt']}") or inventory.get(RESULT_ARTIFACT)
     if artifact is None or artifact.get("expired") is not False:

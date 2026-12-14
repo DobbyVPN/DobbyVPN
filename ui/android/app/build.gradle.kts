@@ -93,7 +93,7 @@ android {
     namespace = "com.dobby.vpn"
     compileSdk {
         version = release(37) {
-            minorApiLevel = 0
+            minorApiLevel = 1
         }
     }
     ndkVersion = pinnedAndroidNdkVersion
@@ -320,6 +320,8 @@ val stripGoJniLibsRelease by tasks.registering {
     val strippedDirectory = layout.buildDirectory.dir("generated/go-libs-stripped/release")
     val symbolsDirectory = layout.buildDirectory.dir("generated/go-symbols/release")
     dependsOn(backendTasks.filter { it.name.startsWith("buildGoBackend_release_") })
+    val symbolManifest = repoRoot.resolve(".github/scripts/release/symbol_manifest.py")
+    inputs.file(symbolManifest).withPathSensitivity(PathSensitivity.RELATIVE)
     doLast {
         val strip = ndkStripBinary.get()
         val readelf = ndkReadelfBinary.get()
@@ -342,6 +344,15 @@ val stripGoJniLibsRelease by tasks.registering {
                 "${strip.name} failed for ${lib.name}: $stripOutput"
             }
             lib.copyTo(symbols, overwrite = true)
+            // A linker ID can include discarded DWARF. Derive the paired ID
+            // from the shipped content so F-Droid gets the same ELF bytes.
+            val identityProcess = ProcessBuilder(
+                "python3", symbolManifest.absolutePath, "normalize-android-build-id",
+                "--stripped", stripped.absolutePath, "--symbols", symbols.absolutePath,
+            ).inheritIO().start()
+            check(identityProcess.waitFor() == 0) {
+                "Android build ID normalization failed for ${lib.name}"
+            }
             val kept = sections(readelf, symbols)
             val shipped = sections(readelf, stripped)
             val keptIds = buildId(readelf, symbols)
@@ -438,7 +449,7 @@ dependencies {
     implementation(project(":presentation"))
     implementation("androidx.core:core-ktx:1.19.1")
     implementation("androidx.activity:activity-compose:1.10.1")
-    implementation(platform("androidx.compose:compose-bom:2026.09.00"))
+    implementation(platform("androidx.compose:compose-bom:2026.12.00"))
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")

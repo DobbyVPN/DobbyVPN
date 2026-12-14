@@ -733,6 +733,7 @@ internal data class ScreenState(
     val loadError: String = "",
     val canPaste: Boolean = false,
     val busy: Boolean = false,
+    val waitingForVpnPermission: Boolean = false,
     val error: String = "",
     val logs: List<LogEntry> = emptyList(),
     val clearRevision: Int = 0,
@@ -768,6 +769,8 @@ internal class SessionController(
         source = restoredSourceEditorState?.getString(SOURCE_TEXT).orEmpty(),
         sourceDirty = restoredSourceEditorState?.getBoolean(SOURCE_DIRTY) == true,
         loadError = DiagnosticRedaction.redact(restoredSourceEditorState?.getString(SOURCE_LOAD_ERROR).orEmpty()),
+        busy = restoredConsent != null,
+        waitingForVpnPermission = restoredConsent?.granted == false,
     ))
         private set
 
@@ -797,8 +800,13 @@ internal class SessionController(
     private var preparation: NativeVpnBridge.Preparation? = null
     /** A user-initiated cancel ends a resumed request; recreation (close) and a new preparation keep it. */
     private fun cancelPreparation(keepRecovery: Boolean = false) {
+        val pending = permissionTarget != null || consentRecovery.pending != null
         if (!keepRecovery) consentRecovery.cancel()
         preparation?.cancel(); preparation = null; consentRecovery.dialogClosed()
+        state = state.copy(
+            waitingForVpnPermission = false,
+            busy = if (!keepRecovery && pending) false else state.busy,
+        )
     }
     private val worker = Executors.newSingleThreadScheduledExecutor()
     private val logWorker = Executors.newSingleThreadScheduledExecutor()
@@ -881,7 +889,6 @@ internal class SessionController(
             sourceLoads.isAlreadyAccepted(source, latest.configured, latest.sourceUrl)
         selectionAdmission.sourceChanged { sourceLoads.change(source, trigger, valid, alreadyAccepted) }
         if (alreadyAccepted) {
-            if (permissionTarget != null) state = state.copy(busy = false)
             permissionTarget = null
             state = state.copy(
                 source = source,
@@ -892,7 +899,6 @@ internal class SessionController(
             )
             return
         }
-        if (permissionTarget != null) state = state.copy(busy = false)
         permissionTarget = null
         AppInUse.claim { state = state.copy(source = value, sourceDirty = true, error = "", loadError = "") }
     }
@@ -1031,6 +1037,7 @@ internal class SessionController(
     val status: String get() {
         val session = state.session
         return when {
+            state.waitingForVpnPermission -> "Waiting for VPN permission"
             session.recovering -> "Reconnecting"
             state.error.isNotEmpty() -> "Error"
             session.state == "CONNECTED" -> "Connected"
@@ -1048,6 +1055,7 @@ internal class SessionController(
     private val connected get() = state.session.primaryAction == "STOP"
 
     val mainActionTitle: String get() = when {
+        state.waitingForVpnPermission -> "Waiting for VPN permission…"
         isProtectedFailure -> if (state.busy) "Retrying…" else "Retry"
         !connected -> if (state.busy) "Connecting…" else "Auto connect"
         state.session.state == "CONNECTED" && state.session.pendingTarget == null -> "Disconnect"
@@ -1209,9 +1217,9 @@ internal class SessionController(
                 }
                 NativeVpnBridge.PreparationResult.PermissionRequired -> {
                     consentRecovery.handoffComplete()
-                    state = state.copy(busy = false, error = "Approve the Android VPN permission to connect")
+                    state = state.copy(busy = true, waitingForVpnPermission = true, error = "")
                 }
-                NativeVpnBridge.PreparationResult.Cancelled -> { consentRecovery.handoffComplete(); selectionAdmission.invalidate(target); preparation = null; permissionTarget = null; state = state.copy(busy = false) }
+                NativeVpnBridge.PreparationResult.Cancelled -> { consentRecovery.handoffComplete(); selectionAdmission.invalidate(target); preparation = null; permissionTarget = null; state = state.copy(busy = false, waitingForVpnPermission = false) }
                 NativeVpnBridge.PreparationResult.PermissionDenied -> {
                     preparation = null
                     continuePermission(false)
@@ -1240,9 +1248,15 @@ internal class SessionController(
     )
 
     /** Continues the connection saved by a previous Activity instance, or reports a refusal. */
-    fun consentReturned(granted: Boolean) = consentRecovery.result(granted)
+    fun consentReturned(granted: Boolean) {
+        state = state.copy(waitingForVpnPermission = false)
+        consentRecovery.result(granted)
+    }
 
-    fun consentLaunched() = consentRecovery.dialogLaunched()
+    fun consentLaunched() {
+        consentRecovery.dialogLaunched()
+        state = state.copy(busy = true, waitingForVpnPermission = true, error = "")
+    }
 
     /**
      * The recovery state stays saved until the start command was issued (or the attempt ended),
@@ -1256,6 +1270,8 @@ internal class SessionController(
             report("VPN connection was not started. Try again")
             return
         }
+        // Release restored admission only within this synchronous transition to a new preparation.
+        state = state.copy(busy = false, waitingForVpnPermission = false)
         if (intent.retry) {
             if (!retryActionEnabled) { consentRecovery.handoffComplete(); report("VPN connection was not started. Try again"); return }
             retry()
@@ -1270,6 +1286,7 @@ internal class SessionController(
 
     private fun continuePermission(granted: Boolean) {
         val target = permissionTarget ?: return
+        state = state.copy(waitingForVpnPermission = false)
         // One step for the tile: the pending consent takes over before the permission target is cleared.
         AppInUse.claim {
             if (granted) consentRecovery.hold(pendingOf(target))
@@ -1694,7 +1711,7 @@ internal class SessionController(
         NativeVpnBridge.recordDiagnostic(activity, "ui.failure", message, failure)
         post {
             dismissedErrors = dismissedErrors - message
-            state = state.copy(busy = false, error = message)
+            state = state.copy(busy = false, waitingForVpnPermission = false, error = message)
         }
     }
 }
