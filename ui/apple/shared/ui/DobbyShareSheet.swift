@@ -248,9 +248,9 @@ final class DobbyLogTextView: UITextView, UIGestureRecognizerDelegate {
 
     func updateTailLayout(isFollowing: Bool) {
         let extensionBudget = max(0, footerClearance - 1)
-        // Recover 8 more pixels than the approved spacing on a 3× display.
+        // Leave one more pixel of separation than the 19 px capture at 3×.
         // Leave the final TextKit line allocation intact.
-        let recovery: CGFloat = 89.0 / 3.0
+        let recovery: CGFloat = 88.0 / 3.0
         var bottomInset: CGFloat = 0
         var availableExtension: CGFloat = 0
         if extensionBudget > 0, textStorage.length > 1 {
