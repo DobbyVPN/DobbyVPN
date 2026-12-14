@@ -43,9 +43,18 @@ struct DobbyUploadNotices: View {
     @ViewBuilder
     private var errorNotice: some View {
         if !model.uploadError.isEmpty {
+#if os(iOS)
+            let message = model.uploadError
+#endif
             DobbyLogNotice(style: .failure, alignment: showNoticeStartsFirst ? .top : .center) {
                 uploadErrorText
             } actions: {
+#if os(iOS)
+                DobbyLogNoticeCopyButton(label: "Copy upload error", id: "logs.upload.error.copy",
+                                         copy: { copy(message) },
+                                         announce: { announce("Upload error copied") })
+                    .id(message)
+#endif
                 DobbyLogNoticeButton(symbol: "xmark", label: "Close upload error",
                                      id: "logs.upload.error.close", action: model.dismissUploadError)
             }
@@ -241,22 +250,12 @@ private struct DobbyScrollableUploadError: View {
             }
             .overlay(alignment: .topLeading) {
                 if canScroll {
-                    ScrollView(.vertical, showsIndicators: false) {
+                    ScrollView(.vertical) {
                         text.fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 } else {
                     cappedText
-                }
-            }
-            .padding(.trailing, pt(14))
-            .overlay(alignment: .trailing) {
-                if canScroll {
-                    Image(systemName: "arrow.up.and.down")
-                        .font(.system(size: pt(10), weight: .semibold))
-                        .padding(.trailing, pt(4))
-                        .accessibilityHidden(true)
-                        .allowsHitTesting(false)
                 }
             }
             .onPreferenceChange(UploadErrorTextHeightsKey.self) { heights = $0 }
