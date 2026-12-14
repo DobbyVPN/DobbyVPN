@@ -96,6 +96,7 @@ public struct DobbyRootView: View {
     @State private var logBottomRowsHeight: CGFloat = 0
 #if os(iOS)
     @State private var logActionsHeight: CGFloat = 0
+    @State private var logTailExtension: CGFloat = 0
     @State private var uploadLayoutSpace = UploadLayoutSpace()
 #endif
 
@@ -455,10 +456,13 @@ public struct DobbyRootView: View {
                     .accessibilityIdentifier("logs.actions.viewport")
                     .onPreferenceChange(LogActionsHeight.self) { logActionsHeight = $0 }
                     DobbyLogView(entries: model.logEntries, clear: model.clearRevision,
+                                 footerClearance: sizeCategory == .large ? pt(8) + footerOffset : 0,
+                                 onTailExtensionChange: { logTailExtension = $0 },
                                  onShowMenu: { showingLogMenu.toggle() }, onClear: model.clearLogs)
                         .accessibilityIdentifier("Connection logs")
                         .accessibilityFocused($logsFocused)
                         .frame(minHeight: pt(60), maxHeight: .infinity)
+                        .padding(.bottom, sizeCategory == .large ? -logTailExtension : 0)
                 }
             }
             .frame(minHeight: pt(60))

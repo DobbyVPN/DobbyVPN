@@ -95,6 +95,9 @@ final class DobbyLogTextView: UITextView, UIGestureRecognizerDelegate {
     var onShowMenu: () -> Void = {}
     var onClear: () -> Void = {}
     var onAccessibilityScroll: () -> Void = {}
+    var footerClearance: CGFloat = 0
+    var onTailExtensionChange: (CGFloat) -> Void = { _ in }
+    private var requestedTailExtension: CGFloat = 0
     var preservesReadingPosition = false
     private(set) var isRestoringReadingPosition = false
     private(set) var readingPositionRestoreCount = 0
@@ -243,6 +246,46 @@ final class DobbyLogTextView: UITextView, UIGestureRecognizerDelegate {
         return true
     }
 
+    func updateTailLayout(isFollowing: Bool) {
+        let extensionBudget = max(0, footerClearance - 1)
+        // The reference needs 81 px of recovery on a 3× display. The first
+        // part comes from the space above the controls, the rest from the
+        // empty TextKit area below the final line.
+        let recovery: CGFloat = 27
+        var bottomInset: CGFloat = 0
+        var availableExtension: CGFloat = 0
+        if extensionBudget > 0, textStorage.length > 1 {
+            layoutManager.ensureLayout(for: textContainer)
+            // Exclude the last record delimiter, without altering text storage.
+            let glyph = layoutManager.glyphIndexForCharacter(at: textStorage.length - 2)
+            let line = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+            let lineBottom = textContainerInset.top + line.maxY
+            let blankTail = max(0, contentSize.height - lineBottom)
+            let requestedTrim = max(0, recovery - extensionBudget)
+            // Preserve a margin under the complete final line allocation,
+            // including descenders. A journal that fits stays unchanged.
+            if blankTail >= requestedTrim + 1,
+               contentSize.height - requestedTrim > bounds.height - requestedTailExtension + extensionBudget + 1 {
+                bottomInset = -requestedTrim
+                availableExtension = extensionBudget
+            }
+        }
+        if abs(contentInset.bottom - bottomInset) > 0.5 {
+            var insets = contentInset
+            insets.bottom = bottomInset
+            contentInset = insets
+        }
+        let viewportBottom = contentOffset.y + bounds.height - adjustedContentInset.bottom
+        let isAtEnd = viewportBottom >= contentSize.height - 1
+        let extensionHeight = isFollowing && isAtEnd ? availableExtension : 0
+        guard requestedTailExtension != extensionHeight else { return }
+        requestedTailExtension = extensionHeight
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.requestedTailExtension == extensionHeight else { return }
+            self.onTailExtensionChange(extensionHeight)
+        }
+    }
+
     func restoreScrollExtent(to height: CGFloat) {
         guard height.isFinite, height > contentSize.height + 1 else { return }
         contentSize = CGSize(width: contentSize.width, height: height)
@@ -287,6 +330,8 @@ final class DobbyLogTextView: UITextView, UIGestureRecognizerDelegate {
 struct DobbyLogView: UIViewRepresentable {
     let entries: [DobbyLogEntry]
     let clear: Int
+    var footerClearance: CGFloat = 0
+    var onTailExtensionChange: (CGFloat) -> Void = { _ in }
     var onShowMenu: () -> Void = {}
     let onClear: () -> Void
 
@@ -313,6 +358,8 @@ struct DobbyLogView: UIViewRepresentable {
         if let logView = view as? DobbyLogTextView {
             logView.onShowMenu = onShowMenu
             logView.onClear = onClear
+            logView.footerClearance = footerClearance
+            logView.onTailExtensionChange = onTailExtensionChange
             logView.onAccessibilityScroll = { [weak coordinator, weak logView] in
                 guard let logView else { return }
                 coordinator?.updateFollowingState(for: logView)
@@ -349,6 +396,7 @@ struct DobbyLogView: UIViewRepresentable {
             // Keep the captured offset unless layoutSubviews already restored a newer character anchor.
             view.setContentOffset(offset, animated: false)
         }
+        (view as? DobbyLogTextView)?.updateTailLayout(isFollowing: coordinator.followingState.isFollowing)
         coordinator.lastClear = clear
         coordinator.updating = false
     }
@@ -402,6 +450,7 @@ struct DobbyLogView: UIViewRepresentable {
             logView.updateFollowingAccessibilityHint(isFollowing: followingState.isFollowing)
             if resumedFollowing { displayLatestEntries(in: logView) }
             if !followingState.isFollowing { logView.captureReadingPosition() }
+            logView.updateTailLayout(isFollowing: followingState.isFollowing)
         }
 
         private func displayLatestEntries(in logView: DobbyLogTextView) {
