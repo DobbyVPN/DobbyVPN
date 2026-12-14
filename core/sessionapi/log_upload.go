@@ -42,13 +42,13 @@ func (m *Manager) PrepareLogUpload(_ context.Context, _, digest string, archiveB
 	defer s.mu.Unlock()
 	// The messages below are shown to the user as they are.
 	if s.loaded.digest == "" {
-		return LogUploadPreparation{}, failure(FailureNotConfigured, "The VPN service hasn't loaded the configuration yet, so logs weren't uploaded. Try again later, or export logs to share them.")
+		return LogUploadPreparation{}, failure(FailureNotConfigured, "The VPN service hasn't loaded the configuration yet, so logs weren't uploaded. Try again later, or use Send over… to share them.")
 	}
 	if digest != s.loaded.digest {
 		return LogUploadPreparation{}, failure(FailureConflict, "The configuration changed while logs were being prepared. Try again.")
 	}
 	if s.logsEndpoint == "" {
-		return LogUploadPreparation{}, failure(FailureConflict, "Log upload isn't available for this configuration. Export logs to share them.")
+		return LogUploadPreparation{}, failure(FailureConflict, "Log upload isn't available for this configuration. Use Send over… to share them.")
 	}
 	if err = validateLogsEndpoint(s.logsEndpoint); err != nil {
 		return LogUploadPreparation{}, failure(FailureInternal, "accepted log endpoint is invalid")

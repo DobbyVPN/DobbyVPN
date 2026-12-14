@@ -1,6 +1,7 @@
 import SwiftUI
 #if os(iOS)
 import UIKit
+import UniformTypeIdentifiers
 #elseif os(macOS)
 import AppKit
 #endif
@@ -92,6 +93,7 @@ public struct DobbyRootView: View {
     @State private var showingLogMenu = false
     @State private var rowHeight: CGFloat = 0
     @State private var errorDetailHeight: CGFloat = 240
+    @State private var logBottomRowsHeight: CGFloat = 0
 #if os(iOS)
     @State private var logActionsHeight: CGFloat = 0
 #endif
@@ -123,7 +125,7 @@ public struct DobbyRootView: View {
                     publicIPLine
                     reconnectLine(identifier: "connection.reconnect")
                     connections
-                        .frame(minHeight: pt(72), maxHeight: trayHeight(geometry.size.height))
+                        .frame(minHeight: pt(72), maxHeight: trayHeight(geometry.size.height - logBottomRowsHeight))
                         .padding(.top, pt(8))
                 }
                 .padding(.horizontal, pt(12))
@@ -198,6 +200,8 @@ public struct DobbyRootView: View {
     }
 
     /// Four connections when there is room; on short screens the logs keep a quarter of the height.
+    /// The log buttons and the version line come out of the tray's budget, so at large text the
+    /// tray gives way before the log does.
     private func trayHeight(_ height: CGFloat) -> CGFloat {
         let fourRows = 4 * max(rowHeight, pt(56)) + 5 * pt(8)
         return min(max(height - pt(180) - height / 4, pt(72)), fourRows)
@@ -391,35 +395,27 @@ public struct DobbyRootView: View {
             Rectangle().fill(Color.ink).frame(height: 1.5)
 #if os(iOS)
             if showingLogMenu {
-                VStack(spacing: 4) {
-                    if model.snapshot.logsUploadAvailable {
-                        Button { showingLogMenu = false; model.startLogsUpload() } label: {
-                            Text("Upload logs").frame(maxWidth: .infinity).contentShape(Rectangle())
-                        }
-                            .accessibilityIdentifier("logs.upload")
-                            .disabled(!model.uploadStatus.isEmpty)
-                    }
-                    HStack {
-                        Button("Clear") { showingLogMenu = false; model.clearLogs() }.accessibilityIdentifier("logs.clear")
-                        Spacer()
-                        Button("Send logs") { showingLogMenu = false; sendLogs() }.accessibilityIdentifier("logs.share")
-                    }
-                }.padding().background(Color.surface)
+                // Send over… and Upload are buttons under the log; the double-tap panel holds only Clear.
+                Button("Clear") { showingLogMenu = false; model.clearLogs() }
+                    .accessibilityIdentifier("logs.clear")
+                    .frame(maxWidth: .infinity)
+                    .padding()
+                    .background(Color.surface)
             }
             GeometryReader { geometry in
                 VStack(spacing: 0) {
-                    // Upload progress and errors can grow with Dynamic Type.
-                    // Scroll it within the space left after reserving real log
+                    // The upload result and errors can grow with Dynamic Type.
+                    // Scroll them within the space left after reserving real log
                     // content, rather than pushing the connection controls off screen.
                     ScrollView {
-                        DobbyUploadLines(model: model, copy: copyUploadReference).background(GeometryReader { content in
+                        DobbyUploadNotices(model: model, copy: copyUploadReference, announce: announce).background(GeometryReader { content in
                             Color.clear.preference(key: LogActionsHeight.self, value: content.size.height)
                         })
                     }
                     .frame(height: min(logActionsHeight, max(0, geometry.size.height - pt(60))))
                     .accessibilityIdentifier("logs.actions.viewport")
                     .onPreferenceChange(LogActionsHeight.self) { logActionsHeight = $0 }
-                    DobbyLogView(entries: model.logEntries, clear: model.clearRevision, onSendLogs: sendLogs,
+                    DobbyLogView(entries: model.logEntries, clear: model.clearRevision,
                                  onShowMenu: { showingLogMenu.toggle() }, onClear: model.clearLogs)
                         .accessibilityIdentifier("Connection logs")
                         .accessibilityFocused($logsFocused)
@@ -428,26 +424,79 @@ public struct DobbyRootView: View {
             }
             .frame(minHeight: pt(60))
 #else
-            DobbyUploadLines(model: model, copy: copyUploadReference)
+            DobbyUploadNotices(model: model, copy: copyUploadReference, announce: announce)
             DobbyLogView(
                 entries: model.logEntries, following: $followingLogs, clear: model.clearRevision,
-                interactive: !showingError, onSendLogs: sendLogs,
-                onUploadLogs: model.snapshot.logsUploadAvailable ? { model.startLogsUpload() } : nil,
+                interactive: !showingError,
                 onClear: { followingLogs = true; model.clearLogs() }
             )
             .accessibilityIdentifier("Connection logs")
             .accessibilityFocused($logsFocused)
 #endif
+            VStack(spacing: 0) {
+                logButtons
+                buildLine
+            }
+            .background(GeometryReader { rows in
+                Color.clear.preference(key: LogBottomRowsHeight.self, value: rows.size.height)
+            })
+            .onPreferenceChange(LogBottomRowsHeight.self) { logBottomRowsHeight = $0 }
         }
         .background(Color.surface.ignoresSafeArea(edges: .bottom))
     }
 
-    private func copyUploadReference(_ text: String) {
+    /// Send over… and, when the configuration allows it, Upload: one row under the log.
+    /// Upload is hidden rather than disabled when it is not allowed.
+    private var logButtons: some View {
+        HStack(spacing: pt(8)) {
+            DobbyLogButton(title: "Send over…", symbol: "square.and.arrow.up",
+                           label: "Send logs over…", id: "logs.share", action: sendLogs)
+            if model.snapshot.logsUploadAvailable {
+                DobbyLogButton(title: model.uploading ? "Uploading…" : "Upload", symbol: "icloud.and.arrow.up",
+                               label: model.uploading ? "Uploading logs" : "Upload logs",
+                               id: "logs.upload", uploading: model.uploading, action: model.startLogsUpload)
+            }
+        }
+        .padding(.top, pt(8))
+        .padding(.horizontal, pt(12))
+    }
+
+    /// The last line on screen: "doBBYVPN <version> · <commit>", not selectable.
+    private var buildLine: some View {
+        Text(model.buildLine)
+            .dobbyFont(12)
+            .foregroundColor(.muted)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, pt(8))
+            .padding(.top, pt(5))
+#if os(macOS)
+            .padding(.bottom, pt(6))
+#endif
+            .accessibilityIdentifier("app.version")
+    }
+
+    private func copyUploadReference(_ text: String) -> Bool {
 #if os(iOS)
-        UIPasteboard.general.string = text
+        let pasteboard = UIPasteboard.general
+        let textType = UTType.utf8PlainText.identifier
+        let confirmationType = "org.dobbyvpn.upload-reference-copy"
+        let confirmation = Data(UUID().uuidString.utf8)
+        let previous = pasteboard.changeCount
+        // Confirm only this write, without reading any other text on the pasteboard.
+        pasteboard.setItems([[textType: text, confirmationType: confirmation]], options: [:])
+        let written = pasteboard.changeCount
+        let first = IndexSet(integer: 0)
+        return written != previous
+            && pasteboard.contains(pasteboardTypes: [textType], inItemSet: first)
+            && pasteboard.contains(pasteboardTypes: [confirmationType], inItemSet: first)
+            && pasteboard.data(forPasteboardType: confirmationType, inItemSet: first) == [confirmation]
+            && pasteboard.changeCount == written
 #else
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        return pasteboard.setString(text, forType: .string)
 #endif
     }
 
@@ -665,6 +714,11 @@ private struct PlainPasteButton: View {
     }
 }
 
+private struct LogBottomRowsHeight: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
 #if os(iOS)
 private struct LogActionsHeight: PreferenceKey {
     static var defaultValue: CGFloat = 0
@@ -736,89 +790,6 @@ private struct DobbyPermissionNotice: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(identifier)
-    }
-}
-
-/// "Uploading logs…", "Uploaded: <number>" with Copy and Close, or the upload
-/// failure with Close: one line above the logs in the app's text style. Nothing
-/// covers the screen; the logs and the main buttons stay usable.
-private struct DobbyUploadLines: View {
-    @ObservedObject var model: DobbySessionViewModel
-    let copy: (String) -> Void
-
-    var body: some View {
-        VStack(spacing: 0) {
-            if !model.uploadError.isEmpty {
-                DobbyLogActionLine(text: model.uploadError, textID: "logs.upload.error", actions: [
-                    .init(title: "Close", label: "Close upload error", id: "logs.upload.error.close", perform: model.dismissUploadError),
-                ])
-            }
-            if let result = model.uploadResult {
-                DobbyLogActionLine(text: "Uploaded: \(result.reference)", textID: "logs.upload.result", actions: [
-                    .init(title: "Copy", label: "Copy upload number", id: "logs.upload.copy") { copy(result.reference) },
-                    .init(title: "Close", label: "Close upload result", id: "logs.upload.close", perform: model.closeUploadResult),
-                ])
-            }
-            if !model.uploadStatus.isEmpty {
-                DobbyLogActionLine(text: model.uploadStatus, textID: "logs.upload.status")
-            }
-        }
-        .frame(maxWidth: .infinity)
-    }
-}
-
-/// One upload line above the logs: the text, then its underlined actions. At
-/// accessibility text sizes the text wraps and the actions move below it.
-private struct DobbyLogActionLine: View {
-    struct Action {
-        let title: String
-        let label: String
-        let id: String
-        let perform: () -> Void
-    }
-
-    @Environment(\.sizeCategory) private var sizeCategory
-    let text: String
-    let textID: String
-    var actions: [Action] = []
-
-    var body: some View {
-        Group {
-            if sizeCategory.isAccessibilityCategory {
-                VStack(alignment: .leading, spacing: pt(6)) {
-                    label
-                    HStack(spacing: pt(16)) { buttons }
-                }
-            } else {
-                HStack(alignment: .firstTextBaseline, spacing: pt(10)) {
-                    label
-                    buttons
-                }
-            }
-        }
-        .padding(.horizontal, pt(12))
-        .padding(.vertical, pt(8))
-        .accessibilityElement(children: .contain)
-    }
-
-    private var label: some View {
-        Text(text)
-            .dobbyFont(13)
-            .foregroundColor(.ink)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .fixedSize(horizontal: false, vertical: true)
-            .accessibilityIdentifier(textID)
-    }
-
-    private var buttons: some View {
-        ForEach(actions, id: \.id) { action in
-            Button(action: action.perform) {
-                Text(action.title).underline().dobbyFont(12, .semibold).foregroundColor(.ink)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(action.label)
-            .accessibilityIdentifier(action.id)
-        }
     }
 }
 

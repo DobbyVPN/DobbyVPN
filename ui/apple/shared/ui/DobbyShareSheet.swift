@@ -92,7 +92,6 @@ final class DobbyMacSharePresenter: NSObject, @preconcurrency NSSharingServicePi
 
 #if os(iOS)
 final class DobbyLogTextView: UITextView, UIGestureRecognizerDelegate {
-    var onSendLogs: () -> Void = {}
     var onShowMenu: () -> Void = {}
     var onClear: () -> Void = {}
     var onAccessibilityScroll: () -> Void = {}
@@ -123,9 +122,9 @@ final class DobbyLogTextView: UITextView, UIGestureRecognizerDelegate {
         doubleTap.numberOfTapsRequired = 2
         doubleTap.delegate = self
         addGestureRecognizer(doubleTap)
+        // Send over… and Upload are buttons under the log, so VoiceOver keeps only the log's own actions.
         accessibilityCustomActions = [
             UIAccessibilityCustomAction(name: "Show log actions") { [weak self] _ in self?.onShowMenu(); return true },
-            UIAccessibilityCustomAction(name: "Send logs") { [weak self] _ in self?.onSendLogs(); return true },
             UIAccessibilityCustomAction(name: "Clear") { [weak self] _ in self?.onClear(); return true },
         ]
     }
@@ -288,7 +287,6 @@ final class DobbyLogTextView: UITextView, UIGestureRecognizerDelegate {
 struct DobbyLogView: UIViewRepresentable {
     let entries: [DobbyLogEntry]
     let clear: Int
-    let onSendLogs: () -> Void
     var onShowMenu: () -> Void = {}
     let onClear: () -> Void
 
@@ -313,7 +311,6 @@ struct DobbyLogView: UIViewRepresentable {
     func updateUIView(_ view: UITextView, context: Context) {
         let coordinator = context.coordinator
         if let logView = view as? DobbyLogTextView {
-            logView.onSendLogs = onSendLogs
             logView.onShowMenu = onShowMenu
             logView.onClear = onClear
             logView.onAccessibilityScroll = { [weak coordinator, weak logView] in
@@ -473,8 +470,6 @@ struct DobbyLogView: NSViewRepresentable {
     let clear: Int
     /// Off while a popup covers the logs, so the text cursor does not show through it.
     let interactive: Bool
-    let onSendLogs: () -> Void
-    var onUploadLogs: (() -> Void)? = nil
     let onClear: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -541,8 +536,6 @@ struct DobbyLogView: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let view = scroll.documentView as? DobbyLogTextView else { return }
         let coordinator = context.coordinator
-        view.onSendLogs = onSendLogs
-        view.onUploadLogs = onUploadLogs
         view.onClear = { [weak coordinator] in
             coordinator?.resetForClear()
             onClear()
@@ -815,13 +808,13 @@ private let logTimeFormat: DateFormatter = {
 
 let logDisplayEntryLimit = 200
 let logDisplayScalarLimit = 32_768
-let logDisplayTruncationMarker = "\n[Display truncated; the complete record stays in the log files and in Send logs.]"
+let logDisplayTruncationMarker = "\n[Display truncated; the complete record stays in the log files and in Send over….]"
 
 /// The records the log view draws: at most `logDisplayEntryLimit` records and
 /// `logDisplayScalarLimit` message scalars. A newest record longer than the whole
 /// budget is cut on a Character boundary inside the budget and marked. The stored
 /// record and the files are untouched; the full history stays in the log files
-/// and in the `Send logs` export.
+/// and in the `Send over…` export.
 func logDisplayEntries(_ entries: [DobbyLogEntry]) -> [DobbyLogEntry] {
     var kept = Array(entries.suffix(logDisplayEntryLimit))
     var scalars = kept.reduce(0) { $0 + $1.message.unicodeScalars.count }

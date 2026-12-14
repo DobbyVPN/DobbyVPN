@@ -47,7 +47,7 @@ struct SystemSessionDebounceScheduler: DobbySessionDebounceScheduling {
 }
 
 @MainActor
-final class DobbyErrorCopyConfirmation: ObservableObject {
+final class DobbyCopyConfirmation: ObservableObject {
     @Published private(set) var isCopied = false
     private let scheduler: any DobbySessionDebounceScheduling
     private var resetWork: (any DobbySessionScheduledWork)?
@@ -59,6 +59,19 @@ final class DobbyErrorCopyConfirmation: ObservableObject {
 
     func observe(_ observation: ErrorCopyObservation) {
         guard observation.phase == "completed", observation.accepted != false else { return }
+        show()
+    }
+
+    func performCopy(_ write: () -> Bool, announce: () -> Void) {
+        guard write() else {
+            reset()
+            return
+        }
+        show()
+        announce()
+    }
+
+    private func show() {
         resetWork?.cancel()
         revision &+= 1
         let currentRevision = revision
@@ -78,6 +91,8 @@ final class DobbyErrorCopyConfirmation: ObservableObject {
     }
 }
 
+typealias DobbyErrorCopyConfirmation = DobbyCopyConfirmation
+
 public enum DobbyProfileStatus: String {
     case connecting, connected, reconnecting, stopping, failed
 }
@@ -96,7 +111,8 @@ public final class DobbySessionViewModel: ObservableObject {
     @Published var clearRevision = 0
     @Published public private(set) var logsError = ""
     @Published public private(set) var exportingLogs = false
-    @Published var uploadStatus = ""
+    /// While true the Upload button reads "Uploading…" and is disabled.
+    @Published private(set) var uploading = false
     @Published var uploadError = ""
     @Published var uploadResult: DobbyUploadReference?
     var announcedUploadReference = ""
@@ -674,7 +690,7 @@ extension DobbySessionViewModel {
         let writeError = diagnosticWriteError
         uploadError = ""
         uploadResult = nil
-        uploadStatus = "Uploading logs…"
+        uploading = true
         uploadTask = Task { [weak self] in
             guard let self else { return }
             var directory: DobbyUploadDirectory?
@@ -688,7 +704,7 @@ extension DobbySessionViewModel {
                     }
                 }
                 self.uploadTask = nil
-                self.uploadStatus = ""
+                self.uploading = false
             }
             do {
                 let dir = try DobbyUploadDirectory()
@@ -729,7 +745,7 @@ extension DobbySessionViewModel {
                 // after a lost response the logs may already be on the server.
                 self.recordError("Log upload failed: \(error.localizedDescription)")
                 self.uploadError = (error as? DobbyUploadRefusal)?.message
-                    ?? "Log upload didn't finish. Try again, or export logs to share them."
+                    ?? "Log upload didn't finish. Try again, or use Send over… to share them."
             }
         }
     }
