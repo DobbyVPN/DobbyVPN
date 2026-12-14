@@ -79,6 +79,18 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        try
+        {
+            // Local builds publish beside the EXE. The installer keeps the icon in the sibling app directory.
+            var icon = Path.Combine(AppContext.BaseDirectory, "app.ico");
+            if (!File.Exists(icon)) icon = Path.GetFullPath("../app/app.ico", AppContext.BaseDirectory);
+            AppWindow.SetIcon(icon);
+        }
+        catch (Exception error)
+        {
+            // An unavailable or damaged icon must not prevent activation.
+            _diagnostics.Record(error.GetType().Name, "window.icon");
+        }
         _failureLayoutTimer = DispatcherQueue.CreateTimer();
         _failureLayoutTimer.Interval = TimeSpan.FromSeconds(1);
         _failureLayoutTimer.IsRepeating = false;
