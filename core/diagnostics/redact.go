@@ -14,6 +14,8 @@ import (
 // persisted log text. Ports and protocols are kept.
 const redacted = "[redacted]"
 
+const diagnosticEventKey = "event"
+
 // Patterns are applied in order: URLs first (they embed hosts), then bracketed
 // and unbracketed IPv6 (colon tokens are validated as addresses, not counted),
 // MAC addresses, dotted IPv4, then dotted names.
@@ -106,24 +108,30 @@ func redactDottedName(token string) string {
 
 // redactRecord preserves untouched records and producer envelope identifiers.
 func redactRecord(record []byte) []byte {
-	if utf8.Valid(record) {
-		decoder := json.NewDecoder(bytes.NewReader(record))
-		decoder.UseNumber()
-		var value any
-		if decoder.Decode(&value) == nil && decoder.Decode(new(any)) == io.EOF {
-			value, changed := redactRecordValue(value, true)
-			if !changed {
-				return record
-			}
-			var buffer bytes.Buffer
-			encoder := json.NewEncoder(&buffer)
-			encoder.SetEscapeHTML(false)
-			// Decoded JSON consists only of values supported by the encoder.
-			if encoder.Encode(value) == nil {
-				return bytes.TrimSuffix(buffer.Bytes(), []byte("\n"))
-			}
-		}
+	if !utf8.Valid(record) {
+		return redactRawRecord(record)
 	}
+	decoder := json.NewDecoder(bytes.NewReader(record))
+	decoder.UseNumber()
+	var value any
+	if decoder.Decode(&value) != nil || decoder.Decode(new(any)) != io.EOF {
+		return redactRawRecord(record)
+	}
+	redactedValue, changed := redactRecordValue(value, true)
+	if !changed {
+		return record
+	}
+	var buffer bytes.Buffer
+	encoder := json.NewEncoder(&buffer)
+	encoder.SetEscapeHTML(false)
+	// Decoded JSON consists only of values supported by the encoder.
+	if encoder.Encode(redactedValue) != nil {
+		return redactRawRecord(record)
+	}
+	return bytes.TrimSuffix(buffer.Bytes(), []byte("\n"))
+}
+
+func redactRawRecord(record []byte) []byte {
 	text := string(record)
 	if redacted := RedactText(text); redacted != text {
 		return []byte(redacted)
@@ -139,7 +147,7 @@ func redactRecordValue(value any, root bool) (any, bool) {
 		return redacted, redacted != typed
 	case map[string]any:
 		for key, child := range typed {
-			if root && (key == "schema" || key == "event" || key == "category") {
+			if root && (key == "schema" || key == diagnosticEventKey || key == "category") {
 				continue
 			}
 			replacement, childChanged := redactRecordValue(child, false)
