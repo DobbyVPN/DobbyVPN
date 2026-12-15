@@ -17,6 +17,7 @@ struct IOSNativeVPN {
         try session.sendProviderMessage(data, responseHandler: response)
     }
     var messageTimeout = IOSProviderTiming.appMessageTimeout
+    var networkAvailable: () -> Bool? = { IOSNetworkAvailability.shared.available }
 }
 
 /// Response codes for a containing app whose VPN profile is missing or was refused.
@@ -30,6 +31,7 @@ public enum IOSVPNSetupCode {
 
 private enum ProviderReadiness {
     case ready
+    case offline
     case notSetUp(String)
     case setupFailed(String)
     case failed(String)
@@ -90,6 +92,7 @@ public final class VpnManagerImpl: NSObject {
     )
     private let diagnosticSampler = IOSCommandLogSampler()
     private var observer: NSObjectProtocol?
+    private var networkObserver: NSObjectProtocol?
 
     override public convenience init() {
         self.init(native: IOSNativeVPN())
@@ -121,6 +124,15 @@ public final class VpnManagerImpl: NSObject {
                     "raw=\(connection.status.rawValue)"
             )
         }
+        networkObserver = NotificationCenter.default.addObserver(
+            forName: IOSNetworkAvailability.didChange, object: nil, queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.condition.lock()
+            if self.native.networkAvailable() == true { self.snapshotReadinessFailureCooldown.clear() }
+            self.condition.broadcast()
+            self.condition.unlock()
+        }
     }
 
     private func observeDisconnect(_ connection: NEVPNConnection, status: NEVPNStatus) {
@@ -139,6 +151,7 @@ public final class VpnManagerImpl: NSObject {
 
     deinit {
         if let observer { NotificationCenter.default.removeObserver(observer) }
+        if let networkObserver { NotificationCenter.default.removeObserver(networkObserver) }
     }
 
     /// Sends one command to the provider. The inner Go payload is never rewritten.
@@ -162,7 +175,7 @@ public final class VpnManagerImpl: NSObject {
         defer { if trace { logs.writeLog(log: "[provider-message] end \(identity) stage=\(stage) elapsed=\(monotonicNow() - started)") } }
         let userSetup = setUpVPN && commandMethod == "Snapshot"
         let useSnapshotReadinessCooldown = commandMethod == "Snapshot" && !Thread.isMainThread && !userSetup
-        if useSnapshotReadinessCooldown,
+        if useSnapshotReadinessCooldown, native.networkAvailable() != false,
            let readinessFailure = cachedSnapshotReadinessFailure() {
             return transportFailureResponse(
                 for: messageData,
@@ -192,13 +205,17 @@ public final class VpnManagerImpl: NSObject {
         let trigger = userSetup ? "user_setup" : commandMethod ?? "unknown"
         let readinessFailure: String
         switch ensureProviderReady(until: deadline, identity: identity, trace: trace,
-                                   trigger: trigger, access: access, stage: &stage) {
+                                   trigger: trigger, access: access, passiveSnapshot: commandMethod == "Snapshot" && !userSetup,
+                                   stage: &stage) {
         case .ready:
             condition.lock()
             setupFailure = nil
             reportedNotSetUp = false
             condition.unlock()
             readinessFailure = ""
+        case .offline:
+            return transportFailureResponse(for: messageData, code: "NO_NETWORK",
+                                            message: "No network — showing saved profiles")
         case let .notSetUp(reason):
             condition.lock()
             let failure = setupFailure
@@ -384,12 +401,16 @@ public final class VpnManagerImpl: NSObject {
         return setupFailure == nil ? .passive : .loadOnly
     }
 
+    private func canSendWithoutStarting(status: NEVPNStatus, passiveSnapshot: Bool) -> Bool {
+        status == .connected || passiveSnapshot && (status == .connecting || status == .reasserting)
+    }
+
     private func cachedSnapshotReadinessFailure() -> String? {
         condition.lock()
         if let current = vpnManager {
             providerStatus = native.status(current)
         }
-        if providerStatus == .connected {
+        if canSendWithoutStarting(status: providerStatus, passiveSnapshot: true) {
             snapshotReadinessFailureCooldown.clear()
             condition.unlock()
             return nil
@@ -400,21 +421,33 @@ public final class VpnManagerImpl: NSObject {
         return failure
     }
 
+    private func logReadiness(_ event: String, status: NEVPNStatus, identity: String, started: TimeInterval) {
+        logs.writeLog(log: "[provider-readiness] \(event) \(identity) status=\(statusName(status)) " +
+                      "raw=\(status.rawValue) path=\(native.networkAvailable().map(String.init) ?? "unknown") " +
+                      "elapsed=\(monotonicNow() - started)")
+    }
+
     private func ensureProviderReady(until deadline: TimeInterval, identity: String, trace: Bool, trigger: String,
-                                     access: VPNPreferenceAccess, stage: inout String) -> ProviderReadiness {
+                                     access: VPNPreferenceAccess, passiveSnapshot: Bool,
+                                     stage: inout String) -> ProviderReadiness {
         if Thread.isMainThread {
             // Provider readiness waits must never freeze the UI thread. Refuse
             // a main-thread call if a caller violates that boundary.
             logs.writeLog(level: "ERROR", log: "[provider] readiness check rejected on the main thread")
             return .failed("readiness check rejected on the main thread")
         }
-        // Once the loaded manager is connected, use that exact bound object
-        // for subsequent commands. Re-reading preferences for every snapshot
-        // would add needless transition risk and consume the command budget.
+        let readinessStarted = monotonicNow()
+        if trace {
+            logReadiness("begin", status: boundManager().map { native.status($0) } ?? .invalid,
+                         identity: identity, started: readinessStarted)
+        }
+        // An existing provider can report its authoritative Snapshot during
+        // connection/reassertion too. Reuse its exact bound object rather than
+        // re-reading preferences or starting another control-only provider.
         condition.lock()
         if let current = vpnManager {
             providerStatus = native.status(current)
-            if providerStatus == .connected {
+            if canSendWithoutStarting(status: providerStatus, passiveSnapshot: passiveSnapshot) {
                 snapshotReadinessFailureCooldown.clear()
                 condition.unlock()
                 return .ready
@@ -486,86 +519,68 @@ public final class VpnManagerImpl: NSObject {
         // older in-memory manager after a provider-process restart.
         vpnManager = current
         providerStatus = native.status(current)
-        if providerStatus == .connected {
+        if canSendWithoutStarting(status: providerStatus, passiveSnapshot: passiveSnapshot) {
             snapshotReadinessFailureCooldown.clear()
         }
-        var observedStatus = providerStatus
+        let observedStatus = providerStatus
         condition.unlock()
+        return waitForProvider(current, status: observedStatus, until: deadline, identity: identity,
+                               started: readinessStarted, passiveSnapshot: passiveSnapshot, stage: &stage)
+    }
+
+    private func waitForProvider(
+        _ current: NETunnelProviderManager, status initialStatus: NEVPNStatus, until deadline: TimeInterval,
+        identity: String, started readinessStarted: TimeInterval, passiveSnapshot: Bool, stage: inout String
+    ) -> ProviderReadiness {
+        var observedStatus = initialStatus
         observeDisconnect(current.connection, status: observedStatus)
+        var previousStatus: NEVPNStatus?
+        var previousPath: Bool?
         while remaining(until: deadline) != nil {
-            if observedStatus == .connected {
+            let path = native.networkAvailable()
+            if previousStatus != observedStatus || previousPath != path {
+                logReadiness("status", status: observedStatus, identity: identity, started: readinessStarted)
+                previousStatus = observedStatus
+                previousPath = path
+            }
+            if canSendWithoutStarting(status: observedStatus, passiveSnapshot: passiveSnapshot) {
                 condition.lock()
                 snapshotReadinessFailureCooldown.clear()
                 condition.unlock()
                 return .ready
             }
-            if observedStatus == .disconnecting {
+            if passiveSnapshot && path == false { return .offline }
+            switch observedStatus {
+            case .disconnecting:
                 stage = "disconnect-wait"
-                guard let settled = waitForDisconnectToSettle(until: deadline) else {
-                    logs.writeLog(level: "ERROR", log: "[provider] disconnect did not settle before the readiness deadline")
-                    return .failed("disconnect did not settle before the readiness deadline")
-                }
-                observedStatus = settled
-                continue
-            }
-            if observedStatus == .connecting || observedStatus == .reasserting {
+            case .connecting, .reasserting:
                 stage = "provider-ready-wait"
-                if waitForReady(until: deadline) { return .ready }
-                observedStatus = native.status(current)
-                continue
+            default:
+                do {
+                    stage = "provider-start"
+                    observeDisconnect(current.connection, status: observedStatus)
+                    try native.start(current, ["dobby_control_only": NSNumber(value: true)])
+                } catch {
+                    logs.writeLog(level: "ERROR", log: "[provider] control-mode start failed:\n\(diagnosticErrorDescription(error))")
+                    return .failed(String(reflecting: error))
+                }
             }
-            do {
-                stage = "provider-start"
-                observeDisconnect(current.connection, status: observedStatus)
-                try native.start(current, ["dobby_control_only": NSNumber(value: true)])
-            } catch {
-                logs.writeLog(level: "ERROR", log: "[provider] control-mode start failed:\n\(diagnosticErrorDescription(error))")
-                return .failed(String(reflecting: error))
+            condition.lock()
+            providerStatus = native.status(current)
+            if !canSendWithoutStarting(status: providerStatus, passiveSnapshot: passiveSnapshot) {
+                condition.wait(until: Date().addingTimeInterval(min(0.1, remaining(until: deadline) ?? 0)))
+                providerStatus = native.status(current)
             }
-            stage = "provider-ready-wait"
-            if waitForReady(until: deadline) { return .ready }
-            observedStatus = native.status(current)
+            observedStatus = providerStatus
+            condition.unlock()
+        }
+        logReadiness("deadline", status: observedStatus, identity: identity, started: readinessStarted)
+        if observedStatus == .disconnecting {
+            logs.writeLog(level: "ERROR", log: "[provider] disconnect did not settle before the readiness deadline")
+            return .failed("disconnect did not settle before the readiness deadline")
         }
         logs.writeLog(level: "ERROR", log: "[provider] control-mode provider did not reach connected state")
         return .failed("control-mode provider did not reach connected state before the readiness deadline")
-    }
-
-    private func waitForReady(until monotonicDeadline: TimeInterval) -> Bool {
-        condition.lock()
-        defer { condition.unlock() }
-        while providerStatus != .connected &&
-            providerStatus != .disconnected &&
-            providerStatus != .invalid &&
-            providerStatus != .disconnecting &&
-            monotonicNow() < monotonicDeadline {
-            let deadline = Date().addingTimeInterval(min(0.1, remaining(until: monotonicDeadline) ?? 0))
-            condition.wait(until: deadline)
-            if let manager = vpnManager {
-                let status = native.status(manager)
-                providerStatus = status
-                if status == .connected { snapshotReadinessFailureCooldown.clear() }
-            }
-        }
-        if providerStatus == .connected { snapshotReadinessFailureCooldown.clear() }
-        return providerStatus == .connected
-    }
-
-    private func waitForDisconnectToSettle(until monotonicDeadline: TimeInterval) -> NEVPNStatus? {
-        condition.lock()
-        defer { condition.unlock() }
-        while true {
-            if let manager = vpnManager {
-                let status = native.status(manager)
-                providerStatus = status
-                if status == .connected { snapshotReadinessFailureCooldown.clear() }
-            }
-            if providerStatus != .disconnecting {
-                if providerStatus == .connected { snapshotReadinessFailureCooldown.clear() }
-                return providerStatus
-            }
-            guard let remaining = remaining(until: monotonicDeadline), remaining > 0 else { return nil }
-            condition.wait(until: Date().addingTimeInterval(min(0.1, remaining)))
-        }
     }
 
     private func remaining(until deadline: TimeInterval) -> TimeInterval? {

@@ -24,7 +24,7 @@ enum SubscriptionSourcePresentation {
     }
 }
 
-private enum DobbySessionErrorOrigin: Equatable {
+enum DobbySessionErrorOrigin: Equatable {
     case sourceSnapshot
     case other
 }
@@ -40,7 +40,24 @@ public enum DobbyProfileStatus: String {
 
 @MainActor
 public final class DobbySessionViewModel: ObservableObject {
-    @Published public private(set) var snapshot = DobbySessionSnapshot.empty { didSet { reconnect.observe(snapshot, busy: busy) } }
+    @Published public internal(set) var snapshot = DobbySessionSnapshot.empty { didSet { reconnect.observe(snapshot, busy: busy) } }
+    @Published public internal(set) var savedInventory: DobbySavedInventory?
+    @Published public internal(set) var networkAvailable: Bool?
+    @Published var savedInventoryLoading = false
+    @Published var savedInventoryError = ""
+    var savedInventoryRead = false
+    var hasLiveSnapshot = false
+    var providerOffline = false
+    var snapshotRefreshPending = false
+    var inventoryLogIdentity = ""
+    struct PendingSavedSelection {
+        let source: String
+        let digest: String
+        let index: Int?
+        let revision: UInt64
+    }
+    @Published var pendingSavedSelection: PendingSavedSelection?
+    var selectionRevision: UInt64 = 0
     var reconnect = ReconnectStatus() // read by reconnectText(now:) in DobbySessionClient.swift
     @Published public private(set) var busy = false
     @Published public private(set) var error = ""
@@ -78,31 +95,31 @@ public final class DobbySessionViewModel: ObservableObject {
     @Published private var dismissedFailures = Set<String>()
     private let loadWorker = DispatchQueue(label: "com.dobbyvpn.native-ui.configuration")
     private var loadInFlight = false
-    private var loadRevision = 0
-    private var pendingLoad: (source: String, automaticOwner: String?)?
+    var loadRevision = 0
+    var pendingLoad: (source: String, automaticOwner: String?)?
     private let debounceScheduler: any DobbySessionDebounceScheduling
     private var debounce: (any DobbySessionScheduledWork)?
-    private var restoredLoad = ""
-    private var acceptedSequence: Int64 = 0
+    var restoredLoad = ""
+    var acceptedSequence: Int64 = 0
 
     public let client: DobbySessionClient
-    private let worker = DispatchQueue(label: "com.dobbyvpn.native-ui.session")
+    let worker = DispatchQueue(label: "com.dobbyvpn.native-ui.session")
     private var timer: Timer?
-    private var snapshotInFlight = false
-    private var sourceIsDirty = false
-    private var acceptedSource = ""
+    var snapshotInFlight = false
+    var sourceIsDirty = false
+    var acceptedSource = ""
     var logsVisible = false
     private var logsInFlight = false
     private var logsRefreshPending = false
     private var logsClearInFlight = false
     private var logsRevision = 0
     private let logViewCache = LogViewCache()
-    @Published private var disconnectFailure = ""
-    private var lastFailure = ""
+    @Published var disconnectFailure = ""
+    var lastFailure = ""
     private var errorOrigin: DobbySessionErrorOrigin?
     private var lastSourceErrorIdentity: DobbySourceErrorIdentity?
-    private var snapshotFailureMessage: String?
-    @Published private var vpnSetup = DobbyVPNSetupFlow()
+    var snapshotFailureMessage: String?
+    @Published var vpnSetup = DobbyVPNSetupFlow()
     private var diagnosticWriteError = ""
     private enum DiagnosticStorageWarningState { case unreported, pending, dismissed }
     @Published private var diagnosticStorageWarningState = DiagnosticStorageWarningState.unreported
@@ -135,7 +152,12 @@ public final class DobbySessionViewModel: ObservableObject {
         recordAppStarted()
         recordLogViewSize(logEntries)
         if !uploadError.isEmpty { recordError(uploadError) }
-        refreshSnapshot()
+        if let saved = client as? DobbySavedInventoryProviding {
+            bootstrapSavedInventory(saved)
+        } else {
+            savedInventoryRead = true
+            refreshSnapshot()
+        }
         if automaticallyPoll {
             timer = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.refreshForTimerTick() }
@@ -151,6 +173,7 @@ public final class DobbySessionViewModel: ObservableObject {
 
     deinit {
         timer?.invalidate()
+        (client as? DobbySavedInventoryProviding)?.setNetworkAvailabilityHandler(nil)
     }
 
     public var status: String {
@@ -182,7 +205,7 @@ public final class DobbySessionViewModel: ObservableObject {
     }
 
     public var canStop: Bool {
-        !busy && !snapshot.sessionID.isEmpty && networkCanBeStopped
+        pendingSavedSelection != nil || (!busy && !snapshot.sessionID.isEmpty && networkCanBeStopped)
     }
 
     public func isStopTarget(_ index: Int?) -> Bool {
@@ -196,11 +219,16 @@ public final class DobbySessionViewModel: ObservableObject {
     }
 
     public func actionTitle(_ index: Int? = nil) -> String {
+        if let pending = pendingSavedSelection, index == nil || pending.index == index { return "Cancel" }
         if isStopTarget(index) { return snapshot.state == "CONNECTED" && snapshot.pendingTarget == nil ? "Connected" : "Stop" }
         return index == nil ? "Auto connect" : snapshot.state == "CONNECTED" && snapshot.pendingTarget == nil ? "Switch" : "Connect"
     }
 
     public func canAct(_ index: Int? = nil) -> Bool {
+        if let pending = pendingSavedSelection, index == nil || pending.index == index { return true }
+        if canUseSavedSelection {
+            return index == nil || displayedInventory?.profiles.contains(where: { $0.index == index }) == true
+        }
         guard !busy, !snapshot.sessionID.isEmpty else { return false }
         if isStopTarget(index) { return true }
         if protectedRetryState { return index == nil && canRetryActiveSelection }
@@ -282,7 +310,7 @@ public final class DobbySessionViewModel: ObservableObject {
         sourceChanged(sourceText, immediate: true)
     }
 
-    private func loadNext() {
+    func loadNext() {
         guard !loadInFlight, let (source, automaticOwner) = pendingLoad, !snapshot.sessionID.isEmpty else { return }
         pendingLoad = nil
         loadInFlight = true
@@ -312,10 +340,15 @@ public final class DobbySessionViewModel: ObservableObject {
                         self.markSourceAccepted(source)
                     case .success(nil):
                         self.sourceIsDirty = false
+                    case let .failure(failure) where automaticOwner != nil && self.isOfflineSnapshotFailure(failure):
+                        self.sourceIsDirty = false
+                        if self.pendingLoad == nil { self.pendingLoad = (source, automaticOwner) }
+                        self.observeSnapshotFailure(failure)
                     case let .failure(failure) where DobbyVPNSetupFlow.report(failure, client: client) != nil:
                         // The VPN profile is gone; keep the subscription until setup succeeds.
                         if self.pendingLoad == nil { self.pendingLoad = (source, automaticOwner) }
                     case let .failure(failure):
+                        if automaticOwner != nil { self.sourceIsDirty = false }
                         let accepted = self.snapshot.sourceURL
                         let sameSource = self.snapshot.configured && !accepted.isEmpty && accepted == source
                         if sameSource { self.sourceIsDirty = false }
@@ -336,91 +369,21 @@ public final class DobbySessionViewModel: ObservableObject {
         if !message.isEmpty { recordError(message) }
     }
 
-    public func refreshSnapshot() {
-        refreshSnapshot(retryingVPNSetup: false)
-    }
-
-    private func refreshSnapshot(retryingVPNSetup: Bool) {
-        guard !snapshotInFlight else { return }
-        snapshotInFlight = true
-        if retryingVPNSetup { updateVPNSetup { $0.retryRunning = true } }
-        let currentID = snapshot.sessionID
-        let recoveringFromSnapshotFailure = currentID.isEmpty && snapshotFailureMessage != nil
-        let client = client
-        worker.async { [weak self, client] in
-            let observer = client as? DobbyDisconnectObserving
-            let ticket = observer?.beginSnapshotObservation()
-            let decoded = readSnapshot(client: client, sessionID: currentID, retryingVPNSetup: retryingVPNSetup)
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.snapshotInFlight = false
-                let retryPending = self.updateVPNSetup { $0.finishSnapshot(retrying: retryingVPNSetup) }
-                self.disconnectFailure = observer?.disconnectFailure ?? ""
-                switch decoded {
-                case let .success((value, reattached)):
-                    if value.sessionID == self.snapshot.sessionID && value.sequence < max(self.snapshot.sequence, self.acceptedSequence) { return }
-                    self.updateVPNSetup { $0.ready() }
-                    if let observer, let ticket {
-                        observer.observedSnapshot(value, ticket: ticket)
-                        self.disconnectFailure = observer.disconnectFailure
-                    }
-                    let sameSession = value.sessionID == self.snapshot.sessionID
-                    if value.serviceRestorePending && (!sameSession || !self.snapshot.serviceRestorePending) {
-                        self.recordDiagnostic(
-                            "Waiting for the service to restore its saved VPN session. session_id=\(value.sessionID)",
-                            event: "subscription.restore-pending", level: "INFO"
-                        )
-                    }
-                    if !sameSession {
-                        self.acceptedSequence = 0
-                        self.clearError(from: .sourceSnapshot)
-                    }
-                    var displayedValue = value
-                    if sameSession && self.sourceIsDirty {
-                        displayedValue.configured = self.snapshot.configured
-                        displayedValue.sourceURL = self.snapshot.sourceURL
-                        displayedValue.offlineAcceptedAt = self.snapshot.offlineAcceptedAt
-                        displayedValue.digest = self.snapshot.digest
-                        displayedValue.profiles = self.snapshot.profiles
-                    }
-                    self.snapshot = displayedValue
-                    if let failure = value.lastFailure {
-                        let details = "\(failure.message) (\(failure.code))"
-                        if self.lastFailure != details { self.recordError(details) }
-                        self.lastFailure = details
-                    }
-                    if value.lastFailure == nil { self.lastFailure = "" }
-                    if !self.sourceIsDirty {
-                        if !value.sourceURL.isEmpty {
-                            self.acceptedSource = value.sourceURL
-                            self.sourceText = value.sourceURL
-                        } else if !value.configured {
-                            self.acceptedSource = ""
-                            self.sourceText = ""
-                        }
-                    }
-                    let restoreKey = value.sessionID + "|" + self.sourceText
-                    if !value.configured && !value.serviceRestorePending && !self.sourceIsDirty &&
-                        !self.sourceText.isEmpty && self.restoredLoad != restoreKey {
-                        self.restoredLoad = restoreKey
-                        self.scheduleSourceLoad(self.sourceText, immediate: true, automaticOwner: value.sessionID)
-                    }
-                    self.loadNext()
-                    if reattached || recoveringFromSnapshotFailure { self.clearSnapshotFailure() }
-                    self.observeSourceError(value.sourceError, sessionID: value.sessionID)
-                case let .failure(failure):
-                    self.observeSnapshotFailure(failure)
-                }
-                self.pruneClosedFailures()
-                if retryPending, case .failure = decoded {
-                    self.refreshSnapshot(retryingVPNSetup: true)
-                }
-            }
-        }
-    }
-
     public func performPrimaryAction(_ index: Int? = nil) {
         guard canAct(index) else { return }
+        if let pending = pendingSavedSelection, index == nil || pending.index == index {
+            stop()
+            return
+        }
+        if canUseSavedSelection {
+            guard let inventory = displayedInventory else { return }
+            selectionRevision &+= 1
+            pendingSavedSelection = PendingSavedSelection(source: inventory.sourceURL, digest: inventory.digest,
+                                                          index: index, revision: selectionRevision)
+            requestVPNSetup()
+            if !inventoryIsOffline { refreshSnapshot() }
+            return
+        }
         if protectedRetryState, index == nil { retryActiveSelection(); return }
         if isStopTarget(index) { stop(); return }
         performCommand(index: index, stopping: false)
@@ -433,10 +396,14 @@ public final class DobbySessionViewModel: ObservableObject {
 
     public func stop() {
         guard canStop else { return }
+        if pendingSavedSelection != nil {
+            cancelSavedSelection()
+            if !networkCanBeStopped { return }
+        }
         performCommand(index: nil, stopping: true)
     }
 
-    private func performCommand(index: Int?, stopping: Bool, retrying: Bool = false) {
+    func performCommand(index: Int?, stopping: Bool, retrying: Bool = false) {
         reconnect.userActed()
         if stopping { acknowledgeDisplayedTransportFailure() } else { resetClosedFailures() }
         busy = true
@@ -480,7 +447,7 @@ public final class DobbySessionViewModel: ObservableObject {
         }
     }
 
-    private func setError(
+    func setError(
         _ message: String,
         origin: DobbySessionErrorOrigin,
         record: Bool = true,
@@ -501,19 +468,19 @@ public final class DobbySessionViewModel: ObservableObject {
         if record && !message.isEmpty { recordError(message) }
     }
 
-    private func clearError(from origin: DobbySessionErrorOrigin) {
+    func clearError(from origin: DobbySessionErrorOrigin) {
         guard errorOrigin == origin else { return }
         setError("", origin: origin)
     }
 
-    private func clearSnapshotFailure() {
+    func clearSnapshotFailure() {
         guard let failure = snapshotFailureMessage else { return }
         snapshotFailureMessage = nil
         guard errorOrigin == .other, error == failure else { return }
         setError("", origin: .other)
     }
 
-    private func observeSourceError(_ message: String, sessionID: String) {
+    func observeSourceError(_ message: String, sessionID: String) {
         guard !message.isEmpty else {
             lastSourceErrorIdentity = nil
             if !sourceIsDirty { clearError(from: .sourceSnapshot) }
@@ -588,13 +555,16 @@ public final class DobbySessionViewModel: ObservableObject {
     }
 }
 
-private extension DobbySessionViewModel {
+extension DobbySessionViewModel {
     func scheduleSourceLoad(_ value: String, immediate: Bool, automaticOwner: String?) {
         if !immediate && value == sourceText { return }
+        if automaticOwner == nil { cancelSavedSelection() }
         sourceText = value
         sourceIsDirty = true
-        importError = ""
-        setError("", origin: .other)
+        if automaticOwner == nil {
+            importError = ""
+            setError("", origin: .other)
+        }
         loadError = ""
         // Typing only forgets the closed failures it cleared; a persistent one must not reopen on every keystroke.
         pruneClosedFailures()
@@ -784,7 +754,7 @@ extension DobbySessionViewModel {
 }
 
 extension DobbySessionViewModel {
-    private func markSourceAccepted(_ source: String) {
+    func markSourceAccepted(_ source: String) {
         acceptedSource = source
         sourceIsDirty = false
         sourceText = source
@@ -794,6 +764,7 @@ extension DobbySessionViewModel {
 
     public var mainActionTitle: String {
         if vpnPermissionNeeded { return "Allow VPN" }
+        if pendingSavedSelection != nil { return "Cancel" }
         if protectedRetryState { return busy ? "Retrying…" : "Retry" }
         if !networkCanBeStopped { return busy ? "Connecting…" : "Auto connect" }
         if snapshot.state == "CONNECTED" && snapshot.pendingTarget == nil { return "Disconnect" }
@@ -806,7 +777,7 @@ extension DobbySessionViewModel {
     public func mainAction() {
         if vpnPermissionNeeded { retryVPNSetup() }
         else if protectedRetryState { retryActiveSelection() }
-        else if networkCanBeStopped { stop() }
+        else if pendingSavedSelection != nil || networkCanBeStopped { stop() }
         else { performPrimaryAction() }
     }
 
@@ -883,7 +854,7 @@ extension DobbySessionViewModel {
         if !dismissedFailures.isEmpty { dismissedFailures = [] }
     }
 
-    private func pruneClosedFailures() {
+    func pruneClosedFailures() {
         let current = Set(failures)
         if !dismissedFailures.isSubset(of: current) { dismissedFailures.formIntersection(current) }
     }
@@ -928,15 +899,28 @@ extension DobbySessionViewModel {
 
     /// Publishes only real changes, so polling does not redraw the window.
     @discardableResult
-    private func updateVPNSetup<T>(_ change: (inout DobbyVPNSetupFlow) -> T) -> T {
+    func updateVPNSetup<T>(_ change: (inout DobbyVPNSetupFlow) -> T) -> T {
         var value = vpnSetup
         let result = change(&value)
         if value != vpnSetup { vpnSetup = value }
         return result
     }
 
-    private func observeSnapshotFailure(_ failure: Error) {
+    private func isOfflineSnapshotFailure(_ failure: Error) -> Bool {
+        guard client is DobbyVPNSetupProviding,
+              case DobbyClientError.command(code: "NO_NETWORK", message: _) = failure else { return false }
+        return true
+    }
+
+    func observeSnapshotFailure(_ failure: Error) {
+        rememberInventory(snapshot)
         snapshot = .empty
+        if isOfflineSnapshotFailure(failure) {
+            providerOffline = true
+            clearSnapshotFailure()
+            recordInventoryState()
+            return
+        }
         guard let report = DobbyVPNSetupFlow.report(failure, client: client) else {
             updateVPNSetup { $0.ready() }
             snapshotFailureMessage = failure.localizedDescription
@@ -946,7 +930,7 @@ extension DobbySessionViewModel {
         if let newFailure = updateVPNSetup({ $0.observe(report) }) { recordError("VPN setup failed: \(newFailure)") }
         // An earlier transport error no longer describes this state.
         clearSnapshotFailure()
-        if report == .notSetUp && pendingLoad != nil { requestVPNSetup() }
+        if report == .notSetUp && (pendingLoad != nil || pendingSavedSelection != nil) { requestVPNSetup() }
     }
 }
 

@@ -117,6 +117,22 @@ func profilesDTO(in []sessionapi.ProfileSummary) []Profile {
 	}
 	return out
 }
+
+// SavedInventory is a local presentation projection, not a live snapshot.
+type SavedInventory struct {
+	SourceURL  string    `json:"source_url"`
+	Digest     string    `json:"digest"`
+	Profiles   []Profile `json:"profiles"`
+	AcceptedAt string    `json:"accepted_at"`
+}
+
+func SavedInventoryFrom(in sessionapi.SavedInventory) SavedInventory {
+	return SavedInventory{
+		SourceURL: in.SourceURL, Digest: in.Digest,
+		Profiles: profilesDTO(in.Profiles), AcceptedAt: in.AcceptedAt,
+	}
+}
+
 func ConfigurationFrom(in sessionapi.ConfigureResult) Configuration {
 	return Configuration{
 		Digest: in.Digest, Sequence: in.Sequence, SourceKind: string(in.SourceKind),

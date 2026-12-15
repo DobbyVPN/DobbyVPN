@@ -213,6 +213,19 @@ func ParseImportLink(value string) string {
 	return success(result)
 }
 
+// InspectAcceptedConfiguration reads presentation inventory without creating a manager.
+func InspectAcceptedConfiguration(record string) string {
+	var raw []byte
+	if record != "" {
+		raw = []byte(record)
+	}
+	result, err := sessionapi.InspectAcceptedConfiguration(raw)
+	if err != nil {
+		return failed(err)
+	}
+	return success(wire.SavedInventoryFrom(result))
+}
+
 // Start starts an attempt only if the inspected snapshot is still current.
 func (b *Binding) Start(sessionID string, expectedSequence int64, mode string, index int32) string {
 	return b.StartContext(context.Background(), sessionID, expectedSequence, mode, index)
