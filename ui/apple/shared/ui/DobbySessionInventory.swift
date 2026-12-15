@@ -133,6 +133,7 @@ extension DobbySessionViewModel {
             return
         }
         pendingSavedSelection = nil
+        if snapshot.state != "STOPPING" && networkCanBeStopped && isStopTarget(pending.index) { return }
         performCommand(index: pending.index, stopping: false)
     }
 

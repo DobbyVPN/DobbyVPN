@@ -103,7 +103,9 @@ On iOS, the last accepted subscription and profiles are available without starti
 the VPN provider. Offline startup shows the saved inventory with a network notice.
 Connect can wait for the network while the app remains open; **Cancel** clears
 that pending request. Once online, the app refreshes live session state before
-connecting. A changed manual profile inventory requires choosing the profile again.
+connecting, without restarting a connection that already satisfies the request.
+A running provider remains observable while reconnecting offline, keeping
+**Stop** available. A changed manual profile inventory requires choosing the profile again.
 
 On Android, returning to the app brings an off-screen active profile into view.
 An already visible active row keeps its position, and ordinary foreground

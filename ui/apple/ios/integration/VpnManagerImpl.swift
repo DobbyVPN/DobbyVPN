@@ -401,12 +401,16 @@ public final class VpnManagerImpl: NSObject {
         return setupFailure == nil ? .passive : .loadOnly
     }
 
+    private func canSendWithoutStarting(status: NEVPNStatus, passiveSnapshot: Bool) -> Bool {
+        status == .connected || passiveSnapshot && (status == .connecting || status == .reasserting)
+    }
+
     private func cachedSnapshotReadinessFailure() -> String? {
         condition.lock()
         if let current = vpnManager {
             providerStatus = native.status(current)
         }
-        if providerStatus == .connected {
+        if canSendWithoutStarting(status: providerStatus, passiveSnapshot: true) {
             snapshotReadinessFailureCooldown.clear()
             condition.unlock()
             return nil
@@ -437,13 +441,13 @@ public final class VpnManagerImpl: NSObject {
             logReadiness("begin", status: boundManager().map { native.status($0) } ?? .invalid,
                          identity: identity, started: readinessStarted)
         }
-        // Once the loaded manager is connected, use that exact bound object
-        // for subsequent commands. Re-reading preferences for every snapshot
-        // would add needless transition risk and consume the command budget.
+        // An existing provider can report its authoritative Snapshot during
+        // connection/reassertion too. Reuse its exact bound object rather than
+        // re-reading preferences or starting another control-only provider.
         condition.lock()
         if let current = vpnManager {
             providerStatus = native.status(current)
-            if providerStatus == .connected {
+            if canSendWithoutStarting(status: providerStatus, passiveSnapshot: passiveSnapshot) {
                 snapshotReadinessFailureCooldown.clear()
                 condition.unlock()
                 return .ready
@@ -515,7 +519,7 @@ public final class VpnManagerImpl: NSObject {
         // older in-memory manager after a provider-process restart.
         vpnManager = current
         providerStatus = native.status(current)
-        if providerStatus == .connected {
+        if canSendWithoutStarting(status: providerStatus, passiveSnapshot: passiveSnapshot) {
             snapshotReadinessFailureCooldown.clear()
         }
         let observedStatus = providerStatus
@@ -539,7 +543,7 @@ public final class VpnManagerImpl: NSObject {
                 previousStatus = observedStatus
                 previousPath = path
             }
-            if observedStatus == .connected {
+            if canSendWithoutStarting(status: observedStatus, passiveSnapshot: passiveSnapshot) {
                 condition.lock()
                 snapshotReadinessFailureCooldown.clear()
                 condition.unlock()
@@ -563,7 +567,7 @@ public final class VpnManagerImpl: NSObject {
             }
             condition.lock()
             providerStatus = native.status(current)
-            if providerStatus != .connected {
+            if !canSendWithoutStarting(status: providerStatus, passiveSnapshot: passiveSnapshot) {
                 condition.wait(until: Date().addingTimeInterval(min(0.1, remaining(until: deadline) ?? 0)))
                 providerStatus = native.status(current)
             }
