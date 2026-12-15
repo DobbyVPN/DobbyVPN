@@ -561,8 +561,10 @@ extension DobbySessionViewModel {
         if automaticOwner == nil { cancelSavedSelection() }
         sourceText = value
         sourceIsDirty = true
-        importError = ""
-        setError("", origin: .other)
+        if automaticOwner == nil {
+            importError = ""
+            setError("", origin: .other)
+        }
         loadError = ""
         // Typing only forgets the closed failures it cleared; a persistent one must not reopen on every keystroke.
         pruneClosedFailures()
