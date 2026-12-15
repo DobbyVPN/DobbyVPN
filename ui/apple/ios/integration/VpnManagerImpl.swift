@@ -417,6 +417,12 @@ public final class VpnManagerImpl: NSObject {
         return failure
     }
 
+    private func logReadiness(_ event: String, status: NEVPNStatus, identity: String, started: TimeInterval) {
+        logs.writeLog(log: "[provider-readiness] \(event) \(identity) status=\(statusName(status)) " +
+                      "raw=\(status.rawValue) path=\(native.networkAvailable().map(String.init) ?? "unknown") " +
+                      "elapsed=\(monotonicNow() - started)")
+    }
+
     private func ensureProviderReady(until deadline: TimeInterval, identity: String, trace: Bool, trigger: String,
                                      access: VPNPreferenceAccess, passiveSnapshot: Bool,
                                      stage: inout String) -> ProviderReadiness {
@@ -427,12 +433,10 @@ public final class VpnManagerImpl: NSObject {
             return .failed("readiness check rejected on the main thread")
         }
         let readinessStarted = monotonicNow()
-        func logObservation(_ event: String, _ status: NEVPNStatus) {
-            logs.writeLog(log: "[provider-readiness] \(event) \(identity) status=\(statusName(status)) " +
-                          "raw=\(status.rawValue) path=\(native.networkAvailable().map(String.init) ?? "unknown") " +
-                          "elapsed=\(monotonicNow() - readinessStarted)")
+        if trace {
+            logReadiness("begin", status: boundManager().map { native.status($0) } ?? .invalid,
+                         identity: identity, started: readinessStarted)
         }
-        if trace { logObservation("begin", boundManager().map { native.status($0) } ?? .invalid) }
         // Once the loaded manager is connected, use that exact bound object
         // for subsequent commands. Re-reading preferences for every snapshot
         // would add needless transition risk and consume the command budget.
@@ -522,7 +526,7 @@ public final class VpnManagerImpl: NSObject {
         while remaining(until: deadline) != nil {
             let path = native.networkAvailable()
             if previousStatus != observedStatus || previousPath != path {
-                logObservation("status", observedStatus)
+                logReadiness("status", status: observedStatus, identity: identity, started: readinessStarted)
                 previousStatus = observedStatus
                 previousPath = path
             }
@@ -557,7 +561,7 @@ public final class VpnManagerImpl: NSObject {
             observedStatus = providerStatus
             condition.unlock()
         }
-        logObservation("deadline", observedStatus)
+        logReadiness("deadline", status: observedStatus, identity: identity, started: readinessStarted)
         if observedStatus == .disconnecting {
             logs.writeLog(level: "ERROR", log: "[provider] disconnect did not settle before the readiness deadline")
             return .failed("disconnect did not settle before the readiness deadline")
@@ -565,7 +569,6 @@ public final class VpnManagerImpl: NSObject {
         logs.writeLog(level: "ERROR", log: "[provider] control-mode provider did not reach connected state")
         return .failed("control-mode provider did not reach connected state before the readiness deadline")
     }
-
 
     private func remaining(until deadline: TimeInterval) -> TimeInterval? {
         let value = deadline - monotonicNow()
