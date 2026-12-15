@@ -1,0 +1,131 @@
+package com.dobby.presentation;
+
+import java.net.URI;
+import java.util.Locale;
+import java.util.function.BooleanSupplier;
+
+/** One explicit request. Only the core owns the accepted URL and commits the inventory. */
+public final class SubscriptionRefresh {
+    private SubscriptionRefresh() {}
+
+    public record Owner(String session, long sequence, long generation, long network,
+                        String source, String digest, boolean configured, boolean disconnected) {
+        public boolean ready() {
+            return disconnected && !session.isEmpty() && (!configured || !digest.isEmpty());
+        }
+
+        private boolean sameSession(Owner other) {
+            return other.ready() && session.equals(other.session) && generation == other.generation
+                    && network == other.network;
+        }
+
+        // A periodic snapshot may already have reached the UI while the command was in flight.
+        public boolean canPublish(Owner latest, Owner observed) {
+            return sameSession(latest) && (equals(latest) || latest.equals(observed));
+        }
+    }
+
+    public static boolean disconnected(String state, String primaryAction, boolean active,
+                                       boolean recovering, boolean cleanupComplete,
+                                       boolean pendingTarget, boolean restoring) {
+        return !active && !recovering && cleanupComplete && !pendingTarget && !restoring
+                && ("START".equals(primaryAction) || ("IDLE".equals(state) && "NONE".equals(primaryAction)))
+                && ("IDLE".equals(state) || "CONFIGURED".equals(state) || "FAILED".equals(state));
+    }
+
+    public static boolean validSource(String source) {
+        try {
+            URI uri = URI.create(source);
+            return "https".equalsIgnoreCase(uri.getScheme()) && uri.getHost() != null && !uri.getHost().isEmpty();
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
+    }
+
+    public record Reply(String digest, long sequence, String code, String message) {
+        public static Reply accepted(String digest, long sequence) {
+            if (digest.isEmpty() || sequence < 0) throw new IllegalArgumentException("Invalid refresh response");
+            return new Reply(digest, sequence, "", "");
+        }
+
+        public static Reply rejected(String code, String message) {
+            return new Reply("", -1, code, message);
+        }
+    }
+
+    public interface Backend {
+        Owner snapshot() throws Exception;
+        Reply refresh(String session, long sequence, String digest) throws Exception;
+        Reply configure(String session, long sequence, String source) throws Exception;
+    }
+
+    public record Notice(String text, boolean success) {}
+
+    private static final Notice UNKNOWN = new Notice("Could not confirm the subscription update. Try again.", false);
+
+    /** Null means the request was superseded. Never retry a rejected refresh through Configure. */
+    public static Notice run(Owner owner, String source, Backend backend, BooleanSupplier current) {
+        if (!owner.ready() || !validSource(source) || !current.getAsBoolean()) return null;
+        try {
+            if (!owner.equals(backend.snapshot()) || !current.getAsBoolean()) return null;
+        } catch (Exception | LinkageError unavailable) {
+            return UNKNOWN;
+        }
+
+        Reply reply;
+        try {
+            reply = owner.configured && source.equals(owner.source)
+                    ? backend.refresh(owner.session, owner.sequence, owner.digest)
+                    : backend.configure(owner.session, owner.sequence, source);
+        } catch (Exception | LinkageError lost) {
+            // The core may already have committed. Read back before reporting anything.
+            reply = null;
+        }
+        if (!current.getAsBoolean()) return null;
+        Owner after;
+        try {
+            after = backend.snapshot();
+        } catch (Exception | LinkageError unavailable) {
+            return UNKNOWN;
+        }
+        if (!current.getAsBoolean() || !owner.sameSession(after) || after.sequence < owner.sequence) return null;
+        if (reply == null) {
+            return owner.equals(after) || source.equals(after.source) ? UNKNOWN : null;
+        }
+        if (reply.digest.isEmpty()) {
+            if (!owner.equals(after)) return null;
+            return new Notice(failure(reply, owner.configured), false);
+        }
+        if (!after.configured || !source.equals(after.source) || !reply.digest.equals(after.digest)
+                || reply.sequence != after.sequence) return null;
+        return new Notice(owner.digest.equals(reply.digest)
+                ? "Subscription is up to date" : "Subscription updated", true);
+    }
+
+    // Only fixed text goes on screen. Native diagnostics can contain the complete URL.
+    private static String failure(Reply reply, boolean saved) {
+        String detail = reply.message.toLowerCase(Locale.ROOT);
+        if (reply.code.equals("TIMEOUT") || detail.contains("timeout") || detail.contains("timed out")
+                || detail.contains("deadline exceeded")) return "The server took too long to respond. Try again.";
+        String reason;
+        if (reply.code.equals("NO_NETWORK") || detail.contains("network is unreachable")
+                || detail.contains("no internet") || detail.contains("no route to host")) {
+            reason = "No internet connection.";
+        } else if (detail.contains("size limit") || detail.contains("too large")) {
+            reason = "The subscription is too large.";
+        } else if (detail.contains("certificate") || detail.contains("tls handshake")) {
+            reason = "Could not verify the secure connection.";
+        } else if (detail.contains("http status") || detail.contains("status code")) {
+            reason = "The subscription server returned an error.";
+        } else if (reply.code.equals("MALFORMED_CONFIG")) {
+            reason = "Invalid subscription.";
+        } else if (detail.contains("could not be saved") || detail.contains("failed to save")) {
+            reason = "Could not save the subscription.";
+        } else if (reply.code.equals("CONFLICT")) {
+            reason = "The subscription changed. Try again.";
+        } else {
+            reason = "Could not load the subscription.";
+        }
+        return saved ? reason + " Saved profiles are still available." : reason;
+    }
+}

@@ -20,7 +20,7 @@ public final class IOSSessionShell: NSObject {
     /// may create the VPN profile and so show the iOS permission prompt.
     public func call(
         method: String, parameters: [String: Any],
-        attemptID: String? = nil, setUpVPN: Bool = false
+        attemptID: String? = nil, setUpVPN: Bool = false, runningProviderOnly: Bool = false
     ) -> String {
         let usesMailbox = method == "Configure"
         if usesMailbox { configurationLock.lock() }
@@ -67,7 +67,7 @@ public final class IOSSessionShell: NSObject {
 
         let result = executeResult(
             method: method, requestID: requestID, params: params,
-            attemptID: attemptID, setUpVPN: setUpVPN
+            attemptID: attemptID, setUpVPN: setUpVPN, runningProviderOnly: runningProviderOnly
         )
         if hasConfigurationMailbox,
            result.isGoResult,
@@ -85,12 +85,13 @@ public final class IOSSessionShell: NSObject {
         requestID: String,
         params: Data,
         attemptID: String?,
-        setUpVPN: Bool
+        setUpVPN: Bool,
+        runningProviderOnly: Bool
     ) -> (response: String, isGoResult: Bool) {
         IOSSessionExchange.execute(
             method: method, requestID: requestID, params: params, attemptID: attemptID,
             trace: diagnosticSampler.shouldTrace(method: method),
-            send: { manager.sendProviderMessage($0, setUpVPN: setUpVPN) },
+            send: { manager.sendProviderMessage($0, setUpVPN: setUpVPN, runningProviderOnly: runningProviderOnly) },
             failure: { self.failure($0, message: $1) },
             log: { level, message in _ = self.logs.writeLog(level: level, log: message) }
         )

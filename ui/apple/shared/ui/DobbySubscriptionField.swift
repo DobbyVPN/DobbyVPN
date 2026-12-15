@@ -30,17 +30,21 @@ struct DobbySubscriptionField: UIViewRepresentable {
     let source: String
     @Binding var focused: Bool
     let onChange: (String) -> Void
+    let onSubmit: () -> Void
     @ScaledMetric private var fontSize: CGFloat = 15
 
-    init(source: String, focused: Binding<Bool>, onChange: @escaping (String) -> Void) {
+    init(source: String, focused: Binding<Bool>, onChange: @escaping (String) -> Void,
+         onSubmit: @escaping () -> Void = {}) {
         self.source = source
         _focused = focused
         self.onChange = onChange
+        self.onSubmit = onSubmit
     }
 
     final class Coordinator: NSObject, UITextFieldDelegate {
         var focused: Binding<Bool>
         var onChange: ((String) -> Void)?
+        var onSubmit: (() -> Void)?
         var updating = false
         var raw: String {
             didSet { if raw != oldValue { masked = SubscriptionSourcePresentation.masked(raw) } }
@@ -49,6 +53,7 @@ struct DobbySubscriptionField: UIViewRepresentable {
         init(_ owner: DobbySubscriptionField) {
             focused = owner.$focused
             onChange = owner.onChange
+            onSubmit = owner.onSubmit
             raw = owner.source
             masked = SubscriptionSourcePresentation.masked(owner.source)
         }
@@ -71,6 +76,7 @@ struct DobbySubscriptionField: UIViewRepresentable {
         }
         func textFieldShouldReturn(_ field: UITextField) -> Bool {
             field.resignFirstResponder()
+            onSubmit?()
             return false
         }
     }
@@ -101,6 +107,7 @@ struct DobbySubscriptionField: UIViewRepresentable {
         let coordinator = context.coordinator
         coordinator.focused = $focused
         coordinator.onChange = onChange
+        coordinator.onSubmit = onSubmit
         coordinator.raw = source
         coordinator.updating = true
         if field.font?.pointSize != fontSize { field.font = .systemFont(ofSize: fontSize) }
@@ -121,6 +128,7 @@ struct DobbySubscriptionField: UIViewRepresentable {
         field.beforeFocus = nil
         field.afterBlur = nil
         coordinator.onChange = nil
+        coordinator.onSubmit = nil
     }
 }
 #elseif os(macOS)
@@ -141,9 +149,20 @@ struct DobbySubscriptionField: NSViewRepresentable {
     let source: String
     @Binding var focused: Bool
     let onChange: (String) -> Void
+    let onSubmit: () -> Void
+
+    init(source: String, focused: Binding<Bool>, onChange: @escaping (String) -> Void,
+         onSubmit: @escaping () -> Void = {}) {
+        self.source = source
+        _focused = focused
+        self.onChange = onChange
+        self.onSubmit = onSubmit
+    }
+
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var focused: Binding<Bool>
         var onChange: ((String) -> Void)?
+        var onSubmit: (() -> Void)?
         var updating = false
         var raw: String {
             didSet { if raw != oldValue { masked = SubscriptionSourcePresentation.masked(raw) } }
@@ -152,6 +171,7 @@ struct DobbySubscriptionField: NSViewRepresentable {
         init(_ owner: DobbySubscriptionField) {
             focused = owner.$focused
             onChange = owner.onChange
+            onSubmit = owner.onSubmit
             raw = owner.source
             masked = SubscriptionSourcePresentation.masked(owner.source)
         }
@@ -177,6 +197,7 @@ struct DobbySubscriptionField: NSViewRepresentable {
             guard selector == #selector(NSResponder.insertNewline(_:)),
                   let field = control as? NSTextField else { return false }
             if field.currentEditor() === field.window?.firstResponder { field.window?.makeFirstResponder(nil) }
+            onSubmit?()
             return true
         }
     }
@@ -211,6 +232,7 @@ struct DobbySubscriptionField: NSViewRepresentable {
         let coordinator = context.coordinator
         coordinator.focused = $focused
         coordinator.onChange = onChange
+        coordinator.onSubmit = onSubmit
         coordinator.raw = source
         coordinator.updating = true
         let ownsEditor = field.currentEditor() === field.window?.firstResponder && field.currentEditor() != nil
@@ -230,6 +252,7 @@ struct DobbySubscriptionField: NSViewRepresentable {
         field.afterBlur = nil
         field.didFocus = nil
         coordinator.onChange = nil
+        coordinator.onSubmit = nil
     }
 }
 #endif

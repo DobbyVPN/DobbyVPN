@@ -364,6 +364,8 @@ type session struct {
 	protectionSetup          *protectionPreparation
 	protectionCleanupPending bool
 	cancelRestoreFetch       context.CancelFunc
+	cancelRefresh            context.CancelFunc
+	configurationLoads       int
 	offlineAcceptedAt        string
 	offlineRefreshPending    bool
 	retainedProtection       bool
@@ -565,6 +567,7 @@ func (m *Manager) configure(ctx context.Context, sessionID string, expectedSeque
 			s.restoreEpoch++
 		}
 		s.configureRequest++
+		s.configurationLoads++
 	}
 	cache, hasCache := m.sourceStore.(AcceptedStore)
 	request := s.configureRequest
@@ -580,12 +583,12 @@ func (m *Manager) configure(ctx context.Context, sessionID string, expectedSeque
 	if loadErr != nil && restoreEpoch != nil && hasCache && ctx.Err() == nil && isUnreachableLoad(loadErr) {
 		loaded, parsed, loadErr = m.loadForRestore(ctx, cache, rawConfig, loadErr)
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.configurationLoads--
 	if loadErr != nil {
 		return ConfigureResult{}, loadErr
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := validateRestoreSource(s, restoreEpoch, loaded, rawConfig); err != nil {
 		return ConfigureResult{}, err
 	}
@@ -618,7 +621,7 @@ func (s *session) finishProtectedFetch(request uint64, cancel context.CancelFunc
 }
 
 func (m *Manager) configurationLoaderLocked(ctx context.Context, s *session, restoring bool) (context.Context, context.CancelFunc, ConfigLoader) {
-	s.cancelProtectedFetchLocked()
+	s.cancelConfigFetchLocked()
 	if restoring && s.retainedProtection && !s.vpnActive && m.restoreLoader != nil {
 		request, cancel := context.WithCancel(ctx)
 		s.cancelRestoreFetch = cancel
@@ -627,7 +630,8 @@ func (m *Manager) configurationLoaderLocked(ctx context.Context, s *session, res
 	return ctx, nil, m.loader
 }
 
-func (s *session) cancelProtectedFetchLocked() {
+func (s *session) cancelConfigFetchLocked() {
+	s.cancelRefreshLocked()
 	if s.cancelRestoreFetch != nil {
 		s.cancelRestoreFetch()
 		s.cancelRestoreFetch = nil
@@ -852,6 +856,7 @@ func (m *Manager) start(requestCtx context.Context, sessionID string, expectedSe
 
 // An accepted manual start supersedes any pending automatic restore.
 func (s *session) acceptStartLocked(restoreEpoch *uint64) {
+	s.cancelRefreshLocked()
 	s.restorePrepared = false
 	if restoreEpoch == nil {
 		s.restoreEpoch++
@@ -1000,7 +1005,7 @@ func (m *Manager) stop(ctx context.Context, sessionID string, generation, activa
 	log.StageMark("cancel", "stop-requested", s.attemptID, "")
 	s.restoreEpoch++
 	m.resetAutoRetryLocked(s)
-	s.cancelProtectedFetchLocked()
+	s.cancelConfigFetchLocked()
 	s.offlineRefreshPending = false
 	s.configureRequest++
 	// A persistence failure is reported, but cannot prevent the requested
@@ -1177,6 +1182,7 @@ func (m *Manager) NetworkEvent(_ context.Context, sessionID, reason string) erro
 		network.NetworkChanged()
 	}
 	s.mu.Lock()
+	s.cancelRefreshLocked()
 	state, generation := s.state, s.generation
 	if s.offlineRefreshPending && s.attemptCtx != nil && s.vpnActive && state == StateConnected && !s.stopRequested && !s.closing {
 		s.offlineRefreshPending = false

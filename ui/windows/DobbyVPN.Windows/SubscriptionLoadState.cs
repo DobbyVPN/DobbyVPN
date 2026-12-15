@@ -9,6 +9,7 @@ internal enum SubscriptionInputKind
     Import,
     Retry,
     Restore,
+    Manual,
 }
 
 /// <summary>
@@ -37,6 +38,17 @@ internal sealed class SubscriptionLoadState
     internal long Revision => _revision;
     internal bool SourceDirty { get; private set; }
     internal bool IsLoading => _inFlight is not null;
+    internal bool IsRefreshing => _inFlight?.Kind == SubscriptionInputKind.Manual;
+
+    // Claim the same slot used by debounced input before the first await. Replacing
+    // the queued edit here prevents a second Configure when its timer expires.
+    internal Request? BeginManual(string source, TimeSpan now)
+    {
+        if (IsLoading) return null;
+        Edit(source, true, SubscriptionInputKind.Manual, now);
+        return BeginReady(now);
+    }
+
     internal string? AcceptedSource => _acceptedSource;
 
     internal EditResult Edit(string source, bool valid, SubscriptionInputKind kind, TimeSpan now)
@@ -47,8 +59,11 @@ internal sealed class SubscriptionLoadState
         // supersede an in-flight or queued load (#331). It also drops any queued request for a
         // superseded source, so the editor intent that is on screen is the only one that can
         // start. Explicit Retry/Paste/Import/Restore always proceed.
+        // An intervening edit cancels a manual attempt. Returning to that URL must
+        // schedule a fresh load, never re-adopt its already cancelled completion.
+        var reusable = !IsRefreshing || _inFlight!.Revision == _revision;
         var duplicate = valid && kind == SubscriptionInputKind.Typed &&
-            (string.Equals(_inFlight?.Source, source, StringComparison.Ordinal) ||
+            (reusable && string.Equals(_inFlight?.Source, source, StringComparison.Ordinal) ||
              string.Equals(_latestRequest?.Source, source, StringComparison.Ordinal));
         if (duplicate)
         {

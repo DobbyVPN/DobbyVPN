@@ -83,6 +83,14 @@ final class IOSSessionClient: DobbyDisconnectObserving, DobbySavedInventoryProvi
     }
 
     func call(_ method: String, parameters: [String: Any]) -> String {
+        call(method, parameters: parameters, runningProviderOnly: false)
+    }
+
+    func callForSubscriptionRefresh(_ method: String, parameters: [String: Any]) -> String {
+        call(method, parameters: parameters, runningProviderOnly: true)
+    }
+
+    private func call(_ method: String, parameters: [String: Any], runningProviderOnly: Bool) -> String {
         if method == "ParseImportLink" {
             return DobbyvpnParseImportLink(parameters["link"] as? String ?? "")
         }
@@ -91,7 +99,7 @@ final class IOSSessionClient: DobbyDisconnectObserving, DobbySavedInventoryProvi
         // flush must neither mint nor record an operation identity, otherwise it
         // would replace the provider's current teardown identity.
         guard IOSProviderCommand.isLifecycleCommand(method) else {
-            let response = shell.call(method: method, parameters: parameters)
+            let response = shell.call(method: method, parameters: parameters, runningProviderOnly: runningProviderOnly)
             return response
         }
         // One user command is one attempt. The same identity crosses the
@@ -103,7 +111,8 @@ final class IOSSessionClient: DobbyDisconnectObserving, DobbySavedInventoryProvi
         let started = DiagnosticFiles.monotonicNow()
         store.writeStage(operation: operation, stage: "command", role: "ios-app", phase: "begin",
                          attemptID: attempt, fields: ["command": method])
-        let response = shell.call(method: method, parameters: parameters, attemptID: attempt)
+        let response = shell.call(method: method, parameters: parameters, attemptID: attempt,
+                                  runningProviderOnly: runningProviderOnly)
         if method == "Start", (try? DobbyResponse.check(response)) != nil { history.acceptedStart(ticket) }
         let succeeded = (try? DobbyResponse.check(response)) != nil
         var fields: [String: Any] = ["command": method]

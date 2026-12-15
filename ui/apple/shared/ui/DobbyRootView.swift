@@ -192,7 +192,14 @@ public struct DobbyRootView: View {
         .onChange(of: sourceFocused) {
             model.recordDiagnostic("editor_focused=\($0)", event: "subscription.focus", level: "INFO", refresh: false)
         }
-        .onDisappear { sourceFocused = false; model.setLogsVisible(false) }
+        .onDisappear {
+            sourceFocused = false
+            model.invalidateSubscriptionRefresh()
+            model.setLogsVisible(false)
+        }
+        .onChange(of: model.subscriptionNotice?.id) { _ in
+            model.announceSubscription(audible: canAnnounce, post: announce)
+        }
         .onChange(of: model.status) { announceStatus($0) }
         .onChange(of: showingError) { if $0 { sourceFocused = false } else { announceUpload() } }
         // A number that finished behind a dialog is announced once the dialog closes.
@@ -241,7 +248,8 @@ public struct DobbyRootView: View {
     private func profileTrayLimit(_ height: CGFloat) -> CGFloat {
         let usualLimit = trayHeight(height)
 #if os(iOS)
-        let needsRoomForNotices = sizeCategory == .large && !usesCompactUploadNotices && !model.logEvents.isEmpty
+        let needsRoomForNotices = !usesCompactUploadNotices &&
+            ((sizeCategory == .large && !model.logEvents.isEmpty) || model.subscriptionNotice != nil)
             && logActionsHeight > 0 && uploadLayoutSpace.tray > 0 && uploadLayoutSpace.log > 0
         if adjustsForUploadNotices || needsRoomForNotices {
             return uploadLayoutSpace.profileLimit(usual: usualLimit, noticeHeight: logActionsHeight,
@@ -275,6 +283,7 @@ public struct DobbyRootView: View {
 
     private var subscriptionField: some View {
         let showPaste = model.sourceText.isEmpty && !model.loading
+        let showRefresh = model.showsSubscriptionRefresh
         return HStack(spacing: pt(8)) {
             ZStack(alignment: .leading) {
                 if model.sourceText.isEmpty {
@@ -285,17 +294,23 @@ public struct DobbyRootView: View {
                         .accessibilityHidden(true)
                 }
                 DobbySubscriptionField(source: model.sourceText, focused: $sourceFocused,
-                                       onChange: { model.sourceChanged($0) })
+                                       onChange: { model.sourceChanged($0) },
+                                       onSubmit: model.refreshSubscription)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if model.loading {
+            if showRefresh {
+                SubscriptionRefreshButton(running: model.refreshingSubscription) {
+                    sourceFocused = false
+                    model.refreshSubscription()
+                }
+            } else if model.loading && !model.refreshingSubscription {
                 Text("Loading…").dobbyFont(13).foregroundColor(.muted)
             } else if showPaste {
                 pasteButton
             }
         }
         .padding(.leading, pt(12))
-        .padding(.trailing, showPaste ? pt(5) : pt(12))
+        .padding(.trailing, showRefresh ? 0 : showPaste ? pt(5) : pt(12))
         .frame(minHeight: pt(44))
         .background(Color.surface, in: RoundedRectangle(cornerRadius: pt(8)))
         .overlay(RoundedRectangle(cornerRadius: pt(8)).strokeBorder(Color.ink, lineWidth: 1.5).allowsHitTesting(false))
@@ -705,6 +720,7 @@ extension DobbyRootView {
     /// The upload number is announced once, as soon as it can be heard.
     private func announceUpload() {
         model.announceUpload(audible: canAnnounce, post: announce)
+        model.announceSubscription(audible: canAnnounce, post: announce)
     }
 
     private var canAnnounce: Bool {
@@ -796,6 +812,41 @@ private extension DobbyRootView {
     }
 }
 #endif
+
+private struct SubscriptionRefreshButton: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let running: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !running || reduceMotion)) { tick in
+                let turn = tick.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1)
+                Image(systemName: "arrow.clockwise")
+#if os(iOS)
+                    .font(.system(size: 21, weight: .semibold))
+                    .frame(width: 46, height: 44)
+#else
+                    .font(.system(size: 18, weight: .semibold))
+                    .frame(width: 38, height: 34)
+#endif
+                    .rotationEffect(.degrees(running && !reduceMotion ? turn * 360 : 0))
+                    .foregroundColor(.ink)
+                    .opacity(running && reduceMotion ? 0.5 : 1)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(running)
+        .accessibilityLabel("Refresh subscription")
+        .accessibilityValue(running ? "In progress" : "")
+        .accessibilityIdentifier("subscription.refresh")
+#if os(macOS)
+        .help("Refresh subscription")
+#endif
+    }
+}
+
 
 private struct PlainPasteButton: View {
     let action: () -> Void

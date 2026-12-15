@@ -530,6 +530,13 @@ func Java_com_dobby_nativebridge_NativeGoSession_configure(
 	return jniResult(env, mobileSessions.Configure(jniString(env, session), int64(sequence), jniBytes(env, raw)))
 }
 
+//export Java_com_dobby_nativebridge_NativeGoSession_refreshSubscription
+func Java_com_dobby_nativebridge_NativeGoSession_refreshSubscription(
+	env *C.JNIEnv, _ C.jclass, session C.jstring, sequence C.jlong, digest C.jstring,
+) C.jstring {
+	return jniResult(env, mobileSessions.RefreshSubscription(jniString(env, session), int64(sequence), jniString(env, digest)))
+}
+
 //export Java_com_dobby_nativebridge_NativeGoSession_startSelection
 func Java_com_dobby_nativebridge_NativeGoSession_startSelection(
 	env *C.JNIEnv, _ C.jclass, session C.jstring, sequence C.jlong, mode C.jstring, index C.jint, digest C.jstring, replace C.jboolean,

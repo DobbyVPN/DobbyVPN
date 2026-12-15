@@ -58,8 +58,14 @@ type ConfigLoader interface {
 // Files are read by the CLI and passed as inline bytes; GUI/mobile shells pass
 // the user-entered URL without fetching it themselves.
 type DefaultConfigLoader struct {
-	Version string
-	Client  *http.Client
+	Version         string
+	Client          *http.Client
+	freshConnection bool
+}
+
+func (l DefaultConfigLoader) forRefresh() ConfigLoader {
+	l.freshConnection = true
+	return l
 }
 
 func (l DefaultConfigLoader) Load(ctx context.Context, source []byte) (LoadedConfig, error) {
@@ -101,6 +107,16 @@ func (l DefaultConfigLoader) loadURL(ctx context.Context, source string) (Loaded
 	transport := client.Transport
 	if transport == nil {
 		transport = http.DefaultTransport
+	}
+	if l.freshConnection {
+		// The old pool may still own a connection via another VPN. Leave it
+		// alone and use a private pool for this request and its redirects.
+		if pooled, ok := transport.(*http.Transport); ok {
+			fresh := pooled.Clone()
+			defer fresh.CloseIdleConnections()
+			transport = fresh
+		}
+		request.Header.Set("Cache-Control", "no-cache")
 	}
 	client.Transport = &configTraceTransport{base: transport, trace: trace}
 	sameOrigin := true

@@ -8,7 +8,7 @@ enum class LoadTrigger(val delayMillis: Long) {
     RESTORE(0),
 }
 
-data class SubscriptionRequest(val source: String, val revision: Long)
+data class SubscriptionRequest(val source: String, val revision: Long, val manual: Boolean = false)
 
 /**
  * Owns the UI's debounce and serial latest-request queue. The platform supplies
@@ -52,6 +52,21 @@ class SubscriptionLoadCoordinator(
         }
         return revisionValue
     }
+
+    // A user action consumes the pending typed timer now. It cannot queue a
+    // second refresh or turn into an automatic load after recreation.
+    fun refresh(source: String): Long {
+        if (closed || inFlight || !sessionReady()) return revisionValue
+        revisionValue++
+        timer?.cancel?.invoke()
+        timer = null
+        queued = SubscriptionRequest(source, revisionValue, manual = true)
+        startQueued()
+        return revisionValue
+    }
+
+    val manualInFlight: Boolean
+        get() = active?.let { it.manual && it.revision == revisionValue } == true
 
     fun hasOutstanding(source: String): Boolean =
         timer?.request?.source == source || queued?.source == source || active?.source == source

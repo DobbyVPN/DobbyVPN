@@ -204,6 +204,29 @@ func (b *Binding) ConfigureContext(ctx context.Context, sessionID string, expect
 	return success(wire.ConfigurationFrom(result))
 }
 
+// RefreshSubscription uses the accepted URL without resending it across the bridge.
+func (b *Binding) RefreshSubscription(sessionID string, expectedSequence int64, digest string) string {
+	return b.refreshSubscription(context.Background(), sessionID, expectedSequence, digest)
+}
+
+func (b *Binding) refreshSubscription(ctx context.Context, sessionID string, expectedSequence int64, digest string) string {
+	sequence, err := nonNegative(expectedSequence, "configuration sequence")
+	if err != nil {
+		return failed(err)
+	}
+	owner, ok := b.manager.(interface {
+		RefreshSubscription(context.Context, string, uint64, string) (sessionapi.ConfigureResult, error)
+	})
+	if !ok {
+		return failed(&sessionapi.Error{Code: sessionapi.FailureUnsupported, Message: "subscription refresh is unavailable"})
+	}
+	result, err := owner.RefreshSubscription(ctx, sessionID, sequence, digest)
+	if err != nil {
+		return failed(err)
+	}
+	return success(wire.ConfigurationFrom(result))
+}
+
 // ParseImportLink exposes pure import interpretation without requiring a session.
 func ParseImportLink(value string) string {
 	result, err := sessionapi.ParseImportLink(value)
@@ -423,6 +446,11 @@ func (b *Binding) CallJSONWithConfiguration(
 		return success(result)
 	case snapshotMethod:
 		return b.SnapshotContext(ctx, value.SessionID)
+	case "RefreshSubscription":
+		if hasConfiguration || value.Source != nil {
+			return failed(&sessionapi.Error{Code: sessionapi.FailureInvalidArgument, Message: "refresh uses the accepted subscription"})
+		}
+		return b.refreshSubscription(ctx, value.SessionID, value.ExpectedSequence, value.Digest)
 	case "Configure":
 		if hasConfiguration {
 			return b.ConfigureContext(ctx, value.SessionID, value.ExpectedSequence, rawConfiguration)

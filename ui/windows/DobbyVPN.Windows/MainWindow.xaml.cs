@@ -92,6 +92,7 @@ public sealed partial class MainWindow : Window
             // An unavailable or damaged icon must not prevent activation.
             _diagnostics.Record(error.GetType().Name, "window.icon");
         }
+        InitializeSubscriptionRefresh();
         _failureLayoutTimer = DispatcherQueue.CreateTimer();
         _failureLayoutTimer.Interval = TimeSpan.FromSeconds(1);
         _failureLayoutTimer.IsRepeating = false;
@@ -153,6 +154,7 @@ public sealed partial class MainWindow : Window
         if (!_windowActive) ClearFocus();
         RenderSourceEditor();
         AnnouncePendingUpload();
+        AnnounceSubscriptionNotice();
         EnqueueUiCallback(RefreshClipboard);
     }
 
@@ -359,12 +361,23 @@ public sealed partial class MainWindow : Window
         if (_lifetime.IsClosing) return;
         if (_snapshotInFlight) return;
         _snapshotInFlight = true;
+        var refreshVersion = _refreshVersion;
         try
         {
             var result = await ReadSnapshotAsync(cancellationToken);
             if (_lifetime.IsClosing) return;
+            if (refreshVersion != _refreshVersion) return;
             var previous = _snapshot;
             if (result.SessionId == previous?.SessionId && result.Sequence < Math.Max(previous.Sequence, _acceptedSequence)) return;
+            if (previous is not null)
+            {
+                if (!SubscriptionRefresh.SameOwner(previous, result))
+                    _manualRefresh?.Cancel();
+                if (SubscriptionNotice.Visibility == Visibility.Visible &&
+                    (!SubscriptionRefresh.SameOwner(previous, result) ||
+                     previous.Digest != result.Digest || previous.SourceUrl != result.SourceUrl))
+                    HideSubscriptionNotice();
+            }
             if (result.SessionId != previous?.SessionId) _acceptedSequence = 0;
             else if (_subscriptionLoad.SourceDirty && previous is not null)
             {
@@ -421,6 +434,8 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception error) when (!_lifetime.IsClosing)
         {
+            // The manual request owns recovery until its post-command read completes.
+            if (refreshVersion != _refreshVersion || _manualRefresh is not null) return;
             _snapshot = null;
             SetUploadAvailable(false);
             var failure = error is SessionProtocolMismatchException
@@ -589,15 +604,20 @@ public sealed partial class MainWindow : Window
         RenderMainButton();
         RenderTray();
         RenderError();
+        AnnounceSubscriptionNotice();
     }
 
     private void RenderSourceField()
     {
         var loading = _subscriptionLoad.IsLoading;
         var showPaste = _sourceText.Length == 0 && !loading && _canPaste;
-        LoadingText.Visibility = loading ? Visibility.Visible : Visibility.Collapsed;
+        var manual = _subscriptionLoad.IsRefreshing && _manualRefresh is { IsCancellationRequested: false };
+        var showRefresh = manual ? SubscriptionRefresh.Disconnected(_snapshot) : !loading && CanRefreshSubscription;
+        RefreshSubscriptionButton.Visibility = showRefresh ? Visibility.Visible : Visibility.Collapsed;
+        RefreshSubscriptionButton.IsEnabled = showRefresh && !manual;
+        LoadingText.Visibility = loading && !_subscriptionLoad.IsRefreshing ? Visibility.Visible : Visibility.Collapsed;
         PasteButton.Visibility = showPaste ? Visibility.Visible : Visibility.Collapsed;
-        SourceField.Padding = new Thickness(9, 0, showPaste ? 3.75 : 9, 0);
+        SourceField.Padding = new Thickness(9, 0, showPaste || showRefresh ? 3.75 : 9, 0);
     }
 
     private void RenderMainButton()
@@ -695,9 +715,13 @@ public sealed partial class MainWindow : Window
         ProfilesScroll.Visibility = empty ? Visibility.Collapsed : Visibility.Visible;
         if (current is null) return;
 
+        // Idle rows are keyed by inventory, not by a refresh attempt or its sequence.
+        // Keep their identities and scroll position when only action availability changes.
+        var idleRows = SubscriptionRefresh.Disconnected(current) && orphan is null;
         var trayKey = JsonSerializer.Serialize(new
         {
-            current.Sequence,
+            current.SessionId,
+            Sequence = idleRows ? 0 : current.Sequence,
             current.Generation,
             current.State,
             current.PrimaryAction,
@@ -713,16 +737,27 @@ public sealed partial class MainWindow : Window
             Pending = current.PendingTarget is { } pending ? $"{pending.Digest}:{pending.Mode}:{pending.Index}" : "",
             current.CanSwitch,
             Failed = current.LastFailure is not null,
-            _busy,
-            _stopInFlight,
-            _subscriptionLoad.SourceDirty,
-            _subscriptionLoad.IsLoading,
-            _subscriptionLoad.Revision,
-            _loadError,
-            _acceptedSequence,
+            ActionState = idleRows ? null : new
+            {
+                _busy,
+                _stopInFlight,
+                _subscriptionLoad.SourceDirty,
+                _subscriptionLoad.IsLoading,
+                _subscriptionLoad.Revision,
+                _loadError,
+                _acceptedSequence,
+            },
             current.Digest,
         });
-        if (trayKey == _trayKey) return;
+        if (trayKey == _trayKey)
+        {
+            if (idleRows)
+            {
+                for (var i = 0; i < current.Profiles.Length; i++)
+                    ((Button)ProfileList.Children[i]).IsEnabled = CanAct(current.Profiles[i].Index);
+            }
+            return;
+        }
         _trayKey = trayKey;
         ProfileList.Children.Clear();
         if (orphan is not null)
@@ -933,6 +968,7 @@ public sealed partial class MainWindow : Window
         {
             ClearFocus();
             AnnouncePendingUpload();
+            AnnounceSubscriptionNotice();
         }
     }
 
@@ -1157,6 +1193,8 @@ public sealed partial class MainWindow : Window
             Render();
             return;
         }
+        _manualRefresh?.Cancel();
+        HideSubscriptionNotice();
         _loadError = "";
         _errors.Operation = "";
         _importError = "";
@@ -1313,6 +1351,7 @@ public sealed partial class MainWindow : Window
             if (result == ContentDialogResult.Primary && source is not null && !_lifetime.IsClosing)
                 ImportSubscription(source, SubscriptionInputKind.Import);
             AnnouncePendingUpload();
+            AnnounceSubscriptionNotice();
         }
         catch (Exception error)
         {

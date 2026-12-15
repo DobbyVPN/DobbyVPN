@@ -80,6 +80,7 @@ public final class DobbySessionViewModel: ObservableObject {
         didSet { logEventQueue?.showSuccess(uploadResult?.reference) }
     }
     private let removeUploadDirectory: (DobbyUploadDirectory) throws -> Void
+    private var announcedSubscriptionID: UUID?
     var announcedUploadReference = ""
     private var uploadTask: Task<Void, Never>?
     private static var cleanedUploadDirectories = false
@@ -90,6 +91,7 @@ public final class DobbySessionViewModel: ObservableObject {
         }
     }
 
+    @Published private(set) var refreshingSubscription = false
     @Published public private(set) var loading = false
     @Published public private(set) var loadError = ""
     @Published private var dismissedFailures = Set<String>()
@@ -106,6 +108,7 @@ public final class DobbySessionViewModel: ObservableObject {
     let worker = DispatchQueue(label: "com.dobbyvpn.native-ui.session")
     private var timer: Timer?
     var snapshotInFlight = false
+    var refreshCommitRevision = 0
     var sourceIsDirty = false
     var acceptedSource = ""
     var logsVisible = false
@@ -277,6 +280,7 @@ public final class DobbySessionViewModel: ObservableObject {
     private(set) var parsingImport = false
 
     public func importLink(_ url: URL) {
+        invalidateSubscriptionRefresh()
         importRevision &+= 1
         let revision = importRevision
         parsingImport = true
@@ -558,6 +562,8 @@ public final class DobbySessionViewModel: ObservableObject {
 extension DobbySessionViewModel {
     func scheduleSourceLoad(_ value: String, immediate: Bool, automaticOwner: String?) {
         if !immediate && value == sourceText { return }
+        if refreshingSubscription && value == sourceText { return }
+        clearSubscriptionNotice()
         if automaticOwner == nil { cancelSavedSelection() }
         sourceText = value
         sourceIsDirty = true
@@ -574,8 +580,9 @@ extension DobbySessionViewModel {
         debounce = nil
         let source = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard validSubscription(source) else { return }
+        let revision = loadRevision
         let enqueueLoad: @MainActor () -> Void = { [weak self] in
-            guard let self else { return }
+            guard let self, revision == self.loadRevision else { return }
             self.debounce = nil
             self.pendingLoad = (source, automaticOwner)
             // A subscription entered before setup is the user action that starts it.
@@ -964,6 +971,232 @@ extension DobbySessionViewModel {
             "utf8_bytes=\(observation.utf8Count) pasteboard_change_count=\(observation.changeCount) accepted=\(accepted)",
             event: "ui.error_copy", level: "DEBUG"
         )
+    }
+}
+
+private struct SubscriptionReceipt: Decodable {
+    let digest: String
+    let sequence: Int64
+}
+
+private extension DobbySessionSnapshot {
+    var allowsSubscriptionRefresh: Bool {
+        !sessionID.isEmpty && !vpnActive && !recovering && !serviceRestorePending &&
+        cleanupComplete && pendingTarget == nil && !canSwitch && nextRetryAt == nil &&
+        (primaryAction == "START" || (state == "IDLE" && primaryAction == "NONE")) &&
+        ["IDLE", "CONFIGURED", "STOPPED", "FAILED"].contains(state)
+    }
+
+    func sameRefreshOwner(as other: Self) -> Bool {
+        allowsSubscriptionRefresh && other.allowsSubscriptionRefresh &&
+        sessionID == other.sessionID && generation == other.generation &&
+        networkGeneration == other.networkGeneration
+    }
+
+    func sameInventory(as other: Self) -> Bool {
+        sequence == other.sequence && configured == other.configured && digest == other.digest &&
+        sourceURL.utf8.elementsEqual(other.sourceURL.utf8)
+    }
+}
+
+extension DobbySessionViewModel {
+    var subscriptionNotice: DobbyLogEvent? { logEventQueue?.subscriptionNotice }
+
+    func announceSubscription(audible: Bool, post: (String) -> Void) {
+        guard audible, visibleFailure.isEmpty, pendingImport == nil, !vpnSetupExplanationVisible,
+              let event = subscriptionNotice, event.id != announcedSubscriptionID,
+              case .subscription(let message, _) = event.content else { return }
+        announcedSubscriptionID = event.id
+        post(message)
+    }
+
+    func clearSubscriptionNotice() {
+        logEventQueue?.removeSubscription()
+    }
+
+    private var subscriptionURL: String { sourceText.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var showsSubscriptionRefresh: Bool {
+        canRefreshSubscription || (refreshingSubscription && snapshot.allowsSubscriptionRefresh)
+    }
+
+    var canRefreshSubscription: Bool {
+        guard snapshot.allowsSubscriptionRefresh, snapshot.sequence >= acceptedSequence,
+              !busy, !loading, !loadInFlight, pendingLoad == nil, !parsingImport, pendingImport == nil,
+              pendingSavedSelection == nil,
+              validSubscription(subscriptionURL) else { return false }
+        let acceptedURL = snapshot.configured && snapshot.sourceURL.utf8.elementsEqual(subscriptionURL.utf8)
+        return !acceptedURL || (snapshot.primaryAction == "START" && !snapshot.digest.isEmpty)
+    }
+
+    func invalidateSubscriptionRefresh() {
+        if refreshingSubscription { loadRevision &+= 1 }
+    }
+
+    /// The service owns the accepted URL. A typed but unaccepted URL still uses Configure.
+    func refreshSubscription() {
+        guard canRefreshSubscription else { return }
+        let source = subscriptionURL
+        let owner = snapshot
+        let refresh = owner.configured && owner.sourceURL.utf8.elementsEqual(source.utf8)
+        debounce?.cancel()
+        debounce = nil
+        loadRevision &+= 1
+        let revision = loadRevision
+        loadInFlight = true
+        refreshingSubscription = true
+        loading = true
+        loadError = ""
+        clearSubscriptionNotice()
+        let client = client
+        loadWorker.async { [weak self] in
+            let before = Self.subscriptionSnapshot(client)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard self.ownsRefresh(revision, source, owner), self.snapshot.sameInventory(as: owner) else {
+                    self.endSubscriptionRefresh()
+                    return
+                }
+                guard case .success(let current) = before else {
+                    self.showSubscriptionNotice("Could not check the subscription. Try again.", failed: true)
+                    self.endSubscriptionRefresh()
+                    return
+                }
+                guard current.sameRefreshOwner(as: owner), current.sameInventory(as: owner) else {
+                    self.endSubscriptionRefresh()
+                    self.refreshSnapshot(retryingVPNSetup: false, subscriptionRefresh: true)
+                    return
+                }
+                self.loadWorker.async { [weak self] in
+                    var params: [String: Any] = ["session_id": current.sessionID, "expected_sequence": current.sequence]
+                    if refresh { params["digest"] = current.digest } else { params["source"] = source }
+                    let reply = client.callForSubscriptionRefresh(refresh ? "RefreshSubscription" : "Configure",
+                                                                  parameters: params)
+                    let receipt = Result { try DobbyResponse.result(from: reply, as: SubscriptionReceipt.self) }
+                    let after = Self.subscriptionSnapshot(client)
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        defer { self.endSubscriptionRefresh() }
+                        guard self.ownsRefresh(revision, source, owner) else { return }
+                        self.finishSubscriptionRefresh(source, owner: owner, receipt: receipt, after: after)
+                    }
+                }
+            }
+        }
+    }
+
+    private nonisolated static func subscriptionSnapshot(_ client: DobbySessionClient) -> Result<DobbySessionSnapshot, Error> {
+        Result {
+            try DobbyResponse.result(from: client.callForSubscriptionRefresh("Snapshot", parameters: ["session_id": ""]),
+                                     as: DobbySessionSnapshot.self)
+        }
+    }
+
+    private func ownsRefresh(_ revision: Int, _ source: String, _ owner: DobbySessionSnapshot) -> Bool {
+        revision == loadRevision && subscriptionURL.utf8.elementsEqual(source.utf8) &&
+        snapshot.sameRefreshOwner(as: owner) && !busy && pendingSavedSelection == nil
+    }
+
+    private func endSubscriptionRefresh() {
+        refreshingSubscription = false
+        loading = false
+        loadInFlight = false
+        loadNext()
+    }
+
+    private func finishSubscriptionRefresh(_ source: String, owner: DobbySessionSnapshot,
+                                           receipt: Result<SubscriptionReceipt, Error>,
+                                           after: Result<DobbySessionSnapshot, Error>) {
+        let uncertain = "Could not confirm the update. Check your profiles before connecting."
+        guard case .success(var latest) = after else {
+            if snapshot.sameInventory(as: owner) { showSubscriptionNotice(uncertain, failed: true) }
+            return
+        }
+        // While an edited URL is dirty, a poll keeps the previous visible profiles
+        // but may already carry the accepted receipt's new sequence.
+        let polledWhileEditing = sourceIsDirty && snapshot.sequence == latest.sequence &&
+            snapshot.digest == owner.digest && snapshot.sourceURL == owner.sourceURL
+        guard latest.sameRefreshOwner(as: owner), latest.sequence >= snapshot.sequence,
+              snapshot.sameInventory(as: owner) || snapshot.sameInventory(as: latest) || polledWhileEditing else {
+            refreshSnapshot(retryingVPNSetup: false, subscriptionRefresh: true)
+            return
+        }
+        if case .failure(let failure) = receipt {
+            if latest.sameInventory(as: owner) {
+                if owner.sourceURL == source { markSourceAccepted(source) }
+                showSubscriptionNotice(subscriptionFailure(failure, saved: owner.configured), failed: true)
+                return
+            }
+            // A rejected command cannot claim a newer inventory belonging to another request.
+            if case DobbyClientError.command(let code, _) = failure, code != "PLATFORM_FAILED" {
+                refreshSnapshot(retryingVPNSetup: false, subscriptionRefresh: true)
+                return
+            }
+        }
+        guard latest.configured, latest.sourceURL.utf8.elementsEqual(source.utf8), !latest.digest.isEmpty else {
+            refreshSnapshot(retryingVPNSetup: false, subscriptionRefresh: true)
+            return
+        }
+        // A missing reply can still follow a successful commit. Reconcile the inventory,
+        // but never attribute another operation's change to this request.
+        if case .success(let result) = receipt,
+           result.sequence != latest.sequence || result.digest != latest.digest {
+            refreshSnapshot(retryingVPNSetup: false, subscriptionRefresh: true)
+            return
+        }
+        let unchanged = owner.configured && owner.digest == latest.digest
+        if unchanged { latest.profiles = owner.profiles }
+        refreshCommitRevision &+= 1
+        acceptedSequence = latest.sequence
+        snapshot = latest
+        rememberInventory(latest)
+        markSourceAccepted(source)
+        if case .success = receipt {
+            showSubscriptionNotice(unchanged ? "Subscription is up to date" : "Subscription updated", failed: false)
+        } else {
+            showSubscriptionNotice(uncertain, failed: true)
+        }
+    }
+
+    private func showSubscriptionNotice(_ message: String, failed: Bool) {
+        logEventQueue?.showSubscription(message, failed: failed)
+        recordDiagnostic(message, event: "subscription.refresh", level: failed ? "ERROR" : "INFO")
+    }
+
+    // Only fixed, address-free text reaches the notice and diagnostic record.
+    private func subscriptionFailure(_ failure: Error, saved: Bool) -> String {
+        guard case let DobbyClientError.command(code, message) = failure else {
+            return "Could not confirm the update. Check your profiles before connecting."
+        }
+        let hint = message.lowercased()
+        let reason: String
+        switch code {
+        case "CONFLICT": return "The session changed. Try again."
+        case "TIMEOUT", "DEADLINE_EXCEEDED": return "The server took too long to respond. Try again."
+        case "MALFORMED_CONFIG", "INVALID_CONFIG", "INVALID_CONFIGURATION", "PARSE_FAILED":
+            reason = "Invalid subscription."
+        case "INVALID_ARGUMENT":
+            reason = "Could not update the subscription."
+        case "PLATFORM_FAILED", "SAVE_FAILED", "PERSIST_FAILED":
+            reason = "Could not save the subscription."
+        default:
+            if hint.contains("timeout") || hint.contains("timed out") || hint.contains("deadline exceeded") {
+                return "The server took too long to respond. Try again."
+            } else if hint.contains("offline") || hint.contains("network is unreachable") || hint.contains("no internet") {
+                reason = "No internet connection."
+            } else if hint.contains("http status") || hint.contains("http 4") || hint.contains("http 5") {
+                reason = "The subscription server rejected the request."
+            } else if hint.contains("certificate") || hint.contains("tls") {
+                reason = "Could not verify the server."
+            } else if hint.contains("too large") || hint.contains("exceeds") {
+                reason = "The subscription is too large."
+            } else if code == "NO_NETWORK" || code == "FETCH_FAILED" || code == "UNAVAILABLE" {
+                reason = "Could not reach the subscription server."
+            } else {
+                reason = "Could not update the subscription."
+            }
+        }
+        return reason + (saved ? " Saved profiles are still available." : " Try again.")
     }
 }
 

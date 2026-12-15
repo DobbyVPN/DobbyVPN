@@ -157,7 +157,8 @@ public final class VpnManagerImpl: NSObject {
     /// Sends one command to the provider. The inner Go payload is never rewritten.
     /// `setUpVPN` marks a Snapshot the user started (Continue or Allow VPN):
     /// only it may create the VPN profile and show the iOS permission prompt.
-    public func sendProviderMessage(_ messageData: Data, setUpVPN: Bool = false) -> Data {
+    public func sendProviderMessage(_ messageData: Data, setUpVPN: Bool = false,
+                                    runningProviderOnly: Bool = false) -> Data {
         guard !messageData.isEmpty else {
             logs.writeLog(level: "ERROR", log: "[provider-message] rejected empty command")
             return Self.transportFailure("INTERNAL", message: "provider command is empty")
@@ -165,7 +166,12 @@ public final class VpnManagerImpl: NSObject {
         let command = try? IOSProviderCommand.decode(messageData)
         let commandMethod = command?.method
         if commandMethod == "FlushDiagnostics" {
-            return flushProviderDiagnostics(messageData)
+            return sendToRunningProvider(messageData, timeout: min(1, native.messageTimeout),
+                                         inactiveMessage: "No running VPN provider to flush.")
+        }
+        if runningProviderOnly {
+            return sendToRunningProvider(messageData, timeout: native.messageTimeout,
+                                         inactiveMessage: "The VPN service is unavailable. Try again.")
         }
         let identity = command?.diagnosticIdentity ?? "request_id=unavailable method=unavailable"
         let started = monotonicNow()
@@ -296,14 +302,14 @@ public final class VpnManagerImpl: NSObject {
         }
     }
 
-    private func flushProviderDiagnostics(_ messageData: Data) -> Data {
+    private func sendToRunningProvider(_ messageData: Data, timeout: TimeInterval, inactiveMessage: String) -> Data {
         guard let manager = boundManager(),
               [.connected, .reasserting].contains(native.status(manager)) else {
             return transportFailureResponse(for: messageData, code: "PROVIDER_INACTIVE",
-                                            message: "No running VPN provider to flush.")
+                                            message: inactiveMessage)
         }
         do {
-            return try sendOnce(messageData, timeout: min(1, native.messageTimeout), using: manager)
+            return try sendOnce(messageData, timeout: timeout, using: manager)
         } catch {
             return transportFailureResponse(for: messageData, code: "PLATFORM_FAILED",
                                             message: diagnosticErrorDescription(error))

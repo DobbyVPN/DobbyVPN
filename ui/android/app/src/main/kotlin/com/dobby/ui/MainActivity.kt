@@ -45,6 +45,7 @@ import com.dobby.presentation.PermissionTargetFence
 import com.dobby.presentation.SubscriptionLoadCoordinator
 import com.dobby.presentation.CallbackLifetime
 import com.dobby.presentation.SelectionAdmission
+import com.dobby.presentation.SubscriptionRefresh
 import com.dobby.presentation.SubscriptionRequest
 import com.dobby.presentation.UiOperationDiagnostics
 import com.dobby.presentation.forgetClearedDismissals
@@ -700,6 +701,7 @@ internal data class SessionData(
     val canSwitch: Boolean = false,
     val activeProfile: ProfileData? = null,
     val recovering: Boolean = false,
+    val serviceRestorePending: Boolean = false,
     val cleanupComplete: Boolean = true,
     val failure: String = "",
     val failureCode: String = "",
@@ -732,6 +734,8 @@ internal data class ScreenState(
     val source: String = "",
     val sourceDirty: Boolean = false,
     val loading: Boolean = false,
+    val refreshingSubscription: Boolean = false,
+    val subscriptionNotice: SubscriptionRefresh.Notice? = null,
     val loadError: String = "",
     val canPaste: Boolean = false,
     val busy: Boolean = false,
@@ -874,7 +878,9 @@ internal class SessionController(
     }
 
     fun sourceChanged(value: String, trigger: LoadTrigger = LoadTrigger.TYPED) {
+        if (trigger == LoadTrigger.TYPED && sourceLoads.manualInFlight && value.trim() == state.source.trim()) return
         selectionAdmission.invalidate()
+        state = state.copy(subscriptionNotice = null)
         if (!backendAvailable) {
             cancelPreparation()
             permissionTarget = null
@@ -908,7 +914,67 @@ internal class SessionController(
         AppInUse.claim { state = state.copy(source = value, sourceDirty = true, error = "", loadError = "") }
     }
 
+    val canRefreshSubscription: Boolean get() = backendAvailable && !state.loading && !state.busy &&
+        !state.waitingForVpnPermission && permissionTarget == null && consentRecovery.pending == null &&
+        state.pendingImport == null && state.session.sequence >= acceptedSequence &&
+        state.session.refreshOwner().ready() && isHttpsSubscription(state.source.trim())
+
+    fun refreshSubscription() {
+        if (closed || !visible || !canRefreshSubscription || sourceLoads.inFlight) return
+        val source = state.source.trim()
+        // The displayed inventory can intentionally lag the backend while the editor is dirty.
+        val owner = latest.refreshOwner()
+        if (!owner.ready() || (!state.sourceDirty && state.session.refreshOwner() != owner)) return
+        restoredPendingSource = null
+        selectionAdmission.sourceChanged { sourceLoads.refresh(source) }
+    }
+
+    fun dismissSubscriptionNotice() {
+        state = state.copy(subscriptionNotice = null)
+    }
+
+    private fun startManualRefresh(request: SubscriptionRequest) {
+        val owner = latest.refreshOwner()
+        AppInUse.claim {
+            state = state.copy(
+                loading = true, refreshingSubscription = true, loadError = "", subscriptionNotice = null,
+            )
+        }
+        loadWorker.execute {
+            val backend = SubscriptionRefreshBackend()
+            val notice = SubscriptionRefresh.run(owner, request.source, backend) {
+                !closed && visible && sourceLoads.revision == request.revision
+            }
+            val observed = backend.observed
+            post {
+                val publish = notice != null && state.pendingImport == null &&
+                    owner.canPublish(latest.refreshOwner(), observed?.refreshOwner())
+                val reconciled = publish && observed != null && observed.configured && observed.sourceUrl == request.source
+                sourceLoads.complete(request, succeeded = reconciled && notice?.success() == true) { current ->
+                    AppInUse.claim {
+                        val finished = state.copy(loading = false, refreshingSubscription = false)
+                        state = when {
+                            !current || !publish -> finished
+                            reconciled && observed != null -> {
+                                latest = observed
+                                acceptedSequence = maxOf(acceptedSequence, observed.sequence)
+                                finished.copy(
+                                    session = observed, source = observed.sourceUrl, sourceDirty = false,
+                                    subscriptionNotice = notice,
+                                )
+                            }
+                            else -> finished.copy(subscriptionNotice = notice)
+                        }
+                    }
+                    // If ownership changed, reconcile from the core without replaying the request.
+                    if (observed == null || !publish || !current) worker.execute { refreshSnapshot() }
+                }
+            }
+        }
+    }
+
     private fun startSourceLoad(request: SubscriptionRequest) {
+        if (request.manual) return startManualRefresh(request)
         if (!backendAvailable) {
             AppInUse.claim {
                 state = state.copy(loading = false, loadError = backendUnavailableMessage.ifBlank { "Go backend is unavailable" })
@@ -1004,7 +1070,8 @@ internal class SessionController(
             putBoolean(SOURCE_DIRTY, true)
             putString(SOURCE_LOAD_ERROR, state.loadError)
             putBoolean(SOURCE_LOAD_PENDING,
-                state.loadError.isEmpty() && (restoredPendingSource != null || sourceLoads.hasWork))
+                state.loadError.isEmpty() && !sourceLoads.manualInFlight &&
+                    (restoredPendingSource != null || sourceLoads.hasWork))
         }
     }
 
@@ -1462,7 +1529,7 @@ internal class SessionController(
     }
 
     private fun isHttpsSubscription(value: String) =
-        runCatching { java.net.URI(value) }.getOrNull().let { it?.scheme?.lowercase() == "https" && !it.host.isNullOrEmpty() }
+        SubscriptionRefresh.validSource(value)
 
     fun importLink(value: String) {
         try {
@@ -1697,6 +1764,10 @@ internal class SessionController(
                 }
                 state = state.copy(
                     session = displayedSession,
+                    subscriptionNotice = state.subscriptionNotice?.takeIf {
+                        current.sessionId == state.session.sessionId && current.digest == state.session.digest &&
+                            current.sourceUrl == state.session.sourceUrl && current.refreshOwner().ready()
+                    },
                     source = if (state.sourceDirty || current.sourceUrl.isEmpty()) state.source else current.sourceUrl,
                     error = when {
                         current.sourceError.isNotEmpty() -> current.sourceError

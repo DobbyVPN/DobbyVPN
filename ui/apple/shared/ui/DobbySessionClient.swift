@@ -4,6 +4,7 @@ import Foundation
 /// The Go session manager owns all connection state and configuration rules.
 public protocol DobbySessionClient: AnyObject, Sendable {
     func call(_ method: String, parameters: [String: Any]) -> String
+    func callForSubscriptionRefresh(_ method: String, parameters: [String: Any]) -> String
     func flushDiagnostics() throws
     var diagnosticPaths: [URL] { get }
     var uiDiagnosticPath: URL { get }
@@ -12,6 +13,10 @@ public protocol DobbySessionClient: AnyObject, Sendable {
 }
 
 public extension DobbySessionClient {
+    func callForSubscriptionRefresh(_ method: String, parameters: [String: Any]) -> String {
+        call(method, parameters: parameters)
+    }
+
     func flushDiagnostics() throws {}
 }
 
@@ -116,18 +121,24 @@ struct DobbyVPNSetupFlow: Equatable {
 func readSnapshot(
     client: DobbySessionClient,
     sessionID: String,
-    retryingVPNSetup: Bool = false
+    retryingVPNSetup: Bool = false,
+    subscriptionRefresh: Bool = false
 ) -> Result<(DobbySessionSnapshot, reattached: Bool), Error> {
+    func callSnapshot(_ id: String) -> String {
+        let parameters = ["session_id": id]
+        return subscriptionRefresh ? client.callForSubscriptionRefresh("Snapshot", parameters: parameters)
+            : client.call("Snapshot", parameters: parameters)
+    }
     let response: String
     if retryingVPNSetup, let setup = client as? DobbyVPNSetupProviding {
         response = setup.setUpVPNSnapshot()
     } else {
-        response = client.call("Snapshot", parameters: ["session_id": sessionID])
+        response = callSnapshot(sessionID)
     }
     do {
         return .success((try DobbyResponse.result(from: response, as: DobbySessionSnapshot.self), false))
     } catch DobbyClientError.command(let code, _) where code == "NOT_FOUND" && !sessionID.isEmpty {
-        let replacement = client.call("Snapshot", parameters: ["session_id": ""])
+        let replacement = callSnapshot("")
         return Result {
             (try DobbyResponse.result(from: replacement, as: DobbySessionSnapshot.self), true)
         }
@@ -191,6 +202,7 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
     public let vpnActive: Bool
     public let canRetry: Bool
     public let serviceRestorePending: Bool
+    let cleanupComplete: Bool
     public internal(set) var configured: Bool
     public internal(set) var sourceURL: String
     public var offlineAcceptedAt = ""
@@ -257,7 +269,7 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
         }
         _ = try values.decode(String.self, forKey: .serviceVersion)
         _ = try values.decode(String.self, forKey: .sourceKind)
-        _ = try values.decode(Bool.self, forKey: .cleanupComplete)
+        cleanupComplete = try values.decode(Bool.self, forKey: .cleanupComplete)
         serviceRestorePending = values.contains(.serviceRestorePending)
             ? try values.decode(Bool.self, forKey: .serviceRestorePending) : false
         sessionID = try values.decode(String.self, forKey: .sessionID)
@@ -306,6 +318,7 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
         self.vpnActive = vpnActive
         self.canRetry = canRetry
         serviceRestorePending = false
+        cleanupComplete = true
         self.configured = configured
         self.sourceURL = sourceURL
         self.sourceError = sourceError

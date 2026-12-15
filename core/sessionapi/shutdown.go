@@ -64,7 +64,7 @@ func (m *Manager) StopAndWait(ctx context.Context) error {
 	if setup := s.protectionSetup; setup != nil {
 		setup.cancel()
 	}
-	s.cancelProtectedFetchLocked()
+	s.cancelConfigFetchLocked()
 	s.pending = nil
 	s.recovering, s.restartAfterCleanup, s.recoveryOriginGeneration = false, false, 0
 	if !s.cleanupDone && !s.cleanupFailed && s.protectionSetup == nil {

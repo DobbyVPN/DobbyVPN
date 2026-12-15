@@ -181,7 +181,8 @@ internal fun DobbyApp(controller: SessionController, controlsInsets: WindowInset
             val minLogArea = if (controller.state.uploadError.isEmpty()) maxOf(NoticeHeight.MinLogHeight, notices.preferred * 2)
                 else notices.preferred + NoticeHeight.MinLogHeight
             // Keep the large-text cap on the whole block, including the safe inset.
-            val controlsCap = minOf(maxHeight * 3 / 4, budget - LogRuleHeight - minLogArea)
+            val subscriptionRoom = controller.state.subscriptionNotice?.let { subscriptionNoticeHeight(it, maxWidth) } ?: 0.dp
+            val controlsCap = minOf(maxHeight * 3 / 4, budget - LogRuleHeight - minLogArea - subscriptionRoom)
             val controlsRoom = (controlsCap - topInset).coerceAtLeast(MinControlsRoom)
             val trayHeight = (budget - ControlsHeight - budget / 4).coerceIn(MinTrayHeight, MaxTrayHeight)
                 .coerceAtMost((controlsRoom - controlsHeight).coerceAtLeast(MinTrayHeight))
@@ -206,16 +207,13 @@ internal fun DobbyApp(controller: SessionController, controlsInsets: WindowInset
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     SubscriptionField(controller)
-                    if (controller.state.session.offlineAcceptedAt.isNotEmpty()) {
-                        Text("Using saved profiles from " + controller.state.session.offlineAcceptedAt,
-                            color = Muted, fontSize = 12.sp, modifier = Modifier.testTag("configuration.offline"))
-                    }
-                    if (controller.state.source.isEmpty()) {
-                        Text("Enter a subscription URL to connect.", color = Muted, fontSize = 13.sp)
-                    }
                     Column {
                         MainActions(controller)
                         PublicIPLine(controller)
+                        if (controller.state.session.offlineAcceptedAt.isNotEmpty()) {
+                            Text("Using saved profiles from " + controller.state.session.offlineAcceptedAt,
+                                color = Muted, fontSize = 12.sp, modifier = Modifier.testTag("configuration.offline"))
+                        }
                         Connections(controller, trayHeight, controlsScroll, stackScroll,
                             Modifier.onSizeChanged { trayPx = it.height })
                     }
@@ -245,6 +243,8 @@ private fun ImportDialog(controller: SessionController) {
 private fun SubscriptionField(controller: SessionController) {
     val state = controller.state
     val focus = LocalFocusManager.current
+    val showRefresh = controller.canRefreshSubscription ||
+        (state.refreshingSubscription && state.session.refreshOwner().ready() && state.source.isNotBlank())
     val showPaste = state.source.isEmpty() && !state.loading && state.canPaste
     var focused by remember { mutableStateOf(false) }
     var rawValue by remember { mutableStateOf(TextFieldValue(state.source, TextRange(state.source.length))) }
@@ -281,11 +281,11 @@ private fun SubscriptionField(controller: SessionController) {
         keyboardActions = KeyboardActions(onDone = { focus.clearFocus() }),
         decorationBox = { input ->
             Row(
-                Modifier.height(44.dp)
+                Modifier.heightIn(min = if (showRefresh) 48.dp else 44.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .background(Surface)
                     .border(1.5.dp, Ink, RoundedCornerShape(8.dp))
-                    .padding(start = 12.dp, end = if (showPaste) 5.dp else 12.dp),
+                    .padding(start = 12.dp, end = if (showRefresh) 0.dp else if (showPaste) 5.dp else 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -293,7 +293,12 @@ private fun SubscriptionField(controller: SessionController) {
                     if (state.source.isEmpty()) Text("Subscription URL", color = Muted, fontSize = 15.sp, maxLines = 1)
                     input()
                 }
-                if (state.loading) {
+                if (showRefresh) {
+                    RefreshSubscriptionButton(state.refreshingSubscription) {
+                        focus.clearFocus()
+                        controller.refreshSubscription()
+                    }
+                } else if (state.loading && !state.refreshingSubscription) {
                     Text("Loading…", color = Muted, fontSize = 13.sp)
                 } else if (showPaste) {
                     Box(
@@ -661,6 +666,7 @@ private fun Logs(controller: SessionController, modifier: Modifier, notices: Not
     var menuAt by remember { mutableStateOf<IntOffset?>(null) }
     Column(modifier.fillMaxWidth().background(Surface)) {
         Box(Modifier.fillMaxWidth().height(LogRuleHeight).background(Ink))
+        state.subscriptionNotice?.let { SubscriptionNotice(it, controller::dismissSubscriptionNotice) }
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
             Column(Modifier.fillMaxSize()) {
                 UploadNotices(controller, this@BoxWithConstraints.maxHeight, notices)
