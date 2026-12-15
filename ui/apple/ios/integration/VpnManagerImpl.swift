@@ -518,8 +518,17 @@ public final class VpnManagerImpl: NSObject {
         if providerStatus == .connected {
             snapshotReadinessFailureCooldown.clear()
         }
-        var observedStatus = providerStatus
+        let observedStatus = providerStatus
         condition.unlock()
+        return waitForProvider(current, status: observedStatus, until: deadline, identity: identity,
+                               started: readinessStarted, passiveSnapshot: passiveSnapshot, stage: &stage)
+    }
+
+    private func waitForProvider(
+        _ current: NETunnelProviderManager, status initialStatus: NEVPNStatus, until deadline: TimeInterval,
+        identity: String, started readinessStarted: TimeInterval, passiveSnapshot: Bool, stage: inout String
+    ) -> ProviderReadiness {
+        var observedStatus = initialStatus
         observeDisconnect(current.connection, status: observedStatus)
         var previousStatus: NEVPNStatus?
         var previousPath: Bool?
