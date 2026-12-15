@@ -144,6 +144,7 @@ object NativeVpnBridge {
         prepareForSelection(context, "", completed)
 
     fun prepareForSelection(context: Context, details: String, completed: (PreparationResult) -> Unit): Preparation {
+        service?.dismissRestoreFailure()
         val request = Preparation(context, completed, "$diagnosticRun-${preparationSequence.incrementAndGet()}", details)
         tracePreparation(request, "submitted")
         val posted = mainHandler.post {

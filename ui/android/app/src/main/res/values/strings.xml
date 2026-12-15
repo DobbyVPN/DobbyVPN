@@ -11,4 +11,10 @@
     <string name="vpn_notification_retry_hint">Tap Retry to try again</string>
     <string name="vpn_notification_retry">Retry</string>
     <string name="vpn_notification_disconnect">Disconnect</string>
+    <string name="vpn_notification_restore_failed">VPN reconnection failed</string>
+    <string name="vpn_notification_restore_invalid">The saved VPN configuration is invalid. Open the app to load it again.</string>
+    <string name="vpn_notification_restore_selection_changed">The saved VPN selection changed. Open the app to select it again.</string>
+    <string name="vpn_notification_restore_not_configured">No saved VPN configuration is available. Open the app to configure a connection.</string>
+    <string name="vpn_notification_restore_hint">Open the app to check your connection and configuration.</string>
+    <string name="vpn_notification_open_app">Open app</string>
 </resources>
