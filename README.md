@@ -86,6 +86,9 @@ macOS may ask for administrator approval to remove each system extension. The sc
 itself. Logs in `/Library/Logs/DobbyVPN` are not removed.
 
 Enter or paste an HTTPS subscription URL to load its profiles automatically.
+On Android, Windows and Apple, the field shows the host and an ellipsis while
+unfocused. Focus it to view or edit the full original link. Masking does not
+change the saved subscription URL.
 Choose **Auto connect** to try profiles in subscription order, or **Connect**
 beside a profile to select it. Choosing another profile while connected stops
 the old protocol connection before starting the new one, retaining the VPN
