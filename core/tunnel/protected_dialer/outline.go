@@ -61,6 +61,7 @@ func NewOutlineProviders(owner context.Context, dnsCache *dnscache.Cache, regist
 	})
 	log.Debugf(Category, "[Protect][Outline] SDK providers use attempt-scoped protected stream/packet dialers")
 	configurl.RegisterDefaultTypes(registry)
+	registerOutlineVerifiedTLS(registry)
 	registerOutlineWebsocketStreams(registry)
 	registerOutlineWebsocketPackets(registry)
 	return registry
