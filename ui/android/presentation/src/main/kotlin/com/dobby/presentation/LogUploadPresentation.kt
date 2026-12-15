@@ -11,6 +11,7 @@ data class LogUploadPresentation(val available: Boolean, val uploading: Boolean)
 class UploadAnnouncements(
     private var announcedReference: String = "",
     announcedError: Boolean = false,
+    private val restoredCleanupError: Boolean = false,
 ) {
     var errorAnnounced = announcedError
         private set
@@ -24,6 +25,7 @@ class UploadAnnouncements(
         return when {
             success && failure -> "Logs uploaded $reference. Upload archive cleanup failed."
             success -> "Logs uploaded $reference"
+            failure && restoredCleanupError -> "Upload archive cleanup failed."
             failure -> "Log upload failed."
             else -> null
         }

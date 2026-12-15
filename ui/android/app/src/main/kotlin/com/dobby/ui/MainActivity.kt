@@ -1513,7 +1513,9 @@ internal class SessionController(
         val reference = uploadResult.getString("reference", "").orEmpty()
         val error = uploadResult.getString("error", "").orEmpty()
         val errorAnnounced = uploadResult.getBoolean("error_announced", error.isNotEmpty())
-        uploadAnnouncements = UploadAnnouncements(reference, errorAnnounced)
+        uploadAnnouncements = UploadAnnouncements(
+            reference, errorAnnounced, restoredCleanupError = reference.isNotEmpty() && error.isNotEmpty(),
+        )
         state = state.copy(uploadedReference = reference, uploadError = error)
         return true
     }
