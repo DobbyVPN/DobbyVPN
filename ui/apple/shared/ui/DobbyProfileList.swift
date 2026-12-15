@@ -9,9 +9,11 @@ struct DobbyProfileList: View {
     var body: some View {
         let snapshot = model.snapshot
         let orphan = model.orphanProfile
+        let inventory = model.displayedInventory
+        let profiles = inventory?.profiles ?? []
         return ZStack {
             Color.tray.onTapGesture { dismissSourceFocus() }
-            if snapshot.profiles.isEmpty && orphan == nil && !model.loadError.isEmpty {
+            if profiles.isEmpty && orphan == nil && !model.loadError.isEmpty {
                 scrollableNotice {
                     VStack(spacing: pt(10)) {
                         SockIcon(holey: true).frame(width: pt(40), height: pt(50))
@@ -30,8 +32,18 @@ struct DobbyProfileList: View {
                         .accessibilityIdentifier("tray.retry")
                     }
                 }
-            } else if snapshot.profiles.isEmpty && orphan == nil {
-                scrollableNotice { EmptyTray() }
+            } else if profiles.isEmpty && orphan == nil {
+                scrollableNotice {
+                    if model.showsEmptyInventory { EmptyTray() }
+                    else {
+                        Text(model.inventoryNotice)
+                            .dobbyFont(15)
+                            .foregroundColor(.muted)
+                            .multilineTextAlignment(.center)
+                            .padding(pt(16))
+                            .accessibilityIdentifier("tray.inventory-unavailable")
+                    }
+                }
             } else {
                 ScrollView(showsIndicators: false) {
                     LazyVStack(spacing: pt(8)) {
@@ -46,7 +58,7 @@ struct DobbyProfileList: View {
                             .disabled(!model.mainActionEnabled || orphanConnected)
                             .accessibilityIdentifier("profile.active")
                         }
-                        ForEach(snapshot.profiles) { profile in
+                        ForEach(profiles) { profile in
                             let status = model.profileStatus(profile.index)
                             let title = model.profileActionTitle(profile.index)
                             ConnectionButton(
@@ -56,7 +68,7 @@ struct DobbyProfileList: View {
                                 action: title
                             ) { dismissSourceFocus(); model.performPrimaryAction(profile.index) }
                             .disabled(!model.canAct(profile.index) || title == "Connected")
-                            .accessibilityIdentifier("profile.\(snapshot.digest).\(profile.index).action")
+                            .accessibilityIdentifier("profile.\(inventory?.digest ?? "").\(profile.index).action")
                         }
                     }
                     .padding(pt(8))

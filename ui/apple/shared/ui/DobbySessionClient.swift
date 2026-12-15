@@ -23,6 +23,33 @@ public protocol DobbyVPNSetupProviding: DobbySessionClient {
     func setUpVPNSnapshot() -> String
 }
 
+/// Read-only accepted inventory, never authority to send a session command.
+public struct DobbySavedInventory: Decodable, Sendable {
+    public let sourceURL: String
+    public let digest: String
+    public let profiles: [DobbyProfile]
+    public let acceptedAt: String
+
+    public init(sourceURL: String, digest: String, profiles: [DobbyProfile], acceptedAt: String) {
+        self.sourceURL = sourceURL
+        self.digest = digest
+        self.profiles = profiles
+        self.acceptedAt = acceptedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sourceURL = "source_url"
+        case digest, profiles
+        case acceptedAt = "accepted_at"
+    }
+}
+
+public protocol DobbySavedInventoryProviding: DobbyVPNSetupProviding {
+    func readSavedInventory() throws -> DobbySavedInventory?
+    var networkAvailable: Bool? { get }
+    func setNetworkAvailabilityHandler(_ handler: (@Sendable () -> Void)?)
+}
+
 /// iOS VPN setup as the window sees it. Only a `DobbyVPNSetupProviding`
 /// client reports it, through Snapshot codes; other platforms never do.
 struct DobbyVPNSetupFlow: Equatable {

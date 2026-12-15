@@ -35,6 +35,10 @@ func readAccepted(ctx context.Context, store AcceptedStore) (*acceptedConfigurat
 	if err != nil {
 		return nil, err
 	}
+	return decodeAcceptedRecord(raw)
+}
+
+func decodeAcceptedRecord(raw []byte) (*acceptedConfiguration, error) {
 	if raw == nil {
 		return nil, nil
 	}
@@ -53,6 +57,33 @@ func readAccepted(ctx context.Context, store AcceptedStore) (*acceptedConfigurat
 		return nil, errors.New("accepted configuration digest mismatch")
 	}
 	return &record, nil
+}
+
+// SavedInventory is presentation data, never authority for a live session.
+type SavedInventory struct {
+	SourceURL  string
+	Digest     string
+	Profiles   []ProfileSummary
+	AcceptedAt string
+}
+
+// InspectAcceptedConfiguration projects an existing protected record without a session.
+func InspectAcceptedConfiguration(raw []byte) (SavedInventory, error) {
+	record, err := decodeAcceptedRecord(raw)
+	if err != nil {
+		return SavedInventory{}, failureWithCause(FailurePlatform, "saved configuration could not be read", err)
+	}
+	if record == nil {
+		return SavedInventory{}, nil
+	}
+	parsed, err := parseConfig(record.Body)
+	if err != nil {
+		return SavedInventory{}, failureWithCause(FailureMalformedConfig, "saved configuration is invalid", err)
+	}
+	return SavedInventory{
+		SourceURL: record.Source, Digest: record.Digest,
+		Profiles: summaries(parsed.profiles), AcceptedAt: record.AcceptedAt.UTC().Format(time.RFC3339Nano),
+	}, nil
 }
 
 func storedSource(ctx context.Context, store SourceStore) ([]byte, error) {
