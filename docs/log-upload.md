@@ -112,6 +112,12 @@ Escaped URLs are redacted even in incomplete final records. Windows archives
 also retain duplicate JSON properties without aborting or skipping later records.
 Retained source files are not rewritten or deleted by this archive sanitation.
 
+DNS resolver-change and captured-query records log a short `identity_hash`
+instead of the raw physical-network identity. The full identity remains in
+memory for detecting DNS configuration changes; revisions and query diagnostics
+remain in the log. This also keeps D-Bus DNS address byte arrays out of newly
+persisted records. Pre-update raw DNS identity records are not rewritten.
+
 ## Why the upload limit is 150 MB
 
 The limit applies to the **whole compressed archive**, not each input log.
