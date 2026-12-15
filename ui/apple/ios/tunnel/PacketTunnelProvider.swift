@@ -153,6 +153,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     private let loggerError = DobbyvpnInitLoggerError(IOSAppCompositionRoot.goLogFilePath().path)
     lazy var logs = DobbyLogStore(path: IOSAppCompositionRoot.goLogFilePath(), enabled: loggerError.isEmpty)
     private let secrets = SharedKeychainSecretStore.shared
+    private let commandGate = IOSProviderCommandGate()
     let commandQueue = DispatchQueue(label: "vpn.dobby.app.tunnel.session-command", attributes: .concurrent)
     let settingsQueue = DispatchQueue(label: "vpn.dobby.app.tunnel.settings")
     var callbackBridge: AnyObject?
@@ -420,20 +421,26 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     override func startTunnel(options: [String: NSObject]?) async throws {
-        guard loggerError.isEmpty else { throw sessionError("LOGGER_INITIALIZATION_FAILED: \(loggerError)") }
-        let tid = UInt64(pthread_mach_thread_np(pthread_self()))
-        let osVersion = ProcessInfo.processInfo.operatingSystemVersion
-        let osVersionString = "\(osVersion.majorVersion).\(osVersion.minorVersion).\(osVersion.patchVersion)"
-        let optionKeys = options?.keys.sorted().joined(separator: ",") ?? "(none)"
-        logSystemInfo(osVersionString: osVersionString)
-        logs.writeLog(log: "[Interfaces] iOS version: \(osVersionString)")
-        logs.writeLog(log: "[tunnel:\(tunnelId)] startTunnel tid=\(tid) launchId=\(launchId) optionKeys=\(optionKeys)")
-        logResources("activation")
-        logInterfacesDetailed(label: "BEFORE_VPN_TUNNEL")
+        do {
+            guard loggerError.isEmpty else { throw sessionError("LOGGER_INITIALIZATION_FAILED: \(loggerError)") }
+            let tid = UInt64(pthread_mach_thread_np(pthread_self()))
+            let osVersion = ProcessInfo.processInfo.operatingSystemVersion
+            let osVersionString = "\(osVersion.majorVersion).\(osVersion.minorVersion).\(osVersion.patchVersion)"
+            let optionKeys = options?.keys.sorted().joined(separator: ",") ?? "(none)"
+            logSystemInfo(osVersionString: osVersionString)
+            logs.writeLog(log: "[Interfaces] iOS version: \(osVersionString)")
+            logs.writeLog(log: "[tunnel:\(tunnelId)] startTunnel tid=\(tid) launchId=\(launchId) optionKeys=\(optionKeys)")
+            logResources("activation")
+            logInterfacesDetailed(label: "BEFORE_VPN_TUNNEL")
 
-        // Initialize diagnostics before retaining OS callbacks. A failed
-        // logger must not leave a callback cycle owning a rejected provider.
-        try registerPlatform()
+            // Initialize diagnostics before retaining OS callbacks. A failed
+            // logger must not leave a callback cycle owning a rejected provider.
+            try registerPlatform()
+            commandGate.finishRegistration(.success(()))
+        } catch {
+            commandGate.finishRegistration(.failure(error))
+            throw error
+        }
         beginResourceRecord()
         logs.writeLog(log: "[tunnel:\(tunnelId)] control mode ready; waiting for session command")
         startPathLogging()
@@ -463,7 +470,12 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         )
     }
 
+    deinit {
+        commandGate.finishRegistration(.failure(sessionError("provider released before platform registration")))
+    }
+
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
+        commandGate.finishRegistration(.failure(sessionError("provider stopped before platform registration")))
         logResources("stop")
         // The app's Stop adopted its attempt before calling the provider; an OS
         // stop keeps the identity of the attempt whose resources are released.
@@ -510,10 +522,28 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         let identity = command?.diagnosticIdentity ?? "request_id=unavailable method=unavailable"
         let trace = commandDiagnosticSampler.shouldTrace(method: command?.method ?? "")
         if trace { logs.writeLog(log: "[tunnel:\(tunnelId)] provider command queued \(identity)") }
-        commandQueue.async { [weak self] in
+        commandGate.submit { [weak self] startupError in
             guard let self else { completionHandler?(nil); return }
-            if trace && command?.method == "Snapshot" { self.logResources("snapshot") }
-            completionHandler?(self.dispatchProviderCommand(messageData, trace: trace))
+            self.commandQueue.async { [weak self] in
+                guard let self else { completionHandler?(nil); return }
+                if let startupError {
+                    do {
+                        guard let command else { throw IOSProviderMessageError.malformed }
+                        let response = try IOSProviderResponse(
+                            requestID: command.requestID, kind: .transport,
+                            payload: VpnManagerImpl.transportFailure(
+                                "PLATFORM_FAILED", message: diagnosticErrorDescription(startupError)
+                            )
+                        )
+                        completionHandler?(try response.encoded())
+                    } catch {
+                        completionHandler?(VpnManagerImpl.transportFailure("INTERNAL", message: "provider request failed"))
+                    }
+                    return
+                }
+                if trace && command?.method == "Snapshot" { self.logResources("snapshot") }
+                completionHandler?(self.dispatchProviderCommand(messageData, trace: trace))
+            }
         }
     }
 

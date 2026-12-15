@@ -5,8 +5,49 @@ import DobbyVPNRuntime
 import DobbyDiagnosticFiles
 #endif
 
-final class IOSSessionClient: DobbyDisconnectObserving, DobbyVPNSetupProviding, @unchecked Sendable {
+final class IOSSessionClient: DobbyDisconnectObserving, DobbySavedInventoryProviding, @unchecked Sendable {
     private let shell = IOSAppCompositionRoot.sessionShell
+    private let networkLock = NSLock()
+    private var networkHandler: (@Sendable () -> Void)?
+    private var networkObserver: NSObjectProtocol?
+
+    init() {
+        networkObserver = NotificationCenter.default.addObserver(
+            forName: IOSNetworkAvailability.didChange, object: nil, queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.networkLock.lock()
+            let handler = self.networkHandler
+            self.networkLock.unlock()
+            handler?()
+        }
+    }
+
+    deinit {
+        if let networkObserver { NotificationCenter.default.removeObserver(networkObserver) }
+    }
+
+    var networkAvailable: Bool? { IOSNetworkAvailability.shared.available }
+
+    func setNetworkAvailabilityHandler(_ handler: (@Sendable () -> Void)?) {
+        networkLock.lock()
+        networkHandler = handler
+        networkLock.unlock()
+    }
+
+    func readSavedInventory() throws -> DobbySavedInventory? {
+        let repository = DobbyConfigsRepositoryImpl.shared
+        let record = try repository.loadAcceptedRecord()
+        if record.isEmpty {
+            let source = repository.getConnectionURL()
+            return source.isEmpty ? nil : DobbySavedInventory(
+                sourceURL: source, digest: "", profiles: [], acceptedAt: ""
+            )
+        }
+        return try DobbyResponse.result(
+            from: DobbyvpnInspectAcceptedConfiguration(record), as: DobbySavedInventory.self
+        )
+    }
 
     private let history = IOSAppCompositionRoot.vpnManager.disconnectHistory
     var disconnectFailure: String { history.message }

@@ -99,6 +99,16 @@ the current connection running. Failed loads offer **Retry**; **Stop** or
 the accepted URL and restores it when the app reopens. The startup log shows the
 version and commit. File and inline configuration remain available in the CLI.
 
+On iOS, the last accepted subscription and profiles are available without starting
+the VPN provider. Offline startup shows the saved inventory with a network notice.
+Connect can wait for the network while the app remains open; **Cancel** clears
+that pending request. Once online, the app refreshes live session state before
+connecting, without restarting a connection that already satisfies the request.
+A running provider remains observable while reconnecting offline, keeping
+**Stop** available. A changed manual profile inventory requires choosing the profile again.
+During provider startup, status replies wait until saved subscription storage is
+attached, preserving the saved list and pending Connect while initialization finishes.
+
 On Android, returning to the app brings an off-screen active profile into view.
 An already visible active row keeps its position, and ordinary foreground
 scrolling is not pinned to the active row. With no active connection, the list

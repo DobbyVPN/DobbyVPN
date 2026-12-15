@@ -116,3 +116,8 @@ func RestoreSession() string { return mobileSessions.Restore(false) }
 
 // ParseImportLink interprets activation in the containing app without starting its provider.
 func ParseImportLink(value string) string { return mobilebinding.ParseImportLink(value) }
+
+// InspectAcceptedConfiguration reads saved inventory without starting the provider.
+func InspectAcceptedConfiguration(record string) string {
+	return mobilebinding.InspectAcceptedConfiguration(record)
+}

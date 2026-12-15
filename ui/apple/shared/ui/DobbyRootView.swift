@@ -111,6 +111,12 @@ public struct DobbyRootView: View {
             VStack(spacing: 0) {
                 VStack(spacing: pt(8)) {
                     subscriptionField
+                    if !model.inventoryNotice.isEmpty {
+                        Text(model.inventoryNotice)
+                            .font(.caption)
+                            .multilineTextAlignment(.center)
+                            .accessibilityIdentifier("subscription.inventory-status")
+                    }
                     if !model.snapshot.offlineAcceptedAt.isEmpty {
                         Text("Using saved profiles from \(model.snapshot.offlineAcceptedAt)")
                             .font(.caption)
