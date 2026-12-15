@@ -257,9 +257,12 @@ within the startup window. Configure, Start or Stop supersedes pending restore.
 OS/user mobile activation may request the saved selection independently of the
 service-restart enabled bit (`core/sessionapi/restore.go`, `restore_retry.go`).
 
-Restoring an explicit profile requires the exact saved digest: a changed body
-cannot silently select a different profile at the saved index. File/inline
-configurations cannot reconnect after process loss. Desktop `ProtectionOnly`
+Auto restoration loads the latest accepted source, not the URL from the last
+Start. Restoring an explicit profile requires both the saved source identity
+and exact saved digest: a changed source or body cannot silently select a
+different profile at the saved index. Missing or unreadable accepted storage
+never falls back to the last-started source. File/inline configurations cannot
+reconnect after process loss. Desktop `ProtectionOnly`
 restore reinstates protection and returns guidance to reapply configuration or
 Stop; ordinary connectivity can remain blocked indefinitely without either.
 
@@ -315,6 +318,12 @@ physical-network availability and foreground-service attachment; session policy
 remains in Go. OS Always-on and optional Block connections without VPN provide
 system lifecycle/lockdown behavior. Android installability on older releases
 is not a support guarantee; supported versions are in the README.
+
+An Android automatic restore that fails before acquiring a tunnel leaves a
+separate, dismissible notification with static failure guidance and an Open
+app action. It survives service cleanup; canceled or superseded attempts do
+not post it. Failures with a retained tunnel keep the existing protected
+notification and Retry/Disconnect actions.
 
 ### 5.2 Desktop
 

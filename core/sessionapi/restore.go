@@ -1,6 +1,7 @@
 package sessionapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -112,10 +113,38 @@ func (m *Manager) stopActivationLocked(ctx context.Context) error {
 // Restore is an OS lifecycle entry point, not a fifth control command. A
 // service restart honors the previous explicit Stop; an OS/user/On Demand
 // activation can request the last selection regardless of that restart bit.
-// Manual selections require the exact inventory, so a changed subscription
-// can never silently connect a different profile at the same numeric index.
+// Auto uses the latest accepted source; manual selections require the saved
+// source and exact inventory, never a different profile at the same index.
 func (m *Manager) Restore(ctx context.Context, onlyPreviouslyEnabled bool) (StartResult, error) {
 	return m.restoreAttempt(ctx, onlyPreviouslyEnabled, nil)
+}
+
+func (m *Manager) configureRestoreSource(ctx context.Context, s *session, sequence, epoch uint64, saved *savedActivation) (ConfigureResult, error) {
+	raw, err := storedSource(ctx, m.sourceStore)
+	// Storage reads can overlap a user command, just like subscription fetches.
+	// Reject that result before interpreting it or reporting a source failure.
+	s.mu.Lock()
+	superseded := s.restoreEpoch != epoch || s.sequence != sequence || s.closing
+	s.mu.Unlock()
+	if superseded {
+		return ConfigureResult{}, failure(FailureConflict, "automatic startup was superseded")
+	}
+	if err != nil {
+		return ConfigureResult{}, failureWithCause(FailurePlatform, "accepted configuration source could not be read", err)
+	}
+	source := bytes.TrimSpace(raw)
+	if len(source) == 0 {
+		return ConfigureResult{}, failure(FailureNotConfigured, "saved configuration URL is unavailable; open the app to configure again")
+	}
+	if saved.Mode == ProfileIndex && string(source) != saved.Source {
+		return ConfigureResult{}, failure(FailureConflict, "saved profile source changed; select the profile again")
+	}
+	configured, err := m.configure(ctx, s.id, sequence, source, &epoch)
+	if err != nil {
+		// Only a subscription load failure may enter the startup retry window.
+		return ConfigureResult{}, fmt.Errorf("%w: %w", errRestoreLoad, err)
+	}
+	return configured, nil
 }
 
 // restoreAttempt is one restore. A non-nil fixedEpoch pins the user-intent
@@ -155,10 +184,9 @@ func (m *Manager) restoreAttempt(ctx context.Context, onlyPreviouslyEnabled bool
 	if err != nil {
 		return StartResult{}, err
 	}
-	configured, err := m.configure(ctx, sessionID, sequence, []byte(saved.Source), &epoch)
+	configured, err := m.configureRestoreSource(ctx, s, sequence, epoch, &saved)
 	if err != nil {
-		// Marks a failure before any connection attempt exists, the only kind a startup retry may repeat.
-		return StartResult{}, fmt.Errorf("%w: %w", errRestoreLoad, err)
+		return StartResult{}, err
 	}
 	if saved.Mode == ProfileIndex && configured.Digest != saved.Digest {
 		return StartResult{}, failure(FailureConflict, "saved profile inventory changed; select the profile again")
