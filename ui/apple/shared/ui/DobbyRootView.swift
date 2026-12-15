@@ -138,7 +138,7 @@ public struct DobbyRootView: View {
                 }
                 .padding(.horizontal, pt(12))
                 .padding(.top, pt(8))
-                .padding(.bottom, pt(12))
+                .padding(.bottom, pt(8))
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("Connection controls")
                 // The controls, with the profile list up to its four rows, take
@@ -291,7 +291,7 @@ public struct DobbyRootView: View {
         .padding(.trailing, showPaste ? pt(5) : pt(12))
         .frame(minHeight: pt(44))
         .background(Color.surface, in: RoundedRectangle(cornerRadius: pt(8)))
-        .overlay(RoundedRectangle(cornerRadius: pt(8)).stroke(Color.ink, lineWidth: 1.5))
+        .overlay(RoundedRectangle(cornerRadius: pt(8)).strokeBorder(Color.ink, lineWidth: 1.5))
     }
 
     @ViewBuilder
@@ -374,7 +374,7 @@ public struct DobbyRootView: View {
                 .foregroundColor(filled ? .surface : outlined ? .ink : .muted)
                 .frame(maxWidth: .infinity, minHeight: pt(60), maxHeight: fillHeight ? .infinity : nil)
                 .background(filled ? Color.ink : .clear, in: buttonShape)
-                .overlay(buttonShape.stroke(outlined ? Color.ink : .rule, lineWidth: filled ? 0 : outlined ? 2 : 1.5))
+                .overlay(buttonShape.strokeBorder(outlined ? Color.ink : .rule, lineWidth: filled ? 0 : outlined ? 2 : 1.5))
                 .contentShape(buttonShape)
         }
         .buttonStyle(.plain)

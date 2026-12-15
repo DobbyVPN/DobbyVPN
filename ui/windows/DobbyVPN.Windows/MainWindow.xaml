@@ -181,7 +181,7 @@
 
         </StackPanel>
 
-        <Border x:Name="ConnectionsTray" Grid.Row="1" Margin="9,6,9,9" CornerRadius="10.5" Background="{StaticResource Tray}">
+        <Border x:Name="ConnectionsTray" Grid.Row="1" Margin="9,6,9,6" CornerRadius="10.5" Background="{StaticResource Tray}">
           <Grid>
             <StackPanel x:Name="EmptyState" Spacing="7.5" HorizontalAlignment="Center" VerticalAlignment="Center">
               <local:SockIcon Width="30" Height="37.5"
@@ -219,7 +219,7 @@
             <MenuFlyoutItem Text="Clear" Click="ClearLogs_Click" AutomationProperties.AutomationId="logs.clear" />
           </MenuFlyout>
         </ScrollViewer.ContextFlyout>
-        <StackPanel x:Name="LogEntries" Padding="9,4.5,9,1" />
+        <StackPanel x:Name="LogEntries" Padding="9,0,9,1" />
       </ScrollViewer>
       <!-- A confirmed upload and a subsequent cleanup failure can coexist. Only error text scrolls. -->
       <StackPanel Grid.Row="3">
