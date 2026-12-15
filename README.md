@@ -106,6 +106,8 @@ that pending request. Once online, the app refreshes live session state before
 connecting, without restarting a connection that already satisfies the request.
 A running provider remains observable while reconnecting offline, keeping
 **Stop** available. A changed manual profile inventory requires choosing the profile again.
+During provider startup, status replies wait until saved subscription storage is
+attached, preserving the saved list and pending Connect while initialization finishes.
 
 On Android, returning to the app brings an off-screen active profile into view.
 An already visible active row keeps its position, and ordinary foreground
