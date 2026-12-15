@@ -71,6 +71,21 @@
         <Setter Property="FontWeight" Value="SemiBold" />
         <Setter Property="CornerRadius" Value="6" />
       </Style>
+      <!-- The log buttons: outlined, 36 epx; a disabled button gets the muted text and the light Rule border in code. -->
+      <Style x:Key="LogButton" TargetType="Button" BasedOn="{StaticResource OutlinedButton}">
+        <Setter Property="Background" Value="{StaticResource Surface}" />
+        <Setter Property="MinHeight" Value="36" />
+        <Setter Property="FontWeight" Value="Normal" />
+        <Setter Property="Padding" Value="6,3" />
+        <Setter Property="VerticalAlignment" Value="Stretch" />
+      </Style>
+      <!-- Copy and close icons beside the upload line: 14 epx symbols in a 32 epx target. -->
+      <Style x:Key="IconButton" TargetType="Button" BasedOn="{StaticResource PlainButton}">
+        <Setter Property="Width" Value="32" />
+        <Setter Property="Height" Value="32" />
+        <Setter Property="Foreground" Value="{StaticResource Ink}" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+      </Style>
     </Grid.Resources>
 
     <ContentControl x:Name="FocusSink" Width="1" Height="1" Opacity="0" IsTabStop="False" UseSystemFocusVisuals="False"
@@ -87,6 +102,8 @@
         <RowDefinition x:Name="SeparatorRow" Height="Auto" />
         <RowDefinition x:Name="UploadRow" Height="Auto" />
         <RowDefinition x:Name="LogRow" Height="*" MinHeight="120" />
+        <RowDefinition x:Name="LogButtonsRow" Height="Auto" />
+        <RowDefinition x:Name="VersionRow" Height="Auto" />
       </Grid.RowDefinitions>
       <StackPanel x:Name="ConnectionControlsPanel" Padding="9,6,9,0" Spacing="6">
         <Border x:Name="SourceField" MinHeight="33" Padding="9,0,9,0" CornerRadius="6" BorderThickness="1.5"
@@ -164,7 +181,7 @@
 
         </StackPanel>
 
-        <Border x:Name="ConnectionsTray" Grid.Row="1" Margin="9,6,9,9" CornerRadius="10.5" Background="{StaticResource Tray}">
+        <Border x:Name="ConnectionsTray" Grid.Row="1" Margin="9,6,9,6" CornerRadius="10.5" Background="{StaticResource Tray}">
           <Grid>
             <StackPanel x:Name="EmptyState" Spacing="7.5" HorizontalAlignment="Center" VerticalAlignment="Center">
               <local:SockIcon Width="30" Height="37.5"
@@ -199,29 +216,92 @@
                 <Setter Property="Background" Value="#F6F3EE" />
               </Style>
             </MenuFlyout.MenuFlyoutPresenterStyle>
-            <MenuFlyoutItem x:Name="UploadLogsItem" Text="Upload logs" Visibility="Collapsed" Click="UploadLogs_Click" AutomationProperties.AutomationId="logs.upload" />
-            <MenuFlyoutItem x:Name="SendLogsItem" Text="Send logs" Click="SendLogs_Click" AutomationProperties.AutomationId="logs.export" />
             <MenuFlyoutItem Text="Clear" Click="ClearLogs_Click" AutomationProperties.AutomationId="logs.clear" />
           </MenuFlyout>
         </ScrollViewer.ContextFlyout>
-        <StackPanel x:Name="LogEntries" Padding="9,4.5,9,4.5" />
+        <StackPanel x:Name="LogEntries" Padding="9,0,9,1" />
       </ScrollViewer>
-      <Border x:Name="UploadStatusPanel" Grid.Row="3" Background="{StaticResource Surface}" Padding="9,6" Visibility="Collapsed">
-        <!-- One line above the logs: the text wraps, Copy and Close stay beside it as underlined words. -->
-        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
-          <TextBlock x:Name="UploadStatusText" TextWrapping="Wrap" VerticalAlignment="Center"
-                     Foreground="{StaticResource Ink}" AutomationProperties.AutomationId="logs.upload.status" />
-          <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
-            <Button x:Name="UploadCopyButton" Style="{StaticResource PlainButton}" HorizontalAlignment="Left" Click="CopyUpload_Click" Visibility="Collapsed"
-                    AutomationProperties.Name="Copy upload number" AutomationProperties.AutomationId="logs.upload.result.copy">
-              <TextBlock Text="Copy" FontSize="10.2" FontWeight="SemiBold" TextDecorations="Underline" Foreground="{StaticResource Ink}" />
-            </Button>
-            <Button x:Name="UploadDismissButton" Style="{StaticResource PlainButton}" HorizontalAlignment="Left" Click="DismissUpload_Click" Visibility="Collapsed"
-                    AutomationProperties.Name="Close upload result" AutomationProperties.AutomationId="logs.upload.result.close">
-              <TextBlock Text="Close" FontSize="10.2" FontWeight="SemiBold" TextDecorations="Underline" Foreground="{StaticResource Ink}" />
-            </Button>
-          </StackPanel>
+      <!-- A confirmed upload and a subsequent cleanup failure can coexist. Only error text scrolls. -->
+      <StackPanel Grid.Row="3">
+        <Grid x:Name="UploadErrorPanel" Visibility="Collapsed" ColumnDefinitions="Auto,*,Auto,Auto"
+              Background="#FCE5DE" BorderBrush="#E6BAB0" BorderThickness="0,0,0,1" Padding="9,2,3,2">
+          <FontIcon Glyph="&#xEA39;" Foreground="#872F26" FontSize="17" Margin="0,0,6,0"
+                    AutomationProperties.AccessibilityView="Raw" />
+          <ScrollViewer Grid.Column="1" x:Name="UploadErrorViewport" MaxHeight="108" VerticalAlignment="Center"
+                        VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                        AutomationProperties.AutomationId="logs.upload.error.viewport">
+            <TextBlock x:Name="UploadErrorText" FontSize="12" FontWeight="Normal" TextWrapping="Wrap" Margin="0,0,8,0"
+                       LineHeight="18" LineStackingStrategy="BlockLineHeight" IsTextScaleFactorEnabled="False"
+                       Foreground="#872F26" AutomationProperties.AutomationId="logs.upload.error" />
+          </ScrollViewer>
+          <Button x:Name="UploadErrorCopy" Grid.Column="2" Style="{StaticResource IconButton}" Click="CopyUploadError_Click"
+                  AutomationProperties.Name="Copy upload error" AutomationProperties.AutomationId="logs.upload.error.copy">
+            <Grid AutomationProperties.AccessibilityView="Raw">
+              <FontIcon x:Name="UploadErrorCopyIcon" Glyph="&#xE8C8;" FontSize="14" Foreground="#872F26" AutomationProperties.AccessibilityView="Raw" />
+              <Path x:Name="UploadErrorCheck" Data="M 1,7 L 5,11 L 14,2" Stroke="#872F26" StrokeThickness="1.25"
+                    Width="15" Height="14" Visibility="Collapsed" AutomationProperties.AccessibilityView="Raw" />
+            </Grid>
+          </Button>
+          <Button Grid.Column="3" Style="{StaticResource IconButton}" Click="DismissUploadError_Click"
+                  AutomationProperties.Name="Close upload error" AutomationProperties.AutomationId="logs.upload.error.close">
+            <FontIcon Glyph="&#xE711;" FontSize="14" Foreground="#872F26" AutomationProperties.AccessibilityView="Raw" />
+          </Button>
         </Grid>
+        <Grid x:Name="UploadStatusPanel" Visibility="Collapsed" ColumnDefinitions="Auto,*,Auto,Auto"
+              Background="#E4EFE5" BorderBrush="#B5CABA" BorderThickness="0,0,0,1" Padding="9,2,3,2">
+          <FontIcon Glyph="&#xE930;" Foreground="#184D33" FontSize="17" Margin="0,0,6,0"
+                    AutomationProperties.AccessibilityView="Raw" />
+          <StackPanel Grid.Column="1" VerticalAlignment="Center">
+            <TextBlock Text="Logs uploaded" FontSize="12.75" Foreground="#184D33" TextWrapping="Wrap"
+                       AutomationProperties.AccessibilityView="Raw" />
+            <TextBlock x:Name="UploadStatusText" FontFamily="{StaticResource Mono}" FontSize="11" Foreground="#184D33"
+                       MaxLines="1" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
+                       AutomationProperties.AutomationId="logs.upload.status" />
+          </StackPanel>
+          <Button x:Name="UploadCopy" Grid.Column="2" Style="{StaticResource IconButton}" Click="CopyUpload_Click"
+                  AutomationProperties.Name="Copy upload number" AutomationProperties.AutomationId="logs.upload.result.copy">
+            <Grid AutomationProperties.AccessibilityView="Raw">
+              <FontIcon x:Name="UploadCopyIcon" Glyph="&#xE8C8;" FontSize="14" Foreground="#184D33" AutomationProperties.AccessibilityView="Raw" />
+              <Path x:Name="UploadCheck" Data="M 1,7 L 5,11 L 14,2" Stroke="#184D33" StrokeThickness="1.25"
+                    Width="15" Height="14" Visibility="Collapsed" AutomationProperties.AccessibilityView="Raw" />
+            </Grid>
+          </Button>
+          <Button Grid.Column="3" Style="{StaticResource IconButton}" Click="DismissUpload_Click"
+                  AutomationProperties.Name="Close upload result" AutomationProperties.AutomationId="logs.upload.result.close">
+            <FontIcon Glyph="&#xE711;" FontSize="14" Foreground="#184D33" AutomationProperties.AccessibilityView="Raw" />
+          </Button>
+        </Grid>
+      </StackPanel>
+
+      <Grid Grid.Row="5" Background="{StaticResource Surface}" Padding="9,3,9,3" ColumnDefinitions="*,*" ColumnSpacing="6">
+        <Button x:Name="SendLogsButton" Grid.ColumnSpan="2" Style="{StaticResource LogButton}" Click="SendLogs_Click"
+                AutomationProperties.Name="Send logs over…" AutomationProperties.AutomationId="logs.export">
+          <Viewbox Stretch="Uniform" StretchDirection="DownOnly" MaxHeight="23" AutomationProperties.AccessibilityView="Raw">
+            <StackPanel Orientation="Horizontal" Spacing="6">
+              <FontIcon Glyph="&#xE72D;" FontSize="15" AutomationProperties.AccessibilityView="Raw" />
+              <TextBlock Text="Send over…" AutomationProperties.AccessibilityView="Raw" />
+            </StackPanel>
+          </Viewbox>
+        </Button>
+        <Button x:Name="UploadLogsButton" Grid.Column="1" Style="{StaticResource LogButton}" Click="UploadLogs_Click" Visibility="Collapsed"
+                AutomationProperties.Name="Upload logs" AutomationProperties.AutomationId="logs.upload">
+          <Viewbox Stretch="Uniform" StretchDirection="DownOnly" MaxHeight="23" AutomationProperties.AccessibilityView="Raw">
+            <StackPanel Orientation="Horizontal" Spacing="6">
+              <Grid Width="17" Height="17" VerticalAlignment="Center">
+                <Path x:Name="UploadIcon" Stroke="{StaticResource Ink}" StrokeThickness="1.2"
+                      Data="M5,13 H4 C0,13 0,7 4,7 C5,1 13,1 14,7 C17,7 17,13 13,13 H12 M8.5,16 V7 M5.5,10 L8.5,7 L11.5,10"
+                      AutomationProperties.AccessibilityView="Raw" />
+                <ProgressRing x:Name="UploadSpinner" IsActive="False" Width="16" Height="16" MinWidth="0" MinHeight="0"
+                              Foreground="{StaticResource Muted}" AutomationProperties.AccessibilityView="Raw" />
+              </Grid>
+              <TextBlock x:Name="UploadLogsLabel" Text="Upload" AutomationProperties.AccessibilityView="Raw" />
+            </StackPanel>
+          </Viewbox>
+        </Button>
+      </Grid>
+      <Border Grid.Row="6" Background="{StaticResource Surface}" Padding="8,2,8,6">
+        <TextBlock x:Name="VersionText" FontSize="9.35" TextWrapping="Wrap" TextAlignment="Center"
+                   Foreground="{StaticResource Muted}" AutomationProperties.AutomationId="app.version" />
       </Border>
       </Grid>
       </UserControl>

@@ -1,11 +1,10 @@
 package com.dobby.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.ui.platform.LocalView
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.rememberScrollState
@@ -35,13 +34,17 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsBottomHeight
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.MaterialTheme
@@ -59,6 +62,8 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -69,6 +74,10 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -82,6 +91,8 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.testTagsAsResourceId
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
@@ -108,6 +119,7 @@ import androidx.core.view.ViewCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.dobby.presentation.shownError
+import com.dobby.nativebridge.NativeVpnBridge
 import com.dobby.presentation.SubscriptionSourcePresentation
 import com.dobby.vpn.R
 import kotlinx.coroutines.flow.first
@@ -123,6 +135,9 @@ private val ButtonShape = RoundedCornerShape(10.dp)
 private val MaxTrayHeight = 264.dp
 private val MinTrayHeight = 72.dp
 private val ControlsHeight = 180.dp
+private val MinControlsRoom = 56.dp
+private val LogRuleHeight = 1.5.dp
+private val TrayGap = 16.dp
 
 private data class ProfileScrollRequest(
     val foregroundEpoch: Int,
@@ -131,7 +146,7 @@ private data class ProfileScrollRequest(
 )
 
 @Composable
-internal fun DobbyApp(controller: SessionController) {
+internal fun DobbyApp(controller: SessionController, controlsInsets: WindowInsets = WindowInsets.safeDrawing) {
     val focus = LocalFocusManager.current
     // A field left focused would bring the keyboard back when the app returns.
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { focus.clearFocus() }
@@ -147,18 +162,47 @@ internal fun DobbyApp(controller: SessionController) {
                 .background(Paper)
                 .semantics { testTagsAsResourceId = true },
         ) {
-            // Four connections when there is room; on short screens the logs keep a quarter of the height.
-            val trayHeight = (maxHeight - ControlsHeight - maxHeight / 4).coerceIn(MinTrayHeight, MaxTrayHeight)
-            val controlsMaxHeight = maxHeight * 3 / 4
-            Column(Modifier.fillMaxSize()) {
+            // The log buttons and the version line come out of the tray's budget, so the tray gives way first,
+            // down to its usual minimum. When the window is still too short (a phone in landscape, very large
+            // text) the top block scrolls: the logs keep their minimum and the buttons and the version line stay
+            // below (decided 09.12). On ordinary heights the block fits and nothing scrolls.
+            // The footer and the part of the block above the tray are natural sizes that neither the tray nor the
+            // cap changes, so this settles. The part above the tray is the block minus the tray, both in whole
+            // pixels: subtracting the tray's own dp value would let its rounding move the result every frame.
+            var logFooterHeight by remember { mutableStateOf(0.dp) }
+            var blockPx by remember { mutableStateOf(0) }
+            var trayPx by remember { mutableStateOf(0) }
+            val density = LocalDensity.current
+            val controlsHeight = with(density) { (blockPx - trayPx).toDp() }
+            val topInset = with(density) { controlsInsets.getTop(this).toDp() }
+            val budget = maxHeight - logFooterHeight
+            // With the keyboard open on a landscape phone there is no room for all three; the field stays visible.
+            val notices = controller.state.noticeHeight(maxWidth)
+            val minLogArea = if (controller.state.uploadError.isEmpty()) maxOf(NoticeHeight.MinLogHeight, notices.preferred * 2)
+                else notices.preferred + NoticeHeight.MinLogHeight
+            // Keep the large-text cap on the whole block, including the safe inset.
+            val controlsCap = minOf(maxHeight * 3 / 4, budget - LogRuleHeight - minLogArea)
+            val controlsRoom = (controlsCap - topInset).coerceAtLeast(MinControlsRoom)
+            val trayHeight = (budget - ControlsHeight - budget / 4).coerceIn(MinTrayHeight, MaxTrayHeight)
+                .coerceAtMost((controlsRoom - controlsHeight).coerceAtLeast(MinTrayHeight))
+            // With the IME open even one action row can lose its entire viewport.
+            // Only then let the whole stack scroll, keeping a bounded area for Logs.
+            val minimumStack = topInset + MinControlsRoom + LogRuleHeight + notices.actionRow + 1.dp + logFooterHeight
+            val stackScroll = if (notices.minimum > 0.dp && maxHeight < minimumStack) rememberScrollState() else null
+            val stack = if (stackScroll != null) {
+                Modifier.fillMaxSize().verticalScroll(stackScroll).height(minimumStack)
+            } else Modifier.fillMaxSize()
+            val controlsScroll = rememberScrollState()
+            Column(stack) {
                 Column(
-                    // Bound the whole controls area, including text and insets: its
-                    // measured height grows with the system font size.
-                    Modifier.heightIn(max = controlsMaxHeight)
-                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
-                        .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 12.dp)
+                    Modifier.heightIn(max = minOf(this@BoxWithConstraints.maxHeight * 3 / 4, topInset + controlsRoom))
+                        .windowInsetsPadding(controlsInsets.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                         .testTag("connection.controls")
-                        .semantics { contentDescription = MainActivity.CONNECTION_CONTROLS_DESCRIPTION },
+                        .semantics { contentDescription = MainActivity.CONNECTION_CONTROLS_DESCRIPTION }
+                        .verticalScroll(controlsScroll)
+                        // Measured inside the scroll, so this is the whole block, not the part on screen.
+                        .onSizeChanged { blockPx = it.height }
+                        .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     SubscriptionField(controller)
@@ -169,11 +213,14 @@ internal fun DobbyApp(controller: SessionController) {
                     if (controller.state.source.isEmpty()) {
                         Text("Enter a subscription URL to connect.", color = Muted, fontSize = 13.sp)
                     }
-                    MainActions(controller)
-                    PublicIPLine(controller)
-                    Connections(controller, Modifier.padding(top = 8.dp).height(trayHeight))
+                    Column {
+                        MainActions(controller)
+                        PublicIPLine(controller)
+                        Connections(controller, trayHeight, controlsScroll, stackScroll,
+                            Modifier.onSizeChanged { trayPx = it.height })
+                    }
                 }
-                Logs(controller, Modifier.weight(1f))
+                Logs(controller, Modifier.weight(1f), notices, onFooterHeight = { logFooterHeight = it })
             }
         }
         ErrorDialog(controller)
@@ -281,16 +328,21 @@ private fun MainActions(controller: SessionController) {
 /// inside its own half.
 @Composable
 private fun PublicIPLine(controller: SessionController) {
-    val (before, after) = controller.publicIP ?: return
+    val (before, after) = controller.publicIP ?: run {
+        Spacer(Modifier.height(TrayGap))
+        return
+    }
     Row(
-        Modifier.fillMaxWidth().testTag("connection.ip"),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        Modifier.fillMaxWidth().padding(top = 2.25.dp, bottom = 2.5.dp).testTag("connection.ip"),
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        PublicIPValue("Before connection", before, "connection.ip.before", TextAlign.End, Modifier.weight(1f))
-        Text("→", color = Muted, fontSize = 13.sp, fontFamily = FontFamily.Monospace,
+        Text("IP", color = Muted, fontSize = 13.sp, lineHeight = 16.sp, fontWeight = FontWeight.SemiBold,
             modifier = Modifier.clearAndSetSemantics {})
-        PublicIPValue("With VPN", after, "connection.ip.after", TextAlign.Start, Modifier.weight(1f))
+        PublicIPValue("Before connection", before, "connection.ip.before", TextAlign.End, Modifier.weight(1f, fill = false))
+        Text("→", color = Muted, fontSize = 13.sp, lineHeight = 16.sp, fontFamily = FontFamily.Monospace,
+            modifier = Modifier.clearAndSetSemantics {})
+        PublicIPValue("With VPN", after, "connection.ip.after", TextAlign.Start, Modifier.weight(1f, fill = false))
     }
 }
 
@@ -300,7 +352,7 @@ private fun PublicIPValue(label: String, measurement: PublicIPMeasurement, tag: 
     Text(
         displayPublicIP(measurement),
         color = Muted,
-        fontSize = 13.sp,
+        fontSize = 13.sp, lineHeight = 16.sp,
         fontFamily = FontFamily.Monospace,
         textAlign = align,
         modifier = modifier.testTag(tag).semantics { contentDescription = spoken },
@@ -363,12 +415,17 @@ private fun StopButton(controller: SessionController, modifier: Modifier = Modif
 }
 
 @Composable
-private fun Connections(controller: SessionController, modifier: Modifier) {
+private fun Connections(
+    controller: SessionController, trayHeight: Dp, controlsScroll: ScrollState,
+    stackScroll: ScrollState?, modifier: Modifier,
+) {
     val session = controller.state.session
     val orphan = controller.orphanProfile
     // Keep the saveable position even while an empty/error placeholder replaces the list.
     val listState = rememberLazyListState()
     val dragged by listState.interactionSource.collectIsDraggedAsState()
+    val controlsDragged by controlsScroll.interactionSource.collectIsDraggedAsState()
+    val stackDragged = stackScroll?.interactionSource?.collectIsDraggedAsState()
     var foreground by remember { mutableStateOf(false) }
     var foregroundEpoch by remember { mutableStateOf(0) }
     var consumedRequest by remember { mutableStateOf<ProfileScrollRequest?>(null) }
@@ -405,16 +462,24 @@ private fun Connections(controller: SessionController, modifier: Modifier) {
         ProfileScrollRequest(foregroundEpoch, session.sessionId, session.digest)
     }
     val itemCount = session.profiles.size + if (orphan != null) 1 else 0
-    LaunchedEffect(foreground, request, session.profiles, orphanKey, targetKey, targetPosition, itemCount, dragged) {
+    val activeRequester = remember(targetKey) { BringIntoViewRequester() }
+    var activeRow by remember(targetKey) { mutableStateOf<LayoutCoordinates?>(null) }
+    val activeRowModifier = Modifier.bringIntoViewRequester(activeRequester)
+        .onGloballyPositioned { activeRow = it }
+    LaunchedEffect(foreground, request, session.profiles, orphanKey, targetKey, targetPosition,
+        itemCount, dragged, controlsDragged, stackDragged?.value,
+    ) {
+        fun scrolling() = dragged || controlsDragged || stackDragged?.value == true ||
+            listState.isScrollInProgress || controlsScroll.isScrollInProgress || stackScroll?.isScrollInProgress == true
         if (!foreground || targetKey == null || targetPosition < 0 || consumedRequest == request) {
             return@LaunchedEffect
         }
-        if (dragged || listState.isScrollInProgress) {
+        if (scrolling()) {
             consumedRequest = request
             return@LaunchedEffect
         }
         val layout = snapshotFlow {
-            if (dragged || listState.isScrollInProgress) null else listState.layoutInfo
+            if (scrolling()) null else listState.layoutInfo
         }.first { info ->
             info == null || info.totalItemsCount == itemCount &&
                 info.viewportEndOffset > info.viewportStartOffset &&
@@ -428,7 +493,7 @@ private fun Connections(controller: SessionController, modifier: Modifier) {
                     expected != null && item.key == expected
                 }
         }
-        if (layout == null || !foreground || dragged || listState.isScrollInProgress) {
+        if (layout == null || !foreground || scrolling()) {
             consumedRequest = request
             return@LaunchedEffect
         }
@@ -438,29 +503,24 @@ private fun Connections(controller: SessionController, modifier: Modifier) {
         if (shown == null || shown.offset < start || shown.offset + shown.size > end) {
             listState.scrollToItem(targetPosition)
         }
+        // The list may already show the whole row while the controls viewport clips it.
+        val (row, interrupted) = snapshotFlow { activeRow?.takeIf { it.isAttached } to scrolling() }
+            .first { (placed, scrolling) -> placed != null || scrolling }
+        if (!interrupted && foreground && !scrolling() && row?.isAttached == true &&
+            row.boundsInRoot().height < row.size.height - 0.5f
+        ) {
+            activeRequester.bringIntoView()
+        }
         consumedRequest = request
     }
-    Box(modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Tray)
-        .testTag("connection.profiles")) {
-        if (session.profiles.isEmpty() && orphan == null && controller.state.loadError.isNotEmpty()) {
-            Column(
-                Modifier.align(Alignment.Center),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                SockIcon(holey = true, width = 40.dp)
-                Text("Couldn't load the subscription", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                Box(
-                    Modifier.heightIn(min = 40.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Ink)
-                        .clickable(role = Role.Button, onClick = controller::retryLoad)
-                        .testTag("tray.retry")
-                        .padding(horizontal = 22.dp),
-                    contentAlignment = Alignment.Center,
-                ) { Text("Retry", color = Surface, fontSize = 15.sp, fontWeight = FontWeight.SemiBold) }
-            }
-        } else if (session.profiles.isEmpty() && orphan == null) {
+    val tray = modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Tray)
+        .testTag("connection.profiles")
+    if (session.profiles.isEmpty() && orphan == null && controller.state.loadError.isNotEmpty()) {
+        FailedSubscriptionTray(trayHeight, tray, controller::retryLoad)
+        return
+    }
+    Box(tray.height(trayHeight)) {
+        if (session.profiles.isEmpty() && orphan == null) {
             SockIcon(
                 holey = false,
                 width = 40.dp,
@@ -468,14 +528,24 @@ private fun Connections(controller: SessionController, modifier: Modifier) {
             )
         } else {
             LazyColumn(
-                Modifier.fillMaxSize(),
+                Modifier.fillMaxSize().drawWithContent {
+                    drawContent()
+                    listState.scrollIndicatorState?.let { bar ->
+                        drawContext.canvas.nativeCanvas.drawScrollThumb(
+                            density, size.width, size.height, bar.contentSize, bar.scrollOffset,
+                        )
+                    }
+                },
                 state = listState,
                 contentPadding = PaddingValues(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (orphan != null) item(key = orphanKey!!) { OrphanRow(controller, orphan) }
+                if (orphan != null) item(key = orphanKey!!) {
+                    OrphanRow(controller, orphan, if (orphanKey == targetKey) activeRowModifier else Modifier)
+                }
                 items(session.profiles, key = { "profile:${session.digest}:${it.index}" }) {
-                    ConnectionRow(controller, it, session.digest)
+                    val modifier = if ("profile:${session.digest}:${it.index}" == targetKey) activeRowModifier else Modifier
+                    ConnectionRow(controller, it, session.digest, modifier)
                 }
             }
         }
@@ -483,7 +553,31 @@ private fun Connections(controller: SessionController, modifier: Modifier) {
 }
 
 @Composable
-private fun ConnectionRow(controller: SessionController, profile: ProfileData, digest: String) {
+internal fun FailedSubscriptionTray(trayHeight: Dp, modifier: Modifier = Modifier, onRetry: () -> Unit) {
+    // The surrounding controls already scroll. Let the failure card measure
+    // its Retry target even when the ordinary profiles tray is very short.
+    Box(modifier.heightIn(min = trayHeight), contentAlignment = Alignment.Center) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            SockIcon(holey = true, width = 40.dp)
+            Text("Couldn't load the subscription", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            Box(
+                Modifier.heightIn(min = 40.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Ink)
+                    .clickable(role = Role.Button, onClick = onRetry)
+                    .testTag("tray.retry")
+                    .padding(horizontal = 22.dp),
+                contentAlignment = Alignment.Center,
+            ) { Text("Retry", color = Surface, fontSize = 15.sp, fontWeight = FontWeight.SemiBold) }
+        }
+    }
+}
+
+@Composable
+private fun ConnectionRow(controller: SessionController, profile: ProfileData, digest: String, modifier: Modifier) {
     val focus = LocalFocusManager.current
     val status = controller.profileStatus(profile.index)
     val title = controller.actionTitle(profile.index)
@@ -494,12 +588,12 @@ private fun ConnectionRow(controller: SessionController, profile: ProfileData, d
         action = if (title == "Disconnect") "Connected" else if (status == ProfileStatus.CONNECTING || title == "Stop") "Connecting…" else title,
         enabled = title != "Disconnect" && controller.canAct(profile.index),
         onClick = { focus.clearFocus(); controller.connectOrDisconnect(profile.index) },
-        modifier = Modifier.testTag("profile.$digest.index.${profile.index}.role.action"),
+        modifier = modifier.testTag("profile.$digest.index.${profile.index}.role.action"),
     )
 }
 
 @Composable
-private fun OrphanRow(controller: SessionController, profile: ProfileData) {
+private fun OrphanRow(controller: SessionController, profile: ProfileData, modifier: Modifier) {
     val focus = LocalFocusManager.current
     val status = controller.orphanStatus()
     ConnectionButton(
@@ -509,7 +603,7 @@ private fun OrphanRow(controller: SessionController, profile: ProfileData) {
         action = if (controller.mainActionTitle == "Disconnect") "Connected" else controller.mainActionTitle,
         enabled = controller.mainActionTitle != "Disconnect" && controller.mainActionEnabled,
         onClick = { focus.clearFocus(); controller.mainAction() },
-        modifier = Modifier.testTag("profile.active"),
+        modifier = modifier.testTag("profile.active"),
     )
 }
 
@@ -561,35 +655,28 @@ private fun protocolName(protocol: String): String? = when (protocol) {
 }
 
 @Composable
-private fun Logs(controller: SessionController, modifier: Modifier) {
+private fun Logs(controller: SessionController, modifier: Modifier, notices: NoticeHeight, onFooterHeight: (Dp) -> Unit) {
     val state = controller.state
     val density = LocalDensity.current
     var menuAt by remember { mutableStateOf<IntOffset?>(null) }
-    val uploadAction = remember { intArrayOf(-1) }
     Column(modifier.fillMaxWidth().background(Surface)) {
-        Box(Modifier.fillMaxWidth().height(1.5.dp).background(Ink))
-        // The upload line may take at most half of this area, so the logs always keep room.
+        Box(Modifier.fillMaxWidth().height(LogRuleHeight).background(Ink))
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
-            val lineMaxHeight = maxHeight / 2
             Column(Modifier.fillMaxSize()) {
-                UploadLine(controller, lineMaxHeight)
+                UploadNotices(controller, this@BoxWithConstraints.maxHeight, notices)
                 Box(Modifier.fillMaxWidth().weight(1f)) {
                     AndroidView(
                         factory = { context ->
                             controller.createLogView(context).apply {
-                                with(density) { setPadding(12.dp.roundToPx(), 6.dp.roundToPx(), 12.dp.roundToPx(), 0) }
+                                isVerticalScrollBarEnabled = false
+                                with(density) { setPadding(12.dp.roundToPx(), 0, 12.dp.roundToPx(), 0) }
                                 onDoubleTap = { x, y -> menuAt = IntOffset(x, y) }
-                                ViewCompat.addAccessibilityAction(this, "Send logs") { _, _ -> controller.exportLogs(); true }
+                                // Send over… and Upload are buttons below; TalkBack keeps only Clear here.
                                 ViewCompat.addAccessibilityAction(this, "Clear") { _, _ -> controller.clearLogs(); true }
                             }
                         },
                         modifier = Modifier.fillMaxSize().clipToBounds(),
                         update = {
-                            if (uploadAction[0] != -1) ViewCompat.removeAccessibilityAction(it, uploadAction[0])
-                            uploadAction[0] = -1
-                            if (state.session.logsUploadAvailable && !state.uploadingLogs) {
-                                uploadAction[0] = ViewCompat.addAccessibilityAction(it, "Upload logs") { _, _ -> controller.uploadLogs(); true }
-                            }
                             it.update(state.logs, state.clearRevision)
                             controller.restoreRetainedLogView(it)
                         },
@@ -600,76 +687,92 @@ private fun Logs(controller: SessionController, modifier: Modifier) {
                 }
             }
         }
-        Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
+        // The two log buttons, then the build line as the last line of the screen. Its natural height is
+        // reported even when the window squeezes it, so the reported height never feeds back into the layout.
+        Column(
+            Modifier.fillMaxWidth()
+                .wrapContentHeight(align = Alignment.Top, unbounded = true)
+                .onSizeChanged { with(density) { onFooterHeight(it.height.toDp()) } },
+        ) {
+            LogButtons(controller)
+            Text(
+                NativeVpnBridge.buildLine(),
+                Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 3.dp, bottom = 6.dp).testTag("app.version"),
+                color = Muted,
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
+        }
     }
 }
 
-// "Uploading logs…", then "Uploaded: <number>" with Copy and Close: one line above the logs
-// in the app's text style. Nothing covers the screen; the logs and the main button stay usable.
+// Upload keeps its half of the row while a transfer is in progress. When hidden, Send over…
+// takes the whole row.
 @Composable
-private fun UploadLine(controller: SessionController, maxHeight: Dp) {
+private fun LogButtons(controller: SessionController) {
     val state = controller.state
-    val reference = state.uploadedReference
-    val view = LocalView.current
-    LaunchedEffect(reference) {
-        if (reference.isNotEmpty() && reference != controller.announcedUploadReference) {
-            controller.announcedUploadReference = reference
-            @Suppress("DEPRECATION") // TalkBack hears the number once when the line appears.
-            view.announceForAccessibility("Logs uploaded $reference")
+    Row(
+        // From the last line box of a full journal to the border, 20 px at 3×.
+        Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = (20f / 3).dp, bottom = 4.dp)
+            .height(IntrinsicSize.Min),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        LogButton("Send over…", "Send logs over…", "logs.export", !state.exportingLogs, Modifier.weight(1f), ShareIcon) {
+            controller.exportLogs()
         }
-    }
-    val line = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
-    val capped = Modifier.heightIn(max = maxHeight)
-    if (state.uploadingLogs) {
-        Text("Uploading logs…", capped.then(line).verticalScroll(rememberScrollState()).testTag("logs.upload.progress"), color = Ink, fontSize = 13.sp)
-    } else if (reference.isNotEmpty()) {
-        val number = @Composable { modifier: Modifier ->
-            Text("Uploaded: $reference", modifier.testTag("logs.upload.success"), color = Ink, fontSize = 13.sp)
-        }
-        val actions = @Composable {
-            UploadAction("Copy", "Copy upload number", "logs.upload.success.copy") { controller.copyUploadReference() }
-            UploadAction("Close", "Close upload result", "logs.upload.success.close") { controller.dismissUploadSuccess() }
-        }
-        if (LocalDensity.current.fontScale >= 1.3f) {
-            // Large text: Copy and Close keep their full height in one row beside the number;
-            // only the number is limited to the line's share and scrolls inside it.
-            // Less vertical padding here, so a short window keeps room for the logs.
-            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                number(Modifier.weight(1f).heightIn(max = (maxHeight - 4.dp).coerceAtLeast(0.dp))
-                    .verticalScroll(rememberScrollState()))
-                actions()
-            }
-        } else {
-            FlowRow(capped.then(line).verticalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(14.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                number(Modifier)
-                actions()
-            }
+        val upload = state.logUpload
+        if (upload.visible) {
+            LogButton(
+                upload.title,
+                upload.accessibleName,
+                "logs.upload",
+                upload.canStart,
+                Modifier.weight(1f),
+                UploadIcon,
+                upload.uploading,
+            ) { controller.uploadLogs() }
         }
     }
 }
 
+// Outlined, so the main VPN button stays the only filled one; disabled text is muted with a light border.
+// Compose drops the description of a clickable node that merges a Text child, so the button
+// replaces its child semantics: TalkBack reads the label, and the visible title stays its text.
 @Composable
-private fun UploadAction(title: String, label: String, tag: String, onClick: () -> Unit) {
-    Text(
-        title,
-        color = Ink,
-        fontSize = 12.sp,
-        fontWeight = FontWeight.SemiBold,
-        textDecoration = TextDecoration.Underline,
-        modifier = Modifier.testTag(tag).clickable(role = Role.Button, onClickLabel = label, onClick = onClick)
-            .semantics { contentDescription = label }.padding(vertical = 4.dp),
-    )
+private fun LogButton(
+    title: String, label: String, tag: String, enabled: Boolean, modifier: Modifier,
+    icon: androidx.compose.ui.graphics.Path, uploading: Boolean = false, onClick: () -> Unit,
+) {
+    val tint = if (enabled) Ink else Muted
+    Row(
+        modifier.fillMaxHeight().heightIn(min = 48.dp).testTag(tag)
+            .clip(ButtonShape)
+            .background(Surface)
+            .border(1.5.dp, if (enabled) Ink else Rule, ButtonShape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .clearAndSetSemantics {
+                contentDescription = label
+                text = AnnotatedString(title)
+            }
+            .padding(horizontal = 6.dp, vertical = 3.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (uploading) CircularProgressIndicator(Modifier.size(18.dp), color = tint, strokeWidth = 2.dp)
+        else LogIcon(icon, tint, 18.dp)
+        Text(title, color = tint, fontSize = 15.sp, lineHeight = 19.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
+    }
 }
 
-// The logs menu opens at the double-tap point as one panel in the app's button style:
-// the optional Upload logs row on top, then Clear and Send logs edge to edge.
+// The logs menu opens at the double-tap point as one panel in the app's button style.
+// Send over… and Upload are buttons under the logs, so Clear is its only action.
 @Composable
 private fun LogsMenu(controller: SessionController, position: IntOffset, close: () -> Unit) {
-    val state = controller.state
     val shape = RoundedCornerShape(14.dp)
     val margin = with(LocalDensity.current) { 12.dp.roundToPx() }
-    // A large font, a long reference or a short window can make the menu taller than the window.
+    // A large font or a short window can make the menu taller than the window.
     val maxHeight = (LocalConfiguration.current.screenHeightDp - 24).coerceAtLeast(120).dp
     Popup(
         popupPositionProvider = remember(position, margin) { TapPositionProvider(position, margin) },
@@ -685,14 +788,7 @@ private fun LogsMenu(controller: SessionController, position: IntOffset, close: 
                 .border(1.5.dp, Ink, shape)
                 .verticalScroll(rememberScrollState()),
         ) {
-            if (state.session.logsUploadAvailable) {
-                MenuRow(if (state.uploadingLogs) "Uploading logs…" else "Upload logs", "logs.upload", enabled = !state.uploadingLogs) { close(); controller.uploadLogs() }
-                MenuDivider()
-            }
-            Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).height(IntrinsicSize.Min)) {
-                MenuHalf("Clear", "logs.clear", filled = false, Modifier.weight(1f)) { close(); controller.clearLogs() }
-                MenuHalf("Send logs", "logs.export", filled = true, Modifier.weight(1f), enabled = !state.exportingLogs) { close(); controller.exportLogs() }
-            }
+            MenuRow("Clear", "logs.clear") { close(); controller.clearLogs() }
         }
     }
 }
@@ -709,28 +805,6 @@ private fun MenuRow(title: String, tag: String, enabled: Boolean = true, onClick
     }
 }
 
-@Composable
-private fun MenuDivider() = Box(Modifier.fillMaxWidth().height(1.5.dp).background(Ink))
-
-@Composable
-private fun MenuHalf(title: String, tag: String, filled: Boolean, modifier: Modifier, enabled: Boolean = true, onClick: () -> Unit) {
-    Box(
-        modifier.fillMaxHeight().testTag(tag)
-            .then(if (filled) Modifier.background(Ink) else Modifier)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        // Disabled text stays readable on both fills (about 6:1 on Ink) while looking dimmed.
-        val color = when {
-            filled && !enabled -> Surface.copy(alpha = 0.55f)
-            filled -> Surface
-            !enabled -> Muted
-            else -> Ink
-        }
-        Text(title, color = color, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
-    }
-}
 
 // Places the menu at the tap point like a dropdown: below it when it fits, otherwise above,
 // kept inside the window with a small margin.

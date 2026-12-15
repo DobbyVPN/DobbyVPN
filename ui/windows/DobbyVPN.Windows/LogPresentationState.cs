@@ -14,6 +14,8 @@ internal sealed class LogPresentationState
     private HashSet<string> _latestBackendEntryIds = new(StringComparer.Ordinal);
     private bool _hasSeededBackendEntryIds;
     private (long Generation, double Height)? _settledTailAlignment;
+    private (double Offset, double FurthestOffset, double Range)? _scrollGesture;
+    private bool _gestureReachedTail;
 
     internal readonly record struct BackendEntryAcknowledgement(string EntryId, bool FollowsTail);
 
@@ -45,6 +47,7 @@ internal sealed class LogPresentationState
     {
         _frozenEntries ??= _latestEntries;
         _settledTailAlignment = null;
+        _gestureReachedTail = false;
     }
 
     public bool TryRequestSettledTailAlignment(bool isIntermediate, double verticalOffset,
@@ -62,6 +65,13 @@ internal sealed class LogPresentationState
 
     public void FollowTail() => _frozenEntries = null;
 
+    // A small drag away from the last line is reading. Only allow for rounding
+    // of the final scroll offset when deciding whether to show held entries.
+    internal static bool AtTail(double offset, double range) => range - offset <= 0.5;
+
+    internal void ObserveUserScroll(double offset, double range, double delta) =>
+        ObserveUserScroll(AtTail(offset, range), delta < 0);
+
     public void ObserveUserScroll(bool isAtBottom, bool movedTowardEarlierEntries)
     {
         // A resume renders the held rows and grows ScrollableHeight while the
@@ -70,6 +80,47 @@ internal sealed class LogPresentationState
         // stop following.
         if (isAtBottom) FollowTail();
         else if (movedTowardEarlierEntries) Freeze();
+    }
+
+    public void BeginScrollGesture(double offset, double range)
+    {
+        _scrollGesture = (offset, offset, range);
+        _gestureReachedTail = false;
+    }
+
+    public void ObserveScrollGesture(double offset, double range, bool layoutChanged = false)
+    {
+        if (_scrollGesture is not { } previous) return;
+        var atTail = AtTail(offset, range);
+        if (!atTail) _gestureReachedTail = false;
+
+        // A render can move or clamp the viewport. Start measuring movement
+        // from the new layout without treating that change as user input.
+        if (layoutChanged || range != previous.Range)
+        {
+            _scrollGesture = (offset, offset, range);
+            return;
+        }
+
+        _scrollGesture = (offset, Math.Max(offset, previous.FurthestOffset), range);
+        if (atTail)
+        {
+            if (offset > previous.Offset) _gestureReachedTail = true;
+        }
+        else if (offset < previous.Offset && previous.FurthestOffset - offset > 0.5)
+            ObserveUserScroll(offset, range, offset - previous.Offset);
+    }
+
+    public void CompleteScrollGesture()
+    {
+        if (_gestureReachedTail) FollowTail();
+        CancelScrollGesture();
+    }
+
+    public void CancelScrollGesture()
+    {
+        _scrollGesture = null;
+        _gestureReachedTail = false;
     }
 
     public void ObserveDirectedDownScroll(bool isAtBottom)
@@ -82,6 +133,7 @@ internal sealed class LogPresentationState
     public void ClearAfterBoundary()
     {
         _settledTailAlignment = null;
+        _gestureReachedTail = false;
         _latestEntries = [];
         _latestBackendEntryIds.Clear();
         FollowTail();
