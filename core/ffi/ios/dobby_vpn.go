@@ -61,6 +61,9 @@ func CallSessionJSON(operationID, method string, params []byte, rawConfiguration
 	)
 }
 
+// SubscriptionPathChanged cancels a late manual subscription response.
+func SubscriptionPathChanged() { mobileSessions.SubscriptionPathChanged() }
+
 // ResourceDiagnostics reports process-local Go memory and tunnel flow counts.
 func ResourceDiagnostics() string { return tunnel.ResourceDiagnostics() }
 

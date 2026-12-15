@@ -6,7 +6,14 @@ namespace DobbyVPN.Windows;
 // Only the service knows the route and owns persistence. Never retry a rejected refresh as Configure.
 internal static class SubscriptionRefresh
 {
-    internal sealed record Outcome(Snapshot? Observed, string Message, bool Success);
+    internal sealed record Receipt(string SessionId, long Sequence, string Source, string Digest, bool Unchanged)
+    {
+        internal bool Matches(Snapshot snapshot) =>
+            snapshot.SessionId == SessionId && snapshot.Sequence >= Sequence && snapshot.Configured &&
+            snapshot.SourceUrl == Source && snapshot.Digest == Digest;
+    }
+
+    internal sealed record Outcome(Snapshot? Observed, string Message, bool Success, Receipt? Confirmation = null);
 
     internal static bool Disconnected(Snapshot? s) => s is
     {
@@ -49,7 +56,7 @@ internal static class SubscriptionRefresh
                 ? await command("RefreshSubscription", new
                     { session_id = current.SessionId, expected_sequence = current.Sequence, digest = current.Digest }, token)
                 : await command("Configure", new
-                    { session_id = current.SessionId, expected_sequence = current.Sequence, source }, token);
+                    { session_id = current.SessionId, expected_sequence = current.Sequence, source, manual_refresh = true }, token);
             sequence = result.GetProperty("sequence").GetInt64();
             digest = result.GetProperty("digest").GetString();
         }
@@ -67,7 +74,10 @@ internal static class SubscriptionRefresh
         try { after = await snapshot(token); }
         catch (Exception) when (!token.IsCancellationRequested)
         {
-            return new(null, "Could not check the subscription. Try again.", false);
+            var confirmation = digest is { Length: > 0 } && sequence >= before.Sequence
+                ? new Receipt(before.SessionId, sequence, source, digest, digest == before.Digest)
+                : null;
+            return new(null, "Could not check the subscription. Try again.", false, confirmation);
         }
         token.ThrowIfCancellationRequested();
         if (!SameOwner(before, after) || after.Sequence < before.Sequence) return null;

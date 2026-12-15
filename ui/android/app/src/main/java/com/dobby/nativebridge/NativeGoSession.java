@@ -90,6 +90,10 @@ public final class NativeGoSession {
 
     public static native String refreshSubscription(String session, long sequence, String digest);
 
+    public static native String configureSubscription(String session, long sequence, byte[] rawConfig);
+
+    public static native void subscriptionPathChanged();
+
     public static native String startSelection(String sessionId, long expectedSequence, String mode, int index, String digest, boolean replaceCurrent);
 
     public static native String stop(String sessionId, long generation);

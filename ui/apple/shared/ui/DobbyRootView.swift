@@ -294,8 +294,7 @@ public struct DobbyRootView: View {
                         .accessibilityHidden(true)
                 }
                 DobbySubscriptionField(source: model.sourceText, focused: $sourceFocused,
-                                       onChange: { model.sourceChanged($0) },
-                                       onSubmit: model.refreshSubscription)
+                                       onChange: { model.sourceChanged($0) })
                     .fixedSize(horizontal: false, vertical: true)
             }
             if showRefresh {

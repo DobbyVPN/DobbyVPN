@@ -530,6 +530,18 @@ func Java_com_dobby_nativebridge_NativeGoSession_configure(
 	return jniResult(env, mobileSessions.Configure(jniString(env, session), int64(sequence), jniBytes(env, raw)))
 }
 
+//export Java_com_dobby_nativebridge_NativeGoSession_configureSubscription
+func Java_com_dobby_nativebridge_NativeGoSession_configureSubscription(
+	env *C.JNIEnv, _ C.jclass, session C.jstring, sequence C.jlong, raw C.jbyteArray,
+) C.jstring {
+	return jniResult(env, mobileSessions.ConfigureSubscription(jniString(env, session), int64(sequence), jniBytes(env, raw)))
+}
+
+//export Java_com_dobby_nativebridge_NativeGoSession_subscriptionPathChanged
+func Java_com_dobby_nativebridge_NativeGoSession_subscriptionPathChanged(env *C.JNIEnv, _ C.jclass) {
+	mobileSessions.SubscriptionPathChanged()
+}
+
 //export Java_com_dobby_nativebridge_NativeGoSession_refreshSubscription
 func Java_com_dobby_nativebridge_NativeGoSession_refreshSubscription(
 	env *C.JNIEnv, _ C.jclass, session C.jstring, sequence C.jlong, digest C.jstring,

@@ -33,11 +33,7 @@ func (m *Manager) RefreshSubscription(ctx context.Context, sessionID string, seq
 	s.mu.Unlock()
 	defer cancel()
 
-	loader := m.loader
-	if fresh, ok := loader.(interface{ forRefresh() ConfigLoader }); ok {
-		loader = fresh.forRefresh()
-	}
-	loaded, parsed, loadErr := loadConfig(fetch, loader, []byte(source))
+	loaded, parsed, loadErr := loadConfig(fetch, freshSubscriptionLoader(m.loader), []byte(source))
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -70,8 +66,8 @@ func (s *session) validateRefreshLocked(ctx context.Context, sequence uint64, di
 	if err := validateConfigureBeforeLoad(ctx, s, sequence); err != nil {
 		return err
 	}
-	if s.vpnActive || s.restorePendingLocked() || primaryActionLocked(s) != "START" {
-		return failure(FailureConflict, "disconnect before refreshing the subscription")
+	if err := s.disconnectedSubscriptionLocked(); err != nil {
+		return err
 	}
 	if s.loaded.sourceKind != ConfigSourceURL || s.loaded.sourceURL == "" || s.loaded.digest == "" {
 		return failure(FailureNotConfigured, "no accepted subscription URL")
@@ -80,6 +76,28 @@ func (s *session) validateRefreshLocked(ctx context.Context, sequence uint64, di
 		return failure(FailureConflict, "the subscription changed before refresh")
 	}
 	return nil
+}
+
+func (s *session) disconnectedSubscriptionLocked() error {
+	if s.vpnActive || s.restorePendingLocked() || primaryActionLocked(s) != "START" {
+		return failure(FailureConflict, "disconnect before refreshing the subscription")
+	}
+	return nil
+}
+
+// SubscriptionPathChanged fences a manual load without disturbing a running VPN.
+func (m *Manager) SubscriptionPathChanged() {
+	s := m.session
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cancelRefreshLocked()
+}
+
+func freshSubscriptionLoader(loader ConfigLoader) ConfigLoader {
+	if fresh, ok := loader.(interface{ forRefresh() ConfigLoader }); ok {
+		return fresh.forRefresh()
+	}
+	return loader
 }
 
 func (s *session) cancelRefreshLocked() {

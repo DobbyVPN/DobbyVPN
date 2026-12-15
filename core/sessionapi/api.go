@@ -547,7 +547,17 @@ func (m *Manager) Configure(ctx context.Context, sessionID string, expectedSeque
 	return m.configure(ctx, sessionID, expectedSequence, rawConfig, nil)
 }
 
+// ConfigureSubscription accepts a URL submitted by the manual refresh button.
+func (m *Manager) ConfigureSubscription(ctx context.Context, sessionID string, expectedSequence uint64, rawConfig []byte) (ConfigureResult, error) {
+	return m.configureSource(ctx, sessionID, expectedSequence, rawConfig, nil, true)
+}
+
 func (m *Manager) configure(ctx context.Context, sessionID string, expectedSequence uint64, rawConfig []byte, restoreEpoch *uint64) (ConfigureResult, error) {
+	return m.configureSource(ctx, sessionID, expectedSequence, rawConfig, restoreEpoch, false)
+}
+
+func (m *Manager) configureSource(ctx context.Context, sessionID string, expectedSequence uint64, rawConfig []byte, restoreEpoch *uint64, manual bool) (ConfigureResult, error) {
+	requestCtx := ctx
 	s, err := m.get(sessionID)
 	if err != nil {
 		return ConfigureResult{}, err
@@ -559,10 +569,23 @@ func (m *Manager) configure(ctx context.Context, sessionID string, expectedSeque
 	if preloadErr == nil && restoreEpoch != nil && s.restoreEpoch != *restoreEpoch {
 		preloadErr = failure(FailureConflict, "automatic startup was superseded")
 	}
+	if preloadErr == nil && manual {
+		preloadErr = s.disconnectedSubscriptionLocked()
+		if preloadErr == nil && (s.cancelRefresh != nil || s.configurationLoads != 0) {
+			preloadErr = failure(FailureConflict, "a subscription load is already in progress")
+		}
+	}
 	loader := m.loader
 	var cancelFetch context.CancelFunc
 	if preloadErr == nil {
 		ctx, cancelFetch, loader = m.configurationLoaderLocked(ctx, s, restoreEpoch != nil)
+		if manual {
+			ctx, cancelFetch = context.WithCancel(ctx)
+			s.cancelRefresh = cancelFetch
+		}
+		if manual || restoreEpoch != nil {
+			loader = freshSubscriptionLoader(loader)
+		}
 		if restoreEpoch == nil {
 			s.offlineRefreshPending = false
 			s.restoreEpoch++
@@ -577,7 +600,9 @@ func (m *Manager) configure(ctx context.Context, sessionID string, expectedSeque
 		return ConfigureResult{}, preloadErr
 	}
 
-	if cancelFetch != nil {
+	if manual {
+		defer cancelFetch()
+	} else if cancelFetch != nil {
 		defer s.finishProtectedFetch(request, cancelFetch)
 	}
 	loaded, parsed, loadErr := loadConfig(ctx, loader, rawConfig)
@@ -587,6 +612,21 @@ func (m *Manager) configure(ctx context.Context, sessionID string, expectedSeque
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.configurationLoads--
+	if manual {
+		s.cancelRefresh = nil
+		if ctx.Err() != nil && requestCtx.Err() == nil {
+			return ConfigureResult{}, failure(FailureConflict, "network or session changed during refresh")
+		}
+		if err := s.disconnectedSubscriptionLocked(); err != nil {
+			return ConfigureResult{}, err
+		}
+		if loadErr != nil {
+			return ConfigureResult{}, refreshLoadError(loadErr)
+		}
+		if loaded.Kind != ConfigSourceURL {
+			return ConfigureResult{}, failure(FailureInvalidArgument, "refresh requires a subscription URL")
+		}
+	}
 	if loadErr != nil {
 		return ConfigureResult{}, loadErr
 	}

@@ -168,10 +168,25 @@ extension PacketTunnelProvider {
         let monitor = Network.NWPathMonitor()
         let pathQueue = DispatchQueue(label: "vpn.dobby.app.tunnel.path.\(tunnelId)")
         pathMonitor = monitor
+        let monitorID = ObjectIdentifier(monitor)
+        subscriptionPathLock.lock()
+        subscriptionPathMonitor = monitorID
+        subscriptionPath = nil
+        subscriptionPathLock.unlock()
 
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
             let revision = self.updatePhysicalPath(path)
+            self.subscriptionPathLock.lock()
+            if self.subscriptionPathMonitor == monitorID {
+                // This only cancels manual subscription I/O. It cannot wait behind
+                // the command queue, which may be waiting for the old connection.
+                if let previous = self.subscriptionPath, previous != path {
+                    DobbyvpnSubscriptionPathChanged()
+                }
+                self.subscriptionPath = path
+            }
+            self.subscriptionPathLock.unlock()
             let status = path.status
             let ifaces = path.availableInterfaces.map { "\($0.name)[\(self.interfaceTypeKey($0.type))]" }.joined(separator: ",")
             let expensive = path.isExpensive
@@ -291,6 +306,10 @@ extension PacketTunnelProvider {
             },
             stopPathMonitoring: {
                 logs.writeLog(log: "[tunnel:\(tunnelId)] [teardown] path stop begin operation_id=\(operationID)")
+                subscriptionPathLock.lock()
+                subscriptionPathMonitor = nil
+                subscriptionPath = nil
+                subscriptionPathLock.unlock()
                 pathMonitor?.cancel()
                 pathMonitor = nil
                 lastPathSignature = nil

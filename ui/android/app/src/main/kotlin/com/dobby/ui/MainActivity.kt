@@ -64,6 +64,7 @@ private const val SOURCE_TEXT = "source"
 private const val SOURCE_DIRTY = "dirty"
 private const val SOURCE_LOAD_ERROR = "load_error"
 private const val SOURCE_LOAD_PENDING = "load_pending"
+private const val SOURCE_MANUAL_SNAPSHOT = "manual_snapshot"
 
 internal data class FrozenLogViewState(
     val entries: List<LogEntry>,
@@ -839,6 +840,9 @@ internal class SessionController(
     )
     private var restoredLoad = ""
     private var acceptedSequence = 0L
+    private var manualSnapshotSource = restoredSourceEditorState
+        ?.takeIf { it.getBoolean(SOURCE_MANUAL_SNAPSHOT) }
+        ?.getString(SOURCE_TEXT)?.trim()
     private var restoredPendingSource = restoredSourceEditorState
         ?.takeIf { it.getBoolean(SOURCE_LOAD_PENDING) && it.getString(SOURCE_LOAD_ERROR).isNullOrEmpty() }
         ?.getString(SOURCE_TEXT)
@@ -881,6 +885,7 @@ internal class SessionController(
         if (trigger == LoadTrigger.TYPED && sourceLoads.manualInFlight && value.trim() == state.source.trim()) return
         selectionAdmission.invalidate()
         state = state.copy(subscriptionNotice = null)
+        manualSnapshotSource = null
         if (!backendAvailable) {
             cancelPreparation()
             permissionTarget = null
@@ -935,6 +940,7 @@ internal class SessionController(
 
     private fun startManualRefresh(request: SubscriptionRequest) {
         val owner = latest.refreshOwner()
+        manualSnapshotSource = request.source.takeIf { state.sourceDirty }
         AppInUse.claim {
             state = state.copy(
                 loading = true, refreshingSubscription = true, loadError = "", subscriptionNotice = null,
@@ -942,8 +948,17 @@ internal class SessionController(
         }
         loadWorker.execute {
             val backend = SubscriptionRefreshBackend()
-            val notice = SubscriptionRefresh.run(owner, request.source, backend) {
-                !closed && visible && sourceLoads.revision == request.revision
+            val notice = try {
+                SubscriptionPathWatch(activity.getSystemService(android.net.ConnectivityManager::class.java)).use {
+                    SubscriptionRefresh.run(owner, request.source, backend) {
+                        !closed && sourceLoads.revision == request.revision
+                    }
+                }
+            } catch (failure: LinkageError) {
+                handleNativeLinkageFailure(failure, "subscription_refresh")
+                null
+            } catch (_: RuntimeException) {
+                SubscriptionRefresh.Notice("Could not check the subscription. Try again.", false)
             }
             val observed = backend.observed
             post {
@@ -956,6 +971,7 @@ internal class SessionController(
                         state = when {
                             !current || !publish -> finished
                             reconciled && observed != null -> {
+                                manualSnapshotSource = null
                                 latest = observed
                                 acceptedSequence = maxOf(acceptedSequence, observed.sequence)
                                 finished.copy(
@@ -1069,6 +1085,7 @@ internal class SessionController(
             putString(SOURCE_TEXT, state.source)
             putBoolean(SOURCE_DIRTY, true)
             putString(SOURCE_LOAD_ERROR, state.loadError)
+            putBoolean(SOURCE_MANUAL_SNAPSHOT, manualSnapshotSource == state.source.trim())
             putBoolean(SOURCE_LOAD_PENDING,
                 state.loadError.isEmpty() && !sourceLoads.manualInFlight &&
                     (restoredPendingSource != null || sourceLoads.hasWork))
@@ -1751,7 +1768,15 @@ internal class SessionController(
                 latest = current
                 if (current.sessionId != state.session.sessionId) acceptedSequence = 0
                 sourceLoads.snapshotObserved()
-                val displayedSession = if (state.sourceDirty && current.sessionId == state.session.sessionId) {
+                val reconciledManual = !sourceLoads.inFlight && SubscriptionRefresh.confirmsEditorSource(
+                    manualSnapshotSource, state.source.trim(), current.refreshOwner(),
+                )
+                if (reconciledManual) {
+                    manualSnapshotSource = null
+                    acceptedSequence = current.sequence
+                }
+                val sourceDirty = state.sourceDirty && !reconciledManual
+                val displayedSession = if (sourceDirty && current.sessionId == state.session.sessionId) {
                     current.copy(
                         configured = state.session.configured,
                         sourceUrl = state.session.sourceUrl,
@@ -1768,7 +1793,8 @@ internal class SessionController(
                         current.sessionId == state.session.sessionId && current.digest == state.session.digest &&
                             current.sourceUrl == state.session.sourceUrl && current.refreshOwner().ready()
                     },
-                    source = if (state.sourceDirty || current.sourceUrl.isEmpty()) state.source else current.sourceUrl,
+                    source = if (sourceDirty || current.sourceUrl.isEmpty()) state.source else current.sourceUrl,
+                    sourceDirty = sourceDirty,
                     error = when {
                         current.sourceError.isNotEmpty() -> current.sourceError
                         reattached || (state.session.sessionId.isNotEmpty() && current.sessionId != state.session.sessionId) -> ""

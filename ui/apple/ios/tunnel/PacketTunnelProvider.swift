@@ -190,6 +190,9 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     var lastFlowPath: String?
     let physicalPathLock = NSLock()
     var physicalPath: Network.NWPath?
+    let subscriptionPathLock = NSLock()
+    var subscriptionPathMonitor: ObjectIdentifier?
+    var subscriptionPath: Network.NWPath?
     var physicalRevision: UInt64 = 0
     var networkSession: String?
     var networkGeneration: Int64 = -1

@@ -61,6 +61,41 @@ public final class SubscriptionRefresh {
 
     public record Notice(String text, boolean success) {}
 
+    /** A later snapshot can settle the same dirty editor after Activity recreation. */
+    public static boolean confirmsEditorSource(String pending, String editor, Owner owner) {
+        return pending != null && pending.equals(editor) && owner.configured() && !owner.digest().isEmpty()
+                && pending.equals(owner.source());
+    }
+
+    /** Tracks default-route callbacks. The initial callback does not invalidate a fetch. */
+    public static final class PathWatch<N, R> {
+        private N current;
+        private R route;
+
+        public PathWatch(N current, R route) {
+            this.current = current;
+            this.route = route;
+        }
+
+        public synchronized boolean available(N network) {
+            if (java.util.Objects.equals(current, network)) return false;
+            current = network;
+            route = null;
+            return true;
+        }
+
+        public synchronized boolean lost(N network) {
+            return java.util.Objects.equals(current, network) && available(null);
+        }
+
+        public synchronized boolean routes(N network, R next) {
+            if (!java.util.Objects.equals(current, network)) return false;
+            var changed = route != null && !route.equals(next);
+            route = next;
+            return changed;
+        }
+    }
+
     private static final Notice UNKNOWN = new Notice("Could not confirm the subscription update. Try again.", false);
 
     /** Null means the request was superseded. Never retry a rejected refresh through Configure. */

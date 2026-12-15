@@ -368,6 +368,7 @@ public sealed partial class MainWindow : Window
             if (_lifetime.IsClosing) return;
             if (refreshVersion != _refreshVersion) return;
             var previous = _snapshot;
+            var subscriptionNoticeWasVisible = SubscriptionNotice.Visibility == Visibility.Visible;
             if (result.SessionId == previous?.SessionId && result.Sequence < Math.Max(previous.Sequence, _acceptedSequence)) return;
             if (previous is not null)
             {
@@ -378,7 +379,15 @@ public sealed partial class MainWindow : Window
                      previous.Digest != result.Digest || previous.SourceUrl != result.SourceUrl))
                     HideSubscriptionNotice();
             }
-            if (result.SessionId != previous?.SessionId) _acceptedSequence = 0;
+            var source = _sourceText.Trim();
+            if (HasCurrentRefreshSource(source) && _subscriptionLoad.ReconcileManualConfirmation(result, source) is { } receipt)
+            {
+                _acceptedSequence = result.Sequence;
+                MarkSourceAccepted(source);
+                if (subscriptionNoticeWasVisible && SubscriptionRefresh.Disconnected(result))
+                    ShowSubscriptionNotice(receipt.Unchanged ? "Subscription is up to date" : "Subscription updated", true);
+            }
+            else if (result.SessionId != previous?.SessionId) _acceptedSequence = 0;
             else if (_subscriptionLoad.SourceDirty && previous is not null)
             {
                 // Preserve the accepted inventory while the URL editor is dirty, but keep

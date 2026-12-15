@@ -16,7 +16,7 @@ internal fun SessionData.refreshOwner() = SubscriptionRefresh.Owner(
 internal class SubscriptionRefreshBackend(
     private val read: () -> String = { NativeGoSession.snapshot("") },
     private val renew: (String, Long, String) -> String = NativeGoSession::refreshSubscription,
-    private val load: (String, Long, ByteArray) -> String = NativeGoSession::configure,
+    private val load: (String, Long, ByteArray) -> String = NativeGoSession::configureSubscription,
 ) : SubscriptionRefresh.Backend {
     var observed: SessionData? = null
         private set

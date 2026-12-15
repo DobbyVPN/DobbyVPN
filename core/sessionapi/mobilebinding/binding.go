@@ -193,15 +193,39 @@ func (b *Binding) Configure(sessionID string, expectedSequence int64, rawConfig 
 }
 
 func (b *Binding) ConfigureContext(ctx context.Context, sessionID string, expectedSequence int64, rawConfig []byte) string {
+	return b.configureContext(ctx, sessionID, expectedSequence, rawConfig, false)
+}
+
+func (b *Binding) ConfigureSubscription(sessionID string, expectedSequence int64, rawConfig []byte) string {
+	return b.configureContext(context.Background(), sessionID, expectedSequence, rawConfig, true)
+}
+
+func (b *Binding) configureContext(ctx context.Context, sessionID string, expectedSequence int64, rawConfig []byte, manual bool) string {
 	sequence, err := nonNegative(expectedSequence, "configuration sequence")
 	if err != nil {
 		return failed(err)
 	}
-	result, err := b.manager.Configure(ctx, sessionID, sequence, append([]byte(nil), rawConfig...))
+	configure := b.manager.Configure
+	if manual {
+		owner, ok := b.manager.(interface {
+			ConfigureSubscription(context.Context, string, uint64, []byte) (sessionapi.ConfigureResult, error)
+		})
+		if !ok {
+			return failed(&sessionapi.Error{Code: sessionapi.FailureUnsupported, Message: "subscription refresh is unavailable"})
+		}
+		configure = owner.ConfigureSubscription
+	}
+	result, err := configure(ctx, sessionID, sequence, append([]byte(nil), rawConfig...))
 	if err != nil {
 		return failed(err)
 	}
 	return success(wire.ConfigurationFrom(result))
+}
+
+func (b *Binding) SubscriptionPathChanged() {
+	if owner, ok := b.manager.(interface{ SubscriptionPathChanged() }); ok {
+		owner.SubscriptionPathChanged()
+	}
 }
 
 // RefreshSubscription uses the accepted URL without resending it across the bridge.
@@ -410,6 +434,7 @@ func (b *Binding) CallJSONWithConfiguration(
 		SessionID        string  `json:"session_id"`
 		Link             string  `json:"link"`
 		ExpectedSequence int64   `json:"expected_sequence"`
+		ManualRefresh    bool    `json:"manual_refresh"`
 		Generation       int64   `json:"generation"`
 		ActivationID     *int64  `json:"activation_id"`
 		Source           *string `json:"source"`
@@ -452,13 +477,13 @@ func (b *Binding) CallJSONWithConfiguration(
 		}
 		return b.refreshSubscription(ctx, value.SessionID, value.ExpectedSequence, value.Digest)
 	case "Configure":
-		if hasConfiguration {
-			return b.ConfigureContext(ctx, value.SessionID, value.ExpectedSequence, rawConfiguration)
+		if !hasConfiguration {
+			rawConfiguration = nil
+			if value.Source != nil {
+				rawConfiguration = []byte(*value.Source)
+			}
 		}
-		if value.Source == nil {
-			return b.ConfigureContext(ctx, value.SessionID, value.ExpectedSequence, nil)
-		}
-		return b.ConfigureContext(ctx, value.SessionID, value.ExpectedSequence, []byte(*value.Source))
+		return b.configureContext(ctx, value.SessionID, value.ExpectedSequence, rawConfiguration, value.ManualRefresh)
 	case "Start":
 		if hasConfiguration || value.Source != nil {
 			return failed(&sessionapi.Error{Code: sessionapi.FailureInvalidArgument, Message: "configure the session before starting"})

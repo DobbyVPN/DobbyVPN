@@ -81,12 +81,8 @@ public sealed partial class MainWindow
                 }
             }
 
-            var color = result.Success ? "SubscriptionSuccess" : "SubscriptionFailure";
-            SubscriptionNotice.Background = Palette(color + "Background");
-            SubscriptionMessage.Foreground = DismissSubscriptionButton.Foreground = Palette(color);
-            SubscriptionMessage.Text = result.Message;
-            SubscriptionNotice.Visibility = Visibility.Visible;
-            _noticePending = true;
+            if (result.Confirmation is { } receipt) _subscriptionLoad.RememberManualConfirmation(request, receipt);
+            ShowSubscriptionNotice(result.Message, result.Success);
         }
         catch (OperationCanceledException) when (attempt.IsCancellationRequested) { }
         finally
@@ -110,6 +106,16 @@ public sealed partial class MainWindow
     private bool HasCurrentRefreshSource(string source) =>
         _sourceText.Trim() == source &&
         (SourceEditor.Text == _programmaticSourceText || SourceEditor.Text.Trim() == source);
+
+    private void ShowSubscriptionNotice(string message, bool success)
+    {
+        var color = success ? "SubscriptionSuccess" : "SubscriptionFailure";
+        SubscriptionNotice.Background = Palette(color + "Background");
+        SubscriptionMessage.Foreground = DismissSubscriptionButton.Foreground = Palette(color);
+        SubscriptionMessage.Text = message;
+        SubscriptionNotice.Visibility = Visibility.Visible;
+        _noticePending = true;
+    }
 
     private void HideSubscriptionNotice()
     {

@@ -109,6 +109,7 @@ public final class DobbySessionViewModel: ObservableObject {
     private var timer: Timer?
     var snapshotInFlight = false
     var refreshCommitRevision = 0
+    private var pendingSubscriptionConfirmation: PendingSubscriptionConfirmation?
     var sourceIsDirty = false
     var acceptedSource = ""
     var logsVisible = false
@@ -979,6 +980,14 @@ private struct SubscriptionReceipt: Decodable {
     let sequence: Int64
 }
 
+private struct PendingSubscriptionConfirmation {
+    let owner: String
+    let revision: Int
+    let source: String
+    let receipt: SubscriptionReceipt
+    let unchanged: Bool
+}
+
 private extension DobbySessionSnapshot {
     var allowsSubscriptionRefresh: Bool {
         !sessionID.isEmpty && !vpnActive && !recovering && !serviceRestorePending &&
@@ -1043,6 +1052,7 @@ extension DobbySessionViewModel {
         debounce = nil
         loadRevision &+= 1
         let revision = loadRevision
+        pendingSubscriptionConfirmation = nil
         loadInFlight = true
         refreshingSubscription = true
         loading = true
@@ -1069,7 +1079,12 @@ extension DobbySessionViewModel {
                 }
                 self.loadWorker.async { [weak self] in
                     var params: [String: Any] = ["session_id": current.sessionID, "expected_sequence": current.sequence]
-                    if refresh { params["digest"] = current.digest } else { params["source"] = source }
+                    if refresh {
+                        params["digest"] = current.digest
+                    } else {
+                        params["source"] = source
+                        params["manual_refresh"] = true
+                    }
                     let reply = client.callForSubscriptionRefresh(refresh ? "RefreshSubscription" : "Configure",
                                                                   parameters: params)
                     let receipt = Result { try DobbyResponse.result(from: reply, as: SubscriptionReceipt.self) }
@@ -1109,6 +1124,12 @@ extension DobbySessionViewModel {
                                            after: Result<DobbySessionSnapshot, Error>) {
         let uncertain = "Could not confirm the update. Check your profiles before connecting."
         guard case .success(var latest) = after else {
+            if case .success(let result) = receipt, result.sequence >= owner.sequence, !result.digest.isEmpty {
+                pendingSubscriptionConfirmation = PendingSubscriptionConfirmation(
+                    owner: owner.sessionID, revision: loadRevision, source: source, receipt: result,
+                    unchanged: owner.configured && owner.digest == result.digest
+                )
+            }
             if snapshot.sameInventory(as: owner) { showSubscriptionNotice(uncertain, failed: true) }
             return
         }
@@ -1158,7 +1179,24 @@ extension DobbySessionViewModel {
         }
     }
 
-    private func showSubscriptionNotice(_ message: String, failed: Bool) {
+    func reconcileSubscriptionConfirmation(_ value: DobbySessionSnapshot) -> String? {
+        guard let pending = pendingSubscriptionConfirmation else { return nil }
+        guard pending.revision == loadRevision, pending.owner == value.sessionID,
+              pending.source.utf8.elementsEqual(subscriptionURL.utf8) else {
+            pendingSubscriptionConfirmation = nil
+            return nil
+        }
+        guard value.sequence >= pending.receipt.sequence else { return nil }
+        pendingSubscriptionConfirmation = nil
+        guard value.configured, value.digest == pending.receipt.digest,
+              value.sourceURL.utf8.elementsEqual(pending.source.utf8) else { return nil }
+        acceptedSequence = value.sequence
+        markSourceAccepted(value.sourceURL)
+        guard value.allowsSubscriptionRefresh, subscriptionNotice != nil else { return nil }
+        return pending.unchanged ? "Subscription is up to date" : "Subscription updated"
+    }
+
+    func showSubscriptionNotice(_ message: String, failed: Bool) {
         logEventQueue?.showSubscription(message, failed: failed)
         recordDiagnostic(message, event: "subscription.refresh", level: failed ? "ERROR" : "INFO")
     }

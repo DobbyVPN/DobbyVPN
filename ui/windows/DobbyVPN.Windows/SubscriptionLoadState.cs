@@ -34,6 +34,7 @@ internal sealed class SubscriptionLoadState
     private Request? _latestRequest;
     private string? _latestEditorSource;
     private string? _acceptedSource;
+    private (Request Request, SubscriptionRefresh.Receipt Receipt)? _manualConfirmation;
 
     internal long Revision => _revision;
     internal bool SourceDirty { get; private set; }
@@ -89,6 +90,7 @@ internal sealed class SubscriptionLoadState
 
         var superseded = _scheduled is not null || _pending is not null;
         _revision++;
+        _manualConfirmation = null;
         SourceDirty = true;
         _scheduled = null;
         _scheduledAt = null;
@@ -139,6 +141,28 @@ internal sealed class SubscriptionLoadState
         _pending = null;
         _inFlight = request;
         return request;
+    }
+
+    internal void RememberManualConfirmation(Request request, SubscriptionRefresh.Receipt receipt)
+    {
+        if (_inFlight == request && IsCurrent(request)) _manualConfirmation = (request, receipt);
+    }
+
+    internal SubscriptionRefresh.Receipt? ReconcileManualConfirmation(Snapshot snapshot, string source)
+    {
+        if (_manualConfirmation is not { } pending) return null;
+        if (!IsCurrent(pending.Request) || pending.Request.Source != source ||
+            pending.Receipt.SessionId != snapshot.SessionId)
+        {
+            _manualConfirmation = null;
+            return null;
+        }
+        if (snapshot.Sequence < pending.Receipt.Sequence) return null;
+        _manualConfirmation = null;
+        if (!pending.Receipt.Matches(snapshot)) return null;
+        _acceptedSource = source;
+        SourceDirty = false;
+        return pending.Receipt;
     }
 
     /// <summary>Marks only the newest successful request accepted by the backend.</summary>
