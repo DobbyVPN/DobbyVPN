@@ -16,83 +16,6 @@ private struct DobbySourceErrorIdentity: Equatable {
     let message: String
 }
 
-@MainActor
-protocol DobbySessionScheduledWork: AnyObject {
-    func cancel()
-}
-
-@MainActor
-protocol DobbySessionDebounceScheduling {
-    func schedule(afterNanoseconds delay: UInt64, action: @escaping @MainActor () -> Void) -> any DobbySessionScheduledWork
-}
-
-@MainActor
-private final class TaskScheduledWork: DobbySessionScheduledWork {
-    var task: Task<Void, Never>?
-
-    func cancel() { task?.cancel() }
-}
-
-@MainActor
-struct SystemSessionDebounceScheduler: DobbySessionDebounceScheduling {
-    func schedule(afterNanoseconds delay: UInt64, action: @escaping @MainActor () -> Void) -> any DobbySessionScheduledWork {
-        let work = TaskScheduledWork()
-        work.task = Task {
-            do { try await Task.sleep(nanoseconds: delay) } catch { return }
-            guard !Task.isCancelled else { return }
-            action()
-        }
-        return work
-    }
-}
-
-@MainActor
-final class DobbyCopyConfirmation: ObservableObject {
-    @Published private(set) var isCopied = false
-    private let scheduler: any DobbySessionDebounceScheduling
-    private var resetWork: (any DobbySessionScheduledWork)?
-    private var revision: UInt64 = 0
-
-    init(scheduler: (any DobbySessionDebounceScheduling)? = nil) {
-        self.scheduler = scheduler ?? SystemSessionDebounceScheduler()
-    }
-
-    func observe(_ observation: ErrorCopyObservation) {
-        guard observation.phase == "completed", observation.accepted != false else { return }
-        show()
-    }
-
-    func performCopy(_ write: () -> Bool, announce: () -> Void) {
-        guard write() else {
-            reset()
-            return
-        }
-        show()
-        announce()
-    }
-
-    private func show() {
-        resetWork?.cancel()
-        revision &+= 1
-        let currentRevision = revision
-        isCopied = true
-        resetWork = scheduler.schedule(afterNanoseconds: 2_000_000_000) { [weak self] in
-            guard let self, self.revision == currentRevision else { return }
-            self.isCopied = false
-            self.resetWork = nil
-        }
-    }
-
-    func reset() {
-        revision &+= 1
-        resetWork?.cancel()
-        resetWork = nil
-        isCopied = false
-    }
-}
-
-typealias DobbyErrorCopyConfirmation = DobbyCopyConfirmation
-
 public enum DobbyProfileStatus: String {
     case connecting, connected, reconnecting, stopping, failed
 }
@@ -113,8 +36,15 @@ public final class DobbySessionViewModel: ObservableObject {
     @Published public private(set) var exportingLogs = false
     /// While true the Upload button reads "Uploading…" and is disabled.
     @Published private(set) var uploading = false
-    @Published var uploadError = ""
-    @Published var uploadResult: DobbyUploadReference?
+    @Published private var logEventQueue: DobbyLogEventQueue?
+    var logEvents: [DobbyLogEvent] { logEventQueue?.events ?? [] }
+    @Published var uploadError = "" {
+        didSet { logEventQueue?.showFailure(uploadError) }
+    }
+    @Published var uploadResult: DobbyUploadReference? {
+        didSet { logEventQueue?.showSuccess(uploadResult?.reference) }
+    }
+    private let removeUploadDirectory: (DobbyUploadDirectory) throws -> Void
     var announcedUploadReference = ""
     private var uploadTask: Task<Void, Never>?
     private static var cleanedUploadDirectories = false
@@ -156,6 +86,8 @@ public final class DobbySessionViewModel: ObservableObject {
     private var snapshotFailureMessage: String?
     @Published private var vpnSetup = DobbyVPNSetupFlow()
     private var diagnosticWriteError = ""
+    private enum DiagnosticStorageWarningState { case unreported, pending, dismissed }
+    @Published private var diagnosticStorageWarningState = DiagnosticStorageWarningState.unreported
     let logWorker = DispatchQueue(label: "com.dobbyvpn.native-ui.diagnostics")
 
     public convenience init(client: DobbySessionClient) {
@@ -169,10 +101,14 @@ public final class DobbySessionViewModel: ObservableObject {
     init(
         client: DobbySessionClient,
         debounceScheduler: any DobbySessionDebounceScheduling,
-        automaticallyPoll: Bool = true
+        automaticallyPoll: Bool = true,
+        logEventQueue: DobbyLogEventQueue? = .platformDefault,
+        removeUploadDirectory: @escaping (DobbyUploadDirectory) throws -> Void = { try $0.remove() }
     ) {
         self.client = client
         self.debounceScheduler = debounceScheduler
+        self.logEventQueue = logEventQueue
+        self.removeUploadDirectory = removeUploadDirectory
         if !Self.cleanedUploadDirectories {
             Self.cleanedUploadDirectories = true
             do { try DobbyUploadDirectory.removeAbandoned() }
@@ -667,6 +603,41 @@ private extension DobbySessionViewModel {
 }
 
 extension DobbySessionViewModel {
+    func fitLogEvents(_ heights: [UUID: CGFloat]) {
+        if let fitted = logEventQueue?.fitted(to: heights) { logEventQueue = fitted }
+    }
+
+    func closeLogEvent(_ event: DobbyLogEvent) {
+        guard logEvents.contains(where: { $0.id == event.id }) else { return }
+        if event.content == .storage {
+            dismissDiagnosticStorageWarning()
+            return
+        }
+        logEventQueue?.close(event, suppressFailure: !uploading)
+        if event.id == logEventQueue?.currentErrorID { uploadError = "" }
+        if event.id == logEventQueue?.currentResultID { uploadResult = nil }
+    }
+
+    func removeCurrentErrorNotice() { logEventQueue?.removeCurrentError() }
+    func removeCurrentResultNotice() { logEventQueue?.removeCurrentResult() }
+
+    var showsDiagnosticStorageWarning: Bool {
+        if let logEventQueue, !logEventQueue.events.contains(where: { $0.content == .storage }) { return false }
+        return diagnosticStorageWarningState == .pending && visibleFailure.isEmpty
+    }
+
+    func reportUIDiagnosticStorageFull() {
+        // Keep dismissal for this model's lifetime, including failures from Close's own writes.
+        guard diagnosticStorageWarningState == .unreported else { return }
+        diagnosticStorageWarningState = .pending
+        logEventQueue?.showStorageWarning()
+    }
+
+    func dismissDiagnosticStorageWarning() {
+        diagnosticStorageWarningState = .dismissed
+        logEventQueue?.removeStorageWarning()
+    }
+
     /// A failed UI-log append is surfaced beside the other log-view failures.
     func reportUIDiagnosticFailure(_ failure: String) {
         diagnosticWriteError = failure
@@ -703,21 +674,24 @@ extension DobbySessionViewModel {
         let sessionID = snapshot.sessionID
         let digest = snapshot.digest
         let writeError = diagnosticWriteError
+        logEventQueue?.beginUpload()
         uploadError = ""
         uploadResult = nil
         uploading = true
         uploadTask = Task { [weak self] in
             guard let self else { return }
             var directory: DobbyUploadDirectory?
+            var failure = ""
             defer {
                 if let directory {
-                    do { try directory.remove() }
+                    do { try self.removeUploadDirectory(directory) }
                     catch {
                         let cleanup = "Could not remove upload temporary: \(String(reflecting: error))"
-                        self.uploadError = [self.uploadError, cleanup].filter { !$0.isEmpty }.joined(separator: "\n")
+                        failure = failure.isEmpty ? cleanup : failure + "\n" + cleanup
                         self.recordError(cleanup)
                     }
                 }
+                if !failure.isEmpty { self.uploadError = failure }
                 self.uploadTask = nil
                 self.uploading = false
             }
@@ -759,7 +733,7 @@ extension DobbySessionViewModel {
                 // Codes and technical details go to diagnostics only. "Didn't finish":
                 // after a lost response the logs may already be on the server.
                 self.recordError("Log upload failed: \(error.localizedDescription)")
-                self.uploadError = (error as? DobbyUploadRefusal)?.appleMessage
+                failure = (error as? DobbyUploadRefusal)?.appleMessage
                     ?? "Log upload didn't finish. Try again, or use Send over… to share them."
             }
         }

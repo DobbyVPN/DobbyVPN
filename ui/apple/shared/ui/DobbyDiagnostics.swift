@@ -19,6 +19,13 @@ func appendUIDiagnostic(
 #endif
 }
 
+/// A fixed stderr category for the iOS UI append path. NSError details can contain paths.
+func iosUIDiagnosticStorageFullCategory(for error: Error) -> String? {
+    let cause = error as NSError
+    guard cause.domain == NSCocoaErrorDomain, cause.code == CocoaError.fileWriteOutOfSpace.rawValue else { return nil }
+    return "UI diagnostic write failed: \(cause.domain) Code=\(cause.code)"
+}
+
 func exportDiagnostics(paths: [URL], to url: URL, header: String, checkCancellation: () throws -> Void = {}) throws -> String {
     try DiagnosticFiles.export(paths: paths, to: url, header: header, checkCancellation: checkCancellation)
 }
@@ -97,7 +104,10 @@ extension DobbySessionViewModel {
                          event: "ui.logs_upload", level: "INFO")
     }
 
-    func closeUploadResult() { uploadResult = nil }
+    func closeUploadResult() {
+        removeCurrentResultNotice()
+        uploadResult = nil
+    }
 
     /// Posts "Logs uploaded <number>" once per upload, while its line is shown and only when
     /// it can be heard: the app is active and no error dialog, import confirmation or iOS VPN
@@ -108,7 +118,10 @@ extension DobbySessionViewModel {
         announcedUploadReference = reference
         post("Logs uploaded \(reference)")
     }
-    func dismissUploadError() { uploadError = "" }
+    func dismissUploadError() {
+        removeCurrentErrorNotice()
+        uploadError = ""
+    }
 }
 
 /// The "latest upload" result shared with dobby-cli on macOS: `<ui log>.upload`, JSON
@@ -293,6 +306,13 @@ extension DobbySessionViewModel {
                     self.refreshLogs()
                 }
             } catch {
+                #if os(iOS)
+                if let category = iosUIDiagnosticStorageFullCategory(for: error) {
+                    try? FileHandle.standardError.write(contentsOf: Data((category + "\n").utf8))
+                    DispatchQueue.main.async { [weak self] in self?.reportUIDiagnosticStorageFull() }
+                    return
+                }
+                #endif
                 var failure = "UI diagnostic write failed: \(DobbyDiagnosticRedaction.redact(String(reflecting: error)))\nOriginal diagnostic: \(DobbyDiagnosticRedaction.redact(message))"
                 do { try FileHandle.standardError.write(contentsOf: Data((failure + "\n").utf8)) } catch {
                     failure += "\nStderr write failed: \(DobbyDiagnosticRedaction.redact(String(reflecting: error)))"
