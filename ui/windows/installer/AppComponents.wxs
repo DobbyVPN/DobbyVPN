@@ -24,6 +24,7 @@
 					Directory="ProgramMenuFolder" 
 					Name="DobbyVPN" 
 					Description="DobbyVPN: Secure VPN" 
+					Icon="dobbyvpn.ico" IconIndex="0"
 					WorkingDirectory="DobbyVPNFolderBin" 
 					Advertise="yes" />
 				<Shortcut 
@@ -31,6 +32,7 @@
 					Directory="DesktopFolder" 
 					Name="DobbyVPN"
 					Description="DobbyVPN: Secure VPN"
+					Icon="dobbyvpn.ico" IconIndex="0"
 					WorkingDirectory="DobbyVPNFolderBin" />
 			</File>
 		</Component>

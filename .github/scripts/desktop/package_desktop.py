@@ -18,7 +18,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[3]
 SERVICES = ROOT / "runtime" / "services"
-LOGO = ROOT / "publishing" / "assets" / "logo.png"
+WINDOWS_LOGO = ROOT / "ui" / "windows" / "logo.png"
 MACOS_ICON = ROOT / "ui" / "apple" / "macos" / "AppIcon.icns"
 MACOS_PRIVACY_MANIFEST = ROOT / "ui" / "apple" / "macos" / "PrivacyInfo.xcprivacy"
 LINUX_INSTALLER = ROOT / "ui" / "linux" / "installer"
@@ -88,18 +88,33 @@ def write_zip(root: Path, output: Path) -> None:
             archive.writestr(info, path.read_bytes())
 
 
-def windows_icon(destination: Path) -> None:
-    required(LOGO)
+def stage_windows_icon(published: Path, destination: Path) -> None:
+    required(published)
+    required(WINDOWS_LOGO)
     try:
         from PIL import Image
     except ImportError as error:
-        fail(f"Pillow is required to create the Windows icon: {error}")
+        fail(f"Pillow is required to check the Windows icon: {error}")
     try:
-        image = Image.open(LOGO).convert("RGBA")
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        image.save(destination, format="ICO", sizes=[(256, 256), (128, 128), (64, 64), (32, 32), (16, 16)])
+        with Image.open(WINDOWS_LOGO) as source:
+            logo = source.convert("RGBA")
+        if logo.getchannel("A").getextrema() != (0, 255):
+            fail(f"expected a transparent background and opaque details in {WINDOWS_LOGO}")
+        sizes = [(n, n) for n in (16, 32, 64, 128, 256)]
+        # Regenerate ui/windows/DobbyVPN.Windows/app.ico with logo.save(path, format="ICO", sizes=sizes).
+        with Image.open(published, formats=["ICO"]) as icon:
+            if icon.info["sizes"] != set(sizes):
+                fail(f"unexpected Windows icon sizes in {published}")
+            for size in sizes:
+                icon.size = size
+                if icon.convert("RGBA").tobytes() != logo.resize(size, Image.Resampling.LANCZOS).tobytes():
+                    fail(f"regenerate app.ico from {WINDOWS_LOGO}: {size} differs")
     except Exception as error:
-        fail(f"could not convert {LOGO} to a Windows icon: {error}")
+        fail(f"could not check the Windows icon: {error}")
+
+    # Keep one loose copy at the existing MSI path, using the same bytes as the WinUI build.
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    published.replace(destination)
 
 
 def package_windows(version: str, output: Path, source: Path) -> None:
@@ -114,7 +129,7 @@ def package_windows(version: str, output: Path, source: Path) -> None:
         for name in ("dobby-cli.exe", "dobbyvpn-backend.exe", "dobby_bridge.dll", "wintun.dll"):
             required(binary / name)
         required(binary / "DobbyVPN.exe")
-        windows_icon(root / "app" / "app.ico")
+        stage_windows_icon(binary / "app.ico", root / "app" / "app.ico")
         copy_license_documents(root / "app" / "licenses")
         write_zip(root, output / f"dobby-vpn-{version}-windows-amd64.zip")
 
