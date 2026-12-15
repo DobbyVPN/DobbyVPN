@@ -23,7 +23,7 @@ jobs:
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: a6bdbc5918559fb5674e36de02cf9736f0b527858ec6f77d181cf0950177cdb1
+          launcher-sha256: 04690c95e25e1ac29398bff7cfe99c886874e58c5c984f94b85f954a104eef7f
       - name: Reap expired fixtures
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
@@ -53,7 +53,7 @@ jobs:
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: a6bdbc5918559fb5674e36de02cf9736f0b527858ec6f77d181cf0950177cdb1
+          launcher-sha256: 04690c95e25e1ac29398bff7cfe99c886874e58c5c984f94b85f954a104eef7f
       - name: Start the shared fixture
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
@@ -97,7 +97,7 @@ jobs:
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: a6bdbc5918559fb5674e36de02cf9736f0b527858ec6f77d181cf0950177cdb1
+          launcher-sha256: 04690c95e25e1ac29398bff7cfe99c886874e58c5c984f94b85f954a104eef7f
       - name: Set shared candidate and test deadline
         run: |
           python=python3
@@ -295,7 +295,7 @@ jobs:
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: a6bdbc5918559fb5674e36de02cf9736f0b527858ec6f77d181cf0950177cdb1
+          launcher-sha256: 04690c95e25e1ac29398bff7cfe99c886874e58c5c984f94b85f954a104eef7f
       - name: Delete the shared fixture and verify no resources remain
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
