@@ -478,8 +478,8 @@ struct UploadLayoutSpaceKey: PreferenceKey {
     static func reduce(value: inout UploadLayoutSpace, nextValue: () -> UploadLayoutSpace) {
         let next = nextValue()
         // Measurements feed layout back into itself; remove subpixel floating-point noise.
-        value.tray = max(value.tray, (next.tray * 1_000).rounded() / 1_000)
-        value.log = max(value.log, (next.log * 1_000).rounded() / 1_000)
+        value.tray = (max(value.tray, next.tray) * 1_000).rounded() / 1_000
+        value.log = (max(value.log, next.log) * 1_000).rounded() / 1_000
     }
 }
 
