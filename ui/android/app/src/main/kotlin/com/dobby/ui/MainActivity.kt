@@ -38,6 +38,7 @@ import com.dobby.presentation.LoadTrigger
 import com.dobby.presentation.PendingConsent
 import com.dobby.presentation.LogFollowState
 import com.dobby.presentation.LogUploadPresentation
+import com.dobby.presentation.UploadAnnouncements
 import com.dobby.presentation.PermissionSnapshot
 import com.dobby.presentation.PermissionTarget
 import com.dobby.presentation.PermissionTargetFence
@@ -1489,11 +1490,12 @@ internal class SessionController(
 
     fun restorePendingImport(source: String) { state = state.copy(pendingImport = source) }
 
-    /** The number TalkBack already heard; a restored line is not announced again. */
-    var announcedUploadReference = ""
+    // Keep consumption across recompositions, including when one of two notices closes.
+    var uploadAnnouncements by mutableStateOf(UploadAnnouncements())
+        private set
 
     fun restoreUploadedReference(reference: String) {
-        announcedUploadReference = reference
+        uploadAnnouncements = UploadAnnouncements(reference)
         state = state.copy(uploadedReference = reference)
     }
 
@@ -1509,16 +1511,21 @@ internal class SessionController(
     fun restoreUploadResult(): Boolean {
         if (!uploadResult.contains("reference")) return false
         val reference = uploadResult.getString("reference", "").orEmpty()
-        announcedUploadReference = reference
-        state = state.copy(uploadedReference = reference, uploadError = uploadResult.getString("error", "").orEmpty())
+        val error = uploadResult.getString("error", "").orEmpty()
+        uploadAnnouncements = UploadAnnouncements(reference, error.isNotEmpty())
+        state = state.copy(uploadedReference = reference, uploadError = error)
         return true
     }
 
     private fun finishUpload(reference: String, error: String) {
         // A cleanup error and the confirmed reference can coexist. Closing one
         // must preserve the other across Activity recreation.
-        if (reference.isEmpty() && error.isEmpty()) forgetUploadResult()
-        else uploadResult.edit().putString("reference", reference).putString("error", error).commit()
+        if (reference.isEmpty() && error.isEmpty()) {
+            forgetUploadResult()
+            uploadAnnouncements = UploadAnnouncements()
+        } else {
+            uploadResult.edit().putString("reference", reference).putString("error", error).commit()
+        }
         state = state.copy(uploadingLogs = false, uploadedReference = reference, uploadError = error)
     }
 
@@ -1566,6 +1573,7 @@ internal class SessionController(
     fun uploadLogs() {
         if (state.uploadingLogs) return
         if (!backendAvailable) {
+            uploadAnnouncements = UploadAnnouncements(state.uploadedReference)
             state = state.copy(uploadError = backendUnavailableMessage.ifBlank { "Go backend is unavailable" })
             return
         }
@@ -1574,7 +1582,7 @@ internal class SessionController(
         val attempt = LogUploader(activity.applicationContext)
         uploader = attempt
         forgetUploadResult()
-        announcedUploadReference = ""
+        uploadAnnouncements = UploadAnnouncements()
         state = state.copy(uploadingLogs = true, uploadError = "", uploadedReference = "")
         uploadWorker.execute {
             val outcome = runCatching { attempt.upload(selected.sessionId, selected.digest) }

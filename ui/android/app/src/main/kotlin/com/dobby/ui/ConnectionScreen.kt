@@ -125,7 +125,6 @@ private val ButtonShape = RoundedCornerShape(10.dp)
 private val MaxTrayHeight = 264.dp
 private val MinTrayHeight = 72.dp
 private val ControlsHeight = 180.dp
-private val MinLogHeight = 48.dp
 private val MinControlsRoom = 56.dp
 private val LogRuleHeight = 1.5.dp
 private val TrayGap = 16.dp
@@ -168,14 +167,20 @@ internal fun DobbyApp(controller: SessionController) {
             val budget = maxHeight - logFooterHeight
             // With the keyboard open on a landscape phone there is no room for all three; the field stays visible.
             val notices = controller.state.noticeHeight(maxWidth)
-            val minLogArea = if (controller.state.uploadError.isEmpty()) maxOf(MinLogHeight, notices.preferred * 2)
-                else notices.preferred + MinLogHeight
+            val minLogArea = if (controller.state.uploadError.isEmpty()) maxOf(NoticeHeight.MinLogHeight, notices.preferred * 2)
+                else notices.preferred + NoticeHeight.MinLogHeight
             // Keep the large-text cap on the whole block, including the safe inset.
             val controlsCap = minOf(maxHeight * 3 / 4, budget - LogRuleHeight - minLogArea)
             val controlsRoom = (controlsCap - topInset).coerceAtLeast(MinControlsRoom)
             val trayHeight = (budget - ControlsHeight - budget / 4).coerceIn(MinTrayHeight, MaxTrayHeight)
                 .coerceAtMost((controlsRoom - controlsHeight).coerceAtLeast(MinTrayHeight))
-            Column(Modifier.fillMaxSize()) {
+            // With the IME open even one action row can lose its entire viewport.
+            // Only then let the whole stack scroll, keeping a bounded area for Logs.
+            val minimumStack = topInset + MinControlsRoom + LogRuleHeight + notices.actionRow + 1.dp + logFooterHeight
+            val stack = if (notices.minimum > 0.dp && maxHeight < minimumStack) {
+                Modifier.fillMaxSize().verticalScroll(rememberScrollState()).height(minimumStack)
+            } else Modifier.fillMaxSize()
+            Column(stack) {
                 Column(
                     Modifier.heightIn(max = minOf(this@BoxWithConstraints.maxHeight * 3 / 4, topInset + controlsRoom))
                         .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
@@ -581,11 +586,8 @@ private fun Logs(controller: SessionController, modifier: Modifier, notices: Not
     Column(modifier.fillMaxWidth().background(Surface)) {
         Box(Modifier.fillMaxWidth().height(LogRuleHeight).background(Ink))
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
-            // Reserve enough for both pairs of actions even when the window is short.
-            val noticeRoom = maxOf(maxHeight / 2, minOf(notices.preferred, maxHeight - MinLogHeight),
-                minOf(notices.minimum, maxHeight - 24.dp))
             Column(Modifier.fillMaxSize()) {
-                UploadNotices(controller, noticeRoom)
+                UploadNotices(controller, this@BoxWithConstraints.maxHeight, notices)
                 Box(Modifier.fillMaxWidth().weight(1f)) {
                     AndroidView(
                         factory = { context ->

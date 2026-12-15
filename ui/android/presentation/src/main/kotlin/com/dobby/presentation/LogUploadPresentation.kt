@@ -6,3 +6,23 @@ data class LogUploadPresentation(val available: Boolean, val uploading: Boolean)
     val title get() = if (uploading) "Uploading…" else "Upload"
     val accessibleName get() = if (uploading) "Uploading logs" else "Upload logs"
 }
+
+/** One instance per upload. Only the focused error text exposes diagnostic details. */
+class UploadAnnouncements(
+    private var announcedReference: String = "",
+    private var announcedError: Boolean = false,
+) {
+    fun take(reference: String, hasError: Boolean, unobscured: Boolean): String? {
+        if (!unobscured) return null
+        val success = reference.isNotEmpty() && reference != announcedReference
+        val failure = hasError && !announcedError
+        if (success) announcedReference = reference
+        if (failure) announcedError = true
+        return when {
+            success && failure -> "Logs uploaded $reference. Upload archive cleanup failed."
+            success -> "Logs uploaded $reference"
+            failure -> "Log upload failed."
+            else -> null
+        }
+    }
+}

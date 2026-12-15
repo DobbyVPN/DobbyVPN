@@ -82,11 +82,22 @@ private val HeadingStyle = TextStyle(fontSize = 15.sp, lineHeight = 18.sp, fontW
 private val ReferenceStyle = TextStyle(fontSize = 12.sp, lineHeight = 16.sp)
 private val FailureStyle = TextStyle(fontSize = 13.sp, lineHeight = 17.sp, fontWeight = FontWeight.Normal)
 
-internal data class NoticeHeight(val preferred: Dp, val minimum: Dp)
+internal data class NoticeHeight(val preferred: Dp, val minimum: Dp, val actionRow: Dp) {
+    companion object {
+        val MinLogHeight = 48.dp
+    }
+
+    fun roomWithin(height: Dp): Dp {
+        // Keep the usual log strip unless that would clip a touch target.
+        val oneRow = minOf(actionRow, height - 1.dp)
+        return maxOf(height / 2, minOf(preferred, height - MinLogHeight),
+            minOf(minimum, maxOf(oneRow, height - 24.dp)))
+    }
+}
 
 @Composable
 internal fun ScreenState.noticeHeight(width: Dp): NoticeHeight {
-    if (uploadingLogs || (uploadedReference.isEmpty() && uploadError.isEmpty())) return NoticeHeight(0.dp, 0.dp)
+    if (uploadingLogs || (uploadedReference.isEmpty() && uploadError.isEmpty())) return NoticeHeight(0.dp, 0.dp, 0.dp)
     val measurer = rememberTextMeasurer()
     return with(LocalDensity.current) {
         // Count the same rounded pixels as Row, including the two fixed touch targets.
@@ -100,13 +111,14 @@ internal fun ScreenState.noticeHeight(width: Dp): NoticeHeight {
             height("Logs uploaded", HeadingStyle, Int.MAX_VALUE) + 2.dp.roundToPx() + height(uploadedReference, ReferenceStyle, 1),
         )
         val failure = if (uploadError.isEmpty()) 0.dp else row(height(uploadError, FailureStyle, 6))
-        NoticeHeight(success + failure, success + if (uploadError.isEmpty()) 0.dp else row(0))
+        NoticeHeight(success + failure, success + (if (uploadError.isEmpty()) 0.dp else row(0)), row(0))
     }
 }
 
 @Composable
 internal fun UploadNotices(
-    controller: SessionController, room: Dp, copy: (String) -> Boolean = controller::copyUploadText,
+    controller: SessionController, available: Dp, notices: NoticeHeight,
+    copy: (String) -> Boolean = controller::copyUploadText,
 ) {
     val state = controller.state
     if (state.uploadingLogs) return
@@ -114,15 +126,22 @@ internal fun UploadNotices(
     val error = state.uploadError
     val view = LocalView.current
     val unobscured = state.pendingImport == null && shownError(controller.errors, controller.dismissedErrors) == null
-    LaunchedEffect(reference, unobscured) {
-        if (unobscured && reference.isNotEmpty() && reference != controller.announcedUploadReference) {
-            controller.announcedUploadReference = reference
-            @Suppress("DEPRECATION")
-            view.announceForAccessibility("Logs uploaded $reference")
-        }
+    val announcements = controller.uploadAnnouncements
+    LaunchedEffect(announcements, reference, error.isNotEmpty(), unobscured) {
+        val message = announcements.take(reference, error.isNotEmpty(), unobscured) ?: return@LaunchedEffect
+        @Suppress("DEPRECATION")
+        view.announceForAccessibility(message)
     }
     if (reference.isEmpty() && error.isEmpty()) return
-    Column(Modifier.heightIn(max = room)) {
+    // Normally only the error text scrolls. Below the minimum, measure both
+    // action rows at full height and scroll the viewport instead of shrinking buttons.
+    val room = notices.roomWithin(available)
+    val viewport = Modifier.heightIn(max = room)
+    val layout = if (room < notices.minimum) {
+        val scroll = key(reference, error) { rememberScrollState() }
+        viewport.testTag("logs.upload.notices").verticalScroll(scroll).heightIn(max = notices.minimum)
+    } else viewport
+    Column(layout) {
         if (reference.isNotEmpty()) {
             UploadNotice(reference, true, copy, controller::dismissUploadSuccess)
         }
