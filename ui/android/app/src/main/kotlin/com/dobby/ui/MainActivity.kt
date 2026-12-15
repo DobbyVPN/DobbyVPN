@@ -1792,6 +1792,7 @@ internal class LiveLogView(context: android.content.Context) : android.widget.Sc
     private var rendered = emptyList<LogEntry>()
     private var latest = emptyList<LogEntry>()
     private var hasRendered = false
+    private var hadScrollRange = false
     private var awaitingRestoredEntries = false
     private var restoredScrollY: Int? = null
     private var restoredVisibleBoundaries: Map<String, Long>? = null
@@ -1815,7 +1816,16 @@ internal class LiveLogView(context: android.content.Context) : android.widget.Sc
         updating = true
         try {
             super.onLayout(changed, left, top, right, bottom)
+            val viewportHeight = height - paddingTop - paddingBottom
+            val hasScrollRange = viewportHeight > 0 && content.height > viewportHeight
             if (wasFollowing && changed) scrollToLatest()
+            if (changed && viewportHeight > 0 && hasStableState() &&
+                followState.viewportResized(hadScrollRange, hasScrollRange) && latest != rendered
+            ) {
+                // Publish the held rows after layout; a new reading gesture can pause again.
+                post { if (following && latest != rendered) render(latest) }
+            }
+            hadScrollRange = hasScrollRange
         } finally {
             updating = wasUpdating
         }

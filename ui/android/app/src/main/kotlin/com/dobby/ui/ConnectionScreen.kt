@@ -203,7 +203,7 @@ internal fun DobbyApp(controller: SessionController) {
                     Column {
                         MainActions(controller)
                         PublicIPLine(controller)
-                        Connections(controller, Modifier.onSizeChanged { trayPx = it.height }.height(trayHeight))
+                        Connections(controller, trayHeight, Modifier.onSizeChanged { trayPx = it.height })
                     }
                 }
                 Logs(controller, Modifier.weight(1f), notices, onFooterHeight = { logFooterHeight = it })
@@ -376,7 +376,7 @@ private fun StopButton(controller: SessionController, modifier: Modifier = Modif
 }
 
 @Composable
-private fun Connections(controller: SessionController, modifier: Modifier) {
+private fun Connections(controller: SessionController, trayHeight: Dp, modifier: Modifier) {
     val session = controller.state.session
     val orphan = controller.orphanProfile
     // Keep the saveable position even while an empty/error placeholder replaces the list.
@@ -453,27 +453,14 @@ private fun Connections(controller: SessionController, modifier: Modifier) {
         }
         consumedRequest = request
     }
-    Box(modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Tray)
-        .testTag("connection.profiles")) {
-        if (session.profiles.isEmpty() && orphan == null && controller.state.loadError.isNotEmpty()) {
-            Column(
-                Modifier.align(Alignment.Center),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                SockIcon(holey = true, width = 40.dp)
-                Text("Couldn't load the subscription", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                Box(
-                    Modifier.heightIn(min = 40.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Ink)
-                        .clickable(role = Role.Button, onClick = controller::retryLoad)
-                        .testTag("tray.retry")
-                        .padding(horizontal = 22.dp),
-                    contentAlignment = Alignment.Center,
-                ) { Text("Retry", color = Surface, fontSize = 15.sp, fontWeight = FontWeight.SemiBold) }
-            }
-        } else if (session.profiles.isEmpty() && orphan == null) {
+    val tray = modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Tray)
+        .testTag("connection.profiles")
+    if (session.profiles.isEmpty() && orphan == null && controller.state.loadError.isNotEmpty()) {
+        FailedSubscriptionTray(trayHeight, tray, controller::retryLoad)
+        return
+    }
+    Box(tray.height(trayHeight)) {
+        if (session.profiles.isEmpty() && orphan == null) {
             SockIcon(
                 holey = false,
                 width = 40.dp,
@@ -498,6 +485,30 @@ private fun Connections(controller: SessionController, modifier: Modifier) {
                     ConnectionRow(controller, it, session.digest)
                 }
             }
+        }
+    }
+}
+
+@Composable
+internal fun FailedSubscriptionTray(trayHeight: Dp, modifier: Modifier = Modifier, onRetry: () -> Unit) {
+    // The surrounding controls already scroll. Let the failure card measure
+    // its Retry target even when the ordinary profiles tray is very short.
+    Box(modifier.heightIn(min = trayHeight), contentAlignment = Alignment.Center) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            SockIcon(holey = true, width = 40.dp)
+            Text("Couldn't load the subscription", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            Box(
+                Modifier.heightIn(min = 40.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Ink)
+                    .clickable(role = Role.Button, onClick = onRetry)
+                    .testTag("tray.retry")
+                    .padding(horizontal = 22.dp),
+                contentAlignment = Alignment.Center,
+            ) { Text("Retry", color = Surface, fontSize = 15.sp, fontWeight = FontWeight.SemiBold) }
         }
     }
 }

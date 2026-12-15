@@ -1549,11 +1549,6 @@ public sealed partial class MainWindow : Window
         [JsonPropertyName("timeout_seconds")] public long TimeoutSeconds { get; init; }
     }
 
-    // Same file and JSON as dobby-cli (`<ui log>.upload`), so `dobby-cli logs` shows an upload made in the window.
-    private sealed record LastLogUpload(
-        [property: JsonPropertyName("reference"), JsonRequired] string Reference,
-        [property: JsonPropertyName("provider"), JsonRequired] string Provider,
-        [property: JsonPropertyName("time"), JsonRequired] DateTimeOffset Time);
     private static string LatestUploadPath => NativeDiagnostics.Current.UiPath + ".upload";
     private static string LogUploadDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DobbyVPN", "LogUploads");
     // Removes upload directories a closed window left behind. The number of an
@@ -1662,22 +1657,14 @@ public sealed partial class MainWindow : Window
             upload.Token.ThrowIfCancellationRequested();
             await LogUpload.PutAsync(temporary, prepared.Destination, prepared.Authorization, prepared.TimeoutSeconds, upload.Token);
             confirmed = prepared.Reference;
-            // dobby-cli shows the latest upload from this file; the window does not read it back.
-            var latest = new LastLogUpload(prepared.Reference, prepared.Provider, DateTimeOffset.UtcNow);
-            var metadata = LatestUploadPath;
-            Directory.CreateDirectory(Path.GetDirectoryName(metadata)!);
-            // A unique name per write: several windows (or dobby-cli) may save at the same time.
-            var staging = metadata + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            try
-            {
-                await File.WriteAllTextAsync(staging, JsonSerializer.Serialize(latest));
-                File.Move(staging, metadata, true);
-            }
-            finally
-            {
-                try { File.Delete(staging); }
-                catch (Exception error) { _diagnostics.Record(error.ToString(), "logs.upload.latest.cleanup"); }
-            }
+            var receipt = await LogUpload.SaveReceiptAsync(LatestUploadPath, confirmed, prepared.Provider,
+                DateTimeOffset.UtcNow, error =>
+                {
+                    if (!_lifetime.IsClosing) RecordError(error.ToString());
+                },
+                error => _diagnostics.Record(error.ToString(), "logs.upload.latest.cleanup"));
+            confirmed = receipt.Reference;
+            failure = receipt.Warning;
         }
         catch (OperationCanceledException) when (upload.IsCancellationRequested) { }
         catch (Exception error) when (!_lifetime.IsClosing)
