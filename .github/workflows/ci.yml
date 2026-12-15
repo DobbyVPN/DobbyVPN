@@ -286,6 +286,7 @@ jobs:
           import download_artifact
           import publish_selection
           import release_guard
+          import release_inventory
           import release_provenance
           import require_ci
           import test_manifest

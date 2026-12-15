@@ -597,17 +597,8 @@ func cleanupSession(client controljson.Client, sessionID string, generation, act
 	if err != nil {
 		return fmt.Errorf("read cleanup session snapshot: %w", err)
 	}
-	if current.ActivationID == nil {
-		return &controljson.CallError{Code: string(sessionapi.FailureConflict), Message: wire.RestartMessage}
-	}
-	if *current.ActivationID != activationID {
-		return nil
-	}
-	if failure := cleanupFailure(&current); failure != nil {
-		return failure
-	}
-	if current.CleanupComplete {
-		return nil
+	if complete, completionErr := cleanupSnapshotComplete(&current, activationID); complete || completionErr != nil {
+		return completionErr
 	}
 	stopped, err := callStop(ctx, client, sessionID, generation, activationID)
 	if err != nil {
@@ -626,19 +617,23 @@ func cleanupSession(client controljson.Client, sessionID string, generation, act
 		if err != nil {
 			return fmt.Errorf("poll cleanup session snapshot: %w", err)
 		}
-		if current.ActivationID == nil {
-			return &controljson.CallError{Code: string(sessionapi.FailureConflict), Message: wire.RestartMessage}
-		}
-		if *current.ActivationID != activationID {
-			return nil
-		}
-		if failure := cleanupFailure(&current); failure != nil {
-			return failure
-		}
-		if current.CleanupComplete {
-			return nil
+		if complete, completionErr := cleanupSnapshotComplete(&current, activationID); complete || completionErr != nil {
+			return completionErr
 		}
 	}
+}
+
+func cleanupSnapshotComplete(snapshot *wire.Snapshot, activationID uint64) (complete bool, err error) {
+	if snapshot.ActivationID == nil {
+		return false, &controljson.CallError{Code: string(sessionapi.FailureConflict), Message: wire.RestartMessage}
+	}
+	if *snapshot.ActivationID != activationID {
+		return true, nil
+	}
+	if failure := cleanupFailure(snapshot); failure != nil {
+		return false, failure
+	}
+	return snapshot.CleanupComplete, nil
 }
 
 func cleanupStopError(ctx context.Context, client controljson.Client, sessionID string, activationID uint64, stopErr error) error {
