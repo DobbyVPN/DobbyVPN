@@ -52,6 +52,7 @@ struct DobbySubscriptionField: UIViewRepresentable {
             onChange?(value)
         }
         func textFieldDidBeginEditing(_ field: UITextField) {
+            render(field, editing: true)
             if !updating { focused.wrappedValue = true }
         }
         func textFieldDidEndEditing(_ field: UITextField) {

@@ -274,6 +274,7 @@ public struct DobbyRootView: View {
                 DobbySubscriptionField(source: model.sourceText, focused: $sourceFocused,
                                        onChange: { model.sourceChanged($0) })
                     .fixedSize(horizontal: false, vertical: true)
+                    .simultaneousGesture(TapGesture().onEnded { sourceFocused = true })
             }
             if model.loading {
                 Text("Loading…").dobbyFont(13).foregroundColor(.muted)
