@@ -395,6 +395,7 @@ type session struct {
 	restoreEpoch               uint64
 	restorePrepared            bool
 	serviceRestorePending      bool
+	osRestoresInFlight         int
 	activeInventory            profileInventory
 	pending                    *pendingStart
 	active                     *ProfileSummary
@@ -1680,7 +1681,7 @@ func snapshotLocked(s *session) SnapshotResult {
 		ActiveProfile: cloneSummaryPtr(s.active), LastFailure: s.lastFailure,
 		LastFailureMessage: s.lastFailureMessage, CleanupComplete: s.cleanupDone,
 		Recovering: s.recovering, PrimaryAction: primaryActionLocked(s),
-		ServiceRestorePending: s.serviceRestorePending, OfflineAcceptedAt: s.offlineAcceptedAt,
+		ServiceRestorePending: s.restorePendingLocked(), OfflineAcceptedAt: s.offlineAcceptedAt,
 		NextRetryAt: s.autoRetryAt, PublicIP: snapshotPublicIP(s),
 	}
 }

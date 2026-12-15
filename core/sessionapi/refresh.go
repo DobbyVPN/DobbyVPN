@@ -70,7 +70,7 @@ func (s *session) validateRefreshLocked(ctx context.Context, sequence uint64, di
 	if err := validateConfigureBeforeLoad(ctx, s, sequence); err != nil {
 		return err
 	}
-	if s.vpnActive || s.serviceRestorePending || primaryActionLocked(s) != "START" {
+	if s.vpnActive || s.restorePendingLocked() || primaryActionLocked(s) != "START" {
 		return failure(FailureConflict, "disconnect before refreshing the subscription")
 	}
 	if s.loaded.sourceKind != ConfigSourceURL || s.loaded.sourceURL == "" || s.loaded.digest == "" {

@@ -116,7 +116,24 @@ func (m *Manager) stopActivationLocked(ctx context.Context) error {
 // Auto uses the latest accepted source; manual selections require the saved
 // source and exact inventory, never a different profile at the same index.
 func (m *Manager) Restore(ctx context.Context, onlyPreviouslyEnabled bool) (StartResult, error) {
+	s := m.session
+	s.mu.Lock()
+	// The native caller can reach storage before Configure reserves its load.
+	// Keep a manual refresh from superseding this OS restore in that window.
+	s.osRestoresInFlight++
+	s.cancelRefreshLocked()
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.osRestoresInFlight--
+		s.mu.Unlock()
+	}()
+
 	return m.restoreAttempt(ctx, onlyPreviouslyEnabled, nil)
+}
+
+func (s *session) restorePendingLocked() bool {
+	return s.serviceRestorePending || s.osRestoresInFlight != 0
 }
 
 func (m *Manager) configureRestoreSource(ctx context.Context, s *session, sequence, epoch uint64, saved *savedActivation) (ConfigureResult, error) {
