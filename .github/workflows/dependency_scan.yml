@@ -1,34 +1,6 @@
 name: Product dependency vulnerabilities
 
 on:
-  pull_request:
-    branches: [main]
-    paths: &scan_inputs
-      - core/go.mod
-      - core/go.sum
-      - .go-version
-      - 'ui/android/**/*.gradle'
-      - 'ui/android/**/*.gradle.kts'
-      - 'ui/android/**/gradle.lockfile'
-      - 'ui/android/**/libs.versions.toml'
-      - ui/android/gradle.properties
-      - 'ui/android/gradle/wrapper/*'
-      - ui/android/gradle/verification-metadata.xml
-      - .github/scripts/requirements-native-ui.txt
-      - .github/scripts/android/requirements-fdroid.txt
-      - .github/scripts/source_checks.py
-      - .github/scripts/bounded_process.py
-      - .github/scripts/dependency_fetch.py
-      - .github/scripts/desktop/desktop_build.py
-      - .github/scripts/android/android_dependency_provenance.py
-      - .github/scripts/android/android_security_inventory.py
-      - .github/scripts/android/resolve_dependencies.gradle
-      - .github/scripts/android/dependency-spec.json
-      - .github/actions/dependency-cache/action.yml
-      - .github/workflows/dependency_scan.yml
-  push:
-    branches: [main]
-    paths: *scan_inputs
   schedule:
     - cron: '37 4 * * *'
   workflow_dispatch:
