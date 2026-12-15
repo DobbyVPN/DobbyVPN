@@ -164,7 +164,11 @@ public struct DobbyRootView: View {
         }
         .disabled(showingError || model.vpnSetupExplanationVisible)
         .accessibilityHidden(showingError || model.vpnSetupExplanationVisible)
-        .background(Color.paper.ignoresSafeArea().onTapGesture { sourceFocused = false })
+        .background(Color.paper.ignoresSafeArea().onTapGesture {
+            model.recordDiagnostic("background tap editor_focused=\(sourceFocused)",
+                                   event: "subscription.focus", level: "INFO", refresh: false)
+            sourceFocused = false
+        })
         .ignoresSafeArea(.keyboard)
         .overlay { errorPopup }
         .overlay { vpnSetupExplanation }
@@ -179,6 +183,9 @@ public struct DobbyRootView: View {
         .navigationTitle("doBBYVPN")
 #endif
         .onAppear { model.setLogsVisible(true); refreshClipboard() }
+        .onChange(of: sourceFocused) {
+            model.recordDiagnostic("editor_focused=\($0)", event: "subscription.focus", level: "INFO", refresh: false)
+        }
         .onDisappear { sourceFocused = false; model.setLogsVisible(false) }
         .onChange(of: model.status) { announceStatus($0) }
         .onChange(of: showingError) { if $0 { sourceFocused = false } else { announceUpload() } }
@@ -285,7 +292,7 @@ public struct DobbyRootView: View {
         .padding(.trailing, showPaste ? pt(5) : pt(12))
         .frame(minHeight: pt(44))
         .background(Color.surface, in: RoundedRectangle(cornerRadius: pt(8)))
-        .overlay(RoundedRectangle(cornerRadius: pt(8)).stroke(Color.ink, lineWidth: 1.5))
+        .overlay(RoundedRectangle(cornerRadius: pt(8)).stroke(Color.ink, lineWidth: 1.5).allowsHitTesting(false))
     }
 
     @ViewBuilder
