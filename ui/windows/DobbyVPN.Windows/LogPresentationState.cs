@@ -62,6 +62,13 @@ internal sealed class LogPresentationState
 
     public void FollowTail() => _frozenEntries = null;
 
+    // A small drag away from the last line is reading. Only allow for rounding
+    // of the final scroll offset when deciding whether to show held entries.
+    internal static bool AtTail(double offset, double range) => range - offset <= 0.5;
+
+    internal void ObserveUserScroll(double offset, double range, double delta) =>
+        ObserveUserScroll(AtTail(offset, range), delta < 0);
+
     public void ObserveUserScroll(bool isAtBottom, bool movedTowardEarlierEntries)
     {
         // A resume renders the held rows and grows ScrollableHeight while the

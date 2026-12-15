@@ -204,7 +204,6 @@ internal sealed class LogViewport(ScrollViewer scroll, StackPanel rows, MenuFlyo
     {
         var currentOffset = scroll.VerticalOffset;
         var offsetDelta = currentOffset - _lastLogScrollOffset;
-        CaptureLogScrollPosition();
         if (Math.Abs(offsetDelta) <= 0.5)
         {
             if (!isIntermediate && !_updatingLogs && !_pendingTailQueue.HasValue)
@@ -212,6 +211,8 @@ internal sealed class LogViewport(ScrollViewer scroll, StackPanel rows, MenuFlyo
             return;
         }
 
+        // Accumulate small trackpad deltas instead of discarding each fraction of a DIP.
+        CaptureLogScrollPosition();
         var directManipulation = _logDirectManipulation;
         var scrollbarInteraction = _logScrollbarPointerDown;
         var directedInput = _pendingLogDownScroll && currentOffset - _pendingLogScrollOffset > 0.5;
@@ -220,11 +221,11 @@ internal sealed class LogViewport(ScrollViewer scroll, StackPanel rows, MenuFlyo
         if (directManipulation || scrollbarInteraction)
         {
             _pendingLogDownScroll = false;
-            _logPresentation.ObserveUserScroll(IsLogScrollAtBottom(), offsetDelta < 0);
+            _logPresentation.ObserveUserScroll(currentOffset, scroll.ScrollableHeight, offsetDelta);
         }
         else
         {
-            _logPresentation.ObserveDirectedDownScroll(IsLogScrollAtBottom());
+            _logPresentation.ObserveDirectedDownScroll(LogPresentationState.AtTail(currentOffset, scroll.ScrollableHeight));
             if (!isIntermediate) _pendingLogDownScroll = false;
         }
         if (!_updatingLogs && _logPresentation.FollowsTail) RenderLogs();
@@ -234,8 +235,6 @@ internal sealed class LogViewport(ScrollViewer scroll, StackPanel rows, MenuFlyo
     {
         _lastLogScrollOffset = scroll.VerticalOffset;
     }
-
-    private bool IsLogScrollAtBottom() => scroll.VerticalOffset >= scroll.ScrollableHeight - 8;
 
     internal async Task<bool> ClearAsync(CancellationToken cancellationToken)
     {
@@ -351,7 +350,14 @@ internal sealed class LogViewport(ScrollViewer scroll, StackPanel rows, MenuFlyo
         {
             IsTextSelectionEnabled = true, TextWrapping = TextWrapping.Wrap,
             FontFamily = (FontFamily)resources["Mono"], FontSize = 11, LineHeight = 16,
-            Foreground = (Brush)resources["Ink"], ContextFlyout = menu, SelectionFlyout = null,
+            Foreground = (Brush)resources["Ink"], ContextFlyout = null, SelectionFlyout = null,
+        };
+        // The menu belongs to the log area, not to a row: a row replaced while it is open must not close it.
+        text.ContextRequested += (_, args) =>
+        {
+            args.Handled = true;
+            menu.ShowAt(scroll, args.TryGetPosition(scroll, out var point)
+                ? new FlyoutShowOptions { Position = point } : new FlyoutShowOptions());
         };
         var paragraph = new Paragraph();
         var time = entry.Time?.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture) ?? entry.Timestamp;

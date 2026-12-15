@@ -64,4 +64,5 @@ internal sealed class DesktopControlClient(NativeDiagnostics diagnostics)
 internal sealed class BackendCommandException(string code, string message) : InvalidOperationException($"{message} ({code})")
 {
     internal string Code { get; } = code;
+    internal string UserMessage { get; } = message;
 }

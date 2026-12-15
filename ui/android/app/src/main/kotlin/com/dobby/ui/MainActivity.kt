@@ -37,6 +37,7 @@ import com.dobby.presentation.DiagnosticRedaction
 import com.dobby.presentation.LoadTrigger
 import com.dobby.presentation.PendingConsent
 import com.dobby.presentation.LogFollowState
+import com.dobby.presentation.LogUploadPresentation
 import com.dobby.presentation.PermissionSnapshot
 import com.dobby.presentation.PermissionTarget
 import com.dobby.presentation.PermissionTargetFence
@@ -421,7 +422,7 @@ class MainActivity : ComponentActivity() {
                     .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 share.clipData = ClipData.newUri(contentResolver, "DobbyVPN logs", uri)
                 owner.exportLaunched = true
-                exportLauncher.launch(Intent.createChooser(share, "Export logs"))
+                exportLauncher.launch(Intent.createChooser(share, "Send over…"))
                 NativeVpnBridge.recordDiagnostic(this, "logs.export_started", "Diagnostic export share chooser opened")
             } catch (failure: Exception) {
                 NativeVpnBridge.recordDiagnostic(this, "logs.export_failed", "Diagnostic export chooser failed", failure)
@@ -744,7 +745,9 @@ internal data class ScreenState(
     val uploadedReference: String = "",
     // An import link waits here until the user confirms that it may replace the saved subscription.
     val pendingImport: String? = null,
-)
+) {
+    val logUpload get() = LogUploadPresentation(session.logsUploadAvailable, uploadingLogs)
+}
 
 internal class SessionController(
     private val activity: MainActivity,
@@ -775,7 +778,8 @@ internal class SessionController(
         private set
 
     private fun errorsWith(sessionFailure: String) =
-        listOf(state.loadError, state.error, sessionFailure, state.logsError, state.uploadError).filter(String::isNotEmpty).distinct()
+        // Upload errors show on the line above the logs, not in this dialog (decided 08.12).
+        listOf(state.loadError, state.error, sessionFailure, state.logsError).filter(String::isNotEmpty).distinct()
 
     val rawErrors: List<String> get() = errorsWith(state.session.failure)
 
@@ -1511,15 +1515,15 @@ internal class SessionController(
     }
 
     private fun finishUpload(reference: String, error: String) {
-        uploadResult.edit().putString("reference", reference).putString("error", error).commit()
-        // The number stays until Close; a fresh launch does not bring it back.
+        // A cleanup error and the confirmed reference can coexist. Closing one
+        // must preserve the other across Activity recreation.
+        if (reference.isEmpty() && error.isEmpty()) forgetUploadResult()
+        else uploadResult.edit().putString("reference", reference).putString("error", error).commit()
         state = state.copy(uploadingLogs = false, uploadedReference = reference, uploadError = error)
     }
 
     fun reportInterruptedUpload() {
-        val message = "Log upload was interrupted. Upload logs again."
-        dismissedErrors = dismissedErrors - message  // an earlier, closed interruption must not hide this one
-        state = state.copy(uploadError = message)
+        finishUpload(state.uploadedReference, "Log upload was interrupted. Upload logs again.")
     }
 
 
@@ -1560,15 +1564,17 @@ internal class SessionController(
     }
 
     fun uploadLogs() {
+        if (state.uploadingLogs) return
         if (!backendAvailable) {
             state = state.copy(uploadError = backendUnavailableMessage.ifBlank { "Go backend is unavailable" })
             return
         }
-        if (state.uploadingLogs || !latest.logsUploadAvailable) return
         val selected = latest
+        if (!selected.logsUploadAvailable) return
         val attempt = LogUploader(activity.applicationContext)
         uploader = attempt
         forgetUploadResult()
+        announcedUploadReference = ""
         state = state.copy(uploadingLogs = true, uploadError = "", uploadedReference = "")
         uploadWorker.execute {
             val outcome = runCatching { attempt.upload(selected.sessionId, selected.digest) }
@@ -1578,17 +1584,37 @@ internal class SessionController(
             post {
                 if (uploader === attempt) {
                     uploader = null
-                    finishUpload(outcome.getOrNull()?.reference.orEmpty(), outcome.exceptionOrNull()?.message.orEmpty())
+                    outcome.fold(
+                        onSuccess = { finishUpload(it.reference, it.cleanupError) },
+                        onFailure = { finishUpload("", it.message?.takeIf(String::isNotBlank) ?: it.toString()) },
+                    )
                 }
             }
         }
     }
 
     fun dismissUploadSuccess() {
-        forgetUploadResult()
-        state = state.copy(uploadedReference = "")
+        if (!state.uploadingLogs) finishUpload("", state.uploadError)
     }
-    fun copyUploadReference() { clipboard.setPrimaryClip(ClipData.newPlainText("DobbyVPN logs", state.uploadedReference)) }
+
+    fun dismissUploadError() {
+        if (!state.uploadingLogs) finishUpload(state.uploadedReference, "")
+    }
+
+    fun copyUploadText(text: String): Boolean {
+        // setPrimaryClip can be silently refused. Verify this write using only
+        // description metadata, never read the user's clipboard contents.
+        val key = "com.dobby.upload.copy"
+        val token = java.util.UUID.randomUUID().toString()
+        val clip = ClipData.newPlainText("DobbyVPN logs", text)
+        clip.description.extras = android.os.PersistableBundle().apply { putString(key, token) }
+        return try {
+            clipboard.setPrimaryClip(clip)
+            clipboard.primaryClipDescription?.extras?.getString(key) == token
+        } catch (_: RuntimeException) {
+            false
+        }
+    }
 
     fun close() {
         AppInUse.unregister(this)
@@ -1756,6 +1782,20 @@ internal class LiveLogView(context: android.content.Context) : android.widget.Sc
         }
     }
 
+    // A notice, the keyboard or the footer can resize just the viewport.
+    // The TextView may keep its height and receive no layout-change callback.
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        val wasFollowing = following
+        val wasUpdating = updating
+        updating = true
+        try {
+            super.onLayout(changed, left, top, right, bottom)
+            if (wasFollowing && changed) scrollToLatest()
+        } finally {
+            updating = wasUpdating
+        }
+    }
+
     private var consumingDoubleTap = false
     private var scrollingToLatest = false
 
@@ -1871,13 +1911,15 @@ internal class LiveLogView(context: android.content.Context) : android.widget.Sc
         rendered = entries
         val text = android.text.SpannableStringBuilder()
         val muted = Muted.toArgb()
-        entries.forEach { entry ->
+        entries.forEachIndexed { index, entry ->
+            // Separate records without allocating an empty line after the last.
+            if (index > 0) text.append("\n")
             val time = entry.time?.atZone(java.time.ZoneId.systemDefault())?.format(timeFormat) ?: entry.timestamp
             if (time.isNotEmpty()) {
                 text.append(time, android.text.style.ForegroundColorSpan(muted), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE).append("  ")
             }
             val start = text.length
-            text.append(entry.message).append("\n")
+            text.append(entry.message)
             when (entry.level) {
                 "ERROR", "FATAL", "PANIC", "WARN", "WARNING" -> android.text.style.StyleSpan(android.graphics.Typeface.BOLD)
                 "DEBUG", "TRACE" -> android.text.style.ForegroundColorSpan(muted)
