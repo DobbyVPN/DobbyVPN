@@ -1228,6 +1228,101 @@ class PublicFailureDetailsTests(LauncherFixture):
         self.assertIn("[torturer] go-native-runtime: FAIL core/x TestLeaky (0.42s) [details withheld]", details)
         self.assertNotIn("material", output)
 
+    def test_withheld_failure_retains_safe_metadata(self):
+        lines = [
+            "    session_test.go:148: assert.Equal: password=qzCredentialValue9 got qzRawValue7 want qzExpected8",
+            "    auto_retry_test.go:148: snapshot did not reach the expected state: {SessionID:qzPrivateValue9}",
+            "    restore_intent_test.go:617: pending source = {Password:qzSourceValue9}",
+            "    session_test.go:149: ok",
+        ]
+        formats = (
+            go_json_test("TestSafeMetadata", lines),
+            ["=== RUN   TestSafeMetadata", *lines, "--- FAIL: TestSafeMetadata (0.42s)", "FAIL\tcore/x\t0.5s"],
+        )
+        for records in formats:
+            with self.subTest(format="json" if records[0].startswith("{") else "text"):
+                code, output, details = self.publish(records)
+                self.assertEqual(code, 1)
+                self.assertIn("[torturer] go-native-runtime: FAIL core/x TestSafeMetadata (0.42s) [details withheld]", details)
+                self.assertIn("[torturer]   | source=session_test.go:148 check=assert.Equal category=assertion", details)
+                self.assertIn("[torturer]   | source=auto_retry_test.go:148", details)
+                self.assertIn("[torturer]   | source=restore_intent_test.go:617", details)
+                for value in ("qzCredentialValue9", "qzRawValue7", "qzExpected8", "qzPrivateValue9", "qzSourceValue9"):
+                    self.assertNoFragments(output, value)
+
+    def test_withheld_metadata_validates_locations_and_identifiers(self):
+        cases = (
+            ("/private/qzDirectory9/session_test.go:12:3", "require.NoError: password=hidden",
+             "session_test.go:12:3 check=require.NoError category=assertion"),
+            (r"C:\private\qzDirectory9\session_test.go:12", "context deadline exceeded: password=hidden",
+             "session_test.go:12 category=timeout"),
+            ("session_test.go:12", "context canceled: password=hidden", "session_test.go:12 category=canceled"),
+            ("session_test.go:12", "panic: password=hidden", "session_test.go:12 category=panic"),
+            ("session_test.go:12", "AssertionError: password=hidden", "session_test.go:12 category=assertion"),
+            ("session_test.go:12", "WARNING: DATA RACE password=hidden", "session_test.go:12 category=data_race"),
+            ("session_test.go:12", "check=qzUnknown9 category=qzCategory9 password=hidden", "session_test.go:12"),
+            ("session_test.go:12", "context canceledExtra password=hidden", "session_test.go:12"),
+            ("session_test.go:0", "password=hidden", None),
+            ("session_test.go:12345678", "password=hidden", None),
+            ("session_test.go:12:0", "password=hidden", None),
+            ("../session_test.go:12", "password=hidden", None),
+            (r"C:\private\..\session_test.go:12", "password=hidden", None),
+            ("https://private/session_test.go:12", "password=hidden", None),
+            ("private space/session_test.go:12", "password=hidden", None),
+            ("sessión_test.go:12", "password=hidden", None),
+            ("7Rk2Lm9Xc4Vb8Nt1Hy6Jp3Wd5Fs0Ge.go:12", "password=hidden", None),
+            ("session_test.go:12", "password=hidden\r source_test.go:9: assert.Equal: password=hidden", None),
+            ("missing-location", "password=hidden", None),
+        )
+        for location, message, expected in cases:
+            with self.subTest(location=location, message=message):
+                output = self.report("\n".join(go_json_test("TestLocation", [f"    {location}: {message}"])) + "\n")
+                metadata = [line for line in output.splitlines() if line.startswith("[torturer]   | source=")]
+                self.assertEqual(metadata, [] if expected is None else ["[torturer]   | source=" + expected])
+                self.assertIn("[details withheld]", output)
+                for value in ("qzDirectory9", "qzUnknown9", "qzCategory9", "hidden"):
+                    self.assertNotIn(value, output)
+
+    def test_withheld_metadata_is_bounded_and_scoped_to_each_failure(self):
+        lines = [f"    session_test.go:{number}: password=hidden" for number in (1, 1, 2, 3, 4)]
+        records = go_json_test("TestOne", lines)
+        records += go_json_test("TestTwo", ["    other_test.go:9: password=hidden"])
+        records += go_json_test("TestOne", ["    repeated_test.go:8: password=hidden"])
+        output = self.report("\n".join(records) + "\n")
+        metadata = [line for line in output.splitlines() if line.startswith("[torturer]   | source=")]
+        self.assertEqual(metadata, [
+            "[torturer]   | source=session_test.go:1",
+            "[torturer]   | source=session_test.go:2",
+            "[torturer]   | source=session_test.go:3",
+            "[torturer]   | source=other_test.go:9",
+            "[torturer]   | source=repeated_test.go:8",
+        ])
+        self.assertTrue(all(len(line) <= launcher.LINE_CHARS for line in output.splitlines()))
+
+    def test_ci_secret_collision_with_metadata_withholds_whole_entry(self):
+        for basename, value in (("sensitive_test.go", "sensitive"),
+                                ("c2VjcmV0YWJj_test.go", "secretabc")):
+            with self.subTest(basename=basename):
+                records = go_json_test("TestMetadataCollision", [f"    {basename}:12: password=hidden"])
+                output = self.report("\n".join(records) + "\n", {"GITHUB_TOKEN": value})
+                self.assertIn("details withheld (matched a CI secret value)", output)
+                self.assertNotIn("source=", output)
+                self.assertNotIn("TestMetadataCollision", output)
+                self.assertNotIn(basename, output)
+
+    def test_protected_blocks_cannot_supply_withheld_metadata(self):
+        blocks = (
+            ["-----BEGIN PRIVATE KEY-----", "protected_test.go:5: password=hidden", "-----END PRIVATE KEY-----"],
+            ["cat >/tmp/private <<'EOF'", "protected_test.go:5: password=hidden", "EOF"],
+            ["Traceback (most recent call last):", "    protected_test.go:5: password=hidden", "AssertionError: password=hidden"],
+        )
+        for block in blocks:
+            with self.subTest(block=block[0]):
+                lines = [*block, *["    visible_test.go:9: password=hidden"] * 4]
+                output = self.report("\n".join(go_json_test("TestProtectedMetadata", lines)) + "\n")
+                self.assertIn("[torturer]   | source=visible_test.go:9", output)
+                self.assertNotIn("protected_test.go", output)
+
     def test_unchanged_status_line_grammar_is_last(self):
         code, output, details = self.publish(go_json_test("TestLast", ["    last_test.go:1: x"]), code=9)
         lines = output.splitlines()
