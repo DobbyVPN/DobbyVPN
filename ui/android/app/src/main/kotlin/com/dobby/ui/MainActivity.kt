@@ -1742,6 +1742,23 @@ internal class SessionController(
     }
 }
 
+private val scrollThumbPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+    color = 0x8055504A.toInt()
+}
+
+internal fun android.graphics.Canvas.drawScrollThumb(
+    density: Float, width: Float, height: Float, contentHeight: Int, offset: Int, originY: Float = 0f,
+) {
+    val inset = 9f * density
+    val track = height - 2 * inset
+    if (contentHeight <= height || contentHeight == Int.MAX_VALUE || track <= 0f) return
+    val length = (track * height / contentHeight).coerceIn(minOf(24f * density, track), track)
+    val top = originY + inset + (track - length) * (offset / (contentHeight - height)).coerceIn(0f, 1f)
+    val center = width - 4f * density
+    val radius = 1.25f * density
+    drawRoundRect(center - radius, top, center + radius, top + length, radius, radius, scrollThumbPaint)
+}
+
 internal class LiveLogView(context: android.content.Context) : android.widget.ScrollView(context) {
     private val content = android.widget.TextView(context).apply {
         id = R.id.logs_content
@@ -1872,6 +1889,12 @@ internal class LiveLogView(context: android.content.Context) : android.widget.Sc
     // following, the newest line must stay in view instead.
     override fun requestChildRectangleOnScreen(child: android.view.View, rectangle: android.graphics.Rect, immediate: Boolean): Boolean =
         if (following) false else super.requestChildRectangleOnScreen(child, rectangle, immediate)
+
+    override fun onDrawForeground(canvas: android.graphics.Canvas) {
+        super.onDrawForeground(canvas)
+        canvas.drawScrollThumb(resources.displayMetrics.density, width.toFloat(), height.toFloat(),
+            content.height, scrollY, scrollY.toFloat())
+    }
 
     override fun onScrollChanged(left: Int, top: Int, oldLeft: Int, oldTop: Int) {
         super.onScrollChanged(left, top, oldLeft, oldTop)

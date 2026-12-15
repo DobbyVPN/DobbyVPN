@@ -58,6 +58,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -126,7 +128,7 @@ private val ControlsHeight = 180.dp
 private val MinLogHeight = 48.dp
 private val MinControlsRoom = 56.dp
 private val LogRuleHeight = 1.5.dp
-private val TrayGap = 8.dp
+private val TrayGap = 16.dp
 
 private data class ProfileScrollRequest(
     val foregroundEpoch: Int,
@@ -182,7 +184,7 @@ internal fun DobbyApp(controller: SessionController) {
                         .verticalScroll(rememberScrollState())
                         // Measured inside the scroll, so this is the whole block, not the part on screen.
                         .onSizeChanged { blockPx = it.height }
-                        .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 12.dp),
+                        .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     SubscriptionField(controller)
@@ -193,10 +195,11 @@ internal fun DobbyApp(controller: SessionController) {
                     if (controller.state.source.isEmpty()) {
                         Text("Enter a subscription URL to connect.", color = Muted, fontSize = 13.sp)
                     }
-                    MainActions(controller)
-                    PublicIPLine(controller)
-                    // Measured with its gap, so the block minus this is everything above the tray.
-                    Connections(controller, Modifier.onSizeChanged { trayPx = it.height }.padding(top = TrayGap).height(trayHeight))
+                    Column {
+                        MainActions(controller)
+                        PublicIPLine(controller)
+                        Connections(controller, Modifier.onSizeChanged { trayPx = it.height }.height(trayHeight))
+                    }
                 }
                 Logs(controller, Modifier.weight(1f), notices, onFooterHeight = { logFooterHeight = it })
             }
@@ -283,16 +286,21 @@ private fun MainActions(controller: SessionController) {
 /// inside its own half.
 @Composable
 private fun PublicIPLine(controller: SessionController) {
-    val (before, after) = controller.publicIP ?: return
+    val (before, after) = controller.publicIP ?: run {
+        Spacer(Modifier.height(TrayGap))
+        return
+    }
     Row(
-        Modifier.fillMaxWidth().testTag("connection.ip"),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        Modifier.fillMaxWidth().padding(top = 2.25.dp, bottom = 2.5.dp).testTag("connection.ip"),
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        PublicIPValue("Before connection", before, "connection.ip.before", TextAlign.End, Modifier.weight(1f))
-        Text("→", color = Muted, fontSize = 13.sp, fontFamily = FontFamily.Monospace,
+        Text("IP", color = Muted, fontSize = 13.sp, lineHeight = 16.sp, fontWeight = FontWeight.SemiBold,
             modifier = Modifier.clearAndSetSemantics {})
-        PublicIPValue("With VPN", after, "connection.ip.after", TextAlign.Start, Modifier.weight(1f))
+        PublicIPValue("Before connection", before, "connection.ip.before", TextAlign.End, Modifier.weight(1f, fill = false))
+        Text("→", color = Muted, fontSize = 13.sp, lineHeight = 16.sp, fontFamily = FontFamily.Monospace,
+            modifier = Modifier.clearAndSetSemantics {})
+        PublicIPValue("With VPN", after, "connection.ip.after", TextAlign.Start, Modifier.weight(1f, fill = false))
     }
 }
 
@@ -302,7 +310,7 @@ private fun PublicIPValue(label: String, measurement: PublicIPMeasurement, tag: 
     Text(
         displayPublicIP(measurement),
         color = Muted,
-        fontSize = 13.sp,
+        fontSize = 13.sp, lineHeight = 16.sp,
         fontFamily = FontFamily.Monospace,
         textAlign = align,
         modifier = modifier.testTag(tag).semantics { contentDescription = spoken },
@@ -468,7 +476,14 @@ private fun Connections(controller: SessionController, modifier: Modifier) {
             )
         } else {
             LazyColumn(
-                Modifier.fillMaxSize(),
+                Modifier.fillMaxSize().drawWithContent {
+                    drawContent()
+                    listState.scrollIndicatorState?.let { bar ->
+                        drawContext.canvas.nativeCanvas.drawScrollThumb(
+                            density, size.width, size.height, bar.contentSize, bar.scrollOffset,
+                        )
+                    }
+                },
                 state = listState,
                 contentPadding = PaddingValues(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -575,7 +590,8 @@ private fun Logs(controller: SessionController, modifier: Modifier, notices: Not
                     AndroidView(
                         factory = { context ->
                             controller.createLogView(context).apply {
-                                with(density) { setPadding(12.dp.roundToPx(), 6.dp.roundToPx(), 12.dp.roundToPx(), 0) }
+                                isVerticalScrollBarEnabled = false
+                                with(density) { setPadding(12.dp.roundToPx(), 0, 12.dp.roundToPx(), 0) }
                                 onDoubleTap = { x, y -> menuAt = IntOffset(x, y) }
                                 // Send over… and Upload are buttons below; TalkBack keeps only Clear here.
                                 ViewCompat.addAccessibilityAction(this, "Clear") { _, _ -> controller.clearLogs(); true }
