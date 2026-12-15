@@ -236,7 +236,7 @@ public struct DobbyRootView: View {
 
 #if os(iOS)
     private var usesCompactUploadNotices: Bool {
-        sizeCategory == .large && verticalSizeClass == .compact && !model.logEvents.isEmpty
+        verticalSizeClass == .compact && DobbyLogAreaHeight.hasNotices(for: model, usesQueue: sizeCategory == .large)
     }
 
     private var showsInlineClear: Bool {
@@ -244,7 +244,8 @@ public struct DobbyRootView: View {
     }
 
     private var adjustsForUploadNotices: Bool {
-        sizeCategory.isAccessibilityCategory && (model.uploadResult != nil || !model.uploadError.isEmpty)
+        !usesCompactUploadNotices && sizeCategory.isAccessibilityCategory
+            && (model.uploadResult != nil || !model.uploadError.isEmpty)
             && logActionsHeight > 0 && uploadLayoutSpace.tray > 0 && uploadLayoutSpace.log > 0
     }
 

@@ -292,11 +292,14 @@ enum DobbyLogAreaHeight {
     static let minimumJournal = pt(60)
 
     @MainActor
-    static func minimum(for model: DobbySessionViewModel, usesQueue: Bool, compact: Bool, clear: Bool) -> CGFloat {
-        let hasNotices = usesQueue
-            ? !model.logEvents.isEmpty
+    static func hasNotices(for model: DobbySessionViewModel, usesQueue: Bool) -> Bool {
+        usesQueue ? !model.logEvents.isEmpty
             : model.showsDiagnosticStorageWarning || model.uploadResult != nil || !model.uploadError.isEmpty
-        return minimum(inlineActions: !compact && (clear || hasNotices))
+    }
+
+    @MainActor
+    static func minimum(for model: DobbySessionViewModel, usesQueue: Bool, compact: Bool, clear: Bool) -> CGFloat {
+        minimum(inlineActions: !compact && (clear || hasNotices(for: model, usesQueue: usesQueue)))
     }
 
     static func minimum(inlineActions: Bool) -> CGFloat {
@@ -358,6 +361,7 @@ private struct InlineUploadContentHeight: PreferenceKey {
 }
 
 struct DobbyCompactUploadViewport: View {
+    @Environment(\.sizeCategory) private var sizeCategory
     @ObservedObject var model: DobbySessionViewModel
     let copy: (String) -> Bool
     let announce: (String) -> Void
@@ -366,8 +370,13 @@ struct DobbyCompactUploadViewport: View {
         // Keep the journal height for the log and scroll the notices in their
         // own column. A long error has no second scroll view in this layout.
         ScrollView {
-            DobbyUploadNotices(model: model, copy: copy, announce: announce,
-                               showNoticeStartsFirst: true, scrollsErrorText: false)
+            VStack(spacing: 0) {
+                DobbyUploadNotices(model: model, copy: copy, announce: announce,
+                                   showNoticeStartsFirst: sizeCategory == .large, scrollsErrorText: false)
+                if sizeCategory != .large && model.showsDiagnosticStorageWarning {
+                    DobbyDiagnosticStorageNotice(dismiss: model.dismissDiagnosticStorageWarning)
+                }
+            }
         }
         .background(Color.surface)
         .accessibilityIdentifier("logs.actions.viewport")
