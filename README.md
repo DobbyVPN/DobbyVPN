@@ -86,6 +86,9 @@ macOS may ask for administrator approval to remove each system extension. The sc
 itself. Logs in `/Library/Logs/DobbyVPN` are not removed.
 
 Enter or paste an HTTPS subscription URL to load its profiles automatically.
+On Android, Windows and Apple, the field shows the host and an ellipsis while
+unfocused. Focus it to view or edit the full original link. Masking does not
+change the saved subscription URL.
 Choose **Auto connect** to try profiles in subscription order, or **Connect**
 beside a profile to select it. Choosing another profile while connected stops
 the old protocol connection before starting the new one, retaining the VPN
@@ -126,6 +129,9 @@ An inconclusive check does not disable IPv6; the existing capability retry polic
 still applies.
 Stopping an Outline WebSocket connection interrupts pending stream I/O without
 waiting for a blocked application write.
+Outline records `Outline WSS connected` at INFO after each successful WebSocket
+upgrade over verified TLS, including reconnects. Failed handshakes and plain
+WebSocket connections do not produce this event; it contains no endpoint details.
 
 On Android, allowing notifications lets you retry a protected failure or
 disconnect from the VPN notification. You can still connect if you decline

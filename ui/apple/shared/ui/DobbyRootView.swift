@@ -85,7 +85,7 @@ public struct DobbyRootView: View {
     @Environment(\.controlActiveState) private var controlActiveState
 #endif
     @AccessibilityFocusState private var logsFocused: Bool
-    @FocusState private var sourceFocused: Bool
+    @State private var sourceFocused = false
     @State private var canPaste = false
     @State private var followingLogs = true
     @State private var exportedLogsURL: URL?
@@ -164,7 +164,11 @@ public struct DobbyRootView: View {
         }
         .disabled(showingError || model.vpnSetupExplanationVisible)
         .accessibilityHidden(showingError || model.vpnSetupExplanationVisible)
-        .background(Color.paper.ignoresSafeArea().onTapGesture { sourceFocused = false })
+        .background(Color.paper.ignoresSafeArea().onTapGesture {
+            model.recordDiagnostic("background tap editor_focused=\(sourceFocused)",
+                                   event: "subscription.focus", level: "INFO", refresh: false)
+            sourceFocused = false
+        })
         .ignoresSafeArea(.keyboard)
         .overlay { errorPopup }
         .overlay { vpnSetupExplanation }
@@ -179,18 +183,25 @@ public struct DobbyRootView: View {
         .navigationTitle("doBBYVPN")
 #endif
         .onAppear { model.setLogsVisible(true); refreshClipboard() }
-        .onDisappear { model.setLogsVisible(false) }
+        .onChange(of: sourceFocused) {
+            model.recordDiagnostic("editor_focused=\($0)", event: "subscription.focus", level: "INFO", refresh: false)
+        }
+        .onDisappear { sourceFocused = false; model.setLogsVisible(false) }
         .onChange(of: model.status) { announceStatus($0) }
         .onChange(of: showingError) { if $0 { sourceFocused = false } else { announceUpload() } }
         // A number that finished behind a dialog is announced once the dialog closes.
         .onChange(of: model.pendingImport == nil) { if $0 { announceUpload() } }
-        .onChange(of: model.vpnSetupExplanationVisible) { if !$0 { announceUpload() } }
+        .onChange(of: model.vpnSetupExplanationVisible) {
+            if $0 { sourceFocused = false } else { announceUpload() }
+        }
         .onChange(of: scenePhase) { phase in
+            if phase != .active { sourceFocused = false }
             model.setLogsVisible(phase == .active)
             refreshClipboard()
             announceUpload()
         }
 #if os(macOS)
+        .onChange(of: controlActiveState) { if $0 == .inactive { sourceFocused = false } }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshClipboard()
             announceUpload()
@@ -267,19 +278,9 @@ public struct DobbyRootView: View {
                         .lineLimit(1)
                         .accessibilityHidden(true)
                 }
-                TextField("", text: sourceBinding)
-                    .textFieldStyle(.plain)
-                    .dobbyFont(15)
-                    .foregroundColor(.ink)
-                    .focused($sourceFocused)
-                    .accessibilityIdentifier("Connection configuration")
-                    .accessibilityLabel("Subscription URL")
-#if os(iOS)
-                    .keyboardType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .submitLabel(.done)
-#endif
+                DobbySubscriptionField(source: model.sourceText, focused: $sourceFocused,
+                                       onChange: { model.sourceChanged($0) })
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if model.loading {
                 Text("Loading…").dobbyFont(13).foregroundColor(.muted)
@@ -291,7 +292,7 @@ public struct DobbyRootView: View {
         .padding(.trailing, showPaste ? pt(5) : pt(12))
         .frame(minHeight: pt(44))
         .background(Color.surface, in: RoundedRectangle(cornerRadius: pt(8)))
-        .overlay(RoundedRectangle(cornerRadius: pt(8)).strokeBorder(Color.ink, lineWidth: 1.5))
+        .overlay(RoundedRectangle(cornerRadius: pt(8)).strokeBorder(Color.ink, lineWidth: 1.5).allowsHitTesting(false))
     }
 
     @ViewBuilder
@@ -329,9 +330,6 @@ public struct DobbyRootView: View {
 #endif
     }
 
-    private var sourceBinding: Binding<String> {
-        Binding(get: { model.sourceText }, set: { model.sourceChanged($0) })
-    }
 
     @ViewBuilder
     private var mainButton: some View {

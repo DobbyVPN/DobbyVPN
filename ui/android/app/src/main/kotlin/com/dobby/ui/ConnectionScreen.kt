@@ -55,6 +55,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
@@ -87,6 +88,8 @@ import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.semantics.text
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -111,6 +114,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.dobby.presentation.shownError
 import com.dobby.nativebridge.NativeVpnBridge
+import com.dobby.presentation.SubscriptionSourcePresentation
 import com.dobby.vpn.R
 import kotlinx.coroutines.flow.first
 
@@ -140,6 +144,7 @@ internal fun DobbyApp(controller: SessionController) {
     val focus = LocalFocusManager.current
     // A field left focused would bring the keyboard back when the app returns.
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { focus.clearFocus() }
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { focus.clearFocus() }
     MaterialTheme(colorScheme = lightColorScheme(primary = Ink, background = Paper)) {
         BoxWithConstraints(
             Modifier.fillMaxSize()
@@ -232,10 +237,33 @@ private fun SubscriptionField(controller: SessionController) {
     val state = controller.state
     val focus = LocalFocusManager.current
     val showPaste = state.source.isEmpty() && !state.loading && state.canPaste
+    var focused by remember { mutableStateOf(false) }
+    var rawValue by remember { mutableStateOf(TextFieldValue(state.source, TextRange(state.source.length))) }
+    if (rawValue.text != state.source) {
+        rawValue = TextFieldValue(state.source, TextRange(state.source.length))
+    }
+    val masked = remember(state.source) { TextFieldValue(SubscriptionSourcePresentation.masked(state.source)) }
+    val acceptsEdits = focused
     BasicTextField(
-        value = state.source,
-        onValueChange = { controller.sourceChanged(it) },
+        value = if (focused) rawValue else masked,
+        onValueChange = { next ->
+            if (acceptsEdits) {
+                val changed = next.text != rawValue.text
+                rawValue = next
+                if (changed) controller.sourceChanged(next.text)
+            }
+        },
         modifier = Modifier.fillMaxWidth()
+            .onFocusChanged {
+                if (it.isFocused != focused) {
+                    rawValue = if (it.isFocused) {
+                        TextFieldValue(controller.state.source, TextRange(controller.state.source.length))
+                    } else {
+                        rawValue.copy(composition = null)
+                    }
+                    focused = it.isFocused
+                }
+            }
             .testTag("subscription.url")
             .semantics { contentDescription = "Connection configuration" },
         singleLine = true,
@@ -324,6 +352,7 @@ private fun PublicIPValue(label: String, measurement: PublicIPMeasurement, tag: 
 
 @Composable
 private fun MainButton(controller: SessionController, modifier: Modifier = Modifier) {
+    val focus = LocalFocusManager.current
     val title = controller.mainActionTitle
     val enabled = controller.mainActionEnabled
     val status = controller.status
@@ -340,7 +369,7 @@ private fun MainButton(controller: SessionController, modifier: Modifier = Modif
             .height(60.dp)
             .clip(ButtonShape)
             .then(style)
-            .clickable(enabled = enabled, role = Role.Button, onClick = controller::mainAction)
+            .clickable(enabled = enabled, role = Role.Button) { focus.clearFocus(); controller.mainAction() }
             .testTag(if (controller.isProtectedFailure) "connection.retry" else "connection.action")
             .semantics {
                 stateDescription = status
@@ -359,12 +388,13 @@ private fun MainButton(controller: SessionController, modifier: Modifier = Modif
 
 @Composable
 private fun StopButton(controller: SessionController, modifier: Modifier = Modifier) {
+    val focus = LocalFocusManager.current
     Box(
         modifier.fillMaxWidth()
             .height(60.dp)
             .clip(ButtonShape)
             .border(2.dp, Ink, ButtonShape)
-            .clickable(enabled = controller.stopActionEnabled, role = Role.Button, onClick = controller::stop)
+            .clickable(enabled = controller.stopActionEnabled, role = Role.Button) { focus.clearFocus(); controller.stop() }
             .testTag("connection.stop")
             .semantics {
                 stateDescription = controller.status
@@ -515,6 +545,7 @@ internal fun FailedSubscriptionTray(trayHeight: Dp, modifier: Modifier = Modifie
 
 @Composable
 private fun ConnectionRow(controller: SessionController, profile: ProfileData, digest: String) {
+    val focus = LocalFocusManager.current
     val status = controller.profileStatus(profile.index)
     val title = controller.actionTitle(profile.index)
     ConnectionButton(
@@ -523,13 +554,14 @@ private fun ConnectionRow(controller: SessionController, profile: ProfileData, d
         status = status,
         action = if (title == "Disconnect") "Connected" else if (status == ProfileStatus.CONNECTING || title == "Stop") "Connecting…" else title,
         enabled = title != "Disconnect" && controller.canAct(profile.index),
-        onClick = { controller.connectOrDisconnect(profile.index) },
+        onClick = { focus.clearFocus(); controller.connectOrDisconnect(profile.index) },
         modifier = Modifier.testTag("profile.$digest.index.${profile.index}.role.action"),
     )
 }
 
 @Composable
 private fun OrphanRow(controller: SessionController, profile: ProfileData) {
+    val focus = LocalFocusManager.current
     val status = controller.orphanStatus()
     ConnectionButton(
         name = profile.name,
@@ -537,7 +569,7 @@ private fun OrphanRow(controller: SessionController, profile: ProfileData) {
         status = status,
         action = if (controller.mainActionTitle == "Disconnect") "Connected" else controller.mainActionTitle,
         enabled = controller.mainActionTitle != "Disconnect" && controller.mainActionEnabled,
-        onClick = controller::mainAction,
+        onClick = { focus.clearFocus(); controller.mainAction() },
         modifier = Modifier.testTag("profile.active"),
     )
 }
@@ -762,6 +794,7 @@ internal fun displayErrorDetail(raw: String): String {
 
 @Composable
 private fun ErrorDialog(controller: SessionController) {
+    val focus = LocalFocusManager.current
     val errors = controller.errors
     LaunchedEffect(controller.rawErrors, controller.state.session.sessionId) { controller.forgetClearedErrors() }
     val detail = shownError(errors, controller.dismissedErrors) ?: return
@@ -847,27 +880,27 @@ private fun ErrorDialog(controller: SessionController) {
                         "Retry",
                         filled = true,
                         modifier = Modifier.weight(1f).testTag("subscription.retry"),
-                    ) { controller.retryLoad() }
+                    ) { focus.clearFocus(); controller.retryLoad() }
                 } else if (protectedFailure) {
                     DialogButton(
                         "Retry",
                         filled = true,
                         enabled = controller.retryActionEnabled,
                         modifier = Modifier.weight(1f).testTag("failure.retry"),
-                    ) { controller.retry() }
+                    ) { focus.clearFocus(); controller.retry() }
                     DialogButton(
                         "Stop",
                         filled = false,
                         enabled = controller.stopActionEnabled,
                         modifier = Modifier.weight(1f).testTag("failure.stop"),
-                    ) { controller.stop() }
+                    ) { focus.clearFocus(); controller.stop() }
                 } else if (showStop) {
                     DialogButton(
                         "Stop",
                         filled = true,
                         enabled = controller.stopActionEnabled,
                         modifier = Modifier.weight(1f).testTag("failure.stop"),
-                    ) { controller.stop() }
+                    ) { focus.clearFocus(); controller.stop() }
                 }
             }
         }

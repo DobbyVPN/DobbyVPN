@@ -74,6 +74,7 @@ func dialWebsocketPacket(ctx context.Context, stream transport.StreamDialer, add
 		}
 		return nil, err
 	}
+	recordOutlineWSSConnection(stream)
 	conn.SetReadLimit(65535)
 	return &websocketPacketConn{websocket: conn, wire: wire}, nil
 }

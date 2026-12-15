@@ -28,6 +28,8 @@ public sealed partial class MainWindow : Window
     private readonly SubscriptionLoadState _subscriptionLoad = new();
     private Snapshot? _snapshot;
     private bool _updatingSource;
+    private string _sourceText = "";
+    private bool _windowActive;
     // TextBox may report a programmatic Text assignment after SetSourceText returns.
     private string? _programmaticSourceText;
     private bool _busy;
@@ -125,8 +127,12 @@ public sealed partial class MainWindow : Window
         {
             if (_lifetime.IsClosing || _updatingSource || SourceEditor.Text == _programmaticSourceText) return;
             _programmaticSourceText = null;
+            _sourceText = SourceEditor.Text;
+            RenderSourceEditor();
             SourceChanged();
         };
+        SourceEditor.GotFocus += (_, _) => RenderSourceEditor();
+        SourceEditor.LostFocus += (_, _) => RenderSourceEditor();
         AppWindow.Closing += MainWindow_Closing;
         Closed += MainWindow_Closed;
         Clipboard.ContentChanged += ClipboardChanged;
@@ -140,11 +146,12 @@ public sealed partial class MainWindow : Window
         StartWindowWork(RefreshSnapshotAsync);
     }
 
-    private bool _windowActive;
-
     private void MainWindow_Activated(object sender, WindowActivatedEventArgs args)
     {
+        if (_lifetime.IsClosing) return;
         _windowActive = args.WindowActivationState != WindowActivationState.Deactivated;
+        if (!_windowActive) ClearFocus();
+        RenderSourceEditor();
         AnnouncePendingUpload();
         EnqueueUiCallback(RefreshClipboard);
     }
@@ -372,7 +379,7 @@ public sealed partial class MainWindow : Window
             SetUploadAvailable(result.LogsUploadAvailable);
             _diagnostics.Record(result.LastFailure is null ? "" : $"{result.LastFailure.Message} ({result.LastFailure.Code})", "backend.failure");
             if (!_subscriptionLoad.SourceDirty && SourceEditor.FocusState == FocusState.Unfocused &&
-                (!_sourceInitialized || string.Equals(NormalizeSource(SourceEditor.Text), _renderedSource, StringComparison.Ordinal)))
+                (!_sourceInitialized || string.Equals(NormalizeSource(_sourceText), _renderedSource, StringComparison.Ordinal)))
             {
                 string sourceToDisplay;
                 if (!string.IsNullOrEmpty(result.SourceUrl))
@@ -388,11 +395,11 @@ public sealed partial class MainWindow : Window
                 _renderedSource = sourceToDisplay;
                 _sourceInitialized = true;
             }
-            var restoreKey = result.SessionId + "|" + SourceEditor.Text;
+            var restoreKey = result.SessionId + "|" + _sourceText;
             if (result.ServiceRestorePending && (previous?.ServiceRestorePending != true || previous?.SessionId != result.SessionId))
                 _diagnostics.RecordInfo("subscription.restore-pending", "Waiting for the service to restore its saved VPN session",
                     new { sessionId = result.SessionId });
-            if (_subscriptionLoad.CanRestore(SourceEditor.Text, _acceptedInThisWindow, result.Configured, result.ServiceRestorePending)
+            if (_subscriptionLoad.CanRestore(_sourceText, _acceptedInThisWindow, result.Configured, result.ServiceRestorePending)
                 && _restoredLoad != restoreKey)
             {
                 _restoredLoad = restoreKey;
@@ -464,7 +471,7 @@ public sealed partial class MainWindow : Window
             isStopTarget: IsStopTarget(index),
             stopInFlight: _stopInFlight,
             busy: _busy,
-            hasLoadError: _loadError.Length > 0 && NormalizeSource(SourceEditor.Text) != s.SourceUrl,
+            hasLoadError: _loadError.Length > 0 && NormalizeSource(_sourceText) != s.SourceUrl,
             sequenceCurrent: s.Sequence >= _acceptedSequence,
             configured: s.Configured,
             canStartOrSwitch: s.PrimaryAction == "START" || s.CanSwitch);
@@ -587,7 +594,7 @@ public sealed partial class MainWindow : Window
     private void RenderSourceField()
     {
         var loading = _subscriptionLoad.IsLoading;
-        var showPaste = SourceEditor.Text.Length == 0 && !loading && _canPaste;
+        var showPaste = _sourceText.Length == 0 && !loading && _canPaste;
         LoadingText.Visibility = loading ? Visibility.Visible : Visibility.Collapsed;
         PasteButton.Visibility = showPaste ? Visibility.Visible : Visibility.Collapsed;
         SourceField.Padding = new Thickness(9, 0, showPaste ? 3.75 : 9, 0);
@@ -1121,7 +1128,7 @@ public sealed partial class MainWindow : Window
     private async Task SourceChangedAsync(SubscriptionInputKind kind, CancellationToken cancellationToken)
     {
         if (_lifetime.IsClosing) return;
-        var source = SourceEditor.Text.Trim();
+        var source = _sourceText.Trim();
         var valid = ValidSubscription(source);
         var edit = _subscriptionLoad.Edit(source, valid, kind, LoadNow);
         var revision = edit.Revision;
@@ -1220,7 +1227,7 @@ public sealed partial class MainWindow : Window
     private void ImportSubscription(string source, SubscriptionInputKind kind)
     {
         if (!ValidSubscription(source)) throw new InvalidOperationException("Enter an HTTPS subscription URL with a host");
-        if (SourceEditor.Text == source && (_subscriptionLoad.IsLoading || !_subscriptionLoad.SourceDirty && _snapshot?.Configured == true)) return;
+        if (_sourceText == source && (_subscriptionLoad.IsLoading || !_subscriptionLoad.SourceDirty && _snapshot?.Configured == true)) return;
         SetSourceText(source);
         SourceChanged(kind);
     }
@@ -1468,6 +1475,17 @@ public sealed partial class MainWindow : Window
 
     private void SetSourceText(string value)
     {
+        if (_sourceText == value) return;
+        _sourceText = value;
+        RenderSourceEditor();
+    }
+
+    private void RenderSourceEditor()
+    {
+        if (_lifetime.IsClosing) return;
+        var value = _windowActive && SourceEditor.FocusState != FocusState.Unfocused
+            ? _sourceText : SubscriptionSourcePresentation.Mask(_sourceText);
+        if (SourceEditor.Text == value) return;
         _updatingSource = true;
         _programmaticSourceText = value;
         try

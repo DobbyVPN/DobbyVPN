@@ -665,6 +665,57 @@ class _Note(str):
     """Launcher-owned excerpt text (omission notes); never captured output."""
 
 
+_FAILURE_LOCATION = re.compile(
+    r"^[ \t]*((?:[A-Za-z]:)?[A-Za-z0-9_./\\-]+):([0-9]{1,7})(?::([0-9]{1,7}))?:[ \t]+(.*)$")
+_FAILURE_BASENAME = re.compile(
+    r"[A-Za-z_][A-Za-z0-9_-]{0,79}\.(?:go|py|kt|kts|java|swift|mm?|c|cc|cpp|h|rs|js|ts|sh)")
+_FAILURE_CHECK = re.compile(r"((?:assert|require)\.(?:Equal|NotEqual|NoError|Error|True|False))(?=[:(])")
+_FAILURE_CATEGORY = (
+    (re.compile(r"AssertionError:"), "assertion"),
+    (re.compile(r"TimeoutError:|context deadline exceeded(?=$|[\s:;,])"), "timeout"),
+    (re.compile(r"context canceled(?=$|[\s:;,])"), "canceled"),
+    (re.compile(r"panic:|fatal error:"), "panic"),
+    (re.compile(r"WARNING: DATA RACE(?=$|[\s:;,])"), "data_race"),
+)
+
+
+def _failure_metadata(lines, redactor, deadline):
+    """Recover only validated code locations and closed diagnostic identifiers."""
+    records = []
+    for line in lines:
+        if time.monotonic() > deadline:
+            break
+        if isinstance(line, _Note) or len(line) > STORED_LINE_CHARS or "\r" in line:
+            continue
+        match = _FAILURE_LOCATION.fullmatch(line)
+        if match is None:
+            continue
+        path, number, column, message = match.groups()
+        parts = re.split(r"[/\\]", re.sub(r"^[A-Za-z]:", "", path))
+        basename = parts[-1]
+        if (any(part in (".", "..") for part in parts) or not _FAILURE_BASENAME.fullmatch(basename)
+                or not int(number) or (column is not None and not int(column))
+                or redact_line(basename, redactor, keywords=False)[0] != basename
+                or any(not _identifier(run) for run in re.findall(r"[A-Za-z0-9]{16,}", basename.rsplit(".", 1)[0]))):
+            continue
+        record = EXCERPT_PREFIX + f"source={basename}:{int(number)}"
+        if column is not None:
+            record += f":{int(column)}"
+        check = _FAILURE_CHECK.match(message)
+        if check is not None:
+            record += f" check={check[1]} category=assertion"
+        else:
+            for pattern, category in _FAILURE_CATEGORY:
+                if pattern.match(message):
+                    record += f" category={category}"
+                    break
+        if record not in records:
+            records.append(record)
+            if len(records) == 3:
+                break
+    return records
+
+
 _ANCHOR = re.compile(r"^\s*(?:panic: |fatal error: |WARNING: DATA RACE|Exception 0x[0-9a-fA-F]+)")
 _GOROUTINE = re.compile(r"^goroutine \d+ \[")
 _FRAMING = re.compile(r"^(?:=== (?:RUN|PAUSE|CONT|NAME|ATTR)\b|\s*--- (?:PASS|FAIL|SKIP|BENCH):|(?:PASS|FAIL)\s*$"
@@ -1365,18 +1416,25 @@ def public_failure_report(stream, label, *, redactor=None, secrets=()):
     entries = []
     for index, failure in enumerate(listed):
         title = prefix + failure.header()
-        lines, withheld, secret = [], False, matcher.hit(title)
+        lines, metadata, withheld, secret = [], [], False, matcher.hit(title)
         if index < DETAILED_FAILURES:
             if time.monotonic() > render_deadline:
                 budget_hit = True
             else:
-                lines, withheld, secret_lines = render(failure.excerpt()[:room])
+                excerpt = failure.excerpt()[:room]
+                lines, withheld, secret_lines = render(excerpt)
                 secret = secret or secret_lines
+                if withheld and not secret:
+                    metadata = _failure_metadata(excerpt, redactor, render_deadline)[:room]
+                    secret = any(matcher.hit(record) for record in metadata)
+                    if time.monotonic() > render_deadline:
+                        budget_hit = True
         if secret:
             entries.append([notice])
             continue
         if withheld:
-            entries.append([_clip(title, LINE_CHARS - len(withheld_mark)) + withheld_mark])
+            room -= len(metadata)
+            entries.append([_clip(title, LINE_CHARS - len(withheld_mark)) + withheld_mark, *metadata])
             continue
         room -= len(lines)
         entries.append([_clip(title, LINE_CHARS), *lines])
