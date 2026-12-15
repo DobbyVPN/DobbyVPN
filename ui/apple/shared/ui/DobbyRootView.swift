@@ -735,12 +735,12 @@ private extension DobbyRootView {
     }
 
     func iosLogArea(footerOffset: CGFloat) -> some View {
-        let hasInlineActions = sizeCategory == .large && !usesCompactUploadNotices
-            && (!model.logEvents.isEmpty || showsInlineClear)
-        return GeometryReader { area in
+        GeometryReader { area in
             iosLogViewport(size: area.size, footerOffset: footerOffset)
         }
-        .frame(minHeight: DobbyLogAreaHeight.minimum(inlineActions: hasInlineActions))
+        .frame(minHeight: DobbyLogAreaHeight.minimum(
+            for: model, usesQueue: sizeCategory == .large, compact: usesCompactUploadNotices, clear: showsInlineClear
+        ))
         .background(GeometryReader { area in
             Color.clear.preference(key: UploadLayoutSpaceKey.self, value: UploadLayoutSpace(log: area.size.height))
         })

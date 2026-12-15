@@ -288,9 +288,16 @@ struct DobbyLogButton: View {
     }
 }
 
-#if os(iOS)
 enum DobbyLogAreaHeight {
     static let minimumJournal = pt(60)
+
+    @MainActor
+    static func minimum(for model: DobbySessionViewModel, usesQueue: Bool, compact: Bool, clear: Bool) -> CGFloat {
+        let hasNotices = usesQueue
+            ? !model.logEvents.isEmpty
+            : model.showsDiagnosticStorageWarning || model.uploadResult != nil || !model.uploadError.isEmpty
+        return minimum(inlineActions: !compact && (clear || hasNotices))
+    }
 
     static func minimum(inlineActions: Bool) -> CGFloat {
         // Leave room to scroll a full 44 pt action with its row insets and separator.
@@ -302,6 +309,7 @@ enum DobbyLogAreaHeight {
     }
 }
 
+#if os(iOS)
 struct DobbyInlineUploadViewport<Content: View>: View {
     private enum Anchor { case top }
 

@@ -24,17 +24,33 @@ struct DobbyLogEventQueue {
 #endif
     }
 
-    mutating func beginUpload() { dismissedErrors.removeAll() }
+    private var awaitingResult = false
+
+    mutating func beginUpload() {
+        dismissedErrors.removeAll()
+        awaitingResult = true
+    }
 
     mutating func showFailure(_ message: String) {
         guard !message.isEmpty, !dismissedErrors.contains(message) else {
             currentErrorID = nil
             return
         }
-        currentErrorID = events.first { $0.content == .failure(message) }?.id ?? enqueue(.failure(message))
+        defer { awaitingResult = false }
+        guard let index = events.firstIndex(where: { $0.content == .failure(message) }) else {
+            currentErrorID = enqueue(.failure(message))
+            return
+        }
+        currentErrorID = events[index].id
+        // Only a new attempt changes chronology. Keep the row and its scroll position.
+        if awaitingResult && index != events.count - 1 {
+            let existing = events.remove(at: index)
+            events.append(existing)
+        }
     }
 
     mutating func showSuccess(_ reference: String?) {
+        if reference != nil { awaitingResult = false }
         currentResultID = reference.map { enqueue(.success($0)) }
     }
 
