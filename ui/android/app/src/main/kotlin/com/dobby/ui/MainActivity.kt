@@ -1512,9 +1512,24 @@ internal class SessionController(
         if (!uploadResult.contains("reference")) return false
         val reference = uploadResult.getString("reference", "").orEmpty()
         val error = uploadResult.getString("error", "").orEmpty()
-        uploadAnnouncements = UploadAnnouncements(reference, error.isNotEmpty())
+        val errorAnnounced = uploadResult.getBoolean("error_announced", error.isNotEmpty())
+        uploadAnnouncements = UploadAnnouncements(reference, errorAnnounced)
         state = state.copy(uploadedReference = reference, uploadError = error)
         return true
+    }
+
+    fun takeUploadAnnouncement(unobscured: Boolean): String? {
+        val reference = state.uploadedReference
+        val error = state.uploadError
+        val announcesError = error.isNotEmpty() && !uploadAnnouncements.errorAnnounced
+        val message = uploadAnnouncements.take(reference, error.isNotEmpty(), unobscured) ?: return null
+        // Some errors only live in the current screen state, such as backend unavailability.
+        if (announcesError && uploadResult.getString("error", null) == error &&
+            uploadResult.getString("reference", null) == reference
+        ) {
+            uploadResult.edit().putBoolean("error_announced", true).apply()
+        }
+        return message
     }
 
     private fun finishUpload(reference: String, error: String) {
@@ -1524,7 +1539,8 @@ internal class SessionController(
             forgetUploadResult()
             uploadAnnouncements = UploadAnnouncements()
         } else {
-            uploadResult.edit().putString("reference", reference).putString("error", error).commit()
+            uploadResult.edit().putString("reference", reference).putString("error", error)
+                .putBoolean("error_announced", error.isNotEmpty() && uploadAnnouncements.errorAnnounced).commit()
         }
         state = state.copy(uploadingLogs = false, uploadedReference = reference, uploadError = error)
     }

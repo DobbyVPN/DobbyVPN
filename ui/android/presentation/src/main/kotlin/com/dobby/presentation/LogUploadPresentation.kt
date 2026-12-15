@@ -10,14 +10,17 @@ data class LogUploadPresentation(val available: Boolean, val uploading: Boolean)
 /** One instance per upload. Only the focused error text exposes diagnostic details. */
 class UploadAnnouncements(
     private var announcedReference: String = "",
-    private var announcedError: Boolean = false,
+    announcedError: Boolean = false,
 ) {
+    var errorAnnounced = announcedError
+        private set
+
     fun take(reference: String, hasError: Boolean, unobscured: Boolean): String? {
         if (!unobscured) return null
         val success = reference.isNotEmpty() && reference != announcedReference
-        val failure = hasError && !announcedError
+        val failure = hasError && !errorAnnounced
         if (success) announcedReference = reference
-        if (failure) announcedError = true
+        if (failure) errorAnnounced = true
         return when {
             success && failure -> "Logs uploaded $reference. Upload archive cleanup failed."
             success -> "Logs uploaded $reference"

@@ -128,7 +128,7 @@ internal fun UploadNotices(
     val unobscured = state.pendingImport == null && shownError(controller.errors, controller.dismissedErrors) == null
     val announcements = controller.uploadAnnouncements
     LaunchedEffect(announcements, reference, error.isNotEmpty(), unobscured) {
-        val message = announcements.take(reference, error.isNotEmpty(), unobscured) ?: return@LaunchedEffect
+        val message = controller.takeUploadAnnouncement(unobscured) ?: return@LaunchedEffect
         @Suppress("DEPRECATION")
         view.announceForAccessibility(message)
     }
