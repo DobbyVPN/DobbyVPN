@@ -224,11 +224,11 @@ public struct DobbyRootView: View {
     private func profileTrayLimit(_ height: CGFloat) -> CGFloat {
         let usualLimit = trayHeight(height)
 #if os(iOS)
-        let needsRoomForUploadError = sizeCategory == .large && !usesCompactUploadNotices && !model.uploadError.isEmpty
+        let needsRoomForNotices = sizeCategory == .large && !usesCompactUploadNotices && !model.logEvents.isEmpty
             && logActionsHeight > 0 && uploadLayoutSpace.tray > 0 && uploadLayoutSpace.log > 0
-        if adjustsForUploadNotices || needsRoomForUploadError {
+        if adjustsForUploadNotices || needsRoomForNotices {
             return uploadLayoutSpace.profileLimit(usual: usualLimit, noticeHeight: logActionsHeight,
-                                                   minimumTray: pt(72), minimumLog: pt(60))
+                                                   minimumTray: pt(72), minimumLog: DobbyLogAreaHeight.minimumJournal)
         }
 #endif
         return usualLimit
@@ -236,18 +236,23 @@ public struct DobbyRootView: View {
 
 #if os(iOS)
     private var usesCompactUploadNotices: Bool {
-        sizeCategory == .large && verticalSizeClass == .compact &&
-            (model.uploadResult != nil || !model.uploadError.isEmpty)
+        verticalSizeClass == .compact && DobbyLogAreaHeight.hasNotices(for: model, usesQueue: sizeCategory == .large)
+    }
+
+    private var showsInlineClear: Bool {
+        showingLogMenu && sizeCategory == .large && verticalSizeClass != .compact
     }
 
     private var adjustsForUploadNotices: Bool {
-        sizeCategory.isAccessibilityCategory && (model.uploadResult != nil || !model.uploadError.isEmpty)
+        !usesCompactUploadNotices && sizeCategory.isAccessibilityCategory
+            && (model.uploadResult != nil || !model.uploadError.isEmpty)
             && logActionsHeight > 0 && uploadLayoutSpace.tray > 0 && uploadLayoutSpace.log > 0
     }
 
     private var showNoticeStartsFirst: Bool {
         adjustsForUploadNotices
-            && logActionsHeight > uploadLayoutSpace.noticeCapacity(minimumTray: pt(72), minimumLog: pt(60))
+            && logActionsHeight > uploadLayoutSpace.noticeCapacity(minimumTray: pt(72),
+                                                                   minimumLog: DobbyLogAreaHeight.minimumJournal)
     }
 #endif
 
@@ -438,50 +443,8 @@ public struct DobbyRootView: View {
         VStack(spacing: 0) {
             Rectangle().fill(Color.ink).frame(height: 1.5)
 #if os(iOS)
-            if showingLogMenu {
-                // Send over… and Upload are buttons under the log; the double-tap panel holds only Clear.
-                Button("Clear") { showingLogMenu = false; model.clearLogs() }
-                    .accessibilityIdentifier("logs.clear")
-                    .frame(maxWidth: .infinity)
-                    .padding()
-                    .background(Color.surface)
-            }
-            GeometryReader { geometry in
-                let noticeWidth = usesCompactUploadNotices ? geometry.size.width * 0.55 : 0
-                VStack(spacing: 0) {
-                    if !usesCompactUploadNotices {
-                        DobbyInlineUploadViewport {
-                            DobbyUploadNotices(model: model, copy: copyUploadReference, announce: announce,
-                                               showNoticeStartsFirst: showNoticeStartsFirst)
-                                .background(GeometryReader { content in
-                                    Color.clear.preference(key: LogActionsHeight.self, value: content.size.height)
-                                })
-                        }
-                        .frame(height: min(logActionsHeight, max(0, geometry.size.height - pt(60))))
-                        .accessibilityIdentifier("logs.actions.viewport")
-                        .onPreferenceChange(LogActionsHeight.self) { logActionsHeight = $0 }
-                    }
-                    DobbyLogView(entries: model.logEntries, clear: model.clearRevision,
-                                 footerClearance: sizeCategory == .large ? pt(8) + footerOffset : 0,
-                                 onTailExtensionChange: { logTailExtension = $0 },
-                                 onShowMenu: { showingLogMenu.toggle() }, onClear: model.clearLogs)
-                        .accessibilityIdentifier("Connection logs")
-                        .accessibilityFocused($logsFocused)
-                        .frame(minHeight: pt(60), maxHeight: .infinity)
-                        .padding(.bottom, sizeCategory == .large ? -logTailExtension : 0)
-                }
-                .padding(.leading, noticeWidth)
-                .overlay(alignment: .leading) {
-                    if usesCompactUploadNotices {
-                        DobbyCompactUploadViewport(model: model, copy: copyUploadReference, announce: announce)
-                            .frame(width: noticeWidth, height: geometry.size.height)
-                    }
-                }
-            }
-            .frame(minHeight: pt(60))
-            .background(GeometryReader { area in
-                Color.clear.preference(key: UploadLayoutSpaceKey.self, value: UploadLayoutSpace(log: area.size.height))
-            })
+            if showingLogMenu && !showsInlineClear { logClearButton }
+            iosLogArea(footerOffset: footerOffset)
 #else
             DobbyUploadNotices(model: model, copy: copyUploadReference, announce: announce)
             DobbyLogView(
@@ -760,6 +723,75 @@ extension DobbyRootView {
 #endif
     }
 }
+
+#if os(iOS)
+private extension DobbyRootView {
+    var logClearButton: some View {
+        // The double-tap panel holds only Clear.
+        Button("Clear") { showingLogMenu = false; model.clearLogs() }
+            .accessibilityIdentifier("logs.clear")
+            .frame(maxWidth: .infinity)
+            .padding()
+            .background(Color.surface)
+    }
+
+    func iosLogArea(footerOffset: CGFloat) -> some View {
+        GeometryReader { area in
+            iosLogViewport(size: area.size, footerOffset: footerOffset)
+        }
+        .frame(minHeight: DobbyLogAreaHeight.minimum(
+            for: model, usesQueue: sizeCategory == .large, compact: usesCompactUploadNotices, clear: showsInlineClear
+        ))
+        .background(GeometryReader { area in
+            Color.clear.preference(key: UploadLayoutSpaceKey.self, value: UploadLayoutSpace(log: area.size.height))
+        })
+    }
+
+    private func iosLogViewport(size: CGSize, footerOffset: CGFloat) -> some View {
+        let noticeWidth = usesCompactUploadNotices ? size.width * 0.55 : 0
+        return VStack(spacing: 0) {
+            if !usesCompactUploadNotices { inlineUploadNotices(areaHeight: size.height) }
+            iosJournal(footerOffset: footerOffset)
+        }
+        .padding(.leading, noticeWidth)
+        .overlay(alignment: .leading) {
+            if usesCompactUploadNotices {
+                DobbyCompactUploadViewport(model: model, copy: copyUploadReference, announce: announce)
+                    .frame(width: noticeWidth, height: size.height)
+            }
+        }
+    }
+
+    private func inlineUploadNotices(areaHeight: CGFloat) -> some View {
+        DobbyInlineUploadViewport(areaHeight: areaHeight, showsClear: showsInlineClear) {
+            VStack(spacing: 0) {
+                if showsInlineClear { logClearButton }
+                DobbyUploadNotices(model: model, copy: copyUploadReference, announce: announce,
+                                   showNoticeStartsFirst: showNoticeStartsFirst)
+            }
+            .background(GeometryReader { content in
+                Color.clear.preference(key: LogActionsHeight.self, value: content.size.height)
+            })
+            if sizeCategory != .large && model.showsDiagnosticStorageWarning {
+                DobbyDiagnosticStorageNotice(dismiss: model.dismissDiagnosticStorageWarning)
+            }
+        }
+        .accessibilityIdentifier("logs.actions.viewport")
+        .onPreferenceChange(LogActionsHeight.self) { logActionsHeight = $0 }
+    }
+
+    private func iosJournal(footerOffset: CGFloat) -> some View {
+        DobbyLogView(entries: model.logEntries, clear: model.clearRevision,
+                     footerClearance: sizeCategory == .large ? pt(8) + footerOffset : 0,
+                     onTailExtensionChange: { logTailExtension = $0 },
+                     onShowMenu: { showingLogMenu.toggle() }, onClear: model.clearLogs)
+            .accessibilityIdentifier("Connection logs")
+            .accessibilityFocused($logsFocused)
+            .frame(minHeight: DobbyLogAreaHeight.minimumJournal, maxHeight: .infinity)
+            .padding(.bottom, sizeCategory == .large ? -logTailExtension : 0)
+    }
+}
+#endif
 
 private struct PlainPasteButton: View {
     let action: () -> Void
