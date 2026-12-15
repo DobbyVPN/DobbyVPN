@@ -32,6 +32,12 @@ struct DobbySubscriptionField: UIViewRepresentable {
     let onChange: (String) -> Void
     @ScaledMetric private var fontSize: CGFloat = 15
 
+    init(source: String, focused: Binding<Bool>, onChange: @escaping (String) -> Void) {
+        self.source = source
+        _focused = focused
+        self.onChange = onChange
+    }
+
     final class Coordinator: NSObject, UITextFieldDelegate {
         var focused: Binding<Bool>
         var onChange: ((String) -> Void)?
