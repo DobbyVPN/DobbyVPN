@@ -6,6 +6,24 @@ import DobbyDiagnosticFiles
 import IOSIntegration
 #endif
 
+enum SubscriptionSourcePresentation {
+    static func masked(_ source: String) -> String {
+        guard !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
+        guard source.rangeOfCharacter(from: .controlCharacters) == nil,
+              source.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              let components = URLComponents(string: source),
+              components.scheme?.lowercased() == "https",
+              let host = components.host, !host.isEmpty,
+              host.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              !host.contains("\\"),
+              components.url != nil else { return "…" }
+        if let port = components.port, !(0...65535).contains(port) { return "…" }
+        let authority = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+        let port = components.port.flatMap { $0 == 443 ? nil : ":\($0)" } ?? ""
+        return "\(authority)\(port)/…"
+    }
+}
+
 private enum DobbySessionErrorOrigin: Equatable {
     case sourceSnapshot
     case other
