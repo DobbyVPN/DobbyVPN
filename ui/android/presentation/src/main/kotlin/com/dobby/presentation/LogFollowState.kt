@@ -14,6 +14,13 @@ class LogFollowState(initiallyFollowing: Boolean = true) {
         return followsLatest
     }
 
+    /** A resize ends a reading pause only when there is no scroll range left. */
+    fun viewportResized(hadScrollRange: Boolean, hasScrollRange: Boolean): Boolean {
+        if (followsLatest || !hadScrollRange || hasScrollRange) return false
+        resume()
+        return true
+    }
+
     fun resume() {
         followsLatest = true
     }

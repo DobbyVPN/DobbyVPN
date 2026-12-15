@@ -24,13 +24,15 @@ internal sealed class LogViewport(ScrollViewer scroll, StackPanel rows, MenuFlyo
     private double _pendingLogScrollOffset;
     private bool _pendingLogDownScroll;
     private bool _logDirectManipulation;
-    private bool _logScrollbarPointerDown;
+    private uint? _logScrollbarPointerId;
     private bool _pendingLogUpwardIntent;
     private long? _pendingTailQueue;
     private readonly LogPresentationState _logPresentation = new();
     private readonly Dictionary<LogRowKey, RichTextBlock> _rowCache = [];
     private LogRowKey[] _renderedKeys = [];
     private readonly record struct LogRowKey(string Id, string Raw);
+
+    private bool LogScrollGestureActive => _logDirectManipulation || _logScrollbarPointerId.HasValue;
 
     internal void Attach()
     {
@@ -70,9 +72,9 @@ internal sealed class LogViewport(ScrollViewer scroll, StackPanel rows, MenuFlyo
         }));
         Listen(UIElement.PointerPressedEvent, new PointerEventHandler((_, args) =>
         {
-            if (FindLogVerticalScrollBar(args.OriginalSource) is null) return;
-            _pendingLogDownScroll = false;
-            _logScrollbarPointerDown = true;
+            if (_logScrollbarPointerId.HasValue || FindLogVerticalScrollBar(args.OriginalSource) is null) return;
+            BeginLogScrollGesture();
+            _logScrollbarPointerId = args.Pointer.PointerId;
         }));
         Listen(UIElement.PointerReleasedEvent, new PointerEventHandler((_, args) => EndScrollbarInput(args)));
         Listen(UIElement.PointerCaptureLostEvent, new PointerEventHandler((_, args) => EndScrollbarInput(args)));
@@ -96,7 +98,8 @@ internal sealed class LogViewport(ScrollViewer scroll, StackPanel rows, MenuFlyo
         ++_logRevision;
         InvalidatePendingRender();
         _logDirectManipulation = false;
-        _logScrollbarPointerDown = false;
+        _logScrollbarPointerId = null;
+        _logPresentation.CancelScrollGesture();
         foreach (var (routedEvent, handler) in _inputHandlers)
             scroll.RemoveHandler(routedEvent, handler);
         _inputHandlers.Clear();
@@ -116,44 +119,63 @@ internal sealed class LogViewport(ScrollViewer scroll, StackPanel rows, MenuFlyo
         _pendingLogDownScroll = false;
     }
 
+    private void BeginLogScrollGesture()
+    {
+        _pendingLogDownScroll = false;
+        if (!LogScrollGestureActive)
+            _logPresentation.BeginScrollGesture(scroll.VerticalOffset, scroll.ScrollableHeight);
+    }
+
+    private void CompleteLogScrollGesture()
+    {
+        if (LogScrollGestureActive) return;
+        _logPresentation.CompleteScrollGesture();
+        if (!_logPresentation.FollowsTail) return;
+        RenderLogs();
+        QueueLogTailChangeView(_logRenderGeneration);
+    }
+
     private void EndScrollbarInput(PointerRoutedEventArgs args)
     {
-        if (FindLogVerticalScrollBar(args.OriginalSource) is null) return;
+        if (_logScrollbarPointerId != args.Pointer.PointerId) return;
         ObserveLogScrollPosition();
-        _logScrollbarPointerDown = false;
-        if (_logPresentation.FollowsTail) QueueLogTailChangeView(_logRenderGeneration);
+        _logScrollbarPointerId = null;
+        CompleteLogScrollGesture();
     }
 
     private void OnScrollSizeChanged(object? sender, SizeChangedEventArgs args)
     {
+        RebaseLogScrollGesture();
         if (_logPresentation.FollowsTail) QueueLogTailChangeView(_logRenderGeneration);
         else _pendingLogDownScroll = false;
     }
 
     private void OnRowsSizeChanged(object? sender, SizeChangedEventArgs args)
     {
+        RebaseLogScrollGesture();
         if (_logPresentation.FollowsTail && !_clearingLogs)
             QueueLogTailChangeView(_logRenderGeneration);
     }
 
     private void OnScrollDirectManipulationStarted(object? sender, object args)
     {
-        _pendingLogDownScroll = false;
+        BeginLogScrollGesture();
         _logDirectManipulation = true;
     }
 
     private void OnScrollDirectManipulationCompleted(object? sender, object args)
     {
+        if (!_logDirectManipulation) return;
         ObserveLogScrollPosition();
         _logDirectManipulation = false;
-        if (_logPresentation.FollowsTail) QueueLogTailChangeView(_logRenderGeneration);
+        CompleteLogScrollGesture();
     }
 
     private void OnScrollViewChanged(object? sender, ScrollViewerViewChangedEventArgs args)
     {
         ObserveLogScrollPosition(args.IsIntermediate);
-        if (!_updatingLogs && !_pendingTailQueue.HasValue && !_logDirectManipulation &&
-            !_logScrollbarPointerDown && _logPresentation.TryRequestSettledTailAlignment(
+        if (!_updatingLogs && !_pendingTailQueue.HasValue && !LogScrollGestureActive &&
+            _logPresentation.TryRequestSettledTailAlignment(
                 args.IsIntermediate, scroll.VerticalOffset, scroll.ScrollableHeight,
                 _logRenderGeneration))
             QueueLogTailChangeView(_logRenderGeneration);
@@ -161,6 +183,7 @@ internal sealed class LogViewport(ScrollViewer scroll, StackPanel rows, MenuFlyo
 
     private void RegisterLogDownScrollIntent()
     {
+        if (LogScrollGestureActive) return;
         var remainingRange = scroll.ScrollableHeight - scroll.VerticalOffset;
         if (remainingRange <= 0.5)
         {
@@ -203,8 +226,14 @@ internal sealed class LogViewport(ScrollViewer scroll, StackPanel rows, MenuFlyo
     private void ObserveLogScrollPosition(bool isIntermediate = false)
     {
         var currentOffset = scroll.VerticalOffset;
+        if (LogScrollGestureActive)
+        {
+            _logPresentation.ObserveScrollGesture(currentOffset, scroll.ScrollableHeight, layoutChanged: _updatingLogs);
+            CaptureLogScrollPosition();
+            return;
+        }
+
         var offsetDelta = currentOffset - _lastLogScrollOffset;
-        CaptureLogScrollPosition();
         if (Math.Abs(offsetDelta) <= 0.5)
         {
             if (!isIntermediate && !_updatingLogs && !_pendingTailQueue.HasValue)
@@ -212,30 +241,24 @@ internal sealed class LogViewport(ScrollViewer scroll, StackPanel rows, MenuFlyo
             return;
         }
 
-        var directManipulation = _logDirectManipulation;
-        var scrollbarInteraction = _logScrollbarPointerDown;
-        var directedInput = _pendingLogDownScroll && currentOffset - _pendingLogScrollOffset > 0.5;
-        if (!directManipulation && !scrollbarInteraction && !directedInput) return;
-
-        if (directManipulation || scrollbarInteraction)
-        {
-            _pendingLogDownScroll = false;
-            _logPresentation.ObserveUserScroll(IsLogScrollAtBottom(), offsetDelta < 0);
-        }
-        else
-        {
-            _logPresentation.ObserveDirectedDownScroll(IsLogScrollAtBottom());
-            if (!isIntermediate) _pendingLogDownScroll = false;
-        }
+        // Accumulate small trackpad deltas instead of discarding each fraction of a DIP.
+        CaptureLogScrollPosition();
+        if (!_pendingLogDownScroll || currentOffset - _pendingLogScrollOffset <= 0.5) return;
+        _logPresentation.ObserveDirectedDownScroll(LogPresentationState.AtTail(currentOffset, scroll.ScrollableHeight));
+        if (!isIntermediate) _pendingLogDownScroll = false;
         if (!_updatingLogs && _logPresentation.FollowsTail) RenderLogs();
+    }
+
+    private void RebaseLogScrollGesture()
+    {
+        if (LogScrollGestureActive)
+            _logPresentation.ObserveScrollGesture(scroll.VerticalOffset, scroll.ScrollableHeight, layoutChanged: true);
     }
 
     private void CaptureLogScrollPosition()
     {
         _lastLogScrollOffset = scroll.VerticalOffset;
     }
-
-    private bool IsLogScrollAtBottom() => scroll.VerticalOffset >= scroll.ScrollableHeight - 8;
 
     internal async Task<bool> ClearAsync(CancellationToken cancellationToken)
     {
@@ -320,6 +343,7 @@ internal sealed class LogViewport(ScrollViewer scroll, StackPanel rows, MenuFlyo
             }
             _renderedKeys = keys;
             CaptureLogScrollPosition();
+            RebaseLogScrollGesture();
         }
         catch (Exception renderError)
         {
@@ -335,6 +359,7 @@ internal sealed class LogViewport(ScrollViewer scroll, StackPanel rows, MenuFlyo
             if (!_attached || generation != _logRenderGeneration) return;
             _updatingLogs = false;
             CaptureLogScrollPosition();
+            RebaseLogScrollGesture();
             if (_logPresentation.FollowsTail)
             {
                 RenderLogs();
@@ -351,7 +376,14 @@ internal sealed class LogViewport(ScrollViewer scroll, StackPanel rows, MenuFlyo
         {
             IsTextSelectionEnabled = true, TextWrapping = TextWrapping.Wrap,
             FontFamily = (FontFamily)resources["Mono"], FontSize = 11, LineHeight = 16,
-            Foreground = (Brush)resources["Ink"], ContextFlyout = menu, SelectionFlyout = null,
+            Foreground = (Brush)resources["Ink"], ContextFlyout = null, SelectionFlyout = null,
+        };
+        // The menu belongs to the log area, not to a row: a row replaced while it is open must not close it.
+        text.ContextRequested += (_, args) =>
+        {
+            args.Handled = true;
+            menu.ShowAt(scroll, args.TryGetPosition(scroll, out var point)
+                ? new FlyoutShowOptions { Position = point } : new FlyoutShowOptions());
         };
         var paragraph = new Paragraph();
         var time = entry.Time?.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture) ?? entry.Timestamp;
@@ -372,7 +404,7 @@ internal sealed class LogViewport(ScrollViewer scroll, StackPanel rows, MenuFlyo
             if (!_attached) return;
             if (_pendingTailQueue == queueId) _pendingTailQueue = null;
             if (renderGeneration != _logRenderGeneration) return;
-            if (_clearingLogs || _updatingLogs || _logDirectManipulation || _logScrollbarPointerDown) return;
+            if (_clearingLogs || _updatingLogs || LogScrollGestureActive) return;
             if (_pendingLogUpwardIntent)
             {
                 _pendingLogUpwardIntent = false;

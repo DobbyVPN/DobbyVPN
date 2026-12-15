@@ -3,6 +3,8 @@ using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -33,5 +35,41 @@ internal static class LogUpload
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         if (response.StatusCode != HttpStatusCode.Created)
             throw new HttpRequestException($"Diagnostic upload failed with HTTP {(int)response.StatusCode}.");
+    }
+
+    internal readonly record struct Receipt(string Reference, string? Warning);
+
+    // Keep the file and JSON compatible with dobby-cli's latest upload display.
+    private sealed record LastLogUpload(
+        [property: JsonPropertyName("reference"), JsonRequired] string Reference,
+        [property: JsonPropertyName("provider"), JsonRequired] string Provider,
+        [property: JsonPropertyName("time"), JsonRequired] DateTimeOffset Time);
+
+    internal static async Task<Receipt> SaveReceiptAsync(string metadata, string reference, string provider,
+        DateTimeOffset time, Action<Exception> recordFailure, Action<Exception> recordCleanupFailure)
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(metadata)!);
+            // A unique name per write keeps concurrent uploads independent.
+            var staging = metadata + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                var latest = new LastLogUpload(reference, provider, time);
+                await File.WriteAllTextAsync(staging, JsonSerializer.Serialize(latest));
+                File.Move(staging, metadata, true);
+            }
+            finally
+            {
+                try { File.Delete(staging); }
+                catch (Exception error) { recordCleanupFailure(error); }
+            }
+            return new Receipt(reference, null);
+        }
+        catch (Exception error)
+        {
+            recordFailure(error);
+            return new Receipt(reference, "Logs were uploaded, but the latest upload number couldn't be saved.");
+        }
     }
 }

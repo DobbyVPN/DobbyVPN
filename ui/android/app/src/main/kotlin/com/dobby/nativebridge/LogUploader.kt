@@ -13,7 +13,7 @@ import javax.net.ssl.HttpsURLConnection
 import org.json.JSONObject
 
 /** One user-owned transfer; no redirects, retries, or provider lookup after preparation. */
-internal data class LogUploadResult(val reference: String)
+internal data class LogUploadResult(val reference: String, val cleanupError: String = "")
 
 internal class LogUploader(
     private val context: Context,
@@ -54,7 +54,8 @@ internal class LogUploader(
         val archive = File(dir, "${UUID.randomUUID()}.gz")
         var originalFailure: Throwable? = null
         var ownsArchive = false
-        var completed = false
+        val confirmed: String
+        var cleanupError = ""
         try {
             checkCancelled()
             if (!archive.createNewFile()) throw IOException("Upload archive already exists")
@@ -106,8 +107,7 @@ internal class LogUploader(
                 val status = http.responseCode
                 responseObserved(status)
                 if (status != HttpURLConnection.HTTP_CREATED) throw IOException("Log upload returned HTTP $status")
-                completed = true
-                return LogUploadResult(reference)
+                confirmed = reference
             } finally { deadline.cancel(false); timer.shutdownNow(); connection = null; http.disconnect() }
         } catch (failure: Throwable) {
             originalFailure = failure
@@ -117,8 +117,11 @@ internal class LogUploader(
                 if (ownsArchive && archive.exists() && !archive.delete()) throw IOException("Could not remove upload archive: ${archive.absolutePath}")
             } catch (cleanup: Throwable) {
                 NativeVpnBridge.recordDiagnostic(context, "logs.upload_cleanup_failed", "Upload archive cleanup failed", cleanup)
-                if (originalFailure != null) originalFailure.addSuppressed(cleanup) else if (!completed) throw cleanup
+                if (originalFailure != null) originalFailure.addSuppressed(cleanup)
+                else cleanupError = cleanup.message ?: cleanup.toString()
             }
         }
+        // A failed local cleanup cannot retract a confirmed 201.
+        return LogUploadResult(confirmed, cleanupError)
     }
 }

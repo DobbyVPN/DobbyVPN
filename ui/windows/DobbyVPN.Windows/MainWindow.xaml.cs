@@ -76,7 +76,6 @@ public sealed partial class MainWindow : Window
     private readonly DesktopControlClient _control = new(NativeDiagnostics.Current);
     private bool _exportingLogs;
     private CancellationTokenSource? _logUploadCancellation;
-    private string _lastLogReference = "";
 
     public MainWindow()
     {
@@ -123,6 +122,7 @@ public sealed partial class MainWindow : Window
         var commit = assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
             .FirstOrDefault(item => item.Key == "DobbySourceCommit")?.Value;
         _commit = commit ?? "N/A";
+        VersionText.Text = VersionLine;
         SourceEditor.TextChanged += (_, _) =>
         {
             if (_lifetime.IsClosing || _updatingSource || SourceEditor.Text == _programmaticSourceText) return;
@@ -152,6 +152,7 @@ public sealed partial class MainWindow : Window
         _windowActive = args.WindowActivationState != WindowActivationState.Deactivated;
         if (!_windowActive) ClearFocus();
         RenderSourceEditor();
+        AnnouncePendingUpload();
         EnqueueUiCallback(RefreshClipboard);
     }
 
@@ -170,6 +171,8 @@ public sealed partial class MainWindow : Window
         args.Cancel = true;
         if (!_lifetime.BeginClosing()) return;
         _failureLayoutTimer.Stop();
+        ResetCopy(UploadCopy);
+        ResetCopy(UploadErrorCopy);
         _diagnostics.RecordInfo("window.close-requested", "The Windows frontend began draining before close", new
         {
             process_id = Environment.ProcessId,
@@ -319,12 +322,8 @@ public sealed partial class MainWindow : Window
         AppWindow.Move(new PointInt32(area.X + (area.Width - AppWindow.Size.Width) / 2, area.Y + (area.Height - AppWindow.Size.Height) / 2));
     }
 
-    private void RecordAppStarted()
-    {
-        var commit = _commit == "N/A" ? "" : _commit[..Math.Min(8, _commit.Length)];
-        var line = string.Join(" · ", new[] { "app started", $"doBBYVPN {_version}", commit }.Where(part => part.Length > 0));
-        _diagnostics.RecordInfo("app.started", line, new { version = _version, commit = _commit });
-    }
+    private void RecordAppStarted() =>
+        _diagnostics.RecordInfo("app.started", "app started · " + VersionLine, new { version = _version, commit = _commit });
 
     private void ClearFocus()
     {
@@ -377,8 +376,7 @@ public sealed partial class MainWindow : Window
                 result.Profiles = previous.Profiles;
             }
             _snapshot = result;
-            UploadLogsItem.Visibility = result.LogsUploadAvailable ? Visibility.Visible : Visibility.Collapsed;
-            UploadLogsItem.IsEnabled = _logUploadCancellation is null;
+            SetUploadAvailable(result.LogsUploadAvailable);
             _diagnostics.Record(result.LastFailure is null ? "" : $"{result.LastFailure.Message} ({result.LastFailure.Code})", "backend.failure");
             if (!_subscriptionLoad.SourceDirty && SourceEditor.FocusState == FocusState.Unfocused &&
                 (!_sourceInitialized || string.Equals(NormalizeSource(_sourceText), _renderedSource, StringComparison.Ordinal)))
@@ -424,6 +422,7 @@ public sealed partial class MainWindow : Window
         catch (Exception error) when (!_lifetime.IsClosing)
         {
             _snapshot = null;
+            SetUploadAvailable(false);
             var failure = error is SessionProtocolMismatchException
                 ? SnapshotFailure.ProtocolMismatch
                 : SnapshotFailure.ServiceUnavailable;
@@ -744,45 +743,6 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private const double LogMinHeight = 120;
-
-    /// <summary>
-    /// The tray is as tall as on macOS (trayHeight in DobbyRootView.swift, whose points are these units): room for four
-    /// rows, less in a short window so that the log keeps a quarter of its height. The log's minimum comes first: when
-    /// the controls and the upload line leave less, the tray shrinks below its own, down to nothing, and its list
-    /// scrolls in what is left. A long address (IPv6) that wraps the public IP line takes its extra lines from the
-    /// log's minimum, not from the tray. Runs after every layout pass and writes only a changed height.
-    /// </summary>
-    private void SizeTray()
-    {
-        var height = Root.ActualHeight;
-        if (height <= 0) return;
-        var rowHeight = ProfileList.Children.OfType<FrameworkElement>().Select(row => row.ActualHeight).DefaultIfEmpty(0).Max();
-        var fourRows = 4 * Math.Max(rowHeight, 42) + 5 * 6;
-        var tray = Math.Max(Math.Min(height - 135 - height / 4, fourRows), 54);
-        var margins = ConnectionsTray.Margin.Top + ConnectionsTray.Margin.Bottom;
-        var wrapped = PublicIPPanel.Visibility == Visibility.Visible
-            ? Math.Max(PublicIPPanel.ActualHeight - PublicIPArrow.ActualHeight, 0)
-            : 0;
-        var logFloor = Math.Max(LogMinHeight - wrapped, 0);
-        if (Math.Abs(LogRow.MinHeight - logFloor) > 0.5) LogRow.MinHeight = logFloor;
-        var room = height - ControlsRow.ActualHeight - SeparatorRow.ActualHeight - UploadRow.ActualHeight - logFloor;
-        var wanted = Math.Max(Math.Min(tray + margins, room), 0);
-        if (Math.Abs(TrayRow.Height.Value - wanted) > 0.5) TrayRow.Height = new GridLength(wanted);
-    }
-
-    private double FailurePanelAvailableHeight =>
-        Math.Max(0, Root.ActualHeight - SeparatorRow.ActualHeight - UploadRow.ActualHeight - LogRow.MinHeight);
-
-    private void ConstrainActiveFailureDetails()
-    {
-        if (Root.ActualHeight <= 0 || ActiveFailurePanel.Visibility != Visibility.Visible) return;
-        var fixedControls = Math.Max(0, ConnectionControlsPanel.ActualHeight - ActiveFailureViewport.ActualHeight);
-        var wanted = Math.Min(160, Math.Max(0, FailurePanelAvailableHeight - fixedControls));
-        if (Math.Abs(ActiveFailureViewport.MaxHeight - wanted) > 0.5)
-            ActiveFailureViewport.MaxHeight = wanted;
-    }
-
     private readonly record struct FailureLayoutMeasurement(
         long Generation, string State, int FailureCharacterCount,
         double AvailableHeight, double PanelHeight, double DetailHeight, double ViewportHeight, double ScrollableHeight,
@@ -969,7 +929,11 @@ public sealed partial class MainWindow : Window
         var shown = ErrorShown;
         ErrorOverlay.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
         if (visible) KeepFocusInError();
-        else if (shown) ClearFocus();
+        else if (shown)
+        {
+            ClearFocus();
+            AnnouncePendingUpload();
+        }
     }
 
     private void KeepFocusInError()
@@ -1348,6 +1312,7 @@ public sealed partial class MainWindow : Window
             _pendingImport = null;
             if (result == ContentDialogResult.Primary && source is not null && !_lifetime.IsClosing)
                 ImportSubscription(source, SubscriptionInputKind.Import);
+            AnnouncePendingUpload();
         }
         catch (Exception error)
         {
@@ -1602,11 +1567,6 @@ public sealed partial class MainWindow : Window
         [JsonPropertyName("timeout_seconds")] public long TimeoutSeconds { get; init; }
     }
 
-    // Same file and JSON as dobby-cli (`<ui log>.upload`), so `dobby-cli logs` shows an upload made in the window.
-    private sealed record LastLogUpload(
-        [property: JsonPropertyName("reference"), JsonRequired] string Reference,
-        [property: JsonPropertyName("provider"), JsonRequired] string Provider,
-        [property: JsonPropertyName("time"), JsonRequired] DateTimeOffset Time);
     private static string LatestUploadPath => NativeDiagnostics.Current.UiPath + ".upload";
     private static string LogUploadDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DobbyVPN", "LogUploads");
     // Removes upload directories a closed window left behind. The number of an
@@ -1644,30 +1604,40 @@ public sealed partial class MainWindow : Window
     }
 
     private void UploadLogs_Click(object sender, RoutedEventArgs e) => StartWindowWork(UploadLogsAsync);
-    private void DismissUpload_Click(object sender, RoutedEventArgs e) => UploadStatusPanel.Visibility = Visibility.Collapsed;
-    private void CopyUpload_Click(object sender, RoutedEventArgs e)
+
+    private bool CanAnnounceUpload => _windowActive && !_lifetime.IsClosing && !ErrorShown && _pendingImport is null;
+
+    private static void AnnounceUpload(FrameworkElement element, string text) =>
+        FrameworkElementAutomationPeer.CreatePeerForElement(element)?.RaiseNotificationEvent(
+            AutomationNotificationKind.ActionCompleted, AutomationNotificationProcessing.MostRecent,
+            text, AutomationProperties.GetAutomationId(element));
+
+    private bool TryCopyUploadText(string text)
     {
-        if (_lastLogReference.Length == 0) return;
-        var package = new DataPackage();
-        package.SetText(_lastLogReference);
-        Clipboard.SetContent(package);
+        try
+        {
+            var package = new DataPackage();
+            package.SetText(text);
+            return Clipboard.SetContentWithOptions(package, new ClipboardContentOptions());
+        }
+        catch (Exception error)
+        {
+            RecordError(error.ToString());
+            return false;
+        }
     }
 
     private async Task UploadLogsAsync(CancellationToken cancellationToken)
     {
-        if (_logUploadCancellation is not null || _snapshot is not { LogsUploadAvailable: true } snapshot) return;
+        if (!_logUploadPresentation.CanStart || _logUploadCancellation is not null || _snapshot is not { } snapshot) return;
         using var upload = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _logUploadCancellation = upload;
-        UploadLogsItem.IsEnabled = false;
-        UploadLogsItem.Text = "Uploading logs…";
-        UploadStatusText.Text = "Uploading logs…";
-        UploadStatusPanel.Visibility = Visibility.Visible;
-        UploadCopyButton.Visibility = Visibility.Collapsed;
-        UploadDismissButton.Visibility = Visibility.Collapsed;
+        SetUploading(true);
+        string? failure = null;
         string? temporary = null;
         string? privateDirectory = null;
         FileStream? lease = null;
-        var confirmed = false;
+        string? confirmed = null;
         try
         {
             await _control.CallAsync<JsonElement>("FlushDiagnostics", new { }, upload.Token);
@@ -1690,42 +1660,35 @@ public sealed partial class MainWindow : Window
             upload.Token.ThrowIfCancellationRequested();
             // Preparation follows archive creation so it fences the exact bytes.
             var archiveBytes = new FileInfo(temporary).Length;
-            var prepared = await _control.CallAsync<LogUploadPreparation>("PrepareLogUpload",
-                new { session_id = snapshot.SessionId, digest = snapshot.Digest, archive_bytes = archiveBytes }, upload.Token);
-            upload.Token.ThrowIfCancellationRequested();
-            await LogUpload.PutAsync(temporary, prepared.Destination, prepared.Authorization, prepared.TimeoutSeconds, upload.Token);
-            confirmed = true;
-            _lastLogReference = prepared.Reference;
-            UploadStatusText.Text = "Uploaded: " + prepared.Reference;
-            UploadCopyButton.Visibility = Visibility.Visible;
-            UploadDismissButton.Visibility = Visibility.Visible;
-            FrameworkElementAutomationPeer.CreatePeerForElement(UploadStatusText)?.RaiseNotificationEvent(
-                AutomationNotificationKind.ActionCompleted, AutomationNotificationProcessing.MostRecent,
-                "Logs uploaded " + prepared.Reference, "logs.upload.result");
-            // dobby-cli shows the latest upload from this file; the window does not read it back.
-            var latest = new LastLogUpload(prepared.Reference, prepared.Provider, DateTimeOffset.UtcNow);
-            var metadata = LatestUploadPath;
-            Directory.CreateDirectory(Path.GetDirectoryName(metadata)!);
-            // A unique name per write: several windows (or dobby-cli) may save at the same time.
-            var staging = metadata + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            LogUploadPreparation prepared;
             try
             {
-                await File.WriteAllTextAsync(staging, JsonSerializer.Serialize(latest));
-                File.Move(staging, metadata, true);
+                prepared = await _control.CallAsync<LogUploadPreparation>("PrepareLogUpload",
+                    new { session_id = snapshot.SessionId, digest = snapshot.Digest, archive_bytes = archiveBytes }, upload.Token);
             }
-            finally
+            catch (BackendCommandException refusal)
             {
-                try { File.Delete(staging); }
-                catch (Exception error) { _diagnostics.Record(error.ToString(), "logs.upload.latest.cleanup"); }
+                // Only PrepareLogUpload supplies a user-facing refusal. Never display transport details.
+                failure = LogUploadPresentation.RefusalMessage(refusal.Code, refusal.UserMessage);
+                return;
             }
+            upload.Token.ThrowIfCancellationRequested();
+            await LogUpload.PutAsync(temporary, prepared.Destination, prepared.Authorization, prepared.TimeoutSeconds, upload.Token);
+            confirmed = prepared.Reference;
+            var receipt = await LogUpload.SaveReceiptAsync(LatestUploadPath, confirmed, prepared.Provider,
+                DateTimeOffset.UtcNow, error =>
+                {
+                    if (!_lifetime.IsClosing) RecordError(error.ToString());
+                },
+                error => _diagnostics.Record(error.ToString(), "logs.upload.latest.cleanup"));
+            confirmed = receipt.Reference;
+            failure = receipt.Warning;
         }
-        catch (OperationCanceledException) when (upload.IsCancellationRequested) { UploadStatusPanel.Visibility = Visibility.Collapsed; }
+        catch (OperationCanceledException) when (upload.IsCancellationRequested) { }
         catch (Exception error) when (!_lifetime.IsClosing)
         {
             RecordError(error.ToString());
-            _exportError = confirmed ? "Logs were uploaded, but the reference could not be saved." : "Logs could not be uploaded.";
-            if (!confirmed) UploadStatusPanel.Visibility = Visibility.Collapsed;
-            RenderError();
+            if (confirmed is null) failure = "Log upload didn't finish. Try again, or use Send over… to share them.";
         }
         finally
         {
@@ -1734,12 +1697,18 @@ public sealed partial class MainWindow : Window
                 lease?.Dispose();
                 if (privateDirectory is not null) Directory.Delete(privateDirectory, true);
             }
-            catch (Exception error) { _diagnostics.Record(error.ToString(), "logs.upload.cleanup"); }
+            catch (Exception error)
+            {
+                _diagnostics.Record(error.ToString(), "logs.upload.cleanup");
+                const string cleanup = "Could not remove the temporary log archive.";
+                failure = failure is null ? cleanup : failure + "\n" + cleanup;
+            }
             _logUploadCancellation = null;
             if (!_lifetime.IsClosing)
             {
-                UploadLogsItem.Text = "Upload logs";
-                UploadLogsItem.IsEnabled = true;
+                SetUploading(false);
+                if (confirmed is not null) ShowUploadResult(confirmed);
+                if (failure is not null) ShowUploadError(failure);
             }
         }
     }
@@ -1751,7 +1720,7 @@ public sealed partial class MainWindow : Window
         if (_lifetime.IsClosing || cancellationToken.IsCancellationRequested) return;
         if (_exportingLogs) return;
         _exportingLogs = true;
-        SendLogsItem.IsEnabled = false;
+        SetLogButtonEnabled(SendLogsButton, false);
         global::Windows.Foundation.IAsyncInfo? pickerOperation = null;
         try
         {
@@ -1801,7 +1770,7 @@ public sealed partial class MainWindow : Window
                 RecordSavePickerOperationState("await-finally", pickerOperation);
             _savePickerOperation = null;
             _exportingLogs = false;
-            if (!_lifetime.IsClosing) SendLogsItem.IsEnabled = true;
+            if (!_lifetime.IsClosing) SetLogButtonEnabled(SendLogsButton, true);
         }
     }
 }
