@@ -74,6 +74,7 @@ func dialWebsocketStream(ctx context.Context, stream transport.StreamDialer, add
 		}
 		return nil, fmt.Errorf("WebSocket stream upgrade response=%q: %w", responseStatus.status(), err)
 	}
+	recordOutlineWSSConnection(stream)
 	// Match the SDK's stream EOF behavior without a handler changing read state.
 	conn.SetCloseHandler(func(int, string) error { return nil })
 	return &websocketStreamConn{websocket: conn, wire: wire}, nil
