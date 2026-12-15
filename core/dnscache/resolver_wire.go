@@ -38,7 +38,7 @@ func resolveCapturedDNSServers(ctx context.Context, host string, servers []strin
 	if len(queryTypes) == 0 {
 		return nil, errors.New("physical network has no endpoint address family")
 	}
-	log.Debugf(Category, "captured DNS lookup network=%s host=%s record_types=%v", network, host, queryTypes)
+	log.Debugf(Category, "captured DNS lookup identity_hash=%s host=%s record_types=%v", resolverLogIdentity(network), host, queryTypes)
 	families := make(chan result, len(queryTypes))
 	for _, kind := range queryTypes {
 		go func(kind uint16) {
@@ -52,7 +52,7 @@ func resolveCapturedDNSServers(ctx context.Context, host string, servers []strin
 					defer queries.Done()
 					started := time.Now()
 					addresses, queryErr := queryCapturedDNSServer(familyContext, ascii, kind, server, dialer)
-					log.Debugf(Category, "captured DNS network=%s server=%s host=%s type=%d addresses=%v elapsed=%s err=%v", network, server, host, kind, addresses, time.Since(started), queryErr)
+					log.Debugf(Category, "captured DNS identity_hash=%s server=%s host=%s type=%d addresses=%v elapsed=%s err=%v", resolverLogIdentity(network), server, host, kind, addresses, time.Since(started), queryErr)
 					if queryErr != nil {
 						queryErr = fmt.Errorf("physical DNS %s type=%d host=%s: %w", server, kind, host, queryErr)
 					}

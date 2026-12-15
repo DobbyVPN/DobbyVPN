@@ -3,6 +3,8 @@ package dnscache
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -16,6 +18,15 @@ import (
 
 const Category = "DNSCache"
 const ServerResolveTimeout = 5 * time.Second
+
+// resolverLogIdentity keeps raw network fences out of diagnostics. Formatting
+// lazily avoids hashing identities when debug logging is disabled.
+type resolverLogIdentity string
+
+func (identity resolverLogIdentity) String() string {
+	digest := sha256.Sum256([]byte(identity))
+	return hex.EncodeToString(digest[:8])
+}
 
 // StaleAnswerLimit bounds how old a remembered server answer may be when it is
 // served because the physical network's DNS failed. It is the lower end of the
@@ -276,7 +287,7 @@ func (c *Cache) setResolverLocked(identity string, resolver Resolver) {
 	c.identity, c.resolver = identity, resolver
 	c.newRevisionLocked()
 	c.cancelRefreshesLocked()
-	log.Infof(Category, "underlying resolver changed network=%s revision=%d", identity, c.revision)
+	log.Infof(Category, "underlying resolver changed identity_hash=%s revision=%d", resolverLogIdentity(identity), c.revision)
 }
 
 // ResolveAddresses resolves any name through the physical network: a
@@ -409,7 +420,7 @@ func (c *Cache) lookup(ctx context.Context, resolve Resolver, identity, host str
 	if err == nil && len(addresses) == 0 {
 		err = errors.New("underlying resolver returned no addresses")
 	}
-	log.Debugf(Category, "underlying lookup network=%s revision=%d host=%s addresses=%v elapsed=%s err=%v", identity, revision, host, addresses, time.Since(started), err)
+	log.Debugf(Category, "underlying lookup identity_hash=%s revision=%d host=%s addresses=%v elapsed=%s err=%v", resolverLogIdentity(identity), revision, host, addresses, time.Since(started), err)
 	if err != nil {
 		if !failed && current == revision {
 			c.forget(host, revision)
