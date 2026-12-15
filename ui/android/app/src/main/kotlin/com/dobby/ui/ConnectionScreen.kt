@@ -1,6 +1,7 @@
 package com.dobby.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -37,6 +38,8 @@ import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -71,6 +74,9 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -140,7 +146,7 @@ private data class ProfileScrollRequest(
 )
 
 @Composable
-internal fun DobbyApp(controller: SessionController) {
+internal fun DobbyApp(controller: SessionController, controlsInsets: WindowInsets = WindowInsets.safeDrawing) {
     val focus = LocalFocusManager.current
     // A field left focused would bring the keyboard back when the app returns.
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { focus.clearFocus() }
@@ -168,7 +174,7 @@ internal fun DobbyApp(controller: SessionController) {
             var trayPx by remember { mutableStateOf(0) }
             val density = LocalDensity.current
             val controlsHeight = with(density) { (blockPx - trayPx).toDp() }
-            val topInset = with(density) { WindowInsets.safeDrawing.getTop(this).toDp() }
+            val topInset = with(density) { controlsInsets.getTop(this).toDp() }
             val budget = maxHeight - logFooterHeight
             // With the keyboard open on a landscape phone there is no room for all three; the field stays visible.
             val notices = controller.state.noticeHeight(maxWidth)
@@ -182,16 +188,18 @@ internal fun DobbyApp(controller: SessionController) {
             // With the IME open even one action row can lose its entire viewport.
             // Only then let the whole stack scroll, keeping a bounded area for Logs.
             val minimumStack = topInset + MinControlsRoom + LogRuleHeight + notices.actionRow + 1.dp + logFooterHeight
-            val stack = if (notices.minimum > 0.dp && maxHeight < minimumStack) {
-                Modifier.fillMaxSize().verticalScroll(rememberScrollState()).height(minimumStack)
+            val stackScroll = if (notices.minimum > 0.dp && maxHeight < minimumStack) rememberScrollState() else null
+            val stack = if (stackScroll != null) {
+                Modifier.fillMaxSize().verticalScroll(stackScroll).height(minimumStack)
             } else Modifier.fillMaxSize()
+            val controlsScroll = rememberScrollState()
             Column(stack) {
                 Column(
                     Modifier.heightIn(max = minOf(this@BoxWithConstraints.maxHeight * 3 / 4, topInset + controlsRoom))
-                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                        .windowInsetsPadding(controlsInsets.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                         .testTag("connection.controls")
                         .semantics { contentDescription = MainActivity.CONNECTION_CONTROLS_DESCRIPTION }
-                        .verticalScroll(rememberScrollState())
+                        .verticalScroll(controlsScroll)
                         // Measured inside the scroll, so this is the whole block, not the part on screen.
                         .onSizeChanged { blockPx = it.height }
                         .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
@@ -208,7 +216,8 @@ internal fun DobbyApp(controller: SessionController) {
                     Column {
                         MainActions(controller)
                         PublicIPLine(controller)
-                        Connections(controller, trayHeight, Modifier.onSizeChanged { trayPx = it.height })
+                        Connections(controller, trayHeight, controlsScroll, stackScroll,
+                            Modifier.onSizeChanged { trayPx = it.height })
                     }
                 }
                 Logs(controller, Modifier.weight(1f), notices, onFooterHeight = { logFooterHeight = it })
@@ -406,12 +415,17 @@ private fun StopButton(controller: SessionController, modifier: Modifier = Modif
 }
 
 @Composable
-private fun Connections(controller: SessionController, trayHeight: Dp, modifier: Modifier) {
+private fun Connections(
+    controller: SessionController, trayHeight: Dp, controlsScroll: ScrollState,
+    stackScroll: ScrollState?, modifier: Modifier,
+) {
     val session = controller.state.session
     val orphan = controller.orphanProfile
     // Keep the saveable position even while an empty/error placeholder replaces the list.
     val listState = rememberLazyListState()
     val dragged by listState.interactionSource.collectIsDraggedAsState()
+    val controlsDragged by controlsScroll.interactionSource.collectIsDraggedAsState()
+    val stackDragged = stackScroll?.interactionSource?.collectIsDraggedAsState()
     var foreground by remember { mutableStateOf(false) }
     var foregroundEpoch by remember { mutableStateOf(0) }
     var consumedRequest by remember { mutableStateOf<ProfileScrollRequest?>(null) }
@@ -448,16 +462,24 @@ private fun Connections(controller: SessionController, trayHeight: Dp, modifier:
         ProfileScrollRequest(foregroundEpoch, session.sessionId, session.digest)
     }
     val itemCount = session.profiles.size + if (orphan != null) 1 else 0
-    LaunchedEffect(foreground, request, session.profiles, orphanKey, targetKey, targetPosition, itemCount, dragged) {
+    val activeRequester = remember(targetKey) { BringIntoViewRequester() }
+    var activeRow by remember(targetKey) { mutableStateOf<LayoutCoordinates?>(null) }
+    val activeRowModifier = Modifier.bringIntoViewRequester(activeRequester)
+        .onGloballyPositioned { activeRow = it }
+    LaunchedEffect(foreground, request, session.profiles, orphanKey, targetKey, targetPosition,
+        itemCount, dragged, controlsDragged, stackDragged?.value,
+    ) {
+        fun scrolling() = dragged || controlsDragged || stackDragged?.value == true ||
+            listState.isScrollInProgress || controlsScroll.isScrollInProgress || stackScroll?.isScrollInProgress == true
         if (!foreground || targetKey == null || targetPosition < 0 || consumedRequest == request) {
             return@LaunchedEffect
         }
-        if (dragged || listState.isScrollInProgress) {
+        if (scrolling()) {
             consumedRequest = request
             return@LaunchedEffect
         }
         val layout = snapshotFlow {
-            if (dragged || listState.isScrollInProgress) null else listState.layoutInfo
+            if (scrolling()) null else listState.layoutInfo
         }.first { info ->
             info == null || info.totalItemsCount == itemCount &&
                 info.viewportEndOffset > info.viewportStartOffset &&
@@ -471,7 +493,7 @@ private fun Connections(controller: SessionController, trayHeight: Dp, modifier:
                     expected != null && item.key == expected
                 }
         }
-        if (layout == null || !foreground || dragged || listState.isScrollInProgress) {
+        if (layout == null || !foreground || scrolling()) {
             consumedRequest = request
             return@LaunchedEffect
         }
@@ -480,6 +502,14 @@ private fun Connections(controller: SessionController, trayHeight: Dp, modifier:
         val end = layout.viewportEndOffset - layout.afterContentPadding
         if (shown == null || shown.offset < start || shown.offset + shown.size > end) {
             listState.scrollToItem(targetPosition)
+        }
+        // The list may already show the whole row while the controls viewport clips it.
+        val (row, interrupted) = snapshotFlow { activeRow?.takeIf { it.isAttached } to scrolling() }
+            .first { (placed, scrolling) -> placed != null || scrolling }
+        if (!interrupted && foreground && !scrolling() && row?.isAttached == true &&
+            row.boundsInRoot().height < row.size.height - 0.5f
+        ) {
+            activeRequester.bringIntoView()
         }
         consumedRequest = request
     }
@@ -510,9 +540,12 @@ private fun Connections(controller: SessionController, trayHeight: Dp, modifier:
                 contentPadding = PaddingValues(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (orphan != null) item(key = orphanKey!!) { OrphanRow(controller, orphan) }
+                if (orphan != null) item(key = orphanKey!!) {
+                    OrphanRow(controller, orphan, if (orphanKey == targetKey) activeRowModifier else Modifier)
+                }
                 items(session.profiles, key = { "profile:${session.digest}:${it.index}" }) {
-                    ConnectionRow(controller, it, session.digest)
+                    val modifier = if ("profile:${session.digest}:${it.index}" == targetKey) activeRowModifier else Modifier
+                    ConnectionRow(controller, it, session.digest, modifier)
                 }
             }
         }
@@ -544,7 +577,7 @@ internal fun FailedSubscriptionTray(trayHeight: Dp, modifier: Modifier = Modifie
 }
 
 @Composable
-private fun ConnectionRow(controller: SessionController, profile: ProfileData, digest: String) {
+private fun ConnectionRow(controller: SessionController, profile: ProfileData, digest: String, modifier: Modifier) {
     val focus = LocalFocusManager.current
     val status = controller.profileStatus(profile.index)
     val title = controller.actionTitle(profile.index)
@@ -555,12 +588,12 @@ private fun ConnectionRow(controller: SessionController, profile: ProfileData, d
         action = if (title == "Disconnect") "Connected" else if (status == ProfileStatus.CONNECTING || title == "Stop") "Connecting…" else title,
         enabled = title != "Disconnect" && controller.canAct(profile.index),
         onClick = { focus.clearFocus(); controller.connectOrDisconnect(profile.index) },
-        modifier = Modifier.testTag("profile.$digest.index.${profile.index}.role.action"),
+        modifier = modifier.testTag("profile.$digest.index.${profile.index}.role.action"),
     )
 }
 
 @Composable
-private fun OrphanRow(controller: SessionController, profile: ProfileData) {
+private fun OrphanRow(controller: SessionController, profile: ProfileData, modifier: Modifier) {
     val focus = LocalFocusManager.current
     val status = controller.orphanStatus()
     ConnectionButton(
@@ -570,7 +603,7 @@ private fun OrphanRow(controller: SessionController, profile: ProfileData) {
         action = if (controller.mainActionTitle == "Disconnect") "Connected" else controller.mainActionTitle,
         enabled = controller.mainActionTitle != "Disconnect" && controller.mainActionEnabled,
         onClick = { focus.clearFocus(); controller.mainAction() },
-        modifier = Modifier.testTag("profile.active"),
+        modifier = modifier.testTag("profile.active"),
     )
 }
 
