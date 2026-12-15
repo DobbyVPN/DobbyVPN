@@ -9,15 +9,19 @@ import AppKit
 final class SubscriptionTextField: UITextField {
     var beforeFocus: (() -> Void)?
     var afterBlur: (() -> Void)?
+    private(set) var acquiringFocus = false
     override func becomeFirstResponder() -> Bool {
+        if acquiringFocus { return super.becomeFirstResponder() }
+        acquiringFocus = true
         beforeFocus?()
         let accepted = super.becomeFirstResponder()
-        if !accepted { afterBlur?() }
+        acquiringFocus = false
+        if !isFirstResponder { afterBlur?() }
         return accepted
     }
     override func resignFirstResponder() -> Bool {
         let accepted = super.resignFirstResponder()
-        if accepted { afterBlur?() }
+        if !isFirstResponder && !acquiringFocus { afterBlur?() }
         return accepted
     }
 }
@@ -26,6 +30,7 @@ struct DobbySubscriptionField: UIViewRepresentable {
     let source: String
     @Binding var focused: Bool
     let onChange: (String) -> Void
+    @ScaledMetric private var fontSize: CGFloat = 15
 
     final class Coordinator: NSObject, UITextFieldDelegate {
         var focused: Binding<Bool>
@@ -52,7 +57,6 @@ struct DobbySubscriptionField: UIViewRepresentable {
             onChange?(value)
         }
         func textFieldDidBeginEditing(_ field: UITextField) {
-            render(field, editing: true)
             if !updating { focused.wrappedValue = true }
         }
         func textFieldDidEndEditing(_ field: UITextField) {
@@ -72,8 +76,7 @@ struct DobbySubscriptionField: UIViewRepresentable {
         field.autocapitalizationType = .none
         field.autocorrectionType = .no
         field.returnKeyType = .done
-        field.font = UIFontMetrics.default.scaledFont(for: .systemFont(ofSize: 15))
-        field.adjustsFontForContentSizeCategory = true
+        field.font = .systemFont(ofSize: fontSize)
         field.textColor = UIColor(Color.ink)
         field.borderStyle = .none
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -94,9 +97,13 @@ struct DobbySubscriptionField: UIViewRepresentable {
         coordinator.onChange = onChange
         coordinator.raw = source
         coordinator.updating = true
-        if focused && !field.isFirstResponder { field.becomeFirstResponder() }
-        if !focused && field.isFirstResponder { field.resignFirstResponder() }
-        coordinator.render(field, editing: field.isFirstResponder)
+        if field.font?.pointSize != fontSize { field.font = .systemFont(ofSize: fontSize) }
+        // Revealing text can reenter layout before UIKit finishes acquiring the responder.
+        if !field.acquiringFocus {
+            if focused && !field.isFirstResponder { field.becomeFirstResponder() }
+            if !focused && field.isFirstResponder { field.resignFirstResponder() }
+        }
+        coordinator.render(field, editing: field.isFirstResponder || field.acquiringFocus)
         coordinator.updating = false
     }
     static func dismantleUIView(_ field: SubscriptionTextField, coordinator: Coordinator) {
