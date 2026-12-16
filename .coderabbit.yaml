@@ -19,6 +19,16 @@ reviews:
       instructions: >
         Review Go behavior, concurrency, resource cleanup, errors, and platform
         boundaries. Check relevant tests without inventing undocumented gates.
+        Verify attempt generation, network generation, and restore epoch fencing;
+        Stop must cancel pending work and take priority over retries and switches.
+        Check local IPC caller authorization, write-time redaction, and the
+        timeout and memory budgets documented in DobbyVPN/Specs TDD.md.
+
+    - path: "ui/**"
+      instructions: >
+        Treat protocol configuration parsing, retry/backoff loops, and unredacted
+        URL handling as blocking architectural violations. Go owns business and
+        session policy; Windows, Apple, Android, and Linux shells stay thin.
 
     - path: "ui/android/app/**/*.kt"
       instructions: >
@@ -39,6 +49,48 @@ reviews:
       instructions: >
         Check that instructions match the implementation and link to the
         document that owns each rule. Avoid duplicated policy text.
+
+    - path: "core/go.mod"
+      instructions: >
+        Require BSL 1.1 compatibility review and check THIRD_PARTY_NOTICES and
+        LICENSES for corresponding updates, or a reasoned
+        Third-Party-Notices: unchanged (reason) exception.
+
+    - path: "global.json"
+      instructions: >
+        Require BSL 1.1 compatibility review and check THIRD_PARTY_NOTICES and
+        LICENSES for corresponding updates, or a reasoned
+        Third-Party-Notices: unchanged (reason) exception.
+
+    - path: "ui/android/**/*.gradle*"
+      instructions: >
+        Require BSL 1.1 compatibility review and check THIRD_PARTY_NOTICES and
+        LICENSES for corresponding updates, or a reasoned
+        Third-Party-Notices: unchanged (reason) exception.
+
+    - path: "ui/android/**/libs.versions.toml"
+      instructions: >
+        Require BSL 1.1 compatibility review and check THIRD_PARTY_NOTICES and
+        LICENSES for corresponding updates, or a reasoned
+        Third-Party-Notices: unchanged (reason) exception.
+
+    - path: "ui/apple/**/*.xcodeproj/**"
+      instructions: >
+        Require BSL 1.1 compatibility review and check THIRD_PARTY_NOTICES and
+        LICENSES for corresponding updates, or a reasoned
+        Third-Party-Notices: unchanged (reason) exception.
+
+    - path: "LICENSES/**"
+      instructions: >
+        Require BSL 1.1 compatibility review and check THIRD_PARTY_NOTICES and
+        LICENSES for corresponding updates, or a reasoned
+        Third-Party-Notices: unchanged (reason) exception.
+
+    - path: "THIRD_PARTY_NOTICES"
+      instructions: >
+        Require BSL 1.1 compatibility review and check THIRD_PARTY_NOTICES and
+        LICENSES for corresponding updates, or a reasoned
+        Third-Party-Notices: unchanged (reason) exception.
 
 chat:
   auto_reply: true
