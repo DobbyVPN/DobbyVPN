@@ -2,6 +2,7 @@ package sessionapi
 
 import (
 	"errors"
+	"fmt"
 
 	mierudbby "github.com/DobbyVPN/mieru-dbby"
 
@@ -14,7 +15,7 @@ func normalizeMieruProfile(block map[string]any) (*protocol.MieruConfig, error) 
 		switch key {
 		case fieldDescription, fieldServer, fieldPort, fieldUsername, fieldPassword, fieldTransport:
 		default:
-			return nil, invalidField(key, "is not supported")
+			return nil, invalidField(fmt.Sprintf("%q", truncateRunes(key, maxDescriptionInError)), "is not supported")
 		}
 	}
 	server, err := mieruStringField(block, fieldServer)

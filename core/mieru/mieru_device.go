@@ -3,7 +3,11 @@ package mieru
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
+	"sync"
+	"syscall"
+	"time"
 
 	mierudbby "github.com/DobbyVPN/mieru-dbby"
 	"github.com/DobbyVPN/mieru-dbby/localsocks"
@@ -26,6 +30,53 @@ type MieruDevice struct {
 	closeErr       error
 }
 
+// Each attempt reports at most one warning per operation every five seconds.
+// Hooks and asynchronous bridge callbacks may run concurrently.
+func newFailureLogger() func(string, error) {
+	var mu sync.Mutex
+	last := make(map[string]time.Time)
+	return func(op string, err error) {
+		if err == nil || errors.Is(err, context.Canceled) {
+			return
+		}
+		mu.Lock()
+		now := time.Now()
+		if now.Sub(last[op]) < 5*time.Second {
+			mu.Unlock()
+			return
+		}
+		last[op] = now
+		mu.Unlock()
+		log.Warnf("mieru", "Mieru %s failed: %s", op, failureReason(op, err))
+	}
+}
+
+// Never format arbitrary library or transport-hook errors: they can contain
+// credentials or subscription URLs. Report only known, credential-free reasons.
+func failureReason(op string, err error) string {
+	var dnsErr *net.DNSError
+	var netErr net.Error
+	var errno syscall.Errno
+	switch {
+	case op == "resolve", errors.As(err, &dnsErr):
+		return "dns resolution failed"
+	case errors.Is(err, protected_dialer.ErrSocketProtectionUnavailable):
+		return "socket protection denied"
+	case errors.Is(err, mierudbby.ErrCapacity):
+		return "connection or session capacity exceeded"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &netErr) && netErr.Timeout():
+		return "transport or handshake deadline exceeded"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "remote closed the connection before exchange completed"
+	case errors.Is(err, mierudbby.ErrClosed), errors.Is(err, net.ErrClosed):
+		return "connection closed"
+	case errors.As(err, &errno):
+		return errno.Error()
+	default:
+		return "unclassified transport failure"
+	}
+}
+
 func NewMieruDevice(ctx context.Context, accepted *protocol.MieruConfig, cache *dnscache.Cache) (*MieruDevice, error) {
 	if accepted == nil {
 		return nil, errors.New("mieru configuration is required")
@@ -42,16 +93,22 @@ func NewMieruDevice(ctx context.Context, accepted *protocol.MieruConfig, cache *
 		cancel()
 		return nil, err
 	}
+	warn := newFailureLogger()
 	config.Transport = mierudbby.Transport{
 		Dialer: func(ctx context.Context, network, address string) (net.Conn, error) {
-			return protected_dialer.DialContextWithProtect(protected_dialer.WithServerEndpoint(ctx), cache, network, address)
+			conn, dialErr := protected_dialer.DialContextWithProtect(protected_dialer.WithServerEndpoint(ctx), cache, network, address)
+			warn("carrier_dial", dialErr)
+			return conn, dialErr
 		},
 		PacketDialer: func(ctx context.Context, network, address string) (net.PacketConn, error) {
-			return protected_dialer.DialUDPWithProtect(protected_dialer.WithServerEndpoint(ctx), cache, network, address)
+			conn, dialErr := protected_dialer.DialUDPWithProtect(protected_dialer.WithServerEndpoint(ctx), cache, network, address)
+			warn("carrier_packet_dial", dialErr)
+			return conn, dialErr
 		},
 		Resolver: func(ctx context.Context, host string) ([]net.IP, error) {
 			addresses, resolveErr := cache.ResolveServerAddresses(ctx, host)
 			if resolveErr != nil {
+				warn("resolve", resolveErr)
 				return nil, resolveErr
 			}
 			ips := make([]net.IP, len(addresses))
@@ -66,15 +123,13 @@ func NewMieruDevice(ctx context.Context, accepted *protocol.MieruConfig, cache *
 		cancel()
 		return nil, err
 	}
-	if _, err = client.UpstreamIPsContext(attemptCtx); err != nil {
-		cancel()
-		return nil, errors.Join(err, client.Close())
-	}
 	bridge, err := localsocks.New(attemptCtx, client, localsocks.Options{
 		ListenAddress:  "127.0.0.1:0",
 		Authentication: "password",
 		Username:       auth.GenerateRandomAuth(),
 		Password:       auth.GenerateRandomAuth(),
+		MaxConnections: 1024,
+		OnError:        warn,
 	})
 	if err != nil {
 		cancel()
@@ -92,7 +147,7 @@ func NewMieruDevice(ctx context.Context, accepted *protocol.MieruConfig, cache *
 func (d *MieruDevice) supervise() {
 	defer close(d.supervisorDone)
 	if err := d.bridge.Wait(); err != nil {
-		log.Errorf("mieru", "Mieru bridge failed: %v", err)
+		log.Errorf("mieru", "Mieru bridge failed: %s", failureReason("bridge", err))
 	}
 	d.cancel()
 }
@@ -125,13 +180,6 @@ func (d *MieruDevice) WaitReady(ctx context.Context) error {
 		return errors.New("mieru device is not initialized")
 	}
 	return d.bridge.WaitReady(ctx)
-}
-
-func (d *MieruDevice) UpstreamIPs() []net.IP {
-	if d == nil {
-		return nil
-	}
-	return d.client.UpstreamIPs()
 }
 
 func (d *MieruDevice) Close() error {

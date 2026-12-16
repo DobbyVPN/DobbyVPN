@@ -291,6 +291,11 @@ mode and requires a compatible peer; it is not compatible with upstream legacy
 UDP payloads and never automatically downgrades. Unsafe legacy mode, share-link
 imports, and engine tuning fields are not supported.
 
+Mieru permits up to 1024 concurrent local connections and remote sessions per
+attempt. Failures produce credential-free warnings, limited to one per operation
+every five seconds. Server sockets use the shared protected dialer; Mieru adds no
+server-IP routing bypass.
+
 **Subscription compatibility:** Clients without Mieru support reject an entire
 subscription containing `[[Mieru]]`, even when the selected profile uses Outline,
 Xray, or TrustTunnel. This applies to online loads and saved-inventory inspection
