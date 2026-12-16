@@ -159,7 +159,8 @@ An inconclusive check does not disable IPv6; the existing capability retry polic
 still applies.
 Stopping an Outline WebSocket connection interrupts pending stream and packet I/O,
 including on an unresponsive TLS peer. Full closure allows 100 ms for normal
-WebSocket/TLS shutdown before closing the underlying socket. Automatic Pong
+WebSocket/TLS shutdown before closing the underlying socket, including after
+a stream write-half close. Automatic Pong
 responses retain their own deadline even when an application's write deadline
 has expired; application writes keep their original deadline.
 Outline records `Outline WSS connected` at INFO after each successful WebSocket

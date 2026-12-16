@@ -163,7 +163,9 @@ func (w *packetWebsocketWire) closeWrite() error {
 }
 
 func (w *packetWebsocketWire) closeWebsocket(conn *websocket.Conn) error {
-	deadline := w.beginClose(time.Now().Add(websocketCloseTimeout))
+	deadline := time.Now().Add(websocketCloseTimeout)
+	// A completed half-close must not consume the final TLS shutdown grace.
+	w.beginClose(deadline)
 	_ = w.SetReadDeadline(time.Now())
 	// TLS Close replaces write deadlines with its own five-second close_notify
 	// budget. Abort below TLS so both that write and active I/O remain bounded.
