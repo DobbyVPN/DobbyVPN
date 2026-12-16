@@ -9,10 +9,12 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from urllib.request import Request, urlopen
 
 
 ROOT = Path(__file__).resolve().parents[2]
 GIT_TIMEOUT_SECONDS = 10
+API_TIMEOUT_SECONDS = 15
 MANIFEST_PATTERNS = (
     re.compile(r"ui/android/(?:[^/]+/)*[^/]+\.gradle[^/]*"),
     re.compile(r"ui/android/(?:[^/]+/)*libs\.versions\.toml"),
@@ -23,7 +25,7 @@ EXCEPTION_LINE = re.compile(r"[ \t]*Third-Party-Notices: unchanged \(([^\r\n]*)\
 
 
 class NoticeCheckError(RuntimeError):
-    """The event or Git history could not be checked safely."""
+    """The event, live metadata or Git history could not be checked safely."""
 
 
 class _ArgumentParser(argparse.ArgumentParser):
@@ -143,14 +145,43 @@ def check_dependency_notices(repository: Path, *, base_sha: str, pr_body: str) -
     return manifests
 
 
-def _pr_body(event_path: Path) -> str:
+def _pr_body(event_path: Path, token: str) -> str:
     try:
         event = json.loads(event_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError) as error:
         raise NoticeCheckError("could not read pull-request event JSON") from error
     if not isinstance(event, dict) or not isinstance(event.get("pull_request"), dict):
         raise NoticeCheckError("event must contain a pull_request object")
-    body = event["pull_request"].get("body")
+    repository_record = event.get("repository")
+    repository = repository_record.get("full_name") if isinstance(repository_record, dict) else None
+    if (
+        not isinstance(repository, str)
+        or re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) is None
+        or any(part in {".", ".."} for part in repository.split("/"))
+    ):
+        raise NoticeCheckError("event must contain a valid repository full_name")
+    number = event["pull_request"].get("number")
+    if not isinstance(number, int) or isinstance(number, bool) or number < 1:
+        raise NoticeCheckError("pull-request number must be a positive integer")
+    if not token.strip():
+        raise NoticeCheckError("GitHub token is missing")
+    try:
+        request = Request(
+            f"https://api.github.com/repos/{repository}/pulls/{number}",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {token}",
+                "User-Agent": "DobbyVPN-CI-dependency-notices",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+        )
+        with urlopen(request, timeout=API_TIMEOUT_SECONDS) as response:
+            metadata = json.loads(response.read())
+    except (OSError, UnicodeError, ValueError) as error:
+        raise NoticeCheckError("could not read current pull-request metadata") from error
+    if not isinstance(metadata, dict) or "body" not in metadata:
+        raise NoticeCheckError("current pull-request metadata must contain a body field")
+    body = metadata["body"]
     if body is None:
         return ""
     if not isinstance(body, str):
@@ -165,7 +196,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repository", type=Path, default=ROOT)
     try:
         args = parser.parse_args(argv)
-        body = _pr_body(args.event_path)
+        body = _pr_body(args.event_path, os.environ.get("GITHUB_TOKEN", ""))
         manifests = check_dependency_notices(args.repository, base_sha=args.base_sha, pr_body=body)
     except NoticeCheckError as error:
         print(f"[dependency-notices] ERROR: {error}", file=sys.stderr)
