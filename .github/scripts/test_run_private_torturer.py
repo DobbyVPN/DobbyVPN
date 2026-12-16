@@ -1,6 +1,6 @@
 """Exercise the private launcher boundary with real child processes and Git checkouts."""
 import base64
-from contextlib import contextmanager, redirect_stdout, redirect_stderr
+from contextlib import redirect_stdout, redirect_stderr
 import hashlib
 import importlib.util
 import io
@@ -52,13 +52,10 @@ class LauncherFixture(unittest.TestCase):
         for key in ("GITHUB_EVENT_NAME", "GITHUB_REF"):
             self.environment.pop(key, None)
 
-    def invoke(self, script, *, environment=None, timeout=15, label="python-tests", diagnostics=None,
-               expect_public_warning=False):
+    def invoke(self, script, *, environment=None, timeout=15, label="python-tests"):
         stdout, stderr = io.StringIO(), io.StringIO()
         arguments = ["--product-root", str(self.product), "--torturer-root", str(self.private),
                      "--label", label, "--timeout-seconds", str(timeout)]
-        if diagnostics is not None:
-            arguments.extend(["--diagnostics-dir", str(diagnostics)])
         with patch.dict(os.environ, self.environment if environment is None else environment, clear=True), redirect_stdout(stdout), redirect_stderr(stderr):
             code = launcher.main([*arguments, "--", sys.executable, "-c", script])
         self.assertEqual(stderr.getvalue(), "")
@@ -66,12 +63,9 @@ class LauncherFixture(unittest.TestCase):
         lines = stdout.getvalue().splitlines()
         self.assertRegex(lines[0], r"^::stop-commands::[0-9a-f]{64}$")
         self.assertEqual(lines[-1], "::" + lines[0].split("::")[-1] + "::")
-        warning = f"[torturer] {label}: public diagnostics unavailable"
-        self.assertEqual(lines.count(warning), int(expect_public_warning))
         if code == 0 or label not in getattr(launcher, "PUBLIC_DETAIL_LABELS", ()):
-            # Hosted labels and passing checks keep exactly the fixed contract,
-            # plus the one fixed warning only when explicitly injected.
-            self.assertEqual(len(lines), 4 if expect_public_warning else 3)
+            # Hosted labels and passing checks keep exactly the fixed contract.
+            self.assertEqual(len(lines), 3)
         for line in lines[1:-1]:
             # A fixed prefix keeps captured text from starting a workflow command.
             self.assertTrue(line.startswith("[torturer] "), line)
@@ -82,7 +76,6 @@ class LauncherFixture(unittest.TestCase):
 class PrivateLauncherTests(LauncherFixture):
 
     def test_bundle_retains_complete_output_and_each_candidate_invocation(self):
-        directory = self.runner / "torturer-mini-public"
         # Larger than the status parser's tail, with non-UTF8 bytes, both
         # streams, and an exception chain/notes that must remain private.
         payload = b"stdout-start\x00\xff\n" + b"x" * (256 * 1024) + b"\nstdout-end\n"
@@ -99,19 +92,14 @@ except ValueError as cause:
         # Device preparation and cleanup share a label; neither may overwrite
         # earlier output. A successful preparation also needs retaining.
         outcomes = [
-            self.invoke("print('prepare evidence')", label="candidate", diagnostics=directory),
-            self.invoke(script, label="mini", diagnostics=directory),
+            self.invoke("print('prepare evidence')", label="candidate"),
+            self.invoke(script, label="mini"),
             self.invoke("print('cleanup evidence'); raise SystemExit(7)",
-                        label="candidate", diagnostics=directory),
+                        label="candidate"),
         ]
         self.assertEqual([code for code, _ in outcomes], [0, 1, 7])
         logs = list(self.runner.glob("torturer-logs-*/raw.log"))
-        summaries = list(directory.glob("launcher-*/status.txt"))
         self.assertEqual(len(logs), 3)
-        self.assertEqual(len(summaries), 3)
-        self.assertFalse(list(directory.rglob("raw.log")))
-        self.assertCountEqual([path.read_text() for path in summaries],
-                              [output.splitlines()[-2] + "\n" for _, output in outcomes])
         data, = [log.read_bytes() for log in logs if log.read_bytes().startswith(payload)]
         for expected in (b"stderr-evidence", b"original failure", b"process-loss failure",
                          b"direct cause", b'routing_observation={"verified": false', b"probe error"):
@@ -119,30 +107,22 @@ except ValueError as cause:
         candidates = [log.read_text() for log in logs if log.read_bytes() != data]
         self.assertCountEqual(candidates, ["prepare evidence\n", "cleanup evidence\n"])
         if os.name != "nt":
-            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
-            for path in logs + summaries:
+            for path in logs:
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
                 self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
 
     def test_bundle_contains_partial_output_after_timeout(self):
-        directory = self.runner / "torturer-mini-public"
         code, output = self.invoke("import os,time; os.write(2, b'before timeout\\n'); time.sleep(30)",
-                                   label="mini", diagnostics=directory, timeout=1)
+                                   label="mini", timeout=1)
         self.assertEqual(code, 124)
         self.assertIn("reason=COMMAND_TIMEOUT", output)
         log, = self.runner.glob("torturer-logs-*/raw.log")
         self.assertEqual(log.read_bytes(), b"before timeout\n")
-        summary, = directory.glob("launcher-mini-*/status.txt")
-        self.assertEqual(summary.read_text(), output.splitlines()[-2] + "\n")
-        self.assertFalse(list(directory.rglob("raw.log")))
 
     def test_bundle_child_environment_dump_has_no_workflow_credentials(self):
-        directory = self.runner / "torturer-mini-public"
         for label in ("candidate", "cli", "mini"):
             self.assertEqual(self.invoke("import os,json; print(json.dumps(dict(os.environ)))",
-                                         label=label, diagnostics=directory)[0], 0)
-        self.assertEqual(len(list(directory.glob("launcher-*/status.txt"))), 3)
-        self.assertFalse(list(directory.rglob("raw.log")))
+                                         label=label)[0], 0)
         logs = list(self.runner.glob("torturer-logs-*/raw.log"))
         self.assertEqual(len(logs), 3)
         for log in logs:
@@ -152,25 +132,7 @@ except ValueError as cause:
                 self.assertTrue(credential not in data, f"credential environment key leaked: {credential}")
             self.assertTrue(SYNTHETIC not in data.values(), "synthetic credential value leaked")
 
-    def test_bundle_rejects_credential_bearing_labels_and_paths_outside_runner_temp(self):
-        marker = self.root / "executed"
-        cases = [
-            ("hetzner-fetch", self.runner / "torturer-mini-public", self.environment),
-            ("mini", self.root / "outside", self.environment),
-            ("mini", self.runner, self.environment),
-            ("mini", self.product / "public", {**self.environment, "RUNNER_TEMP": str(self.root)}),
-        ]
-        for label, directory, environment in cases:
-            with self.subTest(label=label, directory=directory):
-                self.assertEqual(self.invoke(f"from pathlib import Path; Path({str(marker)!r}).touch()",
-                                             label=label, diagnostics=directory, environment=environment)[0], 2)
-                self.assertFalse(marker.exists())
-                if directory != self.runner:
-                    self.assertFalse(directory.exists())
-        self.assertFalse(list(self.runner.glob("torturer-logs-*")))
-
-    def test_public_summaries_exclude_raw_sentinels(self):
-        directory = self.runner / "torturer-cli-public"
+    def test_public_console_excludes_raw_sentinels(self):
         secrets = ("RAW_LAUNCHER_SENTINEL_286", "PROFILE_SECRET_286",
                    "https://synthetic-user:synthetic-password@example.invalid/profile",
                    "::error::RAW_WORKFLOW_SENTINEL_286", "FORGED_PRIVATE_IDENTIFIER_286")
@@ -198,17 +160,11 @@ except ValueError as cause:
     error.add_note('::error::RAW_WORKFLOW_SENTINEL_286')
     raise error from cause
 '''
-        outcomes = [self.invoke(script, label=label, diagnostics=directory)
+        outcomes = [self.invoke(script, label=label)
                     for label in ("candidate", "cli", "mini")]
         self.assertEqual([code for code, _ in outcomes], [1, 1, 1])
         logs = list(self.runner.glob("torturer-logs-*/raw.log"))
-        summaries = list(directory.glob("launcher-*/status.txt"))
         self.assertEqual(len(logs), 3)
-        self.assertEqual(len(summaries), 3)
-        self.assertFalse(list(directory.rglob("raw.log")))
-        self.assertFalse(list(directory.rglob("status.tmp")))
-        self.assertCountEqual([path.read_bytes() for path in summaries],
-                              [(output.splitlines()[-2] + "\n").encode() for _, output in outcomes])
         for log in logs:
             raw = log.read_bytes()
             self.assertTrue(raw.startswith(payload))
@@ -216,7 +172,7 @@ except ValueError as cause:
             self.assertIn(b"ValueError: PROFILE_SECRET_286", raw)
             self.assertIn(b"RuntimeError: RAW_LAUNCHER_SENTINEL_286", raw)
             self.assertTrue(raw.endswith(b"::error::RAW_WORKFLOW_SENTINEL_286\n"))
-        for data in [output for _, output in outcomes] + [path.read_text() for path in summaries]:
+        for data in [output for _, output in outcomes]:
             self.assertIn("reason=ROUTING_OBSERVATION_FAILED)", data)
             self.assertIn(" scenario=functional.core-connection stage=service-ready-pipe"
                           " substep=connect protocol=OUTLINE routing_phase=blocked\n", data)
@@ -224,68 +180,9 @@ except ValueError as cause:
                 self.assertNotIn(secret, data)
             self.assertNotIn("\x00", data)
             self.assertNotIn("\ufffd", data)
-        # Without the option even a hosted invocation has no public destination.
+        # Additional hosted invocations retain their own private raw log.
         self.assertEqual(self.invoke("print('private only')", label="cli")[0], 0)
-        self.assertEqual(len(list(directory.glob("launcher-*/status.txt"))), 3)
         self.assertEqual(len(list(self.runner.glob("torturer-logs-*/raw.log"))), 4)
-
-    def test_public_summary_failure_preserves_exit_and_private_output(self):
-        real_fdopen = launcher.os.fdopen
-
-        @contextmanager
-        def fail_summary_write(descriptor, mode, *args, **kwargs):
-            with real_fdopen(descriptor, mode, *args, **kwargs) as stream:
-                if mode == "wb":
-                    failed = Mock(wraps=stream)
-                    failed.write.side_effect = OSError("PROFILE_SECRET_286 private write path")
-                    yield failed
-                else:
-                    yield stream
-
-        for operation in ("write", "rename"):
-            for expected in (0, 7):
-                with self.subTest(operation=operation, exit=expected):
-                    directory = self.runner / f"public-{operation}-{expected}"
-                    fault = (patch.object(launcher.os, "fdopen", side_effect=fail_summary_write)
-                             if operation == "write" else
-                             patch.object(Path, "rename", side_effect=OSError("PROFILE_SECRET_286 private rename path")))
-                    with fault:
-                        code, output = self.invoke(
-                            f"import os; os.write(1, b'RAW_LAUNCHER_SENTINEL_286\\x00\\xff\\n'); raise SystemExit({expected})",
-                            label="cli", diagnostics=directory, expect_public_warning=True)
-                    self.assertEqual(code, expected)
-                    self.assertNotIn("PROFILE_SECRET_286", output)
-                    self.assertNotIn("RAW_LAUNCHER_SENTINEL_286", output)
-                    self.assertFalse(list(directory.rglob("status.txt")))
-                    self.assertFalse(list(directory.rglob("status.tmp")))
-                    self.assertFalse(list(directory.rglob("raw.log")))
-        logs = list(self.runner.glob("torturer-logs-*/raw.log"))
-        self.assertEqual(len(logs), 4)
-        for log in logs:
-            self.assertEqual(log.read_bytes(), b"RAW_LAUNCHER_SENTINEL_286\x00\xff\n")
-
-    def test_public_summary_rejects_symlink_destination(self):
-        target = self.runner / "untouched"
-        target.mkdir()
-        sentinel = target / "existing"
-        sentinel.write_bytes(b"PROFILE_SECRET_286")
-        original_mode = stat.S_IMODE(target.stat().st_mode)
-        marker = self.root / "executed"
-        for kind in ("leaf", "ancestor"):
-            with self.subTest(kind=kind):
-                link = self.runner / f"public-{kind}"
-                link.symlink_to(target, target_is_directory=True)
-                directory = link if kind == "leaf" else link / "nested" / "summaries"
-                code, output = self.invoke(f"from pathlib import Path; Path({str(marker)!r}).touch()",
-                                           label="cli", diagnostics=directory)
-                self.assertEqual(code, 2)
-                self.assertIn("reason=PRIVATE_STORAGE", output)
-                self.assertFalse(marker.exists())
-                self.assertEqual(list(target.iterdir()), [sentinel])
-                self.assertEqual(sentinel.read_bytes(), b"PROFILE_SECRET_286")
-                if os.name != "nt":
-                    self.assertEqual(stat.S_IMODE(target.stat().st_mode), original_mode)
-        self.assertFalse(list(self.runner.glob("torturer-logs-*")))
 
     def test_failed_test_names_are_published_with_redacted_excerpts(self):
         payload = '\n'.join((
@@ -600,7 +497,6 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
         for label in ("python-tests", "mini"):
             with self.subTest(label=label):
                 pid_file = self.root / f"{label}-child.pid"
-                directory = self.runner / "torturer-mini-public"
                 # Publish only a complete PID: existence can race with the
                 # open/truncate before its first write on a busy runner.
                 child = (f"import os,time; from pathlib import Path; print('private cancellation marker', flush=True); "
@@ -608,8 +504,6 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
                          "ready.write_text(str(os.getpid())); ready.replace(path); time.sleep(30)")
                 arguments = ["--product-root", str(self.product), "--torturer-root", str(self.private),
                              "--label", label]
-                if label == "mini":
-                    arguments.extend(["--diagnostics-dir", str(directory)])
                 process = subprocess.Popen([sys.executable, str(Path(launcher.__file__)), *arguments,
                     "--", sys.executable, "-c", child], env=self.environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 try:
@@ -628,12 +522,6 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
                     self.assertEqual(len(output.splitlines()), 3)
                     with self.assertRaises(ProcessLookupError):
                         os.kill(child_pid, 0)
-                    if label == "mini":
-                        summary, = directory.glob("launcher-mini-*/status.txt")
-                        self.assertEqual(summary.read_bytes(), output.splitlines()[-2] + b"\n")
-                        self.assertFalse(list(directory.rglob("raw.log")))
-                    else:
-                        self.assertFalse(directory.exists())
                 finally:
                     if process.poll() is None:
                         process.kill()
@@ -823,7 +711,6 @@ class TemporaryRootAliasTests(unittest.TestCase):
             for name in (
                 "test_existing_cache_verifies_only_root_without_rewriting_acl",
                 "test_bundle_retains_complete_output_and_each_candidate_invocation",
-                "test_bundle_rejects_credential_bearing_labels_and_paths_outside_runner_temp",
                 "test_workspace_temp_is_rejected",
             ):
                 with self.subTest(case=name):
