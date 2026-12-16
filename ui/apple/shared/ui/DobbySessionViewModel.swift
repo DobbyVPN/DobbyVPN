@@ -81,6 +81,8 @@ public final class DobbySessionViewModel: ObservableObject {
     }
     private let removeUploadDirectory: (DobbyUploadDirectory) throws -> Void
     private var announcedSubscriptionID: UUID?
+    private let noticeScheduler: any DobbySessionDebounceScheduling
+    private var subscriptionExpiry: (any DobbySessionScheduledWork)?
     var announcedUploadReference = ""
     private var uploadTask: Task<Void, Never>?
     private static var cleanedUploadDirectories = false
@@ -142,10 +144,12 @@ public final class DobbySessionViewModel: ObservableObject {
         debounceScheduler: any DobbySessionDebounceScheduling,
         automaticallyPoll: Bool = true,
         logEventQueue: DobbyLogEventQueue? = .platformDefault,
+        noticeScheduler: (any DobbySessionDebounceScheduling)? = nil,
         removeUploadDirectory: @escaping (DobbyUploadDirectory) throws -> Void = { try $0.remove() }
     ) {
         self.client = client
         self.debounceScheduler = debounceScheduler
+        self.noticeScheduler = noticeScheduler ?? SystemSessionDebounceScheduler()
         self.logEventQueue = logEventQueue
         self.removeUploadDirectory = removeUploadDirectory
         if !Self.cleanedUploadDirectories {
@@ -609,7 +613,11 @@ extension DobbySessionViewModel {
             dismissDiagnosticStorageWarning()
             return
         }
-        if event.isSubscription { pendingSubscriptionConfirmation?.showConfirmedNotice = false }
+        if event.isSubscription {
+            pendingSubscriptionConfirmation?.showConfirmedNotice = false
+            clearSubscriptionNotice()
+            return
+        }
         logEventQueue?.close(event, suppressFailure: !uploading)
         if event.id == logEventQueue?.currentErrorID { uploadError = "" }
         if event.id == logEventQueue?.currentResultID { uploadResult = nil }
@@ -1022,7 +1030,13 @@ extension DobbySessionViewModel {
         post(message)
     }
 
+    private func cancelSubscriptionExpiry() {
+        subscriptionExpiry?.cancel()
+        subscriptionExpiry = nil
+    }
+
     func clearSubscriptionNotice() {
+        cancelSubscriptionExpiry()
         logEventQueue?.removeSubscription()
     }
 
@@ -1233,7 +1247,15 @@ extension DobbySessionViewModel {
     }
 
     func showSubscriptionNotice(_ message: String, failed: Bool) {
+        cancelSubscriptionExpiry()
         logEventQueue?.showSubscription(message, failed: failed)
+        let dismissal: DobbyNoticeDismissal = failed ? .manual : .success
+        if let id = subscriptionNotice?.id, let delay = dismissal.delayNanoseconds {
+            subscriptionExpiry = noticeScheduler.schedule(afterNanoseconds: delay) { [weak self] in
+                guard let self, self.subscriptionNotice?.id == id else { return }
+                self.clearSubscriptionNotice()
+            }
+        }
         recordDiagnostic(message, event: "subscription.refresh", level: failed ? "ERROR" : "INFO")
     }
 

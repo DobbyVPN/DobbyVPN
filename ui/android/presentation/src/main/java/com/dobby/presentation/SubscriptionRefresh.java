@@ -4,6 +4,7 @@ import java.net.URI;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 
 /** One explicit request. Only the core owns the accepted URL and commits the inventory. */
@@ -100,6 +101,9 @@ public final class SubscriptionRefresh {
         private Attempt attempt;
         private Completion<T> completion;
         private Runnable observer;
+        private Attempt timedSuccess;
+        private Runnable cancelSuccessExpiry;
+        private boolean successExpired;
 
         // The owner updates and observes these fields on the UI thread.
         public Attempt begin(Owner owner, String source) {
@@ -117,6 +121,29 @@ public final class SubscriptionRefresh {
 
         public void invalidate() {
             if (attempt != null) attempt.current = false;
+            if (cancelSuccessExpiry != null) cancelSuccessExpiry.run();
+            cancelSuccessExpiry = null;
+            timedSuccess = null;
+            successExpired = false;
+        }
+
+        /** First display starts the timeout. A new Activity sees the same deadline. */
+        public boolean presentSuccess(Attempt displayed, BiFunction<Long, Runnable, Runnable> schedule) {
+            if (attempt != displayed || !displayed.current()) return false;
+            if (timedSuccess == displayed) return !successExpired;
+
+            timedSuccess = displayed;
+            cancelSuccessExpiry = schedule.apply(NoticeDismissal.SUCCESS.timeoutMillis(), () -> {
+                if (timedSuccess != displayed || !displayed.current() || successExpired) return;
+                successExpired = true;
+                cancelSuccessExpiry = null;
+                if (observer != null) observer.run();
+            });
+            return true;
+        }
+
+        public boolean successNoticeExpired(Attempt displayed) {
+            return timedSuccess == displayed && successExpired;
         }
 
         public boolean inFlight() {

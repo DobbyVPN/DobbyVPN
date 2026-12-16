@@ -237,6 +237,7 @@ public sealed partial class MainWindow : Window
 
     private void MainWindow_Closed(object sender, WindowEventArgs args)
     {
+        _subscriptionExpiry.Clear();
         LogsScroll.Loaded -= LogsScroll_Loaded;
         LogsScroll.Unloaded -= LogsScroll_Unloaded;
         _logs.Detach();

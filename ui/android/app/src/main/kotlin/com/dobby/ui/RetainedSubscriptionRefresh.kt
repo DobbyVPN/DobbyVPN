@@ -32,6 +32,12 @@ internal class RetainedSubscriptionRefresh : ViewModel() {
         }
     }
 
+    fun presentSuccess(attempt: SubscriptionRefresh.Retained.Attempt): Boolean =
+        delivery.presentSuccess(attempt) { delay, task ->
+            main.postDelayed(task, delay)
+            Runnable { main.removeCallbacks(task) }
+        }
+
     override fun onCleared() {
         delivery.invalidate()
         worker.shutdownNow()

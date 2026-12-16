@@ -10,6 +10,7 @@ public sealed partial class MainWindow
     private CancellationTokenSource? _manualRefresh;
     private long _refreshVersion;
     private bool _noticePending;
+    private readonly NoticeExpiry _subscriptionExpiry = new();
 
     private bool CanRefreshSubscription =>
         !_lifetime.IsClosing && !Busy && !ErrorShown && _pendingImport is null &&
@@ -111,10 +112,29 @@ public sealed partial class MainWindow
         SubscriptionMessage.Text = message;
         SubscriptionNotice.Visibility = Visibility.Visible;
         _noticePending = true;
+        _subscriptionExpiry.Start(success ? NoticeDismissal.Success : NoticeDismissal.Manual,
+            ScheduleSubscriptionExpiry, () =>
+            {
+                if (_lifetime.IsClosing) return;
+                var restoreFocus = DismissSubscriptionButton.FocusState != FocusState.Unfocused;
+                HideSubscriptionNotice();
+                if (restoreFocus) RefreshSubscriptionButton.Focus(FocusState.Programmatic);
+            });
+    }
+
+    private Action ScheduleSubscriptionExpiry(TimeSpan delay, Action expire)
+    {
+        var timer = DispatcherQueue.CreateTimer();
+        timer.Interval = delay;
+        timer.IsRepeating = false;
+        timer.Tick += (_, _) => expire();
+        timer.Start();
+        return timer.Stop;
     }
 
     private void HideSubscriptionNotice()
     {
+        _subscriptionExpiry.Clear();
         _noticePending = false;
         SubscriptionNotice.Visibility = Visibility.Collapsed;
         SubscriptionMessage.Text = "";

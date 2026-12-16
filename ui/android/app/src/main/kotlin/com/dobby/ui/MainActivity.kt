@@ -845,7 +845,14 @@ internal class SessionController(
     private var localManualRequest: SubscriptionRequest? = null
     private var renderedManual: SubscriptionRefresh.Retained.Attempt? = null
     private var renderedManualNotice: SubscriptionRefresh.Notice? = null
-    private val manualObserver = Runnable { applyManualCompletion() }
+    private val manualObserver = Runnable {
+        if (renderedManual?.let(retainedSubscription.delivery::successNoticeExpired) == true &&
+            state.subscriptionNotice?.success() == true
+        ) {
+            state = state.copy(subscriptionNotice = null)
+        }
+        applyManualCompletion()
+    }
     private var manualSnapshotSource = restoredSourceEditorState
         ?.takeIf { it.getBoolean(SOURCE_MANUAL_SNAPSHOT) }
         ?.getString(SOURCE_TEXT)?.trim()
@@ -988,15 +995,21 @@ internal class SessionController(
         val render: (Boolean) -> Unit = { current ->
             AppInUse.claim {
                 val finished = state.copy(loading = false, refreshingSubscription = false)
+                val displayedNotice = notice?.takeIf {
+                    current && (!it.success() || retainedSubscription.presentSuccess(result.attempt()))
+                }
                 state = when {
                     !current || notice == null -> finished
                     accepted != null -> {
                         manualSnapshotSource = null
                         latest = accepted
                         acceptedSequence = maxOf(acceptedSequence, accepted.sequence)
-                        finished.copy(session = accepted, source = accepted.sourceUrl, sourceDirty = false, subscriptionNotice = notice)
+                        finished.copy(
+                            session = accepted, source = accepted.sourceUrl, sourceDirty = false,
+                            subscriptionNotice = displayedNotice,
+                        )
                     }
-                    else -> finished.copy(subscriptionNotice = notice)
+                    else -> finished.copy(subscriptionNotice = displayedNotice)
                 }
             }
         }
