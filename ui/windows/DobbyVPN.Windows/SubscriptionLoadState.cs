@@ -34,7 +34,8 @@ internal sealed class SubscriptionLoadState
     private Request? _latestRequest;
     private string? _latestEditorSource;
     private string? _acceptedSource;
-    private (Request Request, SubscriptionRefresh.Confirmation Confirmation)? _manualConfirmation;
+    private (Request Request, SubscriptionRefresh.Confirmation Confirmation, bool NoticeHiddenForRetry)? _manualConfirmation;
+    internal sealed record ReconciledConfirmation(bool Verified, string? Message);
 
     internal long Revision => _revision;
     internal bool SourceDirty { get; private set; }
@@ -43,14 +44,14 @@ internal sealed class SubscriptionLoadState
 
     // Claim the same slot used by debounced input before the first await. Replacing
     // the queued edit here prevents a second Configure when its timer expires.
-    internal Request? BeginManual(string source, TimeSpan now)
+    internal Request? BeginManual(string source, TimeSpan now, bool noticeVisible = false)
     {
         if (IsLoading) return null;
         var saved = _manualConfirmation;
         Edit(source, true, SubscriptionInputKind.Manual, now);
         var request = BeginReady(now);
         if (request is not null && saved is { } pending && pending.Request.Source == source)
-            _manualConfirmation = (request, pending.Confirmation);
+            _manualConfirmation = (request, pending.Confirmation, pending.NoticeHiddenForRetry || noticeVisible);
         return request;
     }
 
@@ -151,10 +152,16 @@ internal sealed class SubscriptionLoadState
     {
         if (_inFlight == request && IsCurrent(request) &&
             (confirmation.Verified || _manualConfirmation?.Confirmation.Verified != true))
-            _manualConfirmation = (request, confirmation);
+            _manualConfirmation = (request, confirmation, false);
     }
 
-    internal SubscriptionRefresh.Confirmation? ReconcileManualConfirmation(Snapshot snapshot, string source)
+    internal void DismissManualConfirmationNotice()
+    {
+        if (_manualConfirmation is { } pending)
+            _manualConfirmation = (pending.Request, pending.Confirmation, false);
+    }
+
+    internal ReconciledConfirmation? ReconcileManualConfirmation(Snapshot snapshot, string source, bool noticeVisible = false)
     {
         if (_manualConfirmation is not { } pending) return null;
         if (!IsCurrent(pending.Request) || pending.Request.Source != source ||
@@ -168,7 +175,9 @@ internal sealed class SubscriptionLoadState
         if (!pending.Confirmation.Matches(snapshot)) return null;
         _acceptedSource = source;
         SourceDirty = false;
-        return pending.Confirmation;
+        var verified = pending.Confirmation.Verified;
+        var notify = verified && (noticeVisible || pending.NoticeHiddenForRetry) && SubscriptionRefresh.Disconnected(snapshot);
+        return new(verified, notify ? (pending.Confirmation.Unchanged ? "Subscription is up to date" : "Subscription updated") : null);
     }
 
     /// <summary>Marks only the newest successful request accepted by the backend.</summary>

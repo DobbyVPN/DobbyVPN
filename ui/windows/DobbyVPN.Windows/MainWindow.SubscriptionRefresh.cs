@@ -31,6 +31,7 @@ public sealed partial class MainWindow
         RefreshSubscriptionButton.Click += (_, _) => StartWindowWork(RefreshSubscriptionAsync);
         DismissSubscriptionButton.Click += (_, _) =>
         {
+            _subscriptionLoad.DismissManualConfirmationNotice();
             HideSubscriptionNotice();
             RefreshSubscriptionButton.Focus(FocusState.Programmatic);
         };
@@ -41,7 +42,7 @@ public sealed partial class MainWindow
         if (!CanRefreshSubscription || _snapshot is not { } before) return;
         var source = _sourceText.Trim();
         if (!HasCurrentRefreshSource(source)) return;
-        var request = _subscriptionLoad.BeginManual(source, LoadNow);
+        var request = _subscriptionLoad.BeginManual(source, LoadNow, SubscriptionNotice.Visibility == Visibility.Visible);
         if (request is null) return;
         using var attempt = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
         _manualRefresh = attempt;

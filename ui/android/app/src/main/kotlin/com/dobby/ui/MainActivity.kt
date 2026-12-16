@@ -844,6 +844,7 @@ internal class SessionController(
     private var acceptedSequence = 0L
     private var localManualRequest: SubscriptionRequest? = null
     private var renderedManual: SubscriptionRefresh.Retained.Attempt? = null
+    private var renderedManualNotice: SubscriptionRefresh.Notice? = null
     private val manualObserver = Runnable { applyManualCompletion() }
     private var manualSnapshotSource = restoredSourceEditorState
         ?.takeIf { it.getBoolean(SOURCE_MANUAL_SNAPSHOT) }
@@ -965,17 +966,20 @@ internal class SessionController(
         retainedSubscription.start(activity.applicationContext, owner, request.source)
     }
 
-    private fun applyManualCompletion() {
+    private fun applyManualCompletion(freshSnapshot: Boolean = false) {
         val result = retainedSubscription.delivery.completion() ?: return
-        if (closed || renderedManual === result.attempt()) return
+        if (closed) return
         val request = localManualRequest
         if (request == null && (latest.sessionId.isEmpty() || sourceLoads.inFlight)) return
-        renderedManual = result.attempt()
-        localManualRequest = null
         val observed = result.snapshot()
-        val notice = result.noticeFor(state.source.trim(), latest.refreshOwner(), observed?.refreshOwner())
+        val notice = result.noticeFor(state.source.trim(), latest.refreshOwner(), observed?.refreshOwner(), freshSnapshot)
             ?.takeIf { state.pendingImport == null }
-        val accepted = observed?.takeIf { notice != null && it.configured && it.sourceUrl == result.attempt().source }
+        if (renderedManual === result.attempt() && (notice?.success() != true || notice == renderedManualNotice)) return
+        renderedManual = result.attempt()
+        renderedManualNotice = notice
+        localManualRequest = null
+        val confirmed = observed ?: latest.takeIf { notice?.success() == true }
+        val accepted = confirmed?.takeIf { notice != null && it.configured && it.sourceUrl == result.attempt().source }
         val render: (Boolean) -> Unit = { current ->
             AppInUse.claim {
                 val finished = state.copy(loading = false, refreshingSubscription = false)
@@ -1813,7 +1817,7 @@ internal class SessionController(
                     },
                     busy = if (clearBusy) false else state.busy,
                 )
-                applyManualCompletion()
+                applyManualCompletion(freshSnapshot = true)
                 restoredPendingSource?.takeIf { current.sessionId.isNotEmpty() }?.let { source ->
                     restoredPendingSource = null
                     importSubscription(source, LoadTrigger.RESTORE)

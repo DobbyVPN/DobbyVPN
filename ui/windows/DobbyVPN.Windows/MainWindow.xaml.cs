@@ -372,7 +372,7 @@ public sealed partial class MainWindow : Window
             if (result.SessionId == previous?.SessionId && result.Sequence < Math.Max(previous.Sequence, _acceptedSequence)) return;
             var source = _sourceText.Trim();
             var confirmation = HasCurrentRefreshSource(source)
-                ? _subscriptionLoad.ReconcileManualConfirmation(result, source)
+                ? _subscriptionLoad.ReconcileManualConfirmation(result, source, subscriptionNoticeWasVisible)
                 : null;
             if (previous is not null)
             {
@@ -387,8 +387,7 @@ public sealed partial class MainWindow : Window
             {
                 _acceptedSequence = result.Sequence;
                 MarkSourceAccepted(source);
-                if (receipt.Verified && subscriptionNoticeWasVisible && SubscriptionRefresh.Disconnected(result))
-                    ShowSubscriptionNotice(receipt.Unchanged ? "Subscription is up to date" : "Subscription updated", true);
+                if (receipt.Message is { } message) ShowSubscriptionNotice(message, true);
             }
             else if (result.SessionId != previous?.SessionId) _acceptedSequence = 0;
             else if (_subscriptionLoad.SourceDirty && previous is not null)

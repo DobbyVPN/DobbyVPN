@@ -18,17 +18,17 @@ internal class RetainedSubscriptionRefresh : ViewModel() {
         val attempt = delivery.begin(owner, source)
         worker.execute {
             val backend = SubscriptionRefreshBackend()
-            val notice = try {
+            val outcome = try {
                 SubscriptionPathWatch(context.getSystemService(ConnectivityManager::class.java)).use {
-                    SubscriptionRefresh.run(owner, source, backend, attempt::current)
+                    SubscriptionRefresh.runAttempt(owner, source, backend, attempt::current)
                 }
             } catch (failure: LinkageError) {
                 NativeVpnBridge.recordNativeFailure(context, "go.subscription_refresh_linkage_failed", failure)
-                SubscriptionRefresh.Notice("Could not check the subscription. Try again.", false)
+                SubscriptionRefresh.Outcome(SubscriptionRefresh.Notice("Could not check the subscription. Try again.", false), null)
             } catch (_: RuntimeException) {
-                SubscriptionRefresh.Notice("Could not check the subscription. Try again.", false)
+                SubscriptionRefresh.Outcome(SubscriptionRefresh.Notice("Could not check the subscription. Try again.", false), null)
             }
-            main.post { delivery.finish(attempt, notice, backend.observed) }
+            main.post { delivery.finish(attempt, outcome, backend.observed) }
         }
     }
 

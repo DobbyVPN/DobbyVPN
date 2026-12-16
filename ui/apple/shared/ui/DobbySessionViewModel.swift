@@ -609,6 +609,7 @@ extension DobbySessionViewModel {
             dismissDiagnosticStorageWarning()
             return
         }
+        if event.isSubscription { pendingSubscriptionConfirmation?.noticeHiddenForRetry = false }
         logEventQueue?.close(event, suppressFailure: !uploading)
         if event.id == logEventQueue?.currentErrorID { uploadError = "" }
         if event.id == logEventQueue?.currentResultID { uploadResult = nil }
@@ -985,6 +986,7 @@ private struct PendingSubscriptionConfirmation {
     var revision: Int
     let source: String
     let receipt: SubscriptionReceipt?
+    var noticeHiddenForRetry = false
 }
 
 private extension DobbySessionSnapshot {
@@ -1055,6 +1057,7 @@ extension DobbySessionViewModel {
         if pendingSubscriptionConfirmation?.revision == previousRevision,
            pendingSubscriptionConfirmation?.source.utf8.elementsEqual(source.utf8) == true {
             pendingSubscriptionConfirmation?.revision = revision
+            if subscriptionNotice != nil { pendingSubscriptionConfirmation?.noticeHiddenForRetry = true }
         } else {
             pendingSubscriptionConfirmation = nil
         }
@@ -1215,12 +1218,13 @@ extension DobbySessionViewModel {
         let visible = value.allowsSubscriptionRefresh && subscriptionNotice != nil
         let message = pending.owner.configured && pending.owner.digest == value.digest
             ? "Subscription is up to date" : "Subscription updated"
-        return (visible && pending.receipt != nil ? message : nil, visible)
+        let notify = value.allowsSubscriptionRefresh && (visible || pending.noticeHiddenForRetry)
+        return (notify && pending.receipt != nil ? message : nil, visible)
     }
 
     private func definitelyRejected(_ error: Error) -> Bool {
         guard case DobbyClientError.command(let code, _) = error else { return false }
-        return code != "PLATFORM_FAILED"
+        return code != "PLATFORM_FAILED" && code != "RESPONSE_UNCONFIRMED"
     }
 
     func showSubscriptionNotice(_ message: String, failed: Bool) {

@@ -15,8 +15,9 @@ public enum IOSSessionExchange {
         do {
             let command = try IOSProviderCommand(method: method, requestID: requestID, params: params, attemptID: attemptID)
             if trace { log("INFO", "[session] command begin \(command.diagnosticIdentity)") }
+            let encoded = try command.encoded()
             stage = "provider-message"
-            let providerResponse = try IOSProviderResponse.decode(send(command.encoded()), expectedRequestID: requestID)
+            let providerResponse = try IOSProviderResponse.decode(send(encoded), expectedRequestID: requestID)
             stage = "decode-payload"
             let response: String
             do {
@@ -25,7 +26,8 @@ public enum IOSSessionExchange {
                 log("ERROR", "iOS session provider payload decoding failed request_id=\(requestID) method=\(method) "
                     + "stage=\(stage) elapsed=\(ProcessInfo.processInfo.systemUptime - started); "
                     + "reversible_payload=\(reversibleDiagnosticText(providerResponse.payload))\n\(diagnosticErrorDescription(error))")
-                return (failure("INTERNAL", "iOS session provider response was not valid UTF-8"), false)
+                return (failure(responseFailureCode(method: method, params: params),
+                                "iOS session provider response was not valid UTF-8"), false)
             }
             // Readiness records Snapshot failures. Export records flush failures in the archive.
             if providerResponse.kind != .go && method != "Snapshot" && method != "FlushDiagnostics" {
@@ -36,8 +38,17 @@ public enum IOSSessionExchange {
             return (response, providerResponse.kind == .go)
         } catch {
             log("ERROR", "iOS session bridge failed request_id=\(requestID) method=\(method) stage=\(stage) elapsed=\(ProcessInfo.processInfo.systemUptime - started):\n\(diagnosticErrorDescription(error))")
-            return (failure("INTERNAL", "iOS session provider request failed"), false)
+            return (failure(stage == "encode" ? "INTERNAL" : responseFailureCode(method: method, params: params),
+                            "iOS session provider request failed"), false)
         }
+    }
+
+    private static func responseFailureCode(method: String, params: Data) -> String {
+        let manualConfigure = method == "Configure" &&
+            ((try? JSONSerialization.jsonObject(with: params)) as? [String: Any])?["manual_refresh"] as? Bool == true
+        // A transport failure can follow a completed write. Preserve Go's
+        // own rejection codes when the envelope was successfully decoded.
+        return manualConfigure || method == "RefreshSubscription" ? "RESPONSE_UNCONFIRMED" : "INTERNAL"
     }
 }
 

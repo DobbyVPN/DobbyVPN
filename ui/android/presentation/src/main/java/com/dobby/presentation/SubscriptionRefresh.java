@@ -63,6 +63,8 @@ public final class SubscriptionRefresh {
 
     public record Notice(String text, boolean success) {}
 
+    public record Outcome(Notice notice, Reply awaitingSnapshot) {}
+
     /** Retains one manual load and its outcome across UI observer replacement. */
     public static final class Retained<T> {
         public static final class Attempt {
@@ -78,10 +80,16 @@ public final class SubscriptionRefresh {
             public boolean current() { return current; }
         }
 
-        public record Completion<T>(Attempt attempt, Notice notice, T snapshot) {
-            public Notice noticeFor(String editor, Owner owner, Owner observed) {
-                if (!attempt.current() || !attempt.source.equals(editor)) return null;
-                return attempt.owner.canPublish(owner, observed) ? notice : null;
+        public record Completion<T>(Attempt attempt, Outcome outcome, T snapshot) {
+            public Notice noticeFor(String editor, Owner owner, Owner observed, boolean freshSnapshot) {
+                if (!attempt.current() || !attempt.source.equals(editor) || outcome == null) return null;
+                var receipt = outcome.awaitingSnapshot();
+                if (freshSnapshot && receipt != null && attempt.owner.sameSession(owner) && owner.configured &&
+                        attempt.source.equals(owner.source) && owner.sequence >= receipt.sequence &&
+                        receipt.digest.equals(owner.digest)) {
+                    return success(attempt.owner, receipt);
+                }
+                return attempt.owner.canPublish(owner, observed) ? outcome.notice() : null;
             }
         }
 
@@ -97,9 +105,9 @@ public final class SubscriptionRefresh {
             return attempt;
         }
 
-        public void finish(Attempt completed, Notice notice, T snapshot) {
+        public void finish(Attempt completed, Outcome outcome, T snapshot) {
             if (attempt != completed) return;
-            completion = new Completion<>(completed, notice, snapshot);
+            completion = new Completion<>(completed, outcome, snapshot);
             if (observer != null) observer.run();
         }
 
@@ -162,11 +170,16 @@ public final class SubscriptionRefresh {
 
     /** Null means the request was superseded. Never retry a rejected refresh through Configure. */
     public static Notice run(Owner owner, String source, Backend backend, BooleanSupplier current) {
+        var outcome = runAttempt(owner, source, backend, current);
+        return outcome == null ? null : outcome.notice();
+    }
+
+    public static Outcome runAttempt(Owner owner, String source, Backend backend, BooleanSupplier current) {
         if (!owner.ready() || !validSource(source) || !current.getAsBoolean()) return null;
         try {
             if (!owner.equals(backend.snapshot()) || !current.getAsBoolean()) return null;
         } catch (Exception | LinkageError unavailable) {
-            return UNKNOWN;
+            return new Outcome(UNKNOWN, null);
         }
 
         Reply reply;
@@ -183,20 +196,24 @@ public final class SubscriptionRefresh {
         try {
             after = backend.snapshot();
         } catch (Exception | LinkageError unavailable) {
-            return UNKNOWN;
+            var receipt = reply != null && !reply.digest.isEmpty() && reply.sequence >= owner.sequence ? reply : null;
+            return new Outcome(UNKNOWN, receipt);
         }
         if (!current.getAsBoolean() || !owner.sameSession(after) || after.sequence < owner.sequence) return null;
         if (reply == null) {
-            return owner.equals(after) || source.equals(after.source) ? UNKNOWN : null;
+            return owner.equals(after) || source.equals(after.source) ? new Outcome(UNKNOWN, null) : null;
         }
         if (reply.digest.isEmpty()) {
             if (!owner.equals(after)) return null;
-            return new Notice(failure(reply, owner.configured), false);
+            return new Outcome(new Notice(failure(reply, owner.configured), false), null);
         }
         if (!after.configured || !source.equals(after.source) || !reply.digest.equals(after.digest)
                 || reply.sequence != after.sequence) return null;
-        return new Notice(owner.digest.equals(reply.digest)
-                ? "Subscription is up to date" : "Subscription updated", true);
+        return new Outcome(success(owner, reply), null);
+    }
+
+    private static Notice success(Owner owner, Reply reply) {
+        return new Notice(owner.digest.equals(reply.digest) ? "Subscription is up to date" : "Subscription updated", true);
     }
 
     // Only fixed text goes on screen. Native diagnostics can contain the complete URL.
