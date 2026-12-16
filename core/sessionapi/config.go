@@ -281,7 +281,7 @@ func parseProfile(root configRoot, next map[string]int, protocolName string, pro
 		}
 	}
 	ref.description = description
-	if cloakValue, present := block[fieldCloak]; present && protocol != ProtocolMieru {
+	if cloakValue, present := block[fieldCloak]; present {
 		cloak, ok := cloakValue.(bool)
 		if !ok {
 			return RuntimeProfile{}, ref, nil, ref.reject(invalidField(fieldCloak, reasonBoolean))

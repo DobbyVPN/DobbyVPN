@@ -40,6 +40,6 @@ license are included in LICENSES/go-gostcrypto-BSD-2-Clause.txt. This dependency
 retains its own license; DobbyVPN's PolyForm Perimeter terms do not replace it.
 
 Mieru-dbby — https://github.com/DobbyVPN/mieru-dbby
-Version v0.2.0, commit 7ddad94e3ad3a8bc453a72372967cfd314623d4f.
+Version v0.2.1, commit 1f42c92cf116786efc9f41047375349cf62fa347.
 Licensed under the Apache License, Version 2.0; see LICENSES/Apache-2.0.txt.
 This component retains its own license; DobbyVPN's PolyForm Perimeter terms do not replace it.
