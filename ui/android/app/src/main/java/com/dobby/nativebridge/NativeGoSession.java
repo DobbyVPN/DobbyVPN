@@ -88,6 +88,8 @@ public final class NativeGoSession {
 
     public static native String configure(String sessionId, long expectedSequence, byte[] rawConfig);
 
+    public static native String configureSavedSource(String sessionId, long expectedSequence, byte[] rawConfig);
+
     public static native String startSelection(String sessionId, long expectedSequence, String mode, int index, String digest, boolean replaceCurrent);
 
     public static native String stop(String sessionId, long generation, String activationId);
@@ -97,6 +99,10 @@ public final class NativeGoSession {
     static native String resume();
 
     static native String restore(boolean onlyPreviouslyEnabled);
+
+    static native String preparePackageRestore();
+
+    static native String restorePackageUpdate(long generation, boolean ready);
 
     public static native String snapshot(String sessionId);
 

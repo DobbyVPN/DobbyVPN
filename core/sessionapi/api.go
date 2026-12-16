@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -381,6 +382,7 @@ type session struct {
 	stopRequested         bool
 	explicitStopRequested bool
 	startOriginGeneration uint64
+	restoreStopGeneration uint64
 
 	id           string
 	state        State
@@ -396,6 +398,8 @@ type session struct {
 	restoreEpoch               uint64
 	restorePrepared            bool
 	serviceRestorePending      bool
+	androidRestore             *androidRestoreRequest
+	systemRestores             int
 	activeInventory            profileInventory
 	pending                    *pendingStart
 	active                     *ProfileSummary
@@ -548,7 +552,19 @@ func (m *Manager) Configure(ctx context.Context, sessionID string, expectedSeque
 	return m.configure(ctx, sessionID, expectedSequence, rawConfig, nil)
 }
 
+// ErrSavedSourceDeferred tells Android to refresh its snapshot without displaying a load error.
+var ErrSavedSourceDeferred = errors.New("saved source load deferred for VPN restoration")
+
+// ConfigureSavedSource is a passive refresh from opening Android's Activity.
+func (m *Manager) ConfigureSavedSource(ctx context.Context, sessionID string, expectedSequence uint64, rawConfig []byte) (ConfigureResult, error) {
+	return m.configureSource(ctx, sessionID, expectedSequence, rawConfig, nil, true)
+}
+
 func (m *Manager) configure(ctx context.Context, sessionID string, expectedSequence uint64, rawConfig []byte, restoreEpoch *uint64) (ConfigureResult, error) {
+	return m.configureSource(ctx, sessionID, expectedSequence, rawConfig, restoreEpoch, false)
+}
+
+func (m *Manager) configureSource(ctx context.Context, sessionID string, expectedSequence uint64, rawConfig []byte, restoreEpoch *uint64, savedSource bool) (ConfigureResult, error) {
 	s, err := m.get(sessionID)
 	if err != nil {
 		return ConfigureResult{}, err
@@ -556,6 +572,11 @@ func (m *Manager) configure(ctx context.Context, sessionID string, expectedSeque
 	if err := s.lockAfterProtectionSetup(ctx); err != nil {
 		return ConfigureResult{}, err
 	}
+	if savedSource && (s.osRestorePending() || s.sequence != expectedSequence) {
+		s.mu.Unlock()
+		return ConfigureResult{}, ErrSavedSourceDeferred
+	}
+	generation := s.generation
 	preloadErr := validateConfigureBeforeLoad(ctx, s, expectedSequence)
 	if preloadErr == nil && restoreEpoch != nil && s.restoreEpoch != *restoreEpoch {
 		preloadErr = failure(FailureConflict, "automatic startup was superseded")
@@ -570,7 +591,7 @@ func (m *Manager) configure(ctx context.Context, sessionID string, expectedSeque
 		}
 		s.configureRequest++
 	}
-	cache, hasCache := m.sourceStore.(AcceptedStore)
+	cache, _ := m.sourceStore.(AcceptedStore)
 	request := s.configureRequest
 	s.mu.Unlock()
 	if preloadErr != nil {
@@ -580,16 +601,15 @@ func (m *Manager) configure(ctx context.Context, sessionID string, expectedSeque
 	if cancelFetch != nil {
 		defer s.finishProtectedFetch(request, cancelFetch)
 	}
-	loaded, parsed, loadErr := loadConfig(ctx, loader, rawConfig)
-	if loadErr != nil && restoreEpoch != nil && hasCache && ctx.Err() == nil && isUnreachableLoad(loadErr) {
-		loaded, parsed, loadErr = m.loadForRestore(ctx, cache, rawConfig, loadErr)
+	loaded, parsed, loadErr := m.loadSourceConfiguration(ctx, loader, rawConfig, restoreEpoch != nil, cache)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if savedSource && (s.osRestorePending() || s.generation != generation) {
+		return ConfigureResult{}, ErrSavedSourceDeferred
 	}
 	if loadErr != nil {
 		return ConfigureResult{}, loadErr
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := validateRestoreSource(s, restoreEpoch, loaded, rawConfig); err != nil {
 		return ConfigureResult{}, err
 	}
@@ -597,6 +617,14 @@ func (m *Manager) configure(ctx context.Context, sessionID string, expectedSeque
 		return ConfigureResult{}, acceptErr
 	}
 	return m.acceptConfigurationLocked(ctx, s, loaded, parsed, restoreEpoch != nil)
+}
+
+func (m *Manager) loadSourceConfiguration(ctx context.Context, loader ConfigLoader, rawConfig []byte, restoring bool, cache AcceptedStore) (LoadedConfig, parsedConfig, error) {
+	loaded, parsed, err := loadConfig(ctx, loader, rawConfig)
+	if err != nil && restoring && cache != nil && ctx.Err() == nil && isUnreachableLoad(err) {
+		return m.loadForRestore(ctx, cache, rawConfig, err)
+	}
+	return loaded, parsed, err
 }
 
 func validateRestoreSource(s *session, epoch *uint64, loaded LoadedConfig, rawConfig []byte) error {
@@ -825,6 +853,12 @@ func (m *Manager) start(requestCtx context.Context, sessionID string, expectedSe
 	s.generation++
 	generation := s.generation
 	s.startOriginGeneration = generation
+	s.restoreStopGeneration = 0
+	if request := s.androidRestore; restoreEpoch != nil && request != nil && request.epoch == *restoreEpoch {
+		// Stop from a snapshot taken just before Restore acquired a generation
+		// must still cancel that same activation.
+		s.restoreStopGeneration = request.generation
+	}
 	attempt := diagnostics.NewAttemptID()
 	s.attemptID = attempt
 	diagnostics.SetAttemptID(attempt)
@@ -860,6 +894,7 @@ func (m *Manager) start(requestCtx context.Context, sessionID string, expectedSe
 func (s *session) acceptStartLocked(restoreEpoch *uint64) {
 	s.restorePrepared = false
 	if restoreEpoch == nil {
+		s.restoreStopGeneration = 0
 		s.restoreEpoch++
 	}
 }
@@ -954,7 +989,7 @@ func retryableCleanup(s *session) bool {
 func acceptsStop(s *session, generation uint64) bool {
 	return generation != 0 && (generation == s.generation ||
 		s.recovering && generation == s.recoveryOriginGeneration || generation == s.switchOriginGeneration || generation == s.startOriginGeneration ||
-		autoRetryStopAccepted(s, generation))
+		generation == s.restoreStopGeneration || autoRetryStopAccepted(s, generation))
 }
 
 func (m *Manager) acknowledgeStoppedLocked(s *session, generation uint64) (StopResult, error) {
@@ -992,21 +1027,14 @@ func (m *Manager) stop(ctx context.Context, sessionID string, generation, activa
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if activationID != 0 {
-		if s.activationID != activationID {
-			return StopResult{}, failure(FailureConflict, "activation was replaced")
-		}
-		generation = s.generation
-	}
-	if !acceptsStop(s, generation) {
-		return StopResult{}, failure(FailureStaleGeneration, "generation is not active for this session")
-	}
-	if stopGenerationInactive(s, generation) {
-		return StopResult{}, failure(FailureStaleGeneration, "generation is no longer active")
+	generation, pendingRestore, err := resolveStopGenerationLocked(s, generation, activationID)
+	if err != nil {
+		return StopResult{}, err
 	}
 	s.explicitStopRequested = true
 	log.StageMark("cancel", "stop-requested", s.attemptID, "")
 	s.restoreEpoch++
+	s.cancelAndroidRestoreLocked()
 	m.resetAutoRetryLocked(s)
 	s.cancelProtectedFetchLocked()
 	s.offlineRefreshPending = false
@@ -1014,6 +1042,10 @@ func (m *Manager) stop(ctx context.Context, sessionID string, generation, activa
 	// A persistence failure is reported, but cannot prevent the requested
 	// release of app-owned protection. OS teardown does not call this path.
 	persistErr := m.stopActivationLocked(ctx)
+	if pendingRestore && s.cleanupDone && !s.vpnActive {
+		m.appendLocked(s)
+		return StopResult{Generation: generation, Sequence: s.sequence}, persistErr
+	}
 	if setup := s.protectionSetup; setup != nil {
 		// The preparation worker owns any late installation and disarms it
 		// before admitting another Configure or Start.
@@ -1079,6 +1111,29 @@ func (m *Manager) stop(ctx context.Context, sessionID string, generation, activa
 		// keeps this generation STOPPING until that worker can release its lease.
 	}
 	return result, nil
+}
+
+func resolveStopGenerationLocked(s *session, generation, activationID uint64) (resolvedGeneration uint64, restorePending bool, err error) {
+	if activationID != 0 {
+		if s.activationID != activationID {
+			return 0, false, failure(FailureConflict, "activation was replaced")
+		}
+		generation = s.generation
+	}
+	pendingRestore := s.androidRestore != nil && s.androidRestore.generation == generation &&
+		s.androidRestore.epoch == s.restoreEpoch
+	if !pendingRestore && !acceptsStop(s, generation) {
+		return 0, false, failure(FailureStaleGeneration, "generation is not active for this session")
+	}
+	// A Stop from the Android restore snapshot still belongs to this
+	// activation when tunnel setup fails and finishes before Stop arrives.
+	if generation != 0 && generation == s.restoreStopGeneration {
+		generation = s.generation
+	}
+	if !pendingRestore && stopGenerationInactive(s, generation) {
+		return 0, false, failure(FailureStaleGeneration, "generation is no longer active")
+	}
+	return generation, pendingRestore, nil
 }
 
 // stopGenerationInactive is evaluated while holding the session mutex.
@@ -1237,8 +1292,8 @@ func (m *Manager) prepareNetwork(ctx context.Context, s *session) error {
 	if platform == nil {
 		return failure(FailurePlatform, "platform returned an empty network lease")
 	}
-	if runtime, ok := m.runtime.(NetworkRuntime); ok {
-		network, err := runtime.PrepareNetwork(ctx, ref, profile)
+	if networkRuntime, ok := m.runtime.(NetworkRuntime); ok {
+		network, err := networkRuntime.PrepareNetwork(ctx, ref, profile)
 		if network != nil {
 			work.push(network.Stop)
 		}
@@ -1491,7 +1546,7 @@ func (m *Manager) finish(s *session, generation uint64, cause error) {
 		s.state, s.active = StateIdle, nil
 		s.pending = nil
 		s.recovering, s.restartAfterCleanup = false, false
-		s.recoveryOriginGeneration, s.startOriginGeneration = 0, 0
+		s.recoveryOriginGeneration, s.startOriginGeneration, s.restoreStopGeneration = 0, 0, 0
 		s.publicIP = nil
 		m.appendLocked(s)
 		return
@@ -1699,9 +1754,15 @@ func snapshotLocked(s *session) SnapshotResult {
 		LastFailureMessage: s.lastFailureMessage, CleanupComplete: s.cleanupDone,
 		FailureAcknowledged: acknowledged, FailureProfile: cloneSummaryPtr(s.failureProfile),
 		Recovering: s.recovering, PrimaryAction: primaryActionLocked(s),
-		ServiceRestorePending: s.serviceRestorePending, OfflineAcceptedAt: s.offlineAcceptedAt,
-		NextRetryAt: s.autoRetryAt, PublicIP: snapshotPublicIP(s),
+		ServiceRestorePending: s.serviceRestorePending || s.androidRestore != nil ||
+			runtime.GOOS == "android" && s.systemRestores != 0,
+		OfflineAcceptedAt: s.offlineAcceptedAt,
+		NextRetryAt:       s.autoRetryAt, PublicIP: snapshotPublicIP(s),
 	}
+}
+
+func (s *session) osRestorePending() bool {
+	return s.androidRestore != nil || s.systemRestores != 0
 }
 
 func canSwitch(s *session) bool {
@@ -1718,6 +1779,9 @@ const logState = "state"
 const logSessionID = "session_id"
 
 func primaryActionLocked(s *session) string {
+	if s.canStopIdleAndroidRestore() {
+		return primaryActionStop
+	}
 	if canRetry(s) {
 		return "RETRY"
 	}
@@ -1735,6 +1799,11 @@ func primaryActionLocked(s *session) string {
 	}
 	return "NONE"
 }
+
+func (s *session) canStopIdleAndroidRestore() bool {
+	return s.androidRestore != nil && s.androidRestore.epoch == s.restoreEpoch && s.cleanupDone && !s.vpnActive
+}
+
 func summaries(in []RuntimeProfile) []ProfileSummary {
 	out := make([]ProfileSummary, len(in))
 	for i := range in {

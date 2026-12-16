@@ -116,6 +116,45 @@ func (m *Manager) stopActivationLocked(ctx context.Context) error {
 // Auto uses the latest accepted source; manual selections require the saved
 // source and exact inventory, never a different profile at the same index.
 func (m *Manager) Restore(ctx context.Context, onlyPreviouslyEnabled bool) (StartResult, error) {
+	return m.restoreSystem(ctx, onlyPreviouslyEnabled, false)
+}
+
+// RestoreAndroid lets Disconnect stop a system-launched restore before any tunnel exists.
+func (m *Manager) RestoreAndroid(ctx context.Context, onlyPreviouslyEnabled bool) (StartResult, error) {
+	return m.restoreSystem(ctx, onlyPreviouslyEnabled, true)
+}
+
+func (m *Manager) restoreSystem(ctx context.Context, onlyPreviouslyEnabled, reserveAndroid bool) (StartResult, error) {
+	s := m.session
+	s.mu.Lock()
+	request := s.androidRestore
+	if request != nil && request.cancel != nil {
+		s.mu.Unlock()
+		return StartResult{}, failure(FailureCanceled, "Android VPN restore is already running")
+	}
+	// A system launch can reach the service before the package Intent.
+	// Carry its reservation over if it already exists.
+	packageUpdate := request != nil
+	reservedHere := request == nil && reserveAndroid && !configurationBlocked(s) && !s.vpnActive
+	if reservedHere {
+		request = s.reserveAndroidRestoreLocked()
+	}
+	if request != nil {
+		ctx, request.cancel = context.WithCancel(ctx)
+	}
+	s.systemRestores++
+	if reservedHere {
+		m.appendLocked(s)
+	}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.systemRestores--
+		s.mu.Unlock()
+	}()
+	if request != nil {
+		return m.runReservedAndroidRestore(ctx, request, onlyPreviouslyEnabled, true, packageUpdate)
+	}
 	return m.restoreAttempt(ctx, onlyPreviouslyEnabled, nil)
 }
 

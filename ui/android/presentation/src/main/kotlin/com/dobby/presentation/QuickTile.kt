@@ -33,11 +33,14 @@ data class TileStart(
 
 /** The tile's decisions, taken from the same session fields the app's main button uses. */
 object QuickTile {
-    fun look(state: String, recovering: Boolean): TileLook = when {
+    fun look(session: TileSession): TileLook = look(session.state, session.recovering, session.serviceRestorePending)
+
+    fun look(state: String, recovering: Boolean, serviceRestorePending: Boolean = false): TileLook = when {
         recovering -> TileLook.CONNECTING
         state == "CONNECTED" -> TileLook.CONNECTED
         state == "PROBING" || state == "PREPARING" -> TileLook.CONNECTING
         state == "STOPPING" -> TileLook.STOPPING
+        serviceRestorePending && (state == "IDLE" || state == "CONFIGURED") -> TileLook.CONNECTING
         else -> TileLook.OFF
     }
 
