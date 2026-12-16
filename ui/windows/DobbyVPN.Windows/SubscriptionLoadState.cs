@@ -34,7 +34,7 @@ internal sealed class SubscriptionLoadState
     private Request? _latestRequest;
     private string? _latestEditorSource;
     private string? _acceptedSource;
-    private (Request Request, SubscriptionRefresh.Receipt Receipt)? _manualConfirmation;
+    private (Request Request, SubscriptionRefresh.Confirmation Confirmation)? _manualConfirmation;
 
     internal long Revision => _revision;
     internal bool SourceDirty { get; private set; }
@@ -46,8 +46,12 @@ internal sealed class SubscriptionLoadState
     internal Request? BeginManual(string source, TimeSpan now)
     {
         if (IsLoading) return null;
+        var saved = _manualConfirmation;
         Edit(source, true, SubscriptionInputKind.Manual, now);
-        return BeginReady(now);
+        var request = BeginReady(now);
+        if (request is not null && saved is { } pending && pending.Request.Source == source)
+            _manualConfirmation = (request, pending.Confirmation);
+        return request;
     }
 
     internal string? AcceptedSource => _acceptedSource;
@@ -143,26 +147,28 @@ internal sealed class SubscriptionLoadState
         return request;
     }
 
-    internal void RememberManualConfirmation(Request request, SubscriptionRefresh.Receipt receipt)
+    internal void RememberManualConfirmation(Request request, SubscriptionRefresh.Confirmation confirmation)
     {
-        if (_inFlight == request && IsCurrent(request)) _manualConfirmation = (request, receipt);
+        if (_inFlight == request && IsCurrent(request) &&
+            (confirmation.Verified || _manualConfirmation?.Confirmation.Verified != true))
+            _manualConfirmation = (request, confirmation);
     }
 
-    internal SubscriptionRefresh.Receipt? ReconcileManualConfirmation(Snapshot snapshot, string source)
+    internal SubscriptionRefresh.Confirmation? ReconcileManualConfirmation(Snapshot snapshot, string source)
     {
         if (_manualConfirmation is not { } pending) return null;
         if (!IsCurrent(pending.Request) || pending.Request.Source != source ||
-            pending.Receipt.SessionId != snapshot.SessionId)
+            !pending.Confirmation.HasOwner(snapshot))
         {
             _manualConfirmation = null;
             return null;
         }
-        if (snapshot.Sequence < pending.Receipt.Sequence) return null;
+        if (!pending.Confirmation.HasReached(snapshot)) return null;
         _manualConfirmation = null;
-        if (!pending.Receipt.Matches(snapshot)) return null;
+        if (!pending.Confirmation.Matches(snapshot)) return null;
         _acceptedSource = source;
         SourceDirty = false;
-        return pending.Receipt;
+        return pending.Confirmation;
     }
 
     /// <summary>Marks only the newest successful request accepted by the backend.</summary>
@@ -171,6 +177,7 @@ internal sealed class SubscriptionLoadState
         if (_inFlight != request || !IsCurrent(request)) return false;
         _acceptedSource = request.Source;
         SourceDirty = false;
+        _manualConfirmation = null;
         return true;
     }
 

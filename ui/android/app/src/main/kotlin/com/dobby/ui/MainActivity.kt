@@ -300,6 +300,7 @@ class MainActivity : ComponentActivity() {
                     savedInstanceState?.getBundle(LOG_VIEW_STATE),
                     savedInstanceState?.getBundle(SOURCE_EDITOR_STATE),
                     retainedLogViewModel,
+                    ViewModelProvider(this)[RetainedSubscriptionRefresh::class.java],
                     savedInstanceState?.getStringArrayList(DISMISSED_ERRORS).orEmpty().toSet(),
                     restoredConsent = savedInstanceState?.getBundle(PENDING_CONSENT)?.toPendingConsent(),
                     backendAvailable = backendFailure == null,
@@ -760,6 +761,7 @@ internal class SessionController(
     private var restoredLogViewState: Bundle? = null,
     restoredSourceEditorState: Bundle? = null,
     private val retainedLogViewModel: RetainedLogViewModel,
+    private val retainedSubscription: RetainedSubscriptionRefresh,
     restoredDismissedErrors: Set<String> = emptySet(),
     backendAvailable: Boolean = true,
     backendUnavailableMessage: String = "",
@@ -840,6 +842,9 @@ internal class SessionController(
     )
     private var restoredLoad = ""
     private var acceptedSequence = 0L
+    private var localManualRequest: SubscriptionRequest? = null
+    private var renderedManual: SubscriptionRefresh.Retained.Attempt? = null
+    private val manualObserver = Runnable { applyManualCompletion() }
     private var manualSnapshotSource = restoredSourceEditorState
         ?.takeIf { it.getBoolean(SOURCE_MANUAL_SNAPSHOT) }
         ?.getString(SOURCE_TEXT)?.trim()
@@ -861,6 +866,10 @@ internal class SessionController(
 
 
     init {
+        if (retainedSubscription.delivery.inFlight()) {
+            state = state.copy(loading = true, refreshingSubscription = true)
+        }
+        retainedSubscription.delivery.attach(manualObserver)
         AppInUse.register(this, ::inUse)
         LogUploader.cleanupStartup(activity.applicationContext)
         clipboard.addPrimaryClipChangedListener(clipboardListener)
@@ -884,7 +893,12 @@ internal class SessionController(
     fun sourceChanged(value: String, trigger: LoadTrigger = LoadTrigger.TYPED) {
         if (trigger == LoadTrigger.TYPED && sourceLoads.manualInFlight && value.trim() == state.source.trim()) return
         selectionAdmission.invalidate()
-        state = state.copy(subscriptionNotice = null)
+        retainedSubscription.delivery.invalidate()
+        state = state.copy(
+            subscriptionNotice = null,
+            refreshingSubscription = localManualRequest != null,
+            loading = state.loading && (!state.refreshingSubscription || localManualRequest != null),
+        )
         manualSnapshotSource = null
         if (!backendAvailable) {
             cancelPreparation()
@@ -935,57 +949,53 @@ internal class SessionController(
     }
 
     fun dismissSubscriptionNotice() {
+        retainedSubscription.delivery.invalidate()
         state = state.copy(subscriptionNotice = null)
     }
 
     private fun startManualRefresh(request: SubscriptionRequest) {
         val owner = latest.refreshOwner()
+        localManualRequest = request
         manualSnapshotSource = request.source.takeIf { state.sourceDirty }
         AppInUse.claim {
             state = state.copy(
                 loading = true, refreshingSubscription = true, loadError = "", subscriptionNotice = null,
             )
         }
-        loadWorker.execute {
-            val backend = SubscriptionRefreshBackend()
-            val notice = try {
-                SubscriptionPathWatch(activity.getSystemService(android.net.ConnectivityManager::class.java)).use {
-                    SubscriptionRefresh.run(owner, request.source, backend) {
-                        !closed && sourceLoads.revision == request.revision
+        retainedSubscription.start(activity.applicationContext, owner, request.source)
+    }
+
+    private fun applyManualCompletion() {
+        val result = retainedSubscription.delivery.completion() ?: return
+        if (closed || renderedManual === result.attempt()) return
+        val request = localManualRequest
+        if (request == null && (latest.sessionId.isEmpty() || sourceLoads.inFlight)) return
+        renderedManual = result.attempt()
+        localManualRequest = null
+        val observed = result.snapshot()
+        val notice = result.noticeFor(state.source.trim(), latest.refreshOwner(), observed?.refreshOwner())
+            ?.takeIf { state.pendingImport == null }
+        val accepted = observed?.takeIf { notice != null && it.configured && it.sourceUrl == result.attempt().source }
+        val render: (Boolean) -> Unit = { current ->
+            AppInUse.claim {
+                val finished = state.copy(loading = false, refreshingSubscription = false)
+                state = when {
+                    !current || notice == null -> finished
+                    accepted != null -> {
+                        manualSnapshotSource = null
+                        latest = accepted
+                        acceptedSequence = maxOf(acceptedSequence, accepted.sequence)
+                        finished.copy(session = accepted, source = accepted.sourceUrl, sourceDirty = false, subscriptionNotice = notice)
                     }
-                }
-            } catch (failure: LinkageError) {
-                handleNativeLinkageFailure(failure, "subscription_refresh")
-                null
-            } catch (_: RuntimeException) {
-                SubscriptionRefresh.Notice("Could not check the subscription. Try again.", false)
-            }
-            val observed = backend.observed
-            post {
-                val publish = notice != null && state.pendingImport == null &&
-                    owner.canPublish(latest.refreshOwner(), observed?.refreshOwner())
-                val reconciled = publish && observed != null && observed.configured && observed.sourceUrl == request.source
-                sourceLoads.complete(request, succeeded = reconciled && notice?.success() == true) { current ->
-                    AppInUse.claim {
-                        val finished = state.copy(loading = false, refreshingSubscription = false)
-                        state = when {
-                            !current || !publish -> finished
-                            reconciled && observed != null -> {
-                                manualSnapshotSource = null
-                                latest = observed
-                                acceptedSequence = maxOf(acceptedSequence, observed.sequence)
-                                finished.copy(
-                                    session = observed, source = observed.sourceUrl, sourceDirty = false,
-                                    subscriptionNotice = notice,
-                                )
-                            }
-                            else -> finished.copy(subscriptionNotice = notice)
-                        }
-                    }
-                    // If ownership changed, reconcile from the core without replaying the request.
-                    if (observed == null || !publish || !current) worker.execute { refreshSnapshot() }
+                    else -> finished.copy(subscriptionNotice = notice)
                 }
             }
+        }
+        if (request != null) {
+            sourceLoads.complete(request, succeeded = accepted != null && notice?.success() == true, completed = render)
+            if (observed == null || notice == null) worker.execute { refreshSnapshot() }
+        } else {
+            render(true)
         }
     }
 
@@ -1727,6 +1737,7 @@ internal class SessionController(
     }
 
     fun close() {
+        retainedSubscription.delivery.detach(manualObserver)
         AppInUse.unregister(this)
         selectionAdmission.close {
             lifetime.close()
@@ -1802,6 +1813,7 @@ internal class SessionController(
                     },
                     busy = if (clearBusy) false else state.busy,
                 )
+                applyManualCompletion()
                 restoredPendingSource?.takeIf { current.sessionId.isNotEmpty() }?.let { source ->
                     restoredPendingSource = null
                     importSubscription(source, LoadTrigger.RESTORE)

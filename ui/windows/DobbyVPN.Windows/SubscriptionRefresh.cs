@@ -6,14 +6,23 @@ namespace DobbyVPN.Windows;
 // Only the service knows the route and owns persistence. Never retry a rejected refresh as Configure.
 internal static class SubscriptionRefresh
 {
-    internal sealed record Receipt(string SessionId, long Sequence, string Source, string Digest, bool Unchanged)
+    internal sealed record Confirmation(Snapshot Owner, long? Sequence, string Source, string? Digest)
     {
+        internal bool Verified => Digest is not null;
+        internal bool Unchanged => Owner.Configured && Owner.Digest == Digest;
+        internal bool HasOwner(Snapshot snapshot) =>
+            Verified ? Owner.SessionId == snapshot.SessionId : SameOwner(Owner, snapshot);
+
+        internal bool HasReached(Snapshot snapshot) => Sequence is { } sequence
+            ? snapshot.Sequence >= sequence
+            : snapshot.Sequence > Owner.Sequence && snapshot.SourceUrl != Owner.SourceUrl;
+
         internal bool Matches(Snapshot snapshot) =>
-            snapshot.SessionId == SessionId && snapshot.Sequence >= Sequence && snapshot.Configured &&
-            snapshot.SourceUrl == Source && snapshot.Digest == Digest;
+            snapshot.Configured && snapshot.SourceUrl == Source && snapshot.Digest.Length > 0 &&
+            (!Verified || snapshot.Digest == Digest);
     }
 
-    internal sealed record Outcome(Snapshot? Observed, string Message, bool Success, Receipt? Confirmation = null);
+    internal sealed record Outcome(Snapshot? Observed, string Message, bool Success, Confirmation? Confirmation = null);
 
     internal static bool Disconnected(Snapshot? s) => s is
     {
@@ -74,9 +83,11 @@ internal static class SubscriptionRefresh
         try { after = await snapshot(token); }
         catch (Exception) when (!token.IsCancellationRequested)
         {
-            var confirmation = digest is { Length: > 0 } && sequence >= before.Sequence
-                ? new Receipt(before.SessionId, sequence, source, digest, digest == before.Digest)
-                : null;
+            Confirmation? confirmation = null;
+            if (digest is { Length: > 0 } && sequence >= before.Sequence)
+                confirmation = new(before, sequence, source, digest);
+            else if (submitted && failure is null && !refresh)
+                confirmation = new(before, null, source, null);
             return new(null, "Could not check the subscription. Try again.", false, confirmation);
         }
         token.ThrowIfCancellationRequested();

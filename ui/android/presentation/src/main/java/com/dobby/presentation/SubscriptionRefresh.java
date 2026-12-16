@@ -1,7 +1,9 @@
 package com.dobby.presentation;
 
 import java.net.URI;
+import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
 
 /** One explicit request. Only the core owns the accepted URL and commits the inventory. */
@@ -61,26 +63,86 @@ public final class SubscriptionRefresh {
 
     public record Notice(String text, boolean success) {}
 
+    /** Retains one manual load and its outcome across UI observer replacement. */
+    public static final class Retained<T> {
+        public static final class Attempt {
+            public final Owner owner;
+            public final String source;
+            private volatile boolean current = true;
+
+            private Attempt(Owner owner, String source) {
+                this.owner = owner;
+                this.source = source;
+            }
+
+            public boolean current() { return current; }
+        }
+
+        public record Completion<T>(Attempt attempt, Notice notice, T snapshot) {
+            public Notice noticeFor(String editor, Owner owner, Owner observed) {
+                if (!attempt.current() || !attempt.source.equals(editor)) return null;
+                return attempt.owner.canPublish(owner, observed) ? notice : null;
+            }
+        }
+
+        private Attempt attempt;
+        private Completion<T> completion;
+        private Runnable observer;
+
+        // The owner updates and observes these fields on the UI thread.
+        public Attempt begin(Owner owner, String source) {
+            invalidate();
+            attempt = new Attempt(owner, source);
+            completion = null;
+            return attempt;
+        }
+
+        public void finish(Attempt completed, Notice notice, T snapshot) {
+            if (attempt != completed) return;
+            completion = new Completion<>(completed, notice, snapshot);
+            if (observer != null) observer.run();
+        }
+
+        public void invalidate() {
+            if (attempt != null) attempt.current = false;
+        }
+
+        public boolean inFlight() {
+            return attempt != null && attempt.current() && completion == null;
+        }
+
+        public Completion<T> completion() { return completion; }
+
+        public void attach(Runnable callback) { observer = callback; }
+
+        public void detach(Runnable callback) {
+            if (observer == callback) observer = null;
+        }
+    }
+
     /** A later snapshot can settle the same dirty editor after Activity recreation. */
     public static boolean confirmsEditorSource(String pending, String editor, Owner owner) {
         return pending != null && pending.equals(editor) && owner.configured() && !owner.digest().isEmpty()
                 && pending.equals(owner.source());
     }
 
-    /** Tracks default-route callbacks. The initial callback does not invalidate a fetch. */
-    public static final class PathWatch<N, R> {
-        private N current;
-        private R route;
+    public record PathSignature<A, R, D>(String interfaceName, Set<A> addresses, Set<R> routes,
+                                          List<D> dnsServers, boolean privateDns, String privateDnsName) {}
 
-        public PathWatch(N current, R route) {
+    /** Tracks default-path callbacks. The initial callback does not invalidate a fetch. */
+    public static final class PathWatch<N, P> {
+        private N current;
+        private P path;
+
+        public PathWatch(N current, P path) {
             this.current = current;
-            this.route = route;
+            this.path = path;
         }
 
         public synchronized boolean available(N network) {
             if (java.util.Objects.equals(current, network)) return false;
             current = network;
-            route = null;
+            path = null;
             return true;
         }
 
@@ -88,10 +150,10 @@ public final class SubscriptionRefresh {
             return java.util.Objects.equals(current, network) && available(null);
         }
 
-        public synchronized boolean routes(N network, R next) {
+        public synchronized boolean linkChanged(N network, P next) {
             if (!java.util.Objects.equals(current, network)) return false;
-            var changed = route != null && !route.equals(next);
-            route = next;
+            var changed = path != null && !path.equals(next);
+            path = next;
             return changed;
         }
     }

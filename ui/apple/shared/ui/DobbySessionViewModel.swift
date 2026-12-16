@@ -981,11 +981,10 @@ private struct SubscriptionReceipt: Decodable {
 }
 
 private struct PendingSubscriptionConfirmation {
-    let owner: String
-    let revision: Int
+    let owner: DobbySessionSnapshot
+    var revision: Int
     let source: String
-    let receipt: SubscriptionReceipt
-    let unchanged: Bool
+    let receipt: SubscriptionReceipt?
 }
 
 private extension DobbySessionSnapshot {
@@ -1050,9 +1049,15 @@ extension DobbySessionViewModel {
         let refresh = owner.configured && owner.sourceURL.utf8.elementsEqual(source.utf8)
         debounce?.cancel()
         debounce = nil
+        let previousRevision = loadRevision
         loadRevision &+= 1
         let revision = loadRevision
-        pendingSubscriptionConfirmation = nil
+        if pendingSubscriptionConfirmation?.revision == previousRevision,
+           pendingSubscriptionConfirmation?.source.utf8.elementsEqual(source.utf8) == true {
+            pendingSubscriptionConfirmation?.revision = revision
+        } else {
+            pendingSubscriptionConfirmation = nil
+        }
         loadInFlight = true
         refreshingSubscription = true
         loading = true
@@ -1126,8 +1131,12 @@ extension DobbySessionViewModel {
         guard case .success(var latest) = after else {
             if case .success(let result) = receipt, result.sequence >= owner.sequence, !result.digest.isEmpty {
                 pendingSubscriptionConfirmation = PendingSubscriptionConfirmation(
-                    owner: owner.sessionID, revision: loadRevision, source: source, receipt: result,
-                    unchanged: owner.configured && owner.digest == result.digest
+                    owner: owner, revision: loadRevision, source: source, receipt: result
+                )
+            } else if case .failure(let failure) = receipt, !definitelyRejected(failure),
+                      pendingSubscriptionConfirmation == nil, !owner.sourceURL.utf8.elementsEqual(source.utf8) {
+                pendingSubscriptionConfirmation = PendingSubscriptionConfirmation(
+                    owner: owner, revision: loadRevision, source: source, receipt: nil
                 )
             }
             if snapshot.sameInventory(as: owner) { showSubscriptionNotice(uncertain, failed: true) }
@@ -1149,7 +1158,7 @@ extension DobbySessionViewModel {
                 return
             }
             // A rejected command cannot claim a newer inventory belonging to another request.
-            if case DobbyClientError.command(let code, _) = failure, code != "PLATFORM_FAILED" {
+            if definitelyRejected(failure) {
                 refreshSnapshot(retryingVPNSetup: false, subscriptionRefresh: true)
                 return
             }
@@ -1167,6 +1176,7 @@ extension DobbySessionViewModel {
         }
         let unchanged = owner.configured && owner.digest == latest.digest
         if unchanged { latest.profiles = owner.profiles }
+        pendingSubscriptionConfirmation = nil
         refreshCommitRevision &+= 1
         acceptedSequence = latest.sequence
         snapshot = latest
@@ -1179,21 +1189,38 @@ extension DobbySessionViewModel {
         }
     }
 
-    func reconcileSubscriptionConfirmation(_ value: DobbySessionSnapshot) -> String? {
+    func reconcileSubscriptionConfirmation(_ value: DobbySessionSnapshot) -> (message: String?, keepNotice: Bool)? {
         guard let pending = pendingSubscriptionConfirmation else { return nil }
-        guard pending.revision == loadRevision, pending.owner == value.sessionID,
+        guard pending.revision == loadRevision, pending.owner.sessionID == value.sessionID,
               pending.source.utf8.elementsEqual(subscriptionURL.utf8) else {
             pendingSubscriptionConfirmation = nil
             return nil
         }
-        guard value.sequence >= pending.receipt.sequence else { return nil }
+        if let receipt = pending.receipt {
+            guard value.sequence >= receipt.sequence else { return nil }
+        } else {
+            guard value.sequence > pending.owner.sequence,
+                  !value.sourceURL.utf8.elementsEqual(pending.owner.sourceURL.utf8) else { return nil }
+        }
         pendingSubscriptionConfirmation = nil
-        guard value.configured, value.digest == pending.receipt.digest,
+        guard value.configured, !value.digest.isEmpty,
               value.sourceURL.utf8.elementsEqual(pending.source.utf8) else { return nil }
+        if let receipt = pending.receipt {
+            guard value.digest == receipt.digest else { return nil }
+        } else {
+            guard value.sameRefreshOwner(as: pending.owner) else { return nil }
+        }
         acceptedSequence = value.sequence
         markSourceAccepted(value.sourceURL)
-        guard value.allowsSubscriptionRefresh, subscriptionNotice != nil else { return nil }
-        return pending.unchanged ? "Subscription is up to date" : "Subscription updated"
+        let visible = value.allowsSubscriptionRefresh && subscriptionNotice != nil
+        let message = pending.owner.configured && pending.owner.digest == value.digest
+            ? "Subscription is up to date" : "Subscription updated"
+        return (visible && pending.receipt != nil ? message : nil, visible)
+    }
+
+    private func definitelyRejected(_ error: Error) -> Bool {
+        guard case DobbyClientError.command(let code, _) = error else { return false }
+        return code != "PLATFORM_FAILED"
     }
 
     func showSubscriptionNotice(_ message: String, failed: Bool) {

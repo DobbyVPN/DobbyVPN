@@ -370,21 +370,24 @@ public sealed partial class MainWindow : Window
             var previous = _snapshot;
             var subscriptionNoticeWasVisible = SubscriptionNotice.Visibility == Visibility.Visible;
             if (result.SessionId == previous?.SessionId && result.Sequence < Math.Max(previous.Sequence, _acceptedSequence)) return;
+            var source = _sourceText.Trim();
+            var confirmation = HasCurrentRefreshSource(source)
+                ? _subscriptionLoad.ReconcileManualConfirmation(result, source)
+                : null;
             if (previous is not null)
             {
                 if (!SubscriptionRefresh.SameOwner(previous, result))
                     _manualRefresh?.Cancel();
-                if (SubscriptionNotice.Visibility == Visibility.Visible &&
+                if (confirmation?.Verified != false && subscriptionNoticeWasVisible &&
                     (!SubscriptionRefresh.SameOwner(previous, result) ||
                      previous.Digest != result.Digest || previous.SourceUrl != result.SourceUrl))
                     HideSubscriptionNotice();
             }
-            var source = _sourceText.Trim();
-            if (HasCurrentRefreshSource(source) && _subscriptionLoad.ReconcileManualConfirmation(result, source) is { } receipt)
+            if (confirmation is { } receipt)
             {
                 _acceptedSequence = result.Sequence;
                 MarkSourceAccepted(source);
-                if (subscriptionNoticeWasVisible && SubscriptionRefresh.Disconnected(result))
+                if (receipt.Verified && subscriptionNoticeWasVisible && SubscriptionRefresh.Disconnected(result))
                     ShowSubscriptionNotice(receipt.Unchanged ? "Subscription is up to date" : "Subscription updated", true);
             }
             else if (result.SessionId != previous?.SessionId) _acceptedSequence = 0;

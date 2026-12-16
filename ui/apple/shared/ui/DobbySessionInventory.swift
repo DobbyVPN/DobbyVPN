@@ -193,7 +193,8 @@ extension DobbySessionViewModel {
                         self.clearError(from: .sourceSnapshot)
                     }
                     let confirmation = self.reconcileSubscriptionConfirmation(value)
-                    if !sameSession || value.sourceURL != self.snapshot.sourceURL || value.digest != self.snapshot.digest {
+                    if confirmation?.keepNotice != true &&
+                        (!sameSession || value.sourceURL != self.snapshot.sourceURL || value.digest != self.snapshot.digest) {
                         self.clearSubscriptionNotice()
                     }
                     var displayedValue = value
@@ -206,7 +207,7 @@ extension DobbySessionViewModel {
                     }
                     self.snapshot = displayedValue
                     self.rememberInventory(displayedValue)
-                    if let confirmation { self.showSubscriptionNotice(confirmation, failed: false) }
+                    if let message = confirmation?.message { self.showSubscriptionNotice(message, failed: false) }
                     if let failure = value.lastFailure {
                         let details = "\(failure.message) (\(failure.code))"
                         if self.lastFailure != details { self.recordError(details) }
