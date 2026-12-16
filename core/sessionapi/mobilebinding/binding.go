@@ -128,6 +128,51 @@ func (b *Binding) Restore(onlyPreviouslyEnabled bool) string {
 	return success(wire.Generation{Generation: result.Generation, Sequence: result.Sequence, ActivationID: result.ActivationID})
 }
 
+// RestoreAndroid is Android's system-service entry and admits Disconnect while loading.
+func (b *Binding) RestoreAndroid(onlyPreviouslyEnabled bool) string {
+	owner, ok := b.manager.(interface {
+		RestoreAndroid(context.Context, bool) (sessionapi.StartResult, error)
+	})
+	if !ok {
+		return failed(&sessionapi.Error{Code: sessionapi.FailureUnsupported, Message: "Android restore owner is unavailable"})
+	}
+	result, err := owner.RestoreAndroid(context.Background(), onlyPreviouslyEnabled)
+	if err != nil {
+		return failed(err)
+	}
+	return success(wire.Generation{Generation: result.Generation, Sequence: result.Sequence, ActivationID: result.ActivationID})
+}
+
+// PreparePackageRestore reserves a conditional restore before Android starts its service.
+func (b *Binding) PreparePackageRestore() string {
+	owner, ok := b.manager.(interface {
+		PreparePackageRestore(context.Context) (sessionapi.StartResult, error)
+	})
+	if !ok {
+		return failed(&sessionapi.Error{Code: sessionapi.FailureUnsupported, Message: "package restore owner is unavailable"})
+	}
+	result, err := owner.PreparePackageRestore(context.Background())
+	if err != nil {
+		return failed(err)
+	}
+	return success(wire.Generation{Generation: result.Generation, Sequence: result.Sequence})
+}
+
+// RestorePackageUpdate completes the reservation with Android's start decision.
+func (b *Binding) RestorePackageUpdate(generation uint64, ready bool) string {
+	owner, ok := b.manager.(interface {
+		RestorePackageUpdate(context.Context, uint64, bool) (sessionapi.StartResult, error)
+	})
+	if !ok {
+		return failed(&sessionapi.Error{Code: sessionapi.FailureUnsupported, Message: "package restore owner is unavailable"})
+	}
+	result, err := owner.RestorePackageUpdate(context.Background(), generation, ready)
+	if err != nil {
+		return failed(err)
+	}
+	return success(wire.Generation{Generation: result.Generation, Sequence: result.Sequence, ActivationID: result.ActivationID})
+}
+
 // PrepareServiceRestore is used only by the desktop service at startup. It
 // fixes the user-intent epoch now and returns the bounded-retry restore to run
 // once the control channel is serving.
@@ -198,6 +243,28 @@ func (b *Binding) ConfigureContext(ctx context.Context, sessionID string, expect
 		return failed(err)
 	}
 	result, err := b.manager.Configure(ctx, sessionID, sequence, append([]byte(nil), rawConfig...))
+	if err != nil {
+		return failed(err)
+	}
+	return success(wire.ConfigurationFrom(result))
+}
+
+// ConfigureSavedSource defers a passive Activity load when an update restore owns the session.
+func (b *Binding) ConfigureSavedSource(sessionID string, expectedSequence int64, rawConfig []byte) string {
+	sequence, err := nonNegative(expectedSequence, "configuration sequence")
+	if err != nil {
+		return failed(err)
+	}
+	owner, ok := b.manager.(interface {
+		ConfigureSavedSource(context.Context, string, uint64, []byte) (sessionapi.ConfigureResult, error)
+	})
+	if !ok {
+		return failed(&sessionapi.Error{Code: sessionapi.FailureUnsupported, Message: "saved source owner is unavailable"})
+	}
+	result, err := owner.ConfigureSavedSource(context.Background(), sessionID, sequence, rawConfig)
+	if errors.Is(err, sessionapi.ErrSavedSourceDeferred) {
+		return success(map[string]bool{"deferred": true})
+	}
 	if err != nil {
 		return failed(err)
 	}

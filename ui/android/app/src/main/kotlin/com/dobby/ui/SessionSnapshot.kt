@@ -63,7 +63,6 @@ internal fun decodeSessionSnapshot(response: JSONObject, envelope: String): Sess
     }
     snapshot.field<String>("service_version")
     snapshot.field<String>("source_kind")
-    if (snapshot.has("service_restore_pending")) snapshot.field<Boolean>("service_restore_pending")
     val profiles = snapshot.field<JSONArray>("profiles")
     val active = snapshot.optionalObject("active_profile")?.profile()
     val failure = snapshot.optionalObject("last_failure")
@@ -96,6 +95,7 @@ internal fun decodeSessionSnapshot(response: JSONObject, envelope: String): Sess
             SelectionData(it.field("digest"), it.field("mode"), it.index())
         },
         recovering = snapshot.field("recovering"),
+        serviceRestorePending = snapshot.has("service_restore_pending") && snapshot.field("service_restore_pending"),
         cleanupComplete = snapshot.field("cleanup_complete"),
         failure = failure?.let {
             val message = it.field<String>("message")
