@@ -154,7 +154,8 @@ disconnect from the VPN notification. Disconnect targets the session displayed
 by that notification, not a later replacement. You can still connect if you decline
 notification permission. Android supports the system's **Always-on VPN** and
 **Block connections without VPN** settings. On iOS, connect once to save a selection, then enable **Connect on
-demand** to let the system start it automatically. Stop disables On Demand.
+demand** to let the system start it automatically. Stop disables On Demand even
+when provider delivery cannot be confirmed, without assuming failure acknowledgement.
 Pending advisory Start preferences do not delay connection cleanup. A failed
 On Demand update leaves a failed session's Stop available for retry.
 

@@ -46,6 +46,8 @@ final class VPNPreferenceCoordinator {
     private let describeError: (Error) -> String
     private let preferenceQueue: DispatchQueue
     private var preferenceOperations: [(@escaping () -> Void) -> Void] = []
+    private let intentLock = NSLock()
+    private var onDemandEnableRevision: UInt64 = 0
     private var createManager: () -> NETunnelProviderManager
     private var applyDefaults: (NETunnelProviderManager) -> Void
 
@@ -77,50 +79,65 @@ final class VPNPreferenceCoordinator {
         self.applyDefaults = apply ?? { [unowned self] in self.applyProtocolDefaults(manager: $0) }
     }
 
-    /// Cleanup must not wait for an advisory Start preference callback. Once
-    /// preference ownership is available, revalidate the captured Stop before
-    /// writing; only successful persistence may acknowledge its failure.
-    func performStop(until deadline: TimeInterval,
+    /// Cleanup does not wait for advisory preference callbacks. Unconfirmed
+    /// delivery still disables native restart, but never acknowledges a row.
+    func performStop(until deadline: TimeInterval, preferenceRevision: UInt64,
                      authorizeStop: @escaping () throws -> (Data, Bool),
                      acknowledgeStop: @escaping () throws -> Data) throws -> (Data, String?) {
         try performCommand(until: deadline) { complete in
-            do {
-                let (response, authorized) = try authorizeStop()
-                guard authorized else { complete(.success((response, nil))); return }
-                self.withPreferences { finished in
-                    let finish: (Result<(Data, String?), Error>) -> Void = { result in
-                        complete(result)
-                        finished()
-                    }
-                    do {
-                        guard ProcessInfo.processInfo.systemUptime < deadline else {
-                            throw self.commandDeadlineError()
-                        }
-                        // A successor may have started while native callbacks
-                        // held the queue. The earlier cleanup is not authority
-                        // to change that successor's restart preferences.
-                        let (response, authorized) = try authorizeStop()
-                        guard authorized else { finish(.success((response, nil))); return }
-                        guard ProcessInfo.processInfo.systemUptime < deadline else {
-                            throw self.commandDeadlineError()
-                        }
-                        self.performOnDemandChange(false) { error in
-                            self.preferenceQueue.async {
-                                if let error {
-                                    self.log("ERROR", "[provider] Stop could not disable On Demand:\n\(self.describeError(error))")
-                                    finish(.success((response, self.describeError(error))))
-                                    return
-                                }
-                                do {
-                                    guard ProcessInfo.processInfo.systemUptime < deadline else {
-                                        throw self.commandDeadlineError()
-                                    }
-                                    finish(.success((try acknowledgeStop(), nil)))
-                                } catch { finish(.failure(error)) }
-                            }
-                        }
-                    } catch { finish(.failure(error)) }
+            let initial = self.validateStop(until: deadline, authorizeStop)
+            if case let .success(value) = initial, !value.1 {
+                complete(.success((value.0, nil)))
+                return
+            }
+            self.withPreferences { finished in
+                let finish: (Result<(Data, String?), Error>) -> Void = { result in
+                    complete(result)
+                    finished()
                 }
+                let validation = initial.flatMap { _ in self.validateStop(until: deadline, authorizeStop) }
+                if case let .success(value) = validation, !value.1 {
+                    finish(.success((value.0, nil)))
+                    return
+                }
+                guard self.stopPreferenceRevision() == preferenceRevision else {
+                    finish(validation.map { ($0.0, Optional("Stop was superseded by a later Start")) })
+                    return
+                }
+                self.performOnDemandChange(false) { error in
+                    self.preferenceQueue.async {
+                        self.finishStop(validation, preferenceError: error, until: deadline,
+                                        acknowledgeStop: acknowledgeStop, complete: finish)
+                    }
+                }
+            }
+        }
+    }
+
+    private func validateStop(until deadline: TimeInterval, _ authorize: () throws -> (Data, Bool)) -> Result<(Data, Bool), Error> {
+        Result {
+            guard ProcessInfo.processInfo.systemUptime < deadline else { throw commandDeadlineError() }
+            return try authorize()
+        }
+    }
+
+    private func finishStop(_ validation: Result<(Data, Bool), Error>, preferenceError: Error?,
+                            until deadline: TimeInterval, acknowledgeStop: () throws -> Data,
+                            complete: (Result<(Data, String?), Error>) -> Void) {
+        if let preferenceError {
+            log("ERROR", "[provider] Stop could not disable On Demand:\n\(describeError(preferenceError))")
+        }
+        switch validation {
+        case let .failure(error):
+            complete(.failure(error))
+        case let .success(value):
+            if let preferenceError {
+                complete(.success((value.0, describeError(preferenceError))))
+                return
+            }
+            do {
+                guard ProcessInfo.processInfo.systemUptime < deadline else { throw commandDeadlineError() }
+                complete(.success((try acknowledgeStop(), nil)))
             } catch { complete(.failure(error)) }
         }
     }
@@ -138,7 +155,7 @@ final class VPNPreferenceCoordinator {
         // This worker queue remains runnable while a native callback owns the
         // logical preference queue. Go cleanup never runs on the main thread.
         preferenceQueue.async {
-            guard ProcessInfo.processInfo.systemUptime < deadline else { return }
+            // A timed-out caller still owns native Stop cleanup, not acknowledgement.
             operation { value in
                 lock.lock(); result = value; lock.unlock()
                 completed.signal()
@@ -324,7 +341,33 @@ final class VPNPreferenceCoordinator {
         if #available(iOS 17.4, macOS 14.4, *) { proto.excludeDeviceCommunication = false }
     }
 
+    /// Native enable intent only; Go remains authoritative for activation ownership.
+    func stopPreferenceRevision() -> UInt64 {
+        intentLock.lock()
+        defer { intentLock.unlock() }
+        return onDemandEnableRevision
+    }
+
+    func disableOnDemand(forStopRevision revision: UInt64, completion: @escaping (Error?) -> Void) {
+        withPreferences { finished in
+            guard self.stopPreferenceRevision() == revision else {
+                completion(nil)
+                finished()
+                return
+            }
+            self.performOnDemandChange(false) { error in
+                completion(error)
+                finished()
+            }
+        }
+    }
+
     func changeOnDemand(_ enabled: Bool, completion: @escaping (Error?) -> Void) {
+        if enabled {
+            intentLock.lock()
+            onDemandEnableRevision &+= 1
+            intentLock.unlock()
+        }
         withPreferences { finished in
             self.performOnDemandChange(enabled) { error in
                 completion(error)

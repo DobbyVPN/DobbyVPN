@@ -185,16 +185,14 @@ public final class VpnManagerImpl: NSObject {
             )
         }
         let deadline = monotonicNow() + native.messageTimeout
+        let cleanupCommand = stopCleanupCommand(for: command)
+        let stopRevision = stopPreferenceRevision(for: cleanupCommand)
+        var stopPreferencesHandled = false
+        defer { if let revision = stopRevision, !stopPreferencesHandled { disableUnconfirmedStop(revision) } }
         stage = "readiness"
         if trace { logs.writeLog(log: "[provider-message] readiness begin \(identity)") }
-        condition.lock()
-        let repeats = cachedFailureReads
-        cachedFailureReads = 0
-        condition.unlock()
-        if repeats > 0 {
-            logs.writeLog(log: "[provider-message] cached readiness failure repeats=\(repeats)")
-        }
-        // An undelivered Stop must not save preferences during readiness either.
+        logCachedReadinessFailures()
+        // Readiness never repairs defaults for Stop; native restart cleanup is independent.
         let access: VPNPreferenceAccess = userSetup ? .setUp : commandMethod == "Stop" ? .loadOnly : passiveAccess()
         let trigger = userSetup ? "user_setup" : commandMethod ?? "unknown"
         let readinessFailure: String
@@ -261,15 +259,12 @@ public final class VpnManagerImpl: NSObject {
                 if trace { logs.writeLog(log: "[provider-message] send begin \(identity)") }
                 let response: Data
                 let onDemandFailure: String?
-                if let command, commandMethod == "Stop", let cleanup = try command.guardedStopCleanup() {
+                if let command, let cleanup = try cleanupCommand.get(), let stopRevision {
                     let cleanupData = try cleanup.encoded()
-                    (response, onDemandFailure) = try preferences.performStop(until: deadline, authorizeStop: {
-                        let response = try self.sendOnce(cleanupData, timeout: self.remaining(until: deadline) ?? 0)
-                        let envelope = try IOSProviderResponse.decode(response, expectedRequestID: command.requestID)
-                        let payload = try JSONSerialization.jsonObject(with: envelope.payload) as? [String: Any]
-                        let authorized = envelope.kind == .go && payload?["ok"] as? Bool == true
-                            && payload?["result"] is [String: Any]
-                        return (response, authorized)
+                    stopPreferencesHandled = true
+                    (response, onDemandFailure) = try preferences.performStop(
+                        until: deadline, preferenceRevision: stopRevision, authorizeStop: {
+                            try self.authorizeCleanupStop(cleanupData, requestID: command.requestID, until: deadline)
                     }, acknowledgeStop: {
                         try self.sendOnce(messageData, timeout: self.remaining(until: deadline) ?? 0)
                     })
@@ -583,5 +578,49 @@ public final class VpnManagerImpl: NSObject {
     private func remaining(until deadline: TimeInterval) -> TimeInterval? {
         let value = deadline - monotonicNow()
         return value > 0 ? value : nil
+    }
+}
+
+private extension VpnManagerImpl {
+    func stopCleanupCommand(for command: IOSProviderCommand?) -> Result<IOSProviderCommand?, Error> {
+        Result {
+            guard let command, command.method == "Stop" else { return nil }
+            return try command.guardedStopCleanup()
+        }
+    }
+
+    func stopPreferenceRevision(for cleanup: Result<IOSProviderCommand?, Error>) -> UInt64? {
+        guard case let .success(command) = cleanup, command != nil else { return nil }
+        return preferences.stopPreferenceRevision()
+    }
+
+    func disableUnconfirmedStop(_ revision: UInt64) {
+        preferences.disableOnDemand(forStopRevision: revision) { [weak self] error in
+            if let error {
+                self?.logs.writeLog(level: "ERROR", log: "[provider] Undelivered Stop could not disable On Demand:\n\(diagnosticErrorDescription(error))")
+            }
+        }
+    }
+
+    func authorizeCleanupStop(_ data: Data, requestID: String, until deadline: TimeInterval) throws -> (Data, Bool) {
+        let response = try sendOnce(data, timeout: remaining(until: deadline) ?? 0)
+        let envelope = try IOSProviderResponse.decode(response, expectedRequestID: requestID)
+        let payload = try JSONSerialization.jsonObject(with: envelope.payload) as? [String: Any]
+        guard envelope.kind == .go, let accepted = payload?["ok"] as? Bool else {
+            let detail = (payload?["error"] as? [String: Any])?["message"] as? String ?? "Provider did not confirm Stop"
+            throw NSError(domain: "DobbyVPN.Stop", code: 1, userInfo: [NSLocalizedDescriptionKey: detail])
+        }
+        if accepted && !(payload?["result"] is [String: Any]) { throw IOSProviderMessageError.malformed }
+        return (response, accepted)
+    }
+
+    func logCachedReadinessFailures() {
+        condition.lock()
+        let repeats = cachedFailureReads
+        cachedFailureReads = 0
+        condition.unlock()
+        if repeats > 0 {
+            logs.writeLog(log: "[provider-message] cached readiness failure repeats=\(repeats)")
+        }
     }
 }

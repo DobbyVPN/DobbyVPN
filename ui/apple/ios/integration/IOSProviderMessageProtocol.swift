@@ -145,7 +145,7 @@ public struct IOSProviderCommand: Equatable {
 
     /// The iOS Stop transaction first asks Go to fence the captured activation
     /// (or pre-activation generation) and clean up without acknowledging failure.
-    /// Only the acknowledgement flag changes; both exchanges retain the user's request/attempt identity.
+    /// Only the acknowledgement flag changes; cleanup and acknowledgement retain the user's request/attempt identity.
     /// An already guarded cleanup has no preference or acknowledgement phase.
     func guardedStopCleanup() throws -> Self? {
         guard method == "Stop",
