@@ -106,7 +106,7 @@ def preflight(args: argparse.Namespace, work: Path) -> None:
     (work / "config").symlink_to(args.fdroiddata / "config", target_is_directory=True)
     sdk_path = environment.get("ANDROID_HOME", "/opt/android-sdk")
     (work / "config.yml").write_text(
-        yaml.safe_dump({"sdk_path": sdk_path, "lint_licenses": ["BUSL-1.1"]}), encoding="utf-8",
+        yaml.safe_dump({"sdk_path": sdk_path, "lint_licenses": ["LicenseRef-PolyForm-Perimeter-1.0.1"]}), encoding="utf-8",
     )
     with staged_version(work, args.version_name, args.version_code) as (version_url, ca_bundle):
         environment["SSL_CERT_FILE"] = str(ca_bundle)

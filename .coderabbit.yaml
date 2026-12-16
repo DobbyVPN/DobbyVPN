@@ -52,43 +52,43 @@ reviews:
 
     - path: "core/go.mod"
       instructions: >
-        Require BSL 1.1 compatibility review and check THIRD_PARTY_NOTICES and
+        Require PolyForm Perimeter 1.0.1 compatibility review and check THIRD_PARTY_NOTICES and
         LICENSES for corresponding updates, or a reasoned
         Third-Party-Notices: unchanged (reason) exception.
 
     - path: "global.json"
       instructions: >
-        Require BSL 1.1 compatibility review and check THIRD_PARTY_NOTICES and
+        Require PolyForm Perimeter 1.0.1 compatibility review and check THIRD_PARTY_NOTICES and
         LICENSES for corresponding updates, or a reasoned
         Third-Party-Notices: unchanged (reason) exception.
 
     - path: "ui/android/**/*.gradle*"
       instructions: >
-        Require BSL 1.1 compatibility review and check THIRD_PARTY_NOTICES and
+        Require PolyForm Perimeter 1.0.1 compatibility review and check THIRD_PARTY_NOTICES and
         LICENSES for corresponding updates, or a reasoned
         Third-Party-Notices: unchanged (reason) exception.
 
     - path: "ui/android/**/libs.versions.toml"
       instructions: >
-        Require BSL 1.1 compatibility review and check THIRD_PARTY_NOTICES and
+        Require PolyForm Perimeter 1.0.1 compatibility review and check THIRD_PARTY_NOTICES and
         LICENSES for corresponding updates, or a reasoned
         Third-Party-Notices: unchanged (reason) exception.
 
     - path: "ui/apple/**/*.xcodeproj/**"
       instructions: >
-        Require BSL 1.1 compatibility review and check THIRD_PARTY_NOTICES and
+        Require PolyForm Perimeter 1.0.1 compatibility review and check THIRD_PARTY_NOTICES and
         LICENSES for corresponding updates, or a reasoned
         Third-Party-Notices: unchanged (reason) exception.
 
     - path: "LICENSES/**"
       instructions: >
-        Require BSL 1.1 compatibility review and check THIRD_PARTY_NOTICES and
+        Require PolyForm Perimeter 1.0.1 compatibility review and check THIRD_PARTY_NOTICES and
         LICENSES for corresponding updates, or a reasoned
         Third-Party-Notices: unchanged (reason) exception.
 
     - path: "THIRD_PARTY_NOTICES"
       instructions: >
-        Require BSL 1.1 compatibility review and check THIRD_PARTY_NOTICES and
+        Require PolyForm Perimeter 1.0.1 compatibility review and check THIRD_PARTY_NOTICES and
         LICENSES for corresponding updates, or a reasoned
         Third-Party-Notices: unchanged (reason) exception.
 

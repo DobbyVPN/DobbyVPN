@@ -1,6 +1,6 @@
 DobbyVPN third-party notices
 
-DobbyVPN is licensed under the Business Source License 1.1 in LICENSE.
+DobbyVPN is licensed under the PolyForm Perimeter License 1.0.1 in LICENSE.
 Third-party components retain their own licenses and copyright notices.
 
 Retained Apache-2.0 material
@@ -26,8 +26,10 @@ Dependencies
 
 Dependencies are separately licensed by their respective authors. Their
 licenses and notices remain applicable, including Apache-2.0 for Outline SDK
-and the TrustTunnel Go integration, and MPL-2.0 for Xray-core. Exact dependency
-versions and source locations are recorded in core/go.mod, core/go.sum,
+and MPL-2.0 for Xray-core. Upstream TrustTunnelClient retains its Apache-2.0
+license. DobbyVPN/go-go-tunnel is licensed under the PolyForm Perimeter License
+1.0.1. Their respective licenses and copyright notices remain applicable.
+Exact dependency versions and source locations are recorded in core/go.mod, core/go.sum,
 ui/android/app/build.gradle.kts, and the platform dependency manifests.
 Xray-core source is available at https://github.com/XTLS/Xray-core; the version
 used by this release is recorded in core/go.mod.
@@ -35,9 +37,9 @@ used by this release is recorded in core/go.mod.
 The optional Kuznyechik-MGM Shadowsocks method uses go-gostcrypto, copyright
 (c) 2026 Tarantool AUTHORS, under the BSD 2-Clause License. Its full notice and
 license are included in LICENSES/go-gostcrypto-BSD-2-Clause.txt. This dependency
-retains its own license; DobbyVPN's BSL terms do not replace it.
+retains its own license; DobbyVPN's PolyForm Perimeter terms do not replace it.
 
 Mieru-dbby — https://github.com/DobbyVPN/mieru-dbby
 Version v0.2.0, commit 7ddad94e3ad3a8bc453a72372967cfd314623d4f.
 Licensed under the Apache License, Version 2.0; see LICENSES/Apache-2.0.txt.
-This component retains its own license; DobbyVPN's BSL terms do not replace it.
+This component retains its own license; DobbyVPN's PolyForm Perimeter terms do not replace it.

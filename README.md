@@ -2,12 +2,26 @@
 
 DobbyVPN is a VPN client for Outline, Xray, TrustTunnel, and Mieru configurations.
 
-DobbyVPN is source available under the [Business Source License 1.1](LICENSE),
-with an additional grant for non-commercial production use. Commercial
-production use requires a separate license from Alexander Potemkin. The
-Change Date is October 1, 2030, and the Change License is Apache 2.0; see the
-license for the conversion terms. [Third-party notices](THIRD_PARTY_NOTICES)
-identify components that retain their own licenses.
+**License:** DobbyVPN is source-available under the
+[PolyForm Perimeter License 1.0.1](LICENSE). Third-party components retain their
+respective licenses; see [Third-party notices](THIRD_PARTY_NOTICES).
+
+**For VPN Providers & Operators:** Commercial and free VPN services may recommend
+DobbyVPN, link to official downloads, mirror unmodified signed release packages
+(keeping `LICENSE` and its `Required Notice:` intact), and issue subscription URLs
+to paying or free users without a separate license. Rebranding, white-labeling,
+or distributing a competing/substitute client based on DobbyVPN is prohibited
+without written permission from Alexander Potemkin.
+
+**Open-Source Conversion (Countdown on Request):** If you require a binding
+time-delayed conversion to Apache-2.0 (via PolyForm Countdown) before adopting
+DobbyVPN, open a request in
+[GitHub Discussions](https://github.com/DobbyVPN/DobbyVPN/discussions) and this
+clause (`+2 years`) will be added immediately.
+
+**Discussions & Feedback:** Issues and external pull requests are closed. Use
+[GitHub Discussions](https://github.com/DobbyVPN/DobbyVPN/discussions) for bug
+reports, licensing requests, and proposals.
 
 ## Using DobbyVPN
 
@@ -464,8 +478,6 @@ dns_upstreams = []
 [TrustTunnel.listener.socks]
 address = "127.0.0.1:10808"
 ```
-
-Ideas, bugs fixes, features - are welcome as well prepared Pull Requests and nicely expressed Issues accordingly.
 
 Remote telemetry has been removed. `[Telemetry]` configuration blocks are not
 supported.
