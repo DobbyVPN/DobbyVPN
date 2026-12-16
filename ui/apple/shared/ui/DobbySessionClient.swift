@@ -185,10 +185,12 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
     public let sessionID: String
     public let sequence: Int64
     public let generation: Int64
+    public let activationID: UInt64?
     public let networkGeneration: UInt64
     public let state: String
     public let primaryAction: String
     public let vpnActive: Bool
+    public let cleanupComplete: Bool
     public let canRetry: Bool
     public let serviceRestorePending: Bool
     public internal(set) var configured: Bool
@@ -197,6 +199,8 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
     public let sourceError: String
     public let activeProfile: DobbyProfile?
     public let lastFailure: DobbyFailure?
+    public let failureAcknowledged: Bool
+    public let failureProfile: DobbyProfile?
     public let recovering: Bool
     public internal(set) var digest: String
     public internal(set) var profiles: [DobbyProfile]
@@ -230,6 +234,7 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
         case serviceRestorePending = "service_restore_pending"
         case sequence, generation, state, configured
         case networkGeneration = "network_generation"
+        case activationID = "activation_id"
         case vpnActive = "vpn_active"
         case canRetry = "can_retry"
         case primaryAction = "primary_action"
@@ -238,6 +243,8 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
         case offlineAcceptedAt = "offline_accepted_at"
         case activeProfile = "active_profile"
         case lastFailure = "last_failure"
+        case failureAcknowledged = "failure_acknowledged"
+        case failureProfile = "failure_profile"
         case recovering, digest, profiles
         case activeDigest = "active_digest"
         case activeMode = "active_mode"
@@ -257,12 +264,13 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
         }
         _ = try values.decode(String.self, forKey: .serviceVersion)
         _ = try values.decode(String.self, forKey: .sourceKind)
-        _ = try values.decode(Bool.self, forKey: .cleanupComplete)
+        cleanupComplete = try values.decode(Bool.self, forKey: .cleanupComplete)
         serviceRestorePending = values.contains(.serviceRestorePending)
             ? try values.decode(Bool.self, forKey: .serviceRestorePending) : false
         sessionID = try values.decode(String.self, forKey: .sessionID)
         sequence = try values.decode(Int64.self, forKey: .sequence)
         generation = try values.decode(Int64.self, forKey: .generation)
+        activationID = try values.decodeIfPresent(UInt64.self, forKey: .activationID)
         networkGeneration = try values.decode(UInt64.self, forKey: .networkGeneration)
         guard sequence >= 0, generation >= 0 else { throw DobbyClientError.invalidResponse }
         state = try values.decode(String.self, forKey: .state)
@@ -275,6 +283,9 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
         sourceError = values.contains(.sourceError) ? try values.decode(String.self, forKey: .sourceError) : ""
         activeProfile = try values.decodeIfPresent(DobbyProfile.self, forKey: .activeProfile)
         lastFailure = try values.decodeIfPresent(DobbyFailure.self, forKey: .lastFailure)
+        failureAcknowledged = values.contains(.failureAcknowledged)
+            ? try values.decode(Bool.self, forKey: .failureAcknowledged) : false
+        failureProfile = try values.decodeIfPresent(DobbyProfile.self, forKey: .failureProfile)
         recovering = try values.decode(Bool.self, forKey: .recovering)
         digest = try values.decode(String.self, forKey: .digest)
         profiles = try values.decode([DobbyProfile].self, forKey: .profiles)
@@ -295,15 +306,19 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
         configured: Bool, sourceURL: String, sourceError: String,
         activeProfile: DobbyProfile?, lastFailure: DobbyFailure?, recovering: Bool,
         networkGeneration: UInt64 = 0, vpnActive: Bool = false, canRetry: Bool = false,
-        nextRetryAt: Date? = nil, publicIP: DobbyPublicIP? = nil
+        nextRetryAt: Date? = nil, publicIP: DobbyPublicIP? = nil,
+        activationID: UInt64? = nil, failureAcknowledged: Bool = false,
+        failureProfile: DobbyProfile? = nil, cleanupComplete: Bool = true
     ) {
         self.sessionID = sessionID
         self.sequence = sequence
         self.generation = generation
+        self.activationID = activationID
         self.networkGeneration = networkGeneration
         self.state = state
         self.primaryAction = primaryAction
         self.vpnActive = vpnActive
+        self.cleanupComplete = cleanupComplete
         self.canRetry = canRetry
         serviceRestorePending = false
         self.configured = configured
@@ -311,6 +326,8 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
         self.sourceError = sourceError
         self.activeProfile = activeProfile
         self.lastFailure = lastFailure
+        self.failureAcknowledged = failureAcknowledged
+        self.failureProfile = failureProfile
         self.recovering = recovering
         digest = ""
         profiles = []

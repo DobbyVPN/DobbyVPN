@@ -204,8 +204,15 @@ public final class DobbySessionViewModel: ObservableObject {
         snapshot.vpnActive || snapshot.primaryAction == "STOP"
     }
 
+    public var hasUnacknowledgedTerminalFailure: Bool {
+        snapshot.generation > 0 && snapshot.lastFailure != nil && !snapshot.failureAcknowledged &&
+            snapshot.cleanupComplete && !snapshot.vpnActive &&
+            (snapshot.state == "IDLE" || snapshot.state == "FAILED")
+    }
+
     public var canStop: Bool {
-        pendingSavedSelection != nil || (!busy && !snapshot.sessionID.isEmpty && networkCanBeStopped)
+        pendingSavedSelection != nil ||
+            (!busy && !snapshot.sessionID.isEmpty && (networkCanBeStopped || hasUnacknowledgedTerminalFailure))
     }
 
     public func isStopTarget(_ index: Int?) -> Bool {
@@ -398,7 +405,7 @@ public final class DobbySessionViewModel: ObservableObject {
         guard canStop else { return }
         if pendingSavedSelection != nil {
             cancelSavedSelection()
-            if !networkCanBeStopped { return }
+            if !networkCanBeStopped && !hasUnacknowledgedTerminalFailure { return }
         }
         performCommand(index: nil, stopping: true)
     }
@@ -413,7 +420,9 @@ public final class DobbySessionViewModel: ObservableObject {
         worker.async { [weak self, client] in
             let outcome = Result {
                 if stopping {
-                    try DobbyResponse.check(client.call("Stop", parameters: ["session_id": current.sessionID, "generation": current.generation]))
+                    var parameters: [String: Any] = ["session_id": current.sessionID, "generation": current.generation]
+                    if let activationID = current.activationID, activationID > 0 { parameters["activation_id"] = activationID }
+                    try DobbyResponse.check(client.call("Stop", parameters: parameters))
                 } else if retrying {
                     let latest = try DobbyResponse.result(from: client.call("Snapshot", parameters: ["session_id": current.sessionID]), as: DobbySessionSnapshot.self)
                     guard latest.canRetry, latest.vpnActive, latest.state == "FAILED",
@@ -772,7 +781,10 @@ extension DobbySessionViewModel {
         return busy ? "Stopping…" : "Stop"
     }
 
-    public var mainActionEnabled: Bool { canRetryVPNSetup || canRetryActiveSelection || canStop || canAct() }
+    public var mainActionEnabled: Bool {
+        canRetryVPNSetup || canRetryActiveSelection ||
+            ((pendingSavedSelection != nil || networkCanBeStopped) && canStop) || canAct()
+    }
 
     public func mainAction() {
         if vpnPermissionNeeded { retryVPNSetup() }
@@ -783,7 +795,8 @@ extension DobbySessionViewModel {
 
     public func profileStatus(_ index: Int) -> DobbyProfileStatus? {
         guard snapshot.activeDigest == snapshot.digest else { return nil }
-        let active = snapshot.activeProfile.map { $0.index == index }
+        let target = sessionStatus == .failed ? snapshot.failureProfile ?? snapshot.activeProfile : snapshot.activeProfile
+        let active = target.map { $0.index == index }
             ?? (snapshot.activeMode == "PROFILE_INDEX" && snapshot.activeIndex == index)
         return active ? sessionStatus : nil
     }
@@ -793,9 +806,11 @@ extension DobbySessionViewModel {
         return profileStatus(index) == .connecting || title == "Stop" ? "Connecting…" : title
     }
 
-    /// The connection still running from a subscription that has since been replaced.
+    /// A running connection or unacknowledged failure from a replaced subscription.
     public var orphanProfile: DobbyProfile? {
-        connected && snapshot.activeDigest != snapshot.digest ? snapshot.activeProfile : nil
+        guard snapshot.activeDigest != snapshot.digest else { return nil }
+        if sessionStatus == .failed { return snapshot.failureProfile ?? snapshot.activeProfile }
+        return connected ? snapshot.activeProfile : nil
     }
 
     public var sessionStatus: DobbyProfileStatus? {
@@ -804,8 +819,26 @@ extension DobbySessionViewModel {
         case "CONNECTED": return .connected
         case "PROBING", "PREPARING": return .connecting
         case "STOPPING": return .stopping
-        default: return snapshot.lastFailure == nil ? nil : .failed
+        default: return snapshot.lastFailure == nil || snapshot.failureAcknowledged ? nil : .failed
         }
+    }
+
+    var rowFailureReason: String? {
+        guard sessionStatus == .failed, let failure = snapshot.lastFailure else { return nil }
+        return "\(failure.message) (\(failure.code))"
+    }
+
+    func profileDetails(_ profile: DobbyProfile, status: DobbyProfileStatus?, orphan: Bool = false) -> [String?] {
+        let protocolName: String?
+        switch profile.protocolName {
+        case "": protocolName = nil
+        case "OUTLINE": protocolName = "Outline"
+        case "XRAY": protocolName = "Xray"
+        case "TRUST_TUNNEL": protocolName = "TrustTunnel"
+        default: protocolName = profile.protocolName
+        }
+        return [protocolName, status?.rawValue, status == .failed ? rowFailureReason : nil,
+                orphan ? "not in subscription" : nil]
     }
 
     private var failures: [String] {
@@ -858,8 +891,6 @@ extension DobbySessionViewModel {
         let current = Set(failures)
         if !dismissedFailures.isSubset(of: current) { dismissedFailures.formIntersection(current) }
     }
-
-    /// Closes the error the popup shows first: import guidance, then the last command error.
 }
 
 extension DobbySessionViewModel {
@@ -954,9 +985,7 @@ extension DobbySessionViewModel {
     }
 
     public func cancelImport() { importRevision &+= 1; parsingImport = false; pendingImport = nil }
-}
 
-extension DobbySessionViewModel {
     func recordErrorCopy(_ observation: ErrorCopyObservation) {
         let accepted = observation.accepted.map { String($0) } ?? "unavailable"
         recordDiagnostic(

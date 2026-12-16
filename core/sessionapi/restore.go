@@ -268,6 +268,7 @@ func (m *Manager) releaseProtectionLocked(ctx context.Context, s *session) error
 		return nil
 	}
 	if err := m.protection.SetEnabled(ctx, false); err != nil {
+		s.explicitStopRequested = false
 		return err
 	}
 	if s.retainedProtection || s.protectionCleanupPending {
@@ -276,7 +277,6 @@ func (m *Manager) releaseProtectionLocked(ctx context.Context, s *session) error
 	s.retainedProtection = false
 	if s.protectionCleanupPending {
 		s.protectionCleanupPending = false
-		s.lastFailure, s.lastFailureMessage = "", ""
 		m.appendLocked(s)
 	}
 	return nil
@@ -337,6 +337,7 @@ func (m *Manager) prepareRestoreProtection(ctx context.Context, s *session, sequ
 		s.cleanupBudget.finish()
 		s.protectionCleanupPending = cleanupErr != nil
 		if cleanupErr != nil {
+			s.explicitStopRequested = false
 			s.lastFailure, s.lastFailureMessage = FailureCleanup, cleanupErr.Error()
 		}
 	} else {

@@ -488,7 +488,8 @@ func (options stopOptions) stop(ctx context.Context, client controljson.Client) 
 	if options.sessionID != "" && (snapshot.SessionID != options.sessionID || snapshot.Generation != options.generation) {
 		return writeJSONFailure(&controljson.CallError{Code: string(sessionapi.FailureConflict), Message: "session generation changed; refresh its snapshot before stopping"})
 	}
-	if snapshot.Generation == 0 || (snapshot.CleanupComplete && snapshot.PrimaryAction != "STOP") {
+	if snapshot.Generation == 0 || (snapshot.CleanupComplete && snapshot.PrimaryAction != "STOP" &&
+		(snapshot.LastFailure == nil || snapshot.FailureAcknowledged)) {
 		if cleanupErr := cleanupFailure(&snapshot); cleanupErr != nil {
 			return writeJSONFailure(cleanupErr)
 		}
@@ -498,20 +499,25 @@ func (options stopOptions) stop(ctx context.Context, client controljson.Client) 
 	if snapshot.ActivationID != nil {
 		activationID = *snapshot.ActivationID
 	}
-	stopped, err := callStop(ctx, client, snapshot.SessionID, snapshot.Generation, activationID)
+	stopped, err := callStop(ctx, client, snapshot.SessionID, snapshot.Generation, activationID, true)
 	if err != nil {
 		return writeJSONFailure(err)
 	}
 	return waitForDisconnect(ctx, client, snapshot.SessionID, stopped.Generation)
 }
 
-func callStop(ctx context.Context, client controljson.Client, sessionID string, generation, activationID uint64) (wire.Generation, error) {
+func callStop(ctx context.Context, client controljson.Client, sessionID string, generation, activationID uint64, acknowledgeFailure bool) (wire.Generation, error) {
 	var stopped wire.Generation
-	err := client.Call(ctx, "Stop", struct {
-		SessionID    string `json:"session_id"`
-		Generation   uint64 `json:"generation"`
-		ActivationID uint64 `json:"activation_id,omitempty"`
-	}{sessionID, generation, activationID}, &stopped)
+	params := struct {
+		SessionID          string `json:"session_id"`
+		Generation         uint64 `json:"generation"`
+		ActivationID       uint64 `json:"activation_id,omitempty"`
+		AcknowledgeFailure *bool  `json:"acknowledge_failure,omitempty"`
+	}{SessionID: sessionID, Generation: generation, ActivationID: activationID}
+	if !acknowledgeFailure {
+		params.AcknowledgeFailure = &acknowledgeFailure
+	}
+	err := client.Call(ctx, "Stop", params, &stopped)
 	return stopped, err
 }
 
@@ -600,7 +606,7 @@ func cleanupSession(client controljson.Client, sessionID string, generation, act
 	if complete, completionErr := cleanupSnapshotComplete(&current, activationID); complete || completionErr != nil {
 		return completionErr
 	}
-	stopped, err := callStop(ctx, client, sessionID, generation, activationID)
+	stopped, err := callStop(ctx, client, sessionID, generation, activationID, false)
 	if err != nil {
 		return cleanupStopError(ctx, client, sessionID, activationID, err)
 	}
@@ -662,7 +668,8 @@ func cleanupStopError(ctx context.Context, client controljson.Client, sessionID 
 }
 
 func cleanupFailure(snapshot *wire.Snapshot) error {
-	if snapshot.LastFailure != nil && snapshot.LastFailure.Code == string(sessionapi.FailureCleanup) {
+	if snapshot.LastFailure != nil && snapshot.LastFailure.Code == string(sessionapi.FailureCleanup) &&
+		(!snapshot.CleanupComplete || !snapshot.FailureAcknowledged) {
 		return failureError(snapshot.LastFailure)
 	}
 	return nil

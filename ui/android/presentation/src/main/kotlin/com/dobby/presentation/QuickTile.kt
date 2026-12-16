@@ -18,6 +18,7 @@ data class TileSession(
     val configured: Boolean,
     val canSwitch: Boolean,
     val recovering: Boolean,
+    val activationId: ULong? = null,
     val serviceRestorePending: Boolean = false,
 )
 

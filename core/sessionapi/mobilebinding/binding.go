@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strconv"
 	"time"
 
 	"core/log"
@@ -47,6 +48,7 @@ type managerAPI interface {
 	Start(context.Context, string, uint64, sessionapi.StartTarget) (sessionapi.StartResult, error)
 	Stop(context.Context, string, uint64) (sessionapi.StopResult, error)
 	StopActivation(context.Context, string, uint64, uint64) (sessionapi.StopResult, error)
+	StopActivationForCleanup(context.Context, string, uint64, uint64) (sessionapi.StopResult, error)
 	Snapshot(context.Context, string) (sessionapi.SnapshotResult, error)
 	PrepareLogUpload(context.Context, string, string, int64) (sessionapi.LogUploadPreparation, error)
 	NetworkEvent(context.Context, string, string) error
@@ -341,14 +343,40 @@ func (b *Binding) StopContext(ctx context.Context, sessionID string, generation 
 	return success(wire.Generation{Generation: result.Generation, Sequence: result.Sequence})
 }
 
-func (b *Binding) stopActivationContext(ctx context.Context, sessionID string, generation, activationID int64) string {
+// StopActivation stops the captured native activation without narrowing its unsigned identity.
+func (b *Binding) StopActivation(sessionID string, generation int64, activationID string) string {
+	return b.stopActivationTokenContext(context.Background(), sessionID, generation, activationID, true)
+}
+
+func (b *Binding) stopActivationTokenContext(ctx context.Context, sessionID string, generation int64, activationID string, acknowledgeFailure bool) string {
+	id, err := strconv.ParseUint(activationID, 10, 64)
+	if err != nil || id == 0 {
+		return failed(&sessionapi.Error{Code: sessionapi.FailureInvalidArgument, Message: "activation_id must be positive"})
+	}
+	return b.stopActivationContext(ctx, sessionID, generation, id, acknowledgeFailure)
+}
+
+func (b *Binding) stopOptionalActivationContext(ctx context.Context, sessionID string, generation int64, activationID json.RawMessage, acknowledgeFailure bool) string {
+	if raw := bytes.TrimSpace(activationID); len(raw) != 0 && !bytes.Equal(raw, []byte("null")) {
+		return b.stopActivationTokenContext(ctx, sessionID, generation, string(raw), acknowledgeFailure)
+	}
+	if !acknowledgeFailure {
+		return b.stopActivationContext(ctx, sessionID, generation, 0, false)
+	}
+	return b.StopContext(ctx, sessionID, generation)
+}
+
+func (b *Binding) stopActivationContext(ctx context.Context, sessionID string, generation int64, activationID uint64, acknowledgeFailure bool) string {
 	if generation <= 0 {
 		return failed(&sessionapi.Error{Code: sessionapi.FailureStaleGeneration, Message: "generation must be positive"})
 	}
-	if activationID <= 0 {
-		return failed(&sessionapi.Error{Code: sessionapi.FailureInvalidArgument, Message: "activation_id must be positive"})
+	var result sessionapi.StopResult
+	var err error
+	if acknowledgeFailure {
+		result, err = b.manager.StopActivation(ctx, sessionID, uint64(generation), activationID)
+	} else {
+		result, err = b.manager.StopActivationForCleanup(ctx, sessionID, uint64(generation), activationID)
 	}
-	result, err := b.manager.StopActivation(ctx, sessionID, uint64(generation), uint64(activationID))
 	if err != nil {
 		return failed(err)
 	}
@@ -451,18 +479,19 @@ func (b *Binding) CallJSONWithConfiguration(
 	hasConfiguration bool,
 ) string {
 	var value struct {
-		SessionID        string  `json:"session_id"`
-		Link             string  `json:"link"`
-		ExpectedSequence int64   `json:"expected_sequence"`
-		Generation       int64   `json:"generation"`
-		ActivationID     *int64  `json:"activation_id"`
-		Source           *string `json:"source"`
-		Mode             string  `json:"mode"`
-		Index            int32   `json:"index"`
-		ReplaceCurrent   bool    `json:"replace_current"`
-		Digest           string  `json:"digest"`
-		Reason           string  `json:"reason"`
-		ArchiveBytes     int64   `json:"archive_bytes"`
+		SessionID          string          `json:"session_id"`
+		Link               string          `json:"link"`
+		ExpectedSequence   int64           `json:"expected_sequence"`
+		Generation         int64           `json:"generation"`
+		ActivationID       json.RawMessage `json:"activation_id"`
+		AcknowledgeFailure *bool           `json:"acknowledge_failure"`
+		Source             *string         `json:"source"`
+		Mode               string          `json:"mode"`
+		Index              int32           `json:"index"`
+		ReplaceCurrent     bool            `json:"replace_current"`
+		Digest             string          `json:"digest"`
+		Reason             string          `json:"reason"`
+		ArchiveBytes       int64           `json:"archive_bytes"`
 	}
 	if len(params) != 0 {
 		decoder := json.NewDecoder(bytes.NewReader(params))
@@ -504,10 +533,8 @@ func (b *Binding) CallJSONWithConfiguration(
 		}
 		return b.startContext(ctx, value.SessionID, value.ExpectedSequence, value.Mode, value.Index, value.ReplaceCurrent, value.Digest)
 	case "Stop":
-		if value.ActivationID != nil {
-			return b.stopActivationContext(ctx, value.SessionID, value.Generation, *value.ActivationID)
-		}
-		return b.StopContext(ctx, value.SessionID, value.Generation)
+		acknowledgeFailure := value.AcknowledgeFailure == nil || *value.AcknowledgeFailure
+		return b.stopOptionalActivationContext(ctx, value.SessionID, value.Generation, value.ActivationID, acknowledgeFailure)
 	case "NetworkEvent":
 		if err := b.NetworkEvent(ctx, value.SessionID, value.Reason); err != nil {
 			return failed(err)

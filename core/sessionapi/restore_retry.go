@@ -117,6 +117,7 @@ func (m *Manager) reportStartupRestoreFailure(ctx context.Context, epoch uint64,
 	if s.restoreEpoch != epoch || s.closing || s.vpnActive || s.lastFailure != "" || s.pending != nil {
 		return
 	}
+	s.explicitStopRequested = false
 	s.lastFailure, s.lastFailureMessage = code, text
 	m.appendLocked(s)
 }

@@ -183,6 +183,13 @@ Snapshots also expose `recovering`, `pending_target`, `next_retry_at_unix_ms`,
 `public_ip`, `logs_upload_available` and `network_generation`
 (`core/sessionapi/wire/response.go`). Errors have stable failure codes.
 
+Stop's optional `acknowledge_failure` defaults to true. Automatic failed-Start
+cleanup sends false with a positive captured `activation_id`, releasing only
+that activation without acknowledging its retained row failure. Explicit Stop
+acknowledges the row only after cleanup; `last_failure` remains diagnostic history.
+Generation-only non-acknowledging cleanup is limited to pre-activation protection:
+no activation may have been accepted, and the captured generation must still match.
+
 Auto connect tries profiles in subscription order, accepting the first ready
 one. Explicit selection uses only that profile, including health recovery.
 Switching stops the old protocol before starting the new one; a failed switch
@@ -294,9 +301,15 @@ all traffic. Go's tunnel-acquisition callback applies active network settings
 `PacketTunnelProvider.swift`).
 
 Every Start silently attempts to enable Connect On Demand with an always-connect
-rule for any interface. Only Stop disables it. Enable failure is logged without
-gating Start; disable failure is returned as `PLATFORM_FAILED` even after a Go
-Stop response. This native connection intent is part of the lifecycle contract.
+rule for any interface. Go Start and guarded Go cleanup do not wait for advisory
+preference callbacks. Stop revalidates captured ownership before native effects
+and acknowledges that activation only after successful native persistence.
+A Go rejection skips native writes. Unconfirmed delivery, readiness failure or
+deadline expiry still schedules On Demand disable without acknowledging a row,
+as required by P20. Native writes remain serialized through late callbacks;
+an enable-intent revision prevents an older unconfirmed Stop from overwriting a
+later Start. Preference failure leaves the failed row available for another Stop;
+retained diagnostics are not discarded. Enable failure remains non-gating.
 
 The app retains an unexpected provider-replacement notice through healthy
 snapshots until Close or explicit Stop acknowledges it. Only that replacement's
@@ -324,6 +337,9 @@ separate, dismissible notification with static failure guidance and an Open
 app action. It survives service cleanup; canceled or superseded attempts do
 not post it. Failures with a retained tunnel keep the existing protected
 notification and Retry/Disconnect actions.
+Disconnect carries the session, generation and activation captured for the
+displayed notification. Publishing a successor notification cannot retarget an
+already captured action to that successor.
 
 ### 5.2 Desktop
 

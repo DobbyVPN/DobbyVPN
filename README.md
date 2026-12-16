@@ -15,6 +15,12 @@ DobbyVPN has native apps for Windows, macOS, Android and iOS. Linux uses the
 command-line interface. Desktop installations include a background VPN service
 and the `dobby-cli` command.
 
+A connection that fails by itself keeps its failed status and reason. Explicit
+Stop clears that profile row's failure status after cleanup, including when
+another client stops the session. The failure reason remains in error details
+and diagnostics; a new connection failure is shown again. Automatic cleanup after
+a failed CLI Start also keeps the failure visible until an explicit Stop.
+
 ### Supported platforms
 
 | Platform | Minimum version | Architectures | Package |
@@ -144,10 +150,14 @@ upgrade over verified TLS, including reconnects. Failed handshakes and plain
 WebSocket connections do not produce this event; it contains no endpoint details.
 
 On Android, allowing notifications lets you retry a protected failure or
-disconnect from the VPN notification. You can still connect if you decline
+disconnect from the VPN notification. Disconnect targets the session displayed
+by that notification, not a later replacement. You can still connect if you decline
 notification permission. Android supports the system's **Always-on VPN** and
 **Block connections without VPN** settings. On iOS, connect once to save a selection, then enable **Connect on
-demand** to let the system start it automatically. Stop disables On Demand.
+demand** to let the system start it automatically. Stop disables On Demand even
+when provider delivery cannot be confirmed, without assuming failure acknowledgement.
+Pending advisory Start preferences do not delay connection cleanup. A failed
+On Demand update leaves a failed session's Stop available for retry.
 
 Logs show timestamps and messages, with emphasis for warnings and errors.
 Complete exports retain severity and source fields.
