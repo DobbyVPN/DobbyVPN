@@ -20,7 +20,7 @@ enum VPNPreferenceAccess: Equatable {
     /// Passive readiness: never creates a profile; saves an existing one only
     /// when its control-mode defaults differ.
     case passive
-    /// Passive readiness after a failed setup: never writes preferences.
+    /// Readiness after a failed setup or before Stop: never writes preferences.
     case loadOnly
 }
 
@@ -77,16 +77,66 @@ final class VPNPreferenceCoordinator {
         self.applyDefaults = apply ?? { [unowned self] in self.applyProtocolDefaults(manager: $0) }
     }
 
-    /// On Demand is saved off before Go Stop, so a tunnel that ends during Stop
-    /// is not restarted by the OS. The wait takes at most half of the remaining
-    /// deadline; a failed or slow save is reported but Go Stop is still sent.
-    func performStop<T>(until deadline: TimeInterval, stopGo: () throws -> T) rethrows -> (T, String?) {
-        log("INFO", "[provider] Stop On Demand disable begin deadline=\(deadline)")
-        let now = ProcessInfo.processInfo.systemUptime
-        let waitDeadline = now + max(0, deadline - now) / 2
-        let failure = beginDisableOnDemandForStop(until: waitDeadline)()
-        log(failure == nil ? "INFO" : "ERROR", "[provider] Stop On Demand wait end error=\(failure ?? "none")")
-        return (try stopGo(), failure)
+    /// Keep authorization, the OS preference write, and acknowledgement in one
+    /// serialized operation. A rejected/undelivered cleanup cannot write
+    /// preferences; a failed write cannot acknowledge the failed activation.
+    func performStop(until deadline: TimeInterval,
+                     authorizeStop: @escaping () throws -> (Data, Bool),
+                     acknowledgeStop: @escaping () throws -> Data) throws -> (Data, String?) {
+        try performCommand(until: deadline) { complete in
+            do {
+                let (response, authorized) = try authorizeStop()
+                guard authorized else { complete(.success((response, nil))); return }
+                guard ProcessInfo.processInfo.systemUptime < deadline else {
+                    complete(.failure(self.commandDeadlineError())); return
+                }
+                self.performOnDemandChange(false) { error in
+                    self.preferenceQueue.async {
+                        if let error {
+                            self.log("ERROR", "[provider] Stop could not disable On Demand:\n\(self.describeError(error))")
+                            complete(.success((response, self.describeError(error))))
+                            return
+                        }
+                        do {
+                            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                                throw self.commandDeadlineError()
+                            }
+                            complete(.success((try acknowledgeStop(), nil)))
+                        } catch { complete(.failure(error)) }
+                    }
+                }
+            } catch { complete(.failure(error)) }
+        }
+    }
+
+    private func commandDeadlineError() -> NSError {
+        NSError(domain: "DobbyVPN.OnDemand", code: 4,
+                userInfo: [NSLocalizedDescriptionKey: "VPN preference operation did not complete before the command deadline"])
+    }
+
+    private func performCommand<T>(until deadline: TimeInterval,
+                                   operation: @escaping (@escaping (Result<T, Error>) -> Void) -> Void) throws -> T {
+        let completed = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var result: Result<T, Error>?
+        withPreferences { finished in
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                finished()
+                return
+            }
+            operation { value in
+                lock.lock(); result = value; lock.unlock()
+                completed.signal()
+                // Retain the queue until native callbacks finish even if the
+                // caller timed out, so a late save cannot overwrite a Start.
+                finished()
+            }
+        }
+        guard completed.wait(timeout: .now() + max(0, deadline - ProcessInfo.processInfo.systemUptime)) == .success else {
+            throw commandDeadlineError()
+        }
+        lock.lock(); defer { lock.unlock() }
+        return try result!.get()
     }
 
     // A load/save/reload is one preference operation. Serializing only the
@@ -150,7 +200,7 @@ final class VPNPreferenceCoordinator {
                     return
                 }
                 guard access != .loadOnly else {
-                    // After a failed setup only the user's next tap may write preferences.
+                    // Stop delivery and polling after setup failure cannot save defaults.
                     completion(nil, VPNNotSetUp(reason: "existing profile needs saved control-mode defaults"))
                     return
                 }
@@ -338,27 +388,4 @@ final class VPNPreferenceCoordinator {
         })
     }
 
-    // Start the preference update; the caller waits for it (bounded by
-    // `deadline`) before sending Go Stop. A failed or slow OS preference write
-    // must not prevent release of app-owned protection, so Go Stop is sent anyway.
-    func beginDisableOnDemandForStop(until deadline: TimeInterval) -> () -> String? {
-        let completed = DispatchSemaphore(value: 0)
-        let lock = NSLock()
-        var failure: Error?
-        changeOnDemand(false) { error in
-            lock.lock(); failure = error; lock.unlock()
-            if let error {
-                self.log("ERROR", "[provider] Stop could not disable On Demand:\n\(self.describeError(error))")
-            }
-            completed.signal()
-        }
-        return {
-            let remaining = max(0, deadline - ProcessInfo.processInfo.systemUptime)
-            guard completed.wait(timeout: .now() + remaining) == .success else {
-                return "On Demand preference update did not complete before the Stop deadline"
-            }
-            lock.lock(); defer { lock.unlock() }
-            return failure.map { self.describeError($0) }
-        }
-    }
 }

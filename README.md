@@ -18,7 +18,8 @@ and the `dobby-cli` command.
 A connection that fails by itself keeps its failed status and reason. Explicit
 Stop clears that profile row's failure status after cleanup, including when
 another client stops the session. The failure reason remains in error details
-and diagnostics; a new connection failure is shown again.
+and diagnostics; a new connection failure is shown again. Automatic cleanup after
+a failed CLI Start also keeps the failure visible until an explicit Stop.
 
 ### Supported platforms
 

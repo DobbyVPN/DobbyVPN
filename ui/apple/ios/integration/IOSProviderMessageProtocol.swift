@@ -143,6 +143,27 @@ public struct IOSProviderCommand: Equatable {
         return "request_id=\(requestID) method=\(method) session_id=\(String(reflecting: session)) generation=\(generation)"
     }
 
+    /// The iOS Stop transaction first asks Go to fence and clean up this exact
+    /// activation without acknowledging its failure. Only the acknowledgement
+    /// flag changes; both exchanges retain the user's request/attempt identity.
+    /// An already guarded cleanup has no preference or acknowledgement phase.
+    func guardedStopCleanup() throws -> Self? {
+        guard method == "Stop",
+              var parameters = try JSONSerialization.jsonObject(with: params) as? [String: Any] else {
+            throw IOSProviderMessageError.malformed
+        }
+        if let acknowledgement = parameters["acknowledge_failure"], !(acknowledgement is NSNull) {
+            guard let number = acknowledgement as? NSNumber, isJSONBoolean(number) else {
+                throw IOSProviderMessageError.malformed
+            }
+            if !number.boolValue { return nil }
+        }
+        parameters["acknowledge_failure"] = false
+        return try Self(method: method, requestID: requestID,
+                        params: JSONSerialization.data(withJSONObject: parameters, options: [.sortedKeys, .withoutEscapingSlashes]),
+                        attemptID: attemptID)
+    }
+
     public func encoded() throws -> Data {
         let parameters = try JSONSerialization.jsonObject(with: params, options: [.fragmentsAllowed])
         var value: [String: Any] = [

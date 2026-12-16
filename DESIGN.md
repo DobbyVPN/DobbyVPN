@@ -183,6 +183,11 @@ Snapshots also expose `recovering`, `pending_target`, `next_retry_at_unix_ms`,
 `public_ip`, `logs_upload_available` and `network_generation`
 (`core/sessionapi/wire/response.go`). Errors have stable failure codes.
 
+Stop's optional `acknowledge_failure` defaults to true. Automatic failed-Start
+cleanup sends false with a positive captured `activation_id`, releasing only
+that activation without acknowledging its retained row failure. Explicit Stop
+acknowledges the row only after cleanup; `last_failure` remains diagnostic history.
+
 Auto connect tries profiles in subscription order, accepting the first ready
 one. Explicit selection uses only that profile, including health recovery.
 Switching stops the old protocol before starting the new one; a failed switch
@@ -294,9 +299,15 @@ all traffic. Go's tunnel-acquisition callback applies active network settings
 `PacketTunnelProvider.swift`).
 
 Every Start silently attempts to enable Connect On Demand with an always-connect
-rule for any interface. Only Stop disables it. Enable failure is logged without
-gating Start; disable failure is returned as `PLATFORM_FAILED` even after a Go
-Stop response. This native connection intent is part of the lifecycle contract.
+rule for any interface. Only an authorized Stop disables it. Start preference
+updates and the complete Stop operation share the serialized preference boundary;
+Go Start dispatch does not wait for its advisory preference update.
+Stop first requests activation-fenced cleanup without acknowledging the failure,
+then disables On Demand and acknowledges that same activation only after the
+preference change succeeds. A stale or undelivered Stop does not change preferences.
+Disable failure returns `PLATFORM_FAILED` and leaves the failed row available for
+another Stop; retained diagnostics are not discarded. Enable failure remains
+logged without gating Start.
 
 The app retains an unexpected provider-replacement notice through healthy
 snapshots until Close or explicit Stop acknowledges it. Only that replacement's

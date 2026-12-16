@@ -1009,7 +1009,7 @@ func (m *Manager) acknowledgeStoppedLocked(s *session, generation uint64) (StopR
 }
 
 func (m *Manager) Stop(ctx context.Context, sessionID string, generation uint64) (StopResult, error) {
-	return m.stop(ctx, sessionID, generation, 0)
+	return m.stop(ctx, sessionID, generation, 0, true)
 }
 
 // StopActivation stops only the accepted activation, including its continuations.
@@ -1017,10 +1017,19 @@ func (m *Manager) StopActivation(ctx context.Context, sessionID string, generati
 	if activationID == 0 {
 		return StopResult{}, failure(FailureInvalidArgument, "activation_id must be positive")
 	}
-	return m.stop(ctx, sessionID, generation, activationID)
+	return m.stop(ctx, sessionID, generation, activationID, true)
 }
 
-func (m *Manager) stop(ctx context.Context, sessionID string, generation, activationID uint64) (result StopResult, err error) {
+// StopActivationForCleanup releases only the captured activation without
+// acknowledging its retained failure or clearing an earlier explicit Stop.
+func (m *Manager) StopActivationForCleanup(ctx context.Context, sessionID string, generation, activationID uint64) (StopResult, error) {
+	if activationID == 0 {
+		return StopResult{}, failure(FailureInvalidArgument, "activation_id must be positive")
+	}
+	return m.stop(ctx, sessionID, generation, activationID, false)
+}
+
+func (m *Manager) stop(ctx context.Context, sessionID string, generation, activationID uint64, acknowledgeFailure bool) (result StopResult, err error) {
 	s, err := m.get(sessionID)
 	if err != nil {
 		return StopResult{}, err
@@ -1031,7 +1040,9 @@ func (m *Manager) stop(ctx context.Context, sessionID string, generation, activa
 	if err != nil {
 		return StopResult{}, err
 	}
-	s.explicitStopRequested = true
+	if acknowledgeFailure {
+		s.explicitStopRequested = true
+	}
 	log.StageMark("cancel", "stop-requested", s.attemptID, "")
 	s.restoreEpoch++
 	s.cancelAndroidRestoreLocked()
