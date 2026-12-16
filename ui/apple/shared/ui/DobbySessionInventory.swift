@@ -33,7 +33,8 @@ extension DobbySessionViewModel {
         guard client is DobbyVPNSetupProviding else { return true }
         if snapshot.configured && snapshot.profiles.isEmpty { return true }
         return !savedInventoryLoading && savedInventoryError.isEmpty &&
-            (hasLiveSnapshot || savedInventoryRead) && displayedInventory == nil && sourceText.isEmpty
+            (hasLiveSnapshot || savedInventoryRead) && displayedInventory == nil &&
+            sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     func bootstrapSavedInventory(_ saved: DobbySavedInventoryProviding) {
