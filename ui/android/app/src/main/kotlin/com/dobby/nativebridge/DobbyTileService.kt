@@ -90,7 +90,8 @@ open class DobbyTileService : TileService() {
         val session = decodeSessionSnapshot(JSONObject(envelope), envelope)
         return TileSession(
             session.sessionId, session.sequence, session.generation, session.digest, session.state, session.primaryAction,
-            session.vpnActive, session.configured, session.canSwitch, session.recovering, session.activationId,
+            session.vpnActive, session.configured, session.canSwitch, session.recovering,
+            activationId = session.activationId, serviceRestorePending = session.serviceRestorePending,
         )
     }
 
