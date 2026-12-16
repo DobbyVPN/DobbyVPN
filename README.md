@@ -257,6 +257,8 @@ stays in the VPN, and the service log gets a warning with counts only.
 
 If a subscription is rejected, the error names the profile (its position in the file, counted from 1) and the field. A response that is not a DobbyVPN subscription (HTML, JSON, YAML, a base64 list or a single share link such as `vless://`) is reported as such; it is not converted. Unknown `[[Outline]]` fields, a non-string `DisguisePrefix`, and a `WebSocketPath` without `WebSocket = true` do not reject the subscription; they are written to the service log as warnings.
 
+<a id="mieru-profiles"></a>
+
 Mieru uses the Apache-2.0 clean-room `mieru-dbby` engine. Each `[[Mieru]]` requires
 `Server` (hostname or IP), integer `Port` (1–65535), `Username`, `Password`, and
 `Transport` (`"TCP"` or `"UDP"`). Credentials contain 1–64 UTF-8 bytes and are
@@ -265,6 +267,16 @@ Both carriers transport application TCP and UDP. UDP uses the safe nonce+1 wire
 mode and requires a compatible peer; it is not compatible with upstream legacy
 UDP payloads and never automatically downgrades. Unsafe legacy mode, share-link
 imports, and engine tuning fields are not supported.
+
+**Subscription compatibility:** Clients without Mieru support reject an entire
+subscription containing `[[Mieru]]`, even when the selected profile uses Outline,
+Xray, or TrustTunnel. This applies to online loads and saved-inventory inspection
+or offline restore after a rollback. Upgrade all readers before publishing a mixed
+subscription, or keep a separate subscription without Mieru for older clients and
+rollbacks. Rejection does not erase the saved record. Recovery requires a
+Mieru-capable client or an online load of a compatible subscription. If the
+compatible body's raw bytes differ, explicitly select the desired profile again
+instead of restoring its previous index.
 
 On Apple, Android, and Windows, subscription-load error dialogs use safe
 subscription labels and redact nested network identifiers. Copy preserves the

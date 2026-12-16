@@ -99,7 +99,7 @@ discovery and MLD; established application flows have no general exemption.
 | `[[Outline]]` | Outline SDK: Shadowsocks, optional WebSocket and `DisguisePrefix`. `Cloak = true` is rejected as `UNSUPPORTED`. |
 | `[[Xray]]` | Xray-core: only `outbounds`, `dns`, `policy`, `log` pass through. The first outbound carries traffic and cannot be `freedom`; the adapter supplies its own local inbound. |
 | `[[TrustTunnel]]` | `go-go-tunnel` wrapper: endpoint certificate verification is mandatory; `skip_verification` must be false and belongs only under `endpoint`. |
-| `[[Mieru]]` | Apache-2.0 `mieru-dbby`: explicit TCP or safe nonce+1 UDP carrier, one server/port, username/password. No unsafe legacy mode or share-link conversion. |
+| `[[Mieru]]` | Apache-2.0 `mieru-dbby`; [profile and transport rules, including subscription compatibility](README.md#mieru-profiles). |
 
 TrustTunnel replaces `listener.socks` with a loopback listener and random
 credentials, and reaches the endpoint through a protected local forwarder
