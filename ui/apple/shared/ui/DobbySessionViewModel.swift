@@ -190,61 +190,6 @@ public final class DobbySessionViewModel: ObservableObject {
         }
     }
 
-    public var inventoryReady: Bool {
-        snapshot.configured && snapshot.sequence >= acceptedSequence && !sourceBlocksInventory &&
-            (loadError.isEmpty || snapshot.sourceURL == sourceText || hasCurrentSourceRejection)
-    }
-
-    var protectedRetryState: Bool {
-        snapshot.state == "FAILED" && snapshot.vpnActive && snapshot.canRetry && snapshot.primaryAction == "RETRY"
-    }
-
-    public var canRetryActiveSelection: Bool {
-        !busy && !snapshot.sessionID.isEmpty && protectedRetryState
-    }
-
-    var networkCanBeStopped: Bool {
-        snapshot.vpnActive || snapshot.primaryAction == "STOP"
-    }
-
-    public var hasUnacknowledgedTerminalFailure: Bool {
-        snapshot.generation > 0 && snapshot.lastFailure != nil && !snapshot.failureAcknowledged &&
-            snapshot.cleanupComplete && !snapshot.vpnActive &&
-            (snapshot.state == "IDLE" || snapshot.state == "FAILED")
-    }
-
-    public var canStop: Bool {
-        pendingSavedSelection != nil ||
-            (!busy && !snapshot.sessionID.isEmpty && (networkCanBeStopped || hasUnacknowledgedTerminalFailure))
-    }
-
-    public func isStopTarget(_ index: Int?) -> Bool {
-        if let pending = snapshot.pendingTarget {
-            return pending.digest == snapshot.digest && (index == nil ? pending.mode == "AUTO_SELECT" : pending.mode == "PROFILE_INDEX" && pending.index == index)
-        }
-        guard snapshot.primaryAction == "STOP" else { return false }
-        if index == nil { return snapshot.activeMode == "AUTO_SELECT" && snapshot.activeDigest == snapshot.digest }
-        guard snapshot.activeDigest == snapshot.digest else { return false }
-        return snapshot.state == "CONNECTED" ? snapshot.activeProfile?.index == index : snapshot.activeMode == "PROFILE_INDEX" && snapshot.activeIndex == index
-    }
-
-    public func actionTitle(_ index: Int? = nil) -> String {
-        if let pending = pendingSavedSelection, index == nil || pending.index == index { return "Cancel" }
-        if isStopTarget(index) { return snapshot.state == "CONNECTED" && snapshot.pendingTarget == nil ? "Connected" : "Stop" }
-        return index == nil ? "Auto connect" : snapshot.state == "CONNECTED" && snapshot.pendingTarget == nil ? "Switch" : "Connect"
-    }
-
-    public func canAct(_ index: Int? = nil) -> Bool {
-        if let pending = pendingSavedSelection, index == nil || pending.index == index { return true }
-        if canUseSavedSelection {
-            return index == nil || displayedInventory?.profiles.contains(where: { $0.index == index }) == true
-        }
-        guard !busy, !snapshot.sessionID.isEmpty else { return false }
-        if isStopTarget(index) { return true }
-        if protectedRetryState { return index == nil && canRetryActiveSelection }
-        return inventoryReady && (snapshot.primaryAction == "START" || snapshot.canSwitch)
-    }
-
     public func dismissError() {
         if importError.isEmpty {
             error = ""
