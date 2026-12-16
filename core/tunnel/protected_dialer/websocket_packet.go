@@ -59,7 +59,7 @@ func dialWebsocketPacket(ctx context.Context, stream transport.StreamDialer, add
 		if err != nil {
 			return nil, err
 		}
-		wire = &packetWebsocketWire{Conn: conn}
+		wire = &packetWebsocketWire{Conn: conn, shutdownConn: websocketShutdownConn(conn)}
 		return wire, nil
 	}}
 	endpoint := url.URL{Scheme: "ws", Host: address, Path: path}
@@ -79,15 +79,17 @@ func dialWebsocketPacket(ctx context.Context, stream transport.StreamDialer, add
 	return &websocketPacketConn{websocket: conn, wire: wire}, nil
 }
 
-// Gorilla installs its own write deadlines before each frame. Compose those
-// with the application's net.Conn deadline rather than clearing that deadline.
-// This mutex covers only deadline changes, so a setter can interrupt a blocked
-// Write without waiting for the packet write mutex.
+// Application deadlines stay here, not in Gorilla's data-write deadline field.
+// Its data frames therefore supply zero, while bounded control frames supply
+// their own deadline. Never hold mu across network I/O: setters must interrupt it.
 type packetWebsocketWire struct {
 	net.Conn
+	shutdownConn             net.Conn
 	mu                       sync.Mutex
 	applicationWriteDeadline time.Time
 	transportWriteDeadline   time.Time
+	closing                  bool
+	closeDeadline            time.Time
 }
 
 func (w *packetWebsocketWire) SetWriteDeadline(deadline time.Time) error {
@@ -106,10 +108,78 @@ func (w *packetWebsocketWire) setApplicationWriteDeadline(deadline time.Time) er
 
 func (w *packetWebsocketWire) applyWriteDeadline() error {
 	deadline := w.transportWriteDeadline
-	if application := w.applicationWriteDeadline; !application.IsZero() && (deadline.IsZero() || application.Before(deadline)) {
+	if deadline.IsZero() {
+		deadline = w.applicationWriteDeadline
+	} else if application := w.applicationWriteDeadline; w.closing && !application.IsZero() && application.Before(deadline) {
 		deadline = application
 	}
+	if w.closing && (deadline.IsZero() || w.closeDeadline.Before(deadline)) {
+		deadline = w.closeDeadline
+	}
 	return w.Conn.SetWriteDeadline(deadline)
+}
+
+func (w *packetWebsocketWire) Write(p []byte) (int, error) {
+	n, writeErr := w.Conn.Write(p)
+	// Gorilla still holds its write semaphore until this method returns.
+	// Recompute from current state so a concurrent setter is not overwritten.
+	w.mu.Lock()
+	w.transportWriteDeadline = time.Time{}
+	restoreErr := w.applyWriteDeadline()
+	w.mu.Unlock()
+	return n, errors.Join(writeErr, restoreErr)
+}
+
+const websocketCloseTimeout = 100 * time.Millisecond
+
+// Capture before transport.WrapConn hides the SDK TLS connection's NetConn.
+func websocketShutdownConn(conn net.Conn) net.Conn {
+	if wrapped, ok := conn.(interface{ NetConn() net.Conn }); ok {
+		return wrapped.NetConn()
+	}
+	return conn
+}
+
+func (w *packetWebsocketWire) beginClose(deadline time.Time) time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.closing = true
+	if w.closeDeadline.IsZero() || deadline.Before(w.closeDeadline) {
+		w.closeDeadline = deadline
+	}
+	_ = w.applyWriteDeadline()
+	return w.closeDeadline
+}
+
+func (w *packetWebsocketWire) closeWrite() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.closing = true
+	now := time.Now()
+	if w.closeDeadline.IsZero() || now.Before(w.closeDeadline) {
+		w.closeDeadline = now
+	}
+	return w.applyWriteDeadline()
+}
+
+func (w *packetWebsocketWire) closeWebsocket(conn *websocket.Conn) error {
+	deadline := w.beginClose(time.Now().Add(websocketCloseTimeout))
+	_ = w.SetReadDeadline(time.Now())
+	// TLS Close replaces write deadlines with its own five-second close_notify
+	// budget. Abort below TLS so both that write and active I/O remain bounded.
+	finished := make(chan error, 1)
+	watchdog := time.AfterFunc(time.Until(deadline), func() {
+		finished <- w.shutdownConn.Close()
+	})
+	_ = conn.WriteControl(websocket.CloseMessage,
+		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), deadline)
+	err := conn.Close()
+	if !watchdog.Stop() {
+		if closeErr := <-finished; closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			err = errors.Join(err, closeErr)
+		}
+	}
+	return err
 }
 
 type websocketPacketConn struct {
@@ -161,4 +231,4 @@ func (c *websocketPacketConn) SetWriteDeadline(deadline time.Time) error {
 func (c *websocketPacketConn) SetDeadline(deadline time.Time) error {
 	return errors.Join(c.SetReadDeadline(deadline), c.SetWriteDeadline(deadline))
 }
-func (c *websocketPacketConn) Close() error { return c.websocket.Close() }
+func (c *websocketPacketConn) Close() error { return c.wire.closeWebsocket(c.websocket) }

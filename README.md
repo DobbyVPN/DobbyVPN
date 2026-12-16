@@ -157,8 +157,11 @@ including after profile switches. If IPv4 works but IPv6 does not, the tunnel
 refuses IPv6 connections immediately so dual-stack applications can use IPv4.
 An inconclusive check does not disable IPv6; the existing capability retry policy
 still applies.
-Stopping an Outline WebSocket connection interrupts pending stream I/O without
-waiting for a blocked application write.
+Stopping an Outline WebSocket connection interrupts pending stream and packet I/O,
+including on an unresponsive TLS peer. Full closure allows 100 ms for normal
+WebSocket/TLS shutdown before closing the underlying socket. Automatic Pong
+responses retain their own deadline even when an application's write deadline
+has expired; application writes keep their original deadline.
 Outline records `Outline WSS connected` at INFO after each successful WebSocket
 upgrade over verified TLS, including reconnects. Failed handshakes and plain
 WebSocket connections do not produce this event; it contains no endpoint details.
