@@ -46,7 +46,7 @@ func Lookup(ctx context.Context, client *http.Client, endpoints []string) (strin
 			continue
 		}
 		if response.StatusCode < 200 || response.StatusCode >= 300 {
-			failures = append(failures, fmt.Errorf("external IP response status=%d body=%q", response.StatusCode, body))
+			failures = append(failures, fmt.Errorf("external IP response status=%d", response.StatusCode))
 			continue
 		}
 		address, parseErr := netip.ParseAddr(strings.TrimSpace(string(body)))

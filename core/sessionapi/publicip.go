@@ -114,9 +114,13 @@ func (m *Manager) settlePublicIP(s *session, rec *PublicIP, phase string, genera
 		target = &rec.After
 	}
 	*target = PublicIPMeasurement{State: state, Value: value}
-	log.Info("SESSION", "public IP observation", map[string]any{
+	fields := map[string]any{
 		logSessionID: s.id, logGeneration: s.generation, "phase": phase, "outcome": state,
-	})
+	}
+	if err != nil {
+		fields["error"] = err.Error()
+	}
+	log.Info("SESSION", "public IP observation", fields)
 	m.appendLocked(s)
 }
 
