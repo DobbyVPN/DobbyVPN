@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import secrets
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1703,6 +1704,25 @@ def execute(command: list[str], cwd: Path, environment: dict[str, str], log, tim
                         pass
 
 
+def write_status_summary(directory: Path, label: str, line: str) -> None:
+    """Atomically publish only this invocation's parent-generated status line."""
+    owned = Path(tempfile.mkdtemp(prefix=f"launcher-{label}-", dir=directory))
+    temporary = owned / "status.tmp"
+    try:
+        restrict(owned)
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as summary:
+            restrict(temporary)
+            summary.write(line.encode("utf-8"))
+        temporary.rename(owned / "status.txt")
+    finally:
+        # A failed write/rename is never an upload input or a raw-log fallback.
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1710,7 +1730,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--torturer-root", type=Path, required=True)
     parser.add_argument("--label", choices=LABELS, required=True)
     parser.add_argument("--diagnostics-dir", type=Path,
-                        help="retain unfiltered candidate/mini output beneath the runner temp directory")
+                        help="publish completed safe candidate/cli/mini status summaries beneath runner temp")
     parser.add_argument("--timeout-seconds", type=int, default=1800)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
@@ -1728,6 +1748,7 @@ def main(argv: list[str] | None = None) -> int:
     cancelled = False
     scenario = stage = None
     details = {}
+    summary_directory = None
     previous = {}
     def interrupted(signum, _frame):
         raise InterruptedError(signum)
@@ -1740,21 +1761,40 @@ def main(argv: list[str] | None = None) -> int:
         runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
         if any(runner_temp.is_relative_to(root) for root in (product, torturer)):
             raise ValueError("runner diagnostics must be outside the checkouts")
-        log_parent, log_prefix = runner_temp, "torturer-logs-"
         if args.diagnostics_dir is not None:
             # Fixture lifecycle children receive cloud/SSH credentials. Only
-            # credential-stripped candidate/mini children may enter a bundle.
-            if args.label not in {"candidate", "cli", "mini"} or args.diagnostics_dir.is_symlink():
-                raise ValueError("candidate/mini diagnostics directory required")
-            log_parent = args.diagnostics_dir.resolve()
-            if not log_parent.is_relative_to(runner_temp):
-                raise ValueError("diagnostics must be inside runner temp")
-            log_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            restrict(log_parent)
-            # A separate file per invocation preserves prepare/device/cleanup
-            # output as well as the failed run, even on timeout/cancellation.
-            log_prefix = f"launcher-{args.label}-"
-        log_dir = Path(tempfile.mkdtemp(prefix=log_prefix, dir=log_parent))
+            # credential-stripped candidate/cli/mini invocations have summaries.
+            if args.label not in {"candidate", "cli", "mini"}:
+                raise ValueError("candidate/cli/mini diagnostics directory required")
+            directory = args.diagnostics_dir.absolute()
+            relative = directory.relative_to(runner_temp)
+            if not relative.parts or ".." in relative.parts:
+                raise ValueError("diagnostics must be strictly beneath runner temp")
+            if any(directory.resolve().is_relative_to(root) for root in (product, torturer)):
+                raise ValueError("diagnostics must be outside the checkouts")
+            # Inspect the un-resolved components before creating/restricting
+            # anything: resolving first would hide symlink/junction ancestors.
+            components = []
+            component = runner_temp
+            for part in relative.parts:
+                component = component / part
+                try:
+                    information = component.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    if (stat.S_ISLNK(information.st_mode) or
+                            getattr(information, "st_file_attributes", 0) & 0x400 or
+                            not stat.S_ISDIR(information.st_mode)):
+                        # 0x400 is Windows FILE_ATTRIBUTE_REPARSE_POINT.
+                        raise ValueError("diagnostics component must be a plain directory")
+                components.append(component)
+            for component in components:
+                component.mkdir(mode=0o700, exist_ok=True)
+                restrict(component)
+            # No failure before completed validation may publish a summary.
+            summary_directory = directory
+        log_dir = Path(tempfile.mkdtemp(prefix="torturer-logs-", dir=runner_temp))
         restrict(log_dir)
         # Ownership fixtures run peer-user helpers beneath the child temp root.
         # Keep their parents traversable, independently of private diagnostics.
@@ -1835,10 +1875,16 @@ def main(argv: list[str] | None = None) -> int:
             for key in ("substep", "protocol", "routing_phase"):
                 if key in details:
                     status += f" {key}={details[key]}"
+        line = f"[torturer] {args.label}: {status}\n"
+        if summary_directory is not None:
+            try:
+                write_status_summary(summary_directory, args.label, line)
+            except Exception:
+                print(f"[torturer] {args.label}: public diagnostics unavailable", flush=True)
         if code and code != 130:
-            for line in report:
-                print(line, flush=True)
-        print(f"[torturer] {args.label}: {status}", flush=True)
+            for excerpt in report:
+                print(excerpt, flush=True)
+        print(line, end="", flush=True)
         print(f"::{token}::", flush=True)
     return code if 0 <= code <= 255 else 1
 

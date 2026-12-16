@@ -23,7 +23,7 @@ jobs:
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: 04690c95e25e1ac29398bff7cfe99c886874e58c5c984f94b85f954a104eef7f
+          launcher-sha256: a971945241b00dd59e18b405570dcb13ca9ef8bcbbe06364b7bf6fee1c093384
       - name: Reap expired fixtures
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
@@ -53,7 +53,7 @@ jobs:
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: 04690c95e25e1ac29398bff7cfe99c886874e58c5c984f94b85f954a104eef7f
+          launcher-sha256: a971945241b00dd59e18b405570dcb13ca9ef8bcbbe06364b7bf6fee1c093384
       - name: Start the shared fixture
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
@@ -97,7 +97,7 @@ jobs:
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: 04690c95e25e1ac29398bff7cfe99c886874e58c5c984f94b85f954a104eef7f
+          launcher-sha256: a971945241b00dd59e18b405570dcb13ca9ef8bcbbe06364b7bf6fee1c093384
       - name: Set shared candidate and test deadline
         run: |
           python=python3
@@ -137,11 +137,17 @@ jobs:
       - name: Select pinned Android NDK
         if: matrix.platform == 'android'
         run: echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT:-$ANDROID_HOME}/ndk/${{ steps.pins.outputs.android_ndk }}" >> "$GITHUB_ENV"
+      - name: Prepare public CLI diagnostics
+        run: |
+          umask 077
+          mkdir -p "$RUNNER_TEMP/torturer-cli"
+          public=$(mktemp -d "$RUNNER_TEMP/torturer-cli-public.XXXXXX")
+          printf 'CLI_PUBLIC_DIAGNOSTICS_DIR=%s\n' "$public" >> "$GITHUB_ENV"
       - name: Prepare Android device access
         if: matrix.platform == 'android'
         run: |
-          python3 .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate --diagnostics-dir "$RUNNER_TEMP/torturer-cli" -- python3 -m torturer_runner.ci_cli device-permissions --platform android --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli"
-          python3 .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate --diagnostics-dir "$RUNNER_TEMP/torturer-cli" -- python3 -m torturer_runner.ci_cli device-launcher --platform android --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-emulator"
+          python3 .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate --diagnostics-dir "$CLI_PUBLIC_DIAGNOSTICS_DIR" -- python3 -m torturer_runner.ci_cli device-permissions --platform android --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli"
+          python3 .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate --diagnostics-dir "$CLI_PUBLIC_DIAGNOSTICS_DIR" -- python3 -m torturer_runner.ci_cli device-launcher --platform android --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-emulator"
       - name: Start Android test device
         if: matrix.platform == 'android'
         run: |
@@ -175,14 +181,14 @@ jobs:
         run: |
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
-          "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate --diagnostics-dir "$RUNNER_TEMP/torturer-cli" --timeout-seconds 2700 -- "$python" -m torturer_runner.ci_cli prepare --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli" --profile "$RUNNER_TEMP/torturer-profile.toml"
+          "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate --diagnostics-dir "$CLI_PUBLIC_DIAGNOSTICS_DIR" --timeout-seconds 2700 -- "$python" -m torturer_runner.ci_cli prepare --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli" --profile "$RUNNER_TEMP/torturer-profile.toml"
       - name: Run the platform candidate
         env:
           PLATFORM: ${{ matrix.platform }}
         run: |
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
-          "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label cli --diagnostics-dir "$RUNNER_TEMP/torturer-cli" --timeout-seconds 2700 -- "$python" -m torturer_runner.ci_cli run --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli" --profile "$RUNNER_TEMP/torturer-profile.toml"
+          "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label cli --diagnostics-dir "$CLI_PUBLIC_DIAGNOSTICS_DIR" --timeout-seconds 2700 -- "$python" -m torturer_runner.ci_cli run --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli" --profile "$RUNNER_TEMP/torturer-profile.toml"
       - name: Clean installed candidate
         if: always()
         env:
@@ -192,7 +198,11 @@ jobs:
           unset DOBBYVPN_COMMAND_DEADLINE_MONOTONIC
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
-          "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate --diagnostics-dir "$RUNNER_TEMP/torturer-cli" --timeout-seconds 180 -- "$python" -m torturer_runner.ci_cli cleanup --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli"
+          diagnostics=()
+          if [[ -n "${CLI_PUBLIC_DIAGNOSTICS_DIR:-}" ]]; then
+            diagnostics=(--diagnostics-dir "$CLI_PUBLIC_DIAGNOSTICS_DIR")
+          fi
+          "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate "${diagnostics[@]}" --timeout-seconds 180 -- "$python" -m torturer_runner.ci_cli cleanup --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli"
       - name: Stop Android emulator
         if: always() && matrix.platform == 'android'
         run: |
@@ -210,7 +220,7 @@ jobs:
             done
           fi
       - name: Upload cli failure diagnostics
-        if: failure()
+        if: failure() && env.CLI_PUBLIC_DIAGNOSTICS_DIR != ''
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -218,42 +228,7 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
           include-hidden-files: true
-          # Plain diagnostics, including all command/service output. Exclude
-          # credential files and copied source trees; never upload runner temp.
-          path: |
-            ${{ runner.temp }}/torturer-cli/
-            !${{ runner.temp }}/torturer-cli/tests/**
-            !${{ runner.temp }}/torturer-cli/source/**
-            !${{ github.workspace }}/torturer/**
-            !${{ runner.temp }}/torturer-cli/**/profile
-            !${{ runner.temp }}/torturer-cli/**/*profile*.toml*
-            !${{ runner.temp }}/torturer-cli/**/*.profile
-            !${{ runner.temp }}/torturer-cli/**/.android-n11-*.toml*
-            !${{ runner.temp }}/torturer-cli/**/source-url-backup
-            !${{ runner.temp }}/torturer-cli/**/connection-url.txt*
-            !${{ runner.temp }}/torturer-cli/**/accepted-configuration*.json
-            !${{ runner.temp }}/torturer-cli/**/*.key
-            !${{ runner.temp }}/torturer-cli/**/key.pem
-            !${{ runner.temp }}/torturer-cli/**/*-key.pem
-            !${{ runner.temp }}/torturer-cli/**/*_key.pem
-            !${{ runner.temp }}/torturer-cli/**/private*.pem
-            !${{ runner.temp }}/torturer-cli/**/id_rsa
-            !${{ runner.temp }}/torturer-cli/**/id_dsa
-            !${{ runner.temp }}/torturer-cli/**/id_ecdsa
-            !${{ runner.temp }}/torturer-cli/**/id_ed25519
-            !${{ runner.temp }}/torturer-cli/**/client_key
-            !${{ runner.temp }}/torturer-cli/**/ssh_host_*_key
-            !${{ runner.temp }}/torturer-cli/**/*.p12
-            !${{ runner.temp }}/torturer-cli/**/*.pfx
-            !${{ runner.temp }}/torturer-cli/**/*.jks
-            !${{ runner.temp }}/torturer-cli/**/*.keystore
-            !${{ runner.temp }}/torturer-cli/**/token
-            !${{ runner.temp }}/torturer-cli/**/token.*
-            !${{ runner.temp }}/torturer-cli/**/*_token
-            !${{ runner.temp }}/torturer-cli/**/*-token
-            !${{ runner.temp }}/torturer-cli/**/HETZNER_API_TOKEN
-            !${{ runner.temp }}/torturer-cli/**/HETZNER_SSH_KEY
-            !${{ runner.temp }}/torturer-cli/**/TORTURER_READ_KEY
+          path: ${{ env.CLI_PUBLIC_DIAGNOSTICS_DIR }}/launcher-*/status.txt
       - name: Remove private checkout and scratch
         if: always()
         run: |
@@ -295,7 +270,7 @@ jobs:
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: 04690c95e25e1ac29398bff7cfe99c886874e58c5c984f94b85f954a104eef7f
+          launcher-sha256: a971945241b00dd59e18b405570dcb13ca9ef8bcbbe06364b7bf6fee1c093384
       - name: Delete the shared fixture and verify no resources remain
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
