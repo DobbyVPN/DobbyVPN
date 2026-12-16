@@ -140,6 +140,11 @@ retries the saved selection automatically. **Retry** starts the next attempt
 immediately. **Stop** cancels scheduled attempts and releases VPN protection.
 Existing application connections may need to reconnect after a transport failure.
 
+The public IP shown with a VPN connection is observed through that connection's
+authenticated proxy, including on macOS. A failed lookup shows **Unavailable**
+without interrupting the VPN or substituting an earlier address. Diagnostics
+retain redacted lookup errors, not the observed address.
+
 On Windows, protected-failure details scroll within a bounded area. **Stop**
 remains separate from those details during failure and retry. **Copy** beside
 the details copies the complete message; diagnostic exports retain it too.
