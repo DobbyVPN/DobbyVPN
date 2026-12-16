@@ -238,35 +238,15 @@ public struct DobbyRootView: View {
         return min(max(height - pt(180) - height / 4, pt(72)), fourRows)
     }
 
-    /// On a short landscape screen at accessibility text sizes the controls, the
-    /// log's 60-point floor and its footer cannot keep the default vertical gaps;
-    /// tighten the gaps and paddings before any child is pushed outside the window.
+    // Compact accessibility iOS windows tighten vertical gaps so controls, the 60pt log floor, and footer fit.
 #if os(iOS)
-    private var compactAccessibilityLayout: Bool {
-        verticalSizeClass == .compact && sizeCategory.isAccessibilityCategory
-    }
-
-    private var controlsSpacing: CGFloat {
-        compactAccessibilityLayout ? pt(4) : pt(8)
-    }
-
-    private var controlsVerticalPadding: CGFloat {
-        compactAccessibilityLayout ? pt(2) : pt(8)
-    }
-
-    private var logButtonsTopPadding: CGFloat {
-        compactAccessibilityLayout ? pt(2) : pt(8)
-    }
-
-    private var buildLineTopPadding: CGFloat {
-        compactAccessibilityLayout ? 0 : pt(5)
-    }
+    private var compactA11y: Bool { verticalSizeClass == .compact && sizeCategory.isAccessibilityCategory }
 #else
-    private let controlsSpacing = pt(8)
-    private let controlsVerticalPadding = pt(8)
-    private let logButtonsTopPadding = pt(8)
-    private let buildLineTopPadding = pt(5)
+    private let compactA11y = false
 #endif
+    private var controlsSpacing: CGFloat { compactA11y ? pt(4) : pt(8) }
+    private var controlsVerticalPadding: CGFloat { compactA11y ? pt(2) : pt(8) }
+    private var buildLineTopPadding: CGFloat { compactA11y ? 0 : pt(5) }
 
     private func profileTrayLimit(_ height: CGFloat) -> CGFloat {
         let usualLimit = trayHeight(height)
@@ -517,7 +497,7 @@ public struct DobbyRootView: View {
                                id: "logs.upload", uploading: model.uploading, action: model.startLogsUpload)
             }
         }
-        .padding(.top, logButtonsTopPadding)
+        .padding(.top, controlsVerticalPadding)
         .padding(.horizontal, pt(12))
     }
 
