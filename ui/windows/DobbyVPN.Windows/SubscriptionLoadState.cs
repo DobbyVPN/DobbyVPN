@@ -21,7 +21,10 @@ internal sealed class SubscriptionLoadState
 {
     internal const int DebounceMilliseconds = 400;
 
-    internal sealed record Request(long Revision, string Source, SubscriptionInputKind Kind);
+    internal sealed record Request(long Revision, string Source, SubscriptionInputKind Kind)
+    {
+        internal long FeedbackRevision { get; init; }
+    }
 
     internal sealed record EditResult(long Revision, bool DuplicateSuppressed, bool DroppedQueued);
 
@@ -33,6 +36,40 @@ internal sealed class SubscriptionLoadState
     private Request? _latestRequest;
     private string? _latestEditorSource;
     private string? _acceptedSource;
+    private TimeSpan? _feedbackDeadline;
+    internal long FeedbackRevision { get; private set; }
+    internal bool ReplacementRejected { get; private set; }
+    internal bool CanUseAcceptedInventory => !IsLoading && (!SourceDirty || ReplacementRejected);
+
+    internal long ClearFeedbackForEdit(TimeSpan now)
+    {
+        FeedbackRevision++;
+        ReplacementRejected = false;
+        _feedbackDeadline = now + TimeSpan.FromMilliseconds(DebounceMilliseconds);
+        return FeedbackRevision;
+    }
+
+    internal bool PublishValidation(long feedbackRevision, TimeSpan now)
+    {
+        if (feedbackRevision != FeedbackRevision || _feedbackDeadline is not { } deadline || now < deadline) return false;
+        ReplacementRejected = true;
+        return true;
+    }
+
+    internal bool MarkRejected(Request request, long feedbackRevision)
+    {
+        if (!ReferenceEquals(_inFlight, request) || !IsCurrent(request) ||
+            feedbackRevision != FeedbackRevision || request.FeedbackRevision != feedbackRevision) return false;
+        ReplacementRejected = true;
+        return true;
+    }
+
+    internal void InvalidateSessionFeedback()
+    {
+        FeedbackRevision++;
+        ReplacementRejected = false;
+        _feedbackDeadline = null;
+    }
 
     internal long Revision => _revision;
     internal bool SourceDirty { get; private set; }
@@ -87,7 +124,7 @@ internal sealed class SubscriptionLoadState
             return new EditResult(_revision, false, superseded);
         }
 
-        var request = new Request(_revision, source, kind);
+        var request = new Request(_revision, source, kind) { FeedbackRevision = FeedbackRevision };
         _latestRequest = request;
         if (kind == SubscriptionInputKind.Typed)
         {
@@ -132,6 +169,7 @@ internal sealed class SubscriptionLoadState
         if (_inFlight != request || !IsCurrent(request)) return false;
         _acceptedSource = request.Source;
         SourceDirty = false;
+        ReplacementRejected = false;
         return true;
     }
 
@@ -169,7 +207,7 @@ internal sealed class SubscriptionLoadState
         bool canStartOrSwitch)
     {
         if (isStopTarget) return !stopInFlight;
-        return !busy && !stopInFlight && !SourceDirty && !IsLoading && !hasLoadError &&
+        return !busy && !stopInFlight && CanUseAcceptedInventory && (!hasLoadError || ReplacementRejected) &&
             sequenceCurrent && configured && canStartOrSwitch;
     }
 

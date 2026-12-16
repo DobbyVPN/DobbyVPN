@@ -306,6 +306,13 @@ Mieru-capable client or an online load of a compatible subscription. If the
 compatible body's raw bytes differ, explicitly select the desired profile again
 instead of restoring its previous index.
 
+On Apple, Android, and Windows, invalid typed subscription input shows a safe,
+specific reason beneath the sock illustration after a 400 ms pause when the
+profile list is empty. Editing clears the previous reason immediately; typing
+does not open an error dialog. A rejected replacement keeps accepted profiles
+and connection controls usable. Paste, import and explicit Retry retain their
+existing error feedback.
+
 On Apple, Android, and Windows, subscription-load error dialogs use safe
 subscription labels and redact nested network identifiers. Copy preserves the
 complete safe diagnostic rather than the truncated display text. HTTP statuses

@@ -92,11 +92,12 @@ public final class DobbySessionViewModel: ObservableObject {
 
     @Published public private(set) var loading = false
     @Published public private(set) var loadError = ""
+    @Published private(set) var loadErrorInline = false
     @Published private var dismissedFailures = Set<String>()
     private let loadWorker = DispatchQueue(label: "com.dobbyvpn.native-ui.configuration")
     private var loadInFlight = false
     var loadRevision = 0
-    var pendingLoad: (source: String, automaticOwner: String?)?
+    var pendingLoad: (source: String, automaticOwner: String?, typed: Bool)?
     private let debounceScheduler: any DobbySessionDebounceScheduling
     private var debounce: (any DobbySessionScheduledWork)?
     var restoredLoad = ""
@@ -118,6 +119,7 @@ public final class DobbySessionViewModel: ObservableObject {
     var lastFailure = ""
     private var errorOrigin: DobbySessionErrorOrigin?
     private var lastSourceErrorIdentity: DobbySourceErrorIdentity?
+    private var sourceRejection: (revision: Int, sessionID: String, inventoryDigest: String)?
     var snapshotFailureMessage: String?
     @Published var vpnSetup = DobbyVPNSetupFlow()
     private var diagnosticWriteError = ""
@@ -189,7 +191,8 @@ public final class DobbySessionViewModel: ObservableObject {
     }
 
     public var inventoryReady: Bool {
-        snapshot.configured && snapshot.sequence >= acceptedSequence && !sourceIsDirty && !loading && (loadError.isEmpty || snapshot.sourceURL == sourceText)
+        snapshot.configured && snapshot.sequence >= acceptedSequence && !sourceBlocksInventory &&
+            (loadError.isEmpty || snapshot.sourceURL == sourceText || hasCurrentSourceRejection)
     }
 
     var protectedRetryState: Bool {
@@ -318,11 +321,12 @@ public final class DobbySessionViewModel: ObservableObject {
     }
 
     func loadNext() {
-        guard !loadInFlight, let (source, automaticOwner) = pendingLoad, !snapshot.sessionID.isEmpty else { return }
+        guard !loadInFlight, let (source, automaticOwner, typed) = pendingLoad, !snapshot.sessionID.isEmpty else { return }
         pendingLoad = nil
         loadInFlight = true
         loading = true
         let revision = loadRevision
+        let ownerSessionID = snapshot.sessionID
         let client = client
         loadWorker.async { [weak self, client] in
             let result = Result { () -> Int64? in
@@ -340,7 +344,7 @@ public final class DobbySessionViewModel: ObservableObject {
                 guard let self else { return }
                 self.loadInFlight = false
                 self.loading = false
-                if revision == self.loadRevision {
+                if revision == self.loadRevision && ownerSessionID == self.snapshot.sessionID {
                     switch result {
                     case let .success(sequence?):
                         self.acceptedSequence = sequence
@@ -349,11 +353,11 @@ public final class DobbySessionViewModel: ObservableObject {
                         self.sourceIsDirty = false
                     case let .failure(failure) where automaticOwner != nil && self.isOfflineSnapshotFailure(failure):
                         self.sourceIsDirty = false
-                        if self.pendingLoad == nil { self.pendingLoad = (source, automaticOwner) }
+                        if self.pendingLoad == nil { self.pendingLoad = (source, automaticOwner, typed) }
                         self.observeSnapshotFailure(failure)
                     case let .failure(failure) where DobbyVPNSetupFlow.report(failure, client: client) != nil:
                         // The VPN profile is gone; keep the subscription until setup succeeds.
-                        if self.pendingLoad == nil { self.pendingLoad = (source, automaticOwner) }
+                        if self.pendingLoad == nil { self.pendingLoad = (source, automaticOwner, typed) }
                     case let .failure(failure):
                         if automaticOwner != nil { self.sourceIsDirty = false }
                         let accepted = self.snapshot.sourceURL
@@ -362,7 +366,7 @@ public final class DobbySessionViewModel: ObservableObject {
                         let owner = self.snapshot.configured && !sameSource && !accepted.isEmpty
                             ? " Showing profiles from the previously accepted subscription." : ""
                         let detail = DobbyDiagnosticRedaction.redact(failure.localizedDescription)
-                        self.loadError = "Could not load the subscription link: \(detail).\(owner)"
+                        self.rejectSource("Could not load the subscription link: \(detail).\(owner)", inline: typed)
                     }
                 }
                 self.refreshSnapshot()
@@ -384,6 +388,13 @@ public final class DobbySessionViewModel: ObservableObject {
         }
         if canUseSavedSelection {
             guard let inventory = displayedInventory else { return }
+            if sourceIsDirty && hasCurrentSourceRejection {
+                debounce?.cancel()
+                debounce = nil
+                loadRevision += 1
+                pendingLoad = nil
+                markSourceAccepted(inventory.sourceURL)
+            }
             selectionRevision &+= 1
             pendingSavedSelection = PendingSavedSelection(source: inventory.sourceURL, digest: inventory.digest,
                                                           index: index, revision: selectionRevision)
@@ -571,31 +582,60 @@ extension DobbySessionViewModel {
         sourceText = value
         sourceIsDirty = true
         if automaticOwner == nil {
+            if !importError.isEmpty && error == importError { setError("", origin: .other) }
             importError = ""
-            setError("", origin: .other)
         }
-        loadError = ""
-        // Typing only forgets the closed failures it cleared; a persistent one must not reopen on every keystroke.
+        clearSourceFeedback()
+        // Typing only forgets the closed failures it cleared; persistent ones stay dismissed.
         pruneClosedFailures()
         loadRevision += 1
+        let revision = loadRevision
         pendingLoad = nil
         debounce?.cancel()
         debounce = nil
         let source = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard validSubscription(source) else { return }
-        let enqueueLoad: @MainActor () -> Void = { [weak self] in
-            guard let self else { return }
+        let typed = !immediate && automaticOwner == nil
+        guard !source.isEmpty else { return }
+        let valid = validSubscription(source)
+        guard valid || typed else { return }
+        let settle: @MainActor () -> Void = { [weak self] in
+            guard let self, self.loadRevision == revision else { return }
             self.debounce = nil
-            self.pendingLoad = (source, automaticOwner)
+            guard valid else {
+                self.rejectSource("Paste an HTTPS subscription URL with a host", inline: true)
+                return
+            }
+            self.pendingLoad = (source, automaticOwner, typed)
             // A subscription entered before setup is the user action that starts it.
             self.requestVPNSetup()
             self.loadNext()
         }
         if immediate {
-            enqueueLoad()
+            settle()
         } else {
-            debounce = debounceScheduler.schedule(afterNanoseconds: 400_000_000, action: enqueueLoad)
+            debounce = debounceScheduler.schedule(afterNanoseconds: 400_000_000, action: settle)
         }
+    }
+
+    var hasCurrentSourceRejection: Bool {
+        guard let rejection = sourceRejection else { return false }
+        return rejection.revision == loadRevision && rejection.sessionID == snapshot.sessionID &&
+            rejection.inventoryDigest == (displayedInventory?.digest ?? "")
+    }
+
+    var sourceBlocksInventory: Bool { loading || (sourceIsDirty && !hasCurrentSourceRejection) }
+
+    func clearSourceFeedback() {
+        loadError = ""
+        loadErrorInline = false
+        sourceRejection = nil
+    }
+
+    private func rejectSource(_ message: String, inline: Bool) {
+        loadError = message
+        loadErrorInline = inline
+        sourceRejection = (loadRevision, snapshot.sessionID, displayedInventory?.digest ?? "")
+        recordError(message)
     }
 }
 
@@ -764,6 +804,7 @@ extension DobbySessionViewModel {
 
 extension DobbySessionViewModel {
     func markSourceAccepted(_ source: String) {
+        clearSourceFeedback()
         acceptedSource = source
         sourceIsDirty = false
         sourceText = source
@@ -844,7 +885,7 @@ extension DobbySessionViewModel {
 
     private var failures: [String] {
         var seen = Set<String>()
-        return [importError, loadError, disconnectFailure, error, snapshot.lastFailure.map { "\($0.message) (\($0.code))" } ?? "", logsError]
+        return [importError, loadErrorInline ? "" : loadError, disconnectFailure, error, snapshot.lastFailure.map { "\($0.message) (\($0.code))" } ?? "", logsError]
             .filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 

@@ -104,11 +104,11 @@ extension DobbySessionViewModel {
     }
 
     var canUseSavedSelection: Bool {
-        guard client is DobbyVPNSetupProviding, !busy, !loading, !sourceIsDirty,
+        guard client is DobbyVPNSetupProviding, !busy, !sourceBlocksInventory,
               snapshot.sessionID.isEmpty || !snapshot.configured || inventoryIsOffline,
               snapshot.state != "STOPPING",
               !networkCanBeStopped, let inventory = displayedInventory,
-              !inventory.sourceURL.isEmpty, inventory.sourceURL == sourceText,
+              !inventory.sourceURL.isEmpty, (inventory.sourceURL == sourceText || hasCurrentSourceRejection),
               !inventory.digest.isEmpty, !inventory.profiles.isEmpty else { return false }
         return true
     }
@@ -185,6 +185,7 @@ extension DobbySessionViewModel {
                         )
                     }
                     if !sameSession {
+                        if !self.snapshot.sessionID.isEmpty { self.clearSourceFeedback() }
                         self.acceptedSequence = 0
                         self.clearError(from: .sourceSnapshot)
                     }

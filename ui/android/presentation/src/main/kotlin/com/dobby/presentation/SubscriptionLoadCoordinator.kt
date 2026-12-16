@@ -19,8 +19,9 @@ class SubscriptionLoadCoordinator(
     private val schedule: (Long, () -> Unit) -> (() -> Unit),
     private val sessionReady: () -> Boolean,
     private val start: (SubscriptionRequest) -> Unit,
+    private val invalid: (SubscriptionRequest) -> Unit,
 ) {
-    private data class Timer(val request: SubscriptionRequest, var cancel: () -> Unit = {})
+    private data class Timer(val request: SubscriptionRequest, val valid: Boolean, var cancel: () -> Unit = {})
 
     @Volatile private var revisionValue = 0L
     private var closed = false
@@ -45,9 +46,9 @@ class SubscriptionLoadCoordinator(
         timer?.cancel?.invoke()
         timer = null
         queued = null
-        if (valid && !alreadyAccepted) {
+        if (!alreadyAccepted && (valid || (trigger == LoadTrigger.TYPED && source.isNotBlank()))) {
             val request = SubscriptionRequest(source, revisionValue, trigger)
-            val nextTimer = Timer(request)
+            val nextTimer = Timer(request, valid)
             timer = nextTimer
             nextTimer.cancel = schedule(trigger.delayMillis) { timerElapsed(nextTimer) }
         }
@@ -81,7 +82,12 @@ class SubscriptionLoadCoordinator(
     private fun timerElapsed(expected: Timer) {
         if (closed || timer !== expected) return
         timer = null
-        if (expected.request.revision == revisionValue) queued = expected.request
+        if (expected.request.revision != revisionValue) return
+        if (!expected.valid) {
+            invalid(expected.request)
+            return
+        }
+        queued = expected.request
         startQueued()
     }
 

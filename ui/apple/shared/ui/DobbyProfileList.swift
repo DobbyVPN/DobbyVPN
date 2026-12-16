@@ -17,19 +17,24 @@ struct DobbyProfileList: View {
                 scrollableNotice {
                     VStack(spacing: pt(10)) {
                         SockIcon(holey: true).frame(width: pt(40), height: pt(50))
-                        Text("Couldn't load the subscription")
+                        Text(errorDisplayText(model.loadError))
                             .dobbyFont(15, .medium)
                             .foregroundColor(.ink)
-                        Button { model.retryLoad() } label: {
-                            Text("Retry")
-                                .dobbyFont(15, .semibold)
-                                .foregroundColor(.surface)
-                                .padding(.horizontal, pt(22))
-                                .frame(minHeight: pt(40))
-                                .background(Color.ink, in: RoundedRectangle(cornerRadius: pt(8)))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, pt(16))
+                            .accessibilityIdentifier("tray.subscription-error")
+                        if validSubscription(model.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                            Button { model.retryLoad() } label: {
+                                Text("Retry")
+                                    .dobbyFont(15, .semibold)
+                                    .foregroundColor(.surface)
+                                    .padding(.horizontal, pt(22))
+                                    .frame(minHeight: pt(40))
+                                    .background(Color.ink, in: RoundedRectangle(cornerRadius: pt(8)))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("tray.retry")
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("tray.retry")
                     }
                 }
             } else if profiles.isEmpty && orphan == nil {
