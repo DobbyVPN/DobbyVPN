@@ -891,8 +891,6 @@ extension DobbySessionViewModel {
         let current = Set(failures)
         if !dismissedFailures.isSubset(of: current) { dismissedFailures.formIntersection(current) }
     }
-
-    /// Closes the error the popup shows first: import guidance, then the last command error.
 }
 
 extension DobbySessionViewModel {
@@ -987,9 +985,7 @@ extension DobbySessionViewModel {
     }
 
     public func cancelImport() { importRevision &+= 1; parsingImport = false; pendingImport = nil }
-}
 
-extension DobbySessionViewModel {
     func recordErrorCopy(_ observation: ErrorCopyObservation) {
         let accepted = observation.accepted.map { String($0) } ?? "unavailable"
         recordDiagnostic(
