@@ -1096,7 +1096,11 @@ extension DobbySessionViewModel {
                     }
                     let reply = client.callForSubscriptionRefresh(refresh ? "RefreshSubscription" : "Configure",
                                                                   parameters: params)
-                    let receipt = Result { try DobbyResponse.result(from: reply, as: SubscriptionReceipt.self) }
+                    let receipt = Result {
+                        let result = try DobbyResponse.result(from: reply, as: SubscriptionReceipt.self)
+                        guard !result.digest.isEmpty else { throw DobbyClientError.invalidResponse }
+                        return result
+                    }
                     let after = Self.subscriptionSnapshot(client)
                     Task { @MainActor [weak self] in
                         guard let self else { return }
@@ -1133,7 +1137,7 @@ extension DobbySessionViewModel {
                                            after: Result<DobbySessionSnapshot, Error>) {
         let uncertain = "Could not confirm the update. Check your profiles before connecting."
         guard case .success(var latest) = after else {
-            if case .success(let result) = receipt, result.sequence >= owner.sequence, !result.digest.isEmpty {
+            if case .success(let result) = receipt, result.sequence >= owner.sequence {
                 pendingSubscriptionConfirmation = PendingSubscriptionConfirmation(
                     owner: owner, revision: loadRevision, source: source, receipt: result
                 )

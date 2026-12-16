@@ -966,7 +966,10 @@ internal class SessionController(
         retainedSubscription.start(activity.applicationContext, owner, request.source)
     }
 
-    private fun applyManualCompletion(freshSnapshot: Boolean = false) {
+    private fun applyManualCompletion(
+        freshSnapshot: Boolean = false,
+        clearedNotice: SubscriptionRefresh.Notice? = null,
+    ) {
         val result = retainedSubscription.delivery.completion() ?: return
         if (closed) return
         val request = localManualRequest
@@ -974,8 +977,9 @@ internal class SessionController(
         val observed = result.snapshot()
         val notice = result.noticeFor(state.source.trim(), latest.refreshOwner(), observed?.refreshOwner(), freshSnapshot)
             ?.takeIf { state.pendingImport == null }
+        val duplicate = notice == renderedManualNotice && notice != clearedNotice
         if (renderedManual === result.attempt() &&
-            (notice == null || notice == renderedManualNotice || renderedManualNotice?.success() == true)) return
+            (notice == null || duplicate || renderedManualNotice?.success() == true)) return
         renderedManual = result.attempt()
         renderedManualNotice = notice
         localManualRequest = null
@@ -1779,57 +1783,7 @@ internal class SessionController(
             val current = decodeSessionSnapshot(response, envelope)
             // Command policy consumes only the backend snapshot. The UI projection
             // below preserves inventory while a source edit is still pending.
-            post {
-                if (current.sessionId == state.session.sessionId && current.sequence < maxOf(state.session.sequence, acceptedSequence)) return@post
-                latest = current
-                if (current.sessionId != state.session.sessionId) acceptedSequence = 0
-                sourceLoads.snapshotObserved()
-                val reconciledManual = !sourceLoads.inFlight && SubscriptionRefresh.confirmsEditorSource(
-                    manualSnapshotSource, state.source.trim(), current.refreshOwner(),
-                )
-                if (reconciledManual) {
-                    manualSnapshotSource = null
-                    acceptedSequence = current.sequence
-                }
-                val sourceDirty = state.sourceDirty && !reconciledManual
-                val displayedSession = if (sourceDirty && current.sessionId == state.session.sessionId) {
-                    current.copy(
-                        configured = state.session.configured,
-                        sourceUrl = state.session.sourceUrl,
-                        offlineAcceptedAt = state.session.offlineAcceptedAt,
-                        digest = state.session.digest,
-                        profiles = state.session.profiles,
-                    )
-                } else {
-                    current
-                }
-                state = state.copy(
-                    session = displayedSession,
-                    subscriptionNotice = state.subscriptionNotice?.takeIf {
-                        current.sessionId == state.session.sessionId && current.digest == state.session.digest &&
-                            current.sourceUrl == state.session.sourceUrl && current.refreshOwner().ready()
-                    },
-                    source = if (sourceDirty || current.sourceUrl.isEmpty()) state.source else current.sourceUrl,
-                    sourceDirty = sourceDirty,
-                    error = when {
-                        current.sourceError.isNotEmpty() -> current.sourceError
-                        reattached || (state.session.sessionId.isNotEmpty() && current.sessionId != state.session.sessionId) -> ""
-                        else -> state.error
-                    },
-                    busy = if (clearBusy) false else state.busy,
-                )
-                applyManualCompletion(freshSnapshot = true)
-                restoredPendingSource?.takeIf { current.sessionId.isNotEmpty() }?.let { source ->
-                    restoredPendingSource = null
-                    importSubscription(source, LoadTrigger.RESTORE)
-                }
-                val restoreKey = current.sessionId + "|" + state.source
-                if (!current.configured && !state.sourceDirty && state.source.isNotEmpty() && restoredLoad != restoreKey) {
-                    restoredLoad = restoreKey
-                    sourceChanged(state.source, LoadTrigger.RESTORE)
-                }
-                sourceLoads.sessionBecameReady()
-            }
+            post { applyObservedSnapshot(current, reattached, clearBusy) }
         } catch (failure: LinkageError) {
             handleNativeLinkageFailure(failure)
         } catch (failure: Exception) {
@@ -1837,6 +1791,68 @@ internal class SessionController(
             NativeVpnBridge.recordDiagnostic(activity, "ui.snapshot_failed", message, failure)
             post { latest = SessionData(); state = state.copy(session = SessionData(), busy = false, error = message) }
         }
+    }
+
+    internal fun applyObservedSnapshot(
+        current: SessionData,
+        reattached: Boolean = false,
+        clearBusy: Boolean = false,
+    ) {
+        if (current.sessionId == state.session.sessionId && current.sequence < maxOf(state.session.sequence, acceptedSequence)) return
+        latest = current
+        if (current.sessionId != state.session.sessionId) acceptedSequence = 0
+        sourceLoads.snapshotObserved()
+        val reconciledManual = !sourceLoads.inFlight && SubscriptionRefresh.confirmsEditorSource(
+            manualSnapshotSource, state.source.trim(), current.refreshOwner(),
+        )
+        if (reconciledManual) {
+            manualSnapshotSource = null
+            acceptedSequence = current.sequence
+        }
+        val sourceDirty = state.sourceDirty && !reconciledManual
+        val displayedSession = if (sourceDirty && current.sessionId == state.session.sessionId) {
+            current.copy(
+                configured = state.session.configured,
+                sourceUrl = state.session.sourceUrl,
+                offlineAcceptedAt = state.session.offlineAcceptedAt,
+                digest = state.session.digest,
+                profiles = state.session.profiles,
+            )
+        } else {
+            current
+        }
+        val previousNotice = state.subscriptionNotice
+        state = state.copy(
+            session = displayedSession,
+            subscriptionNotice = state.subscriptionNotice?.takeIf {
+                current.sessionId == state.session.sessionId && current.digest == state.session.digest &&
+                    current.sourceUrl == state.session.sourceUrl && current.refreshOwner().ready()
+            },
+            source = if (sourceDirty || current.sourceUrl.isEmpty()) state.source else current.sourceUrl,
+            sourceDirty = sourceDirty,
+            error = when {
+                current.sourceError.isNotEmpty() -> current.sourceError
+                reattached || (state.session.sessionId.isNotEmpty() && current.sessionId != state.session.sessionId) -> ""
+                else -> state.error
+            },
+            busy = if (clearBusy) false else state.busy,
+        )
+        applyManualCompletion(
+            freshSnapshot = true,
+            // A matching retained warning may still apply to the inventory
+            // that just replaced the one on which it was first shown.
+            clearedNotice = previousNotice?.takeIf { state.subscriptionNotice == null },
+        )
+        restoredPendingSource?.takeIf { current.sessionId.isNotEmpty() }?.let { source ->
+            restoredPendingSource = null
+            importSubscription(source, LoadTrigger.RESTORE)
+        }
+        val restoreKey = current.sessionId + "|" + state.source
+        if (!current.configured && !state.sourceDirty && state.source.isNotEmpty() && restoredLoad != restoreKey) {
+            restoredLoad = restoreKey
+            sourceChanged(state.source, LoadTrigger.RESTORE)
+        }
+        sourceLoads.sessionBecameReady()
     }
 
     internal fun handleNativeLinkageFailure(failure: LinkageError, operation: String = "snapshot") {
