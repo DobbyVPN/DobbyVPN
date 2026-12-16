@@ -1105,7 +1105,7 @@ func (m *Manager) stop(ctx context.Context, sessionID string, generation, activa
 	return result, nil
 }
 
-func resolveStopGenerationLocked(s *session, generation, activationID uint64) (uint64, bool, error) {
+func resolveStopGenerationLocked(s *session, generation, activationID uint64) (resolvedGeneration uint64, restorePending bool, err error) {
 	if activationID != 0 {
 		if s.activationID != activationID {
 			return 0, false, failure(FailureConflict, "activation was replaced")
