@@ -114,7 +114,7 @@ FAILURE_SUBSTEPS = frozenset({
     "configure", "connect", "tunnel", "routing", "stability", "throughput", "disconnect", "cleanup",
     "reconnect", "second-tunnel", "second-routing", "final-disconnect", "process_loss",
 })
-FAILURE_PROTOCOLS = frozenset({"OUTLINE", "XRAY", "TRUST_TUNNEL"})
+FAILURE_PROTOCOLS = frozenset({"OUTLINE", "XRAY", "TRUST_TUNNEL", "MIERU"})
 FAILURE_ROUTING_PHASES = frozenset({"direct", "blocked", "tunneled", "restored"})
 
 

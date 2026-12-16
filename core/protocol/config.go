@@ -7,10 +7,11 @@ type Config struct {
 	OutlineURL  string
 	Xray        map[string]any
 	TrustTunnel map[string]any
+	Mieru       *MieruConfig
 }
 
 func (c Config) Empty() bool {
-	return c.OutlineURL == "" && len(c.Xray) == 0 && len(c.TrustTunnel) == 0
+	return c.OutlineURL == "" && len(c.Xray) == 0 && len(c.TrustTunnel) == 0 && c.Mieru == nil
 }
 
 // CloneFields also normalizes TOML array tables to the same []any shape as JSON

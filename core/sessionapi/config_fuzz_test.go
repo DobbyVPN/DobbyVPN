@@ -38,6 +38,12 @@ func FuzzParseConfig(f *testing.F) {
 		[]byte("[[Xray]]\noutbounds = []\n"),
 		[]byte("[[TrustTunnel]]\n[TrustTunnel.endpoint]\nhostname = 'vpn.invalid'\n"),
 		[]byte("[[Xray]]\noutbounds = []\n[[TrustTunnel]]\n[[Outline]]\nPort = 443\nPassword = 'synthetic'\n"),
+		[]byte("[[Mieru]]\nServer = 'vpn.invalid'\nPort = 443\nUsername = 'synthetic-user'\nPassword = 'synthetic-password'\nTransport = 'TCP'\n"),
+		[]byte("[[Mieru]]\nServer = '[2001:db8::1]'\nPort = 65535\nUsername = ' user '\nPassword = ' password '\nTransport = 'UDP'\n"),
+		[]byte("[[Mieru]]\nServer = 'vpn.invalid'\nPort = 443.0\nUsername = 'synthetic-user'\nPassword = 'synthetic-password'\nTransport = 'TCP'\n"),
+		[]byte("[[Mieru]]\nServer = 'vpn.invalid'\nPort = 443\nUsername = 'synthetic-user'\nPassword = 'synthetic-password'\nTransport = 'tcp'\n"),
+		[]byte("[[Mieru]]\nServer = 'vpn.invalid'\nPort = 443\nUsername = 'synthetic-user'\nPassword = 'synthetic-password'\nTransport = 'UDP'\nunsafeLegacyUDP = true\n"),
+		[]byte("[[Mieru]]\nserver: host.invalid\n"),
 		[]byte(""),
 		[]byte(" \n\t\n"),
 		[]byte("[ExcludeIPs]\nIPs = ['192.0.2.0/24']\n"),
@@ -93,7 +99,7 @@ func FuzzParseConfig(f *testing.F) {
 				t.Fatalf("profile %d has index %d", i, profile.Summary.Index)
 			}
 			switch profile.Summary.Protocol {
-			case ProtocolOutline, ProtocolXray, ProtocolTrustTunnel:
+			case ProtocolOutline, ProtocolXray, ProtocolTrustTunnel, ProtocolMieru:
 			default:
 				t.Fatalf("profile %d has unknown protocol %q", i, profile.Summary.Protocol)
 			}

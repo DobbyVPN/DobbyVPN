@@ -274,6 +274,15 @@ except ValueError as cause:
         self.assertIn("reason=ASSERTION_FAILED)", output)
         self.assertIn("scenario=functional.core-connection protocol=TRUST_TUNNEL", output)
 
+    def test_failed_mieru_scenario_reports_structured_assertion_code_and_protocol(self):
+        record = {"kind": "dobbyvpn.functional.progress", "event": "scenario-finish",
+                  "outcome": "failed", "scenario": "functional.core-connection",
+                  "failure_code": "ASSERTION_FAILED", "protocol": "MIERU"}
+        code, output = self.invoke(f"print({json.dumps(record)!r}); raise SystemExit(1)")
+        self.assertEqual(code, 1)
+        self.assertIn("reason=ASSERTION_FAILED)", output)
+        self.assertIn("scenario=functional.core-connection protocol=MIERU", output)
+
     def test_diagnostic_details_reject_even_well_formed_private_identifiers(self):
         for invalid in ("PRIVATE_IDENTIFIER", "private-identifier", "OUTLINE suffix", "::error::secret",
                         "192.0.2.1", "/secret/path", "tunneled\nsecret", "λ", None, [], {}, 42):

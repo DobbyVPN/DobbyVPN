@@ -20,7 +20,9 @@ const (
 	fieldDescription              = "Description"
 	fieldServer                   = "Server"
 	fieldPort                     = "Port"
+	fieldUsername                 = "Username"
 	fieldPassword                 = "Password"
+	fieldTransport                = "Transport"
 	fieldMethod                   = "Method"
 	fieldDisguisePrefix           = "DisguisePrefix"
 	fieldWebSocket                = "WebSocket"
@@ -49,7 +51,7 @@ var shareLinkSchemes = []string{
 }
 
 var (
-	profileHeaderLineRE = regexp.MustCompile(`(?m)^[ \t]*\[\[(Outline|Xray|TrustTunnel)\]\][ \t\r]*$`)
+	profileHeaderLineRE = regexp.MustCompile(`(?m)^[ \t]*\[\[(Outline|Xray|TrustTunnel|Mieru)\]\][ \t\r]*$`)
 	yamlKeyLineRE       = regexp.MustCompile(`^["']?[A-Za-z0-9_.-][^=:]*["']?:(\s|$)`)
 	base64BodyRE        = regexp.MustCompile(`^[A-Za-z0-9+/_-]+={0,2}$`)
 )
@@ -78,6 +80,8 @@ func protocolDisplayName(protocol Protocol) string {
 		return configSectionXray
 	case ProtocolTrustTunnel:
 		return configSectionTrustTunnel
+	case ProtocolMieru:
+		return configSectionMieru
 	default:
 		return string(protocol)
 	}

@@ -564,6 +564,7 @@ public sealed partial class MainWindow : Window
         "OUTLINE" => "Outline",
         "XRAY" => "Xray",
         "TRUST_TUNNEL" => "TrustTunnel",
+        "MIERU" => "Mieru",
         _ => value
     };
 

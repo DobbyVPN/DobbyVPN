@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"core/dnscache"
+	"core/mieru"
 	"core/outline"
 	vpnprotocol "core/protocol"
 	"core/sessionapi"
@@ -37,6 +38,12 @@ func newDevice(
 		return xray.NewXrayDevice(ctx, profile.Config.Xray, dnsCache)
 	case sessionapi.ProtocolTrustTunnel:
 		return trusttunnel.NewTrustTunnelDevice(ctx, profile.Config.TrustTunnel, dnsCache)
+	case sessionapi.ProtocolMieru:
+		device, err := mieru.NewMieruDevice(ctx, profile.Config.Mieru, dnsCache)
+		if device == nil {
+			return nil, err
+		}
+		return device, err
 	default:
 		return nil, fmt.Errorf("unsupported protocol")
 	}
