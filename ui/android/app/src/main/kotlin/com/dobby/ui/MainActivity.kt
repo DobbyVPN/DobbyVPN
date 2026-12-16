@@ -700,6 +700,7 @@ internal data class SessionData(
     val canSwitch: Boolean = false,
     val activeProfile: ProfileData? = null,
     val recovering: Boolean = false,
+    val serviceRestorePending: Boolean = false,
     val cleanupComplete: Boolean = true,
     val failure: String = "",
     val failureCode: String = "",
@@ -874,6 +875,13 @@ internal class SessionController(
     }
 
     fun sourceChanged(value: String, trigger: LoadTrigger = LoadTrigger.TYPED) {
+        if (trigger == LoadTrigger.SAVED_SOURCE) {
+            // A passive refresh does not edit the draft. A recreated Activity
+            // can read it again from Go instead of saving it as an import.
+            val source = value.trim()
+            selectionAdmission.sourceChanged { sourceLoads.change(source, trigger, isHttpsSubscription(source)) }
+            return
+        }
         selectionAdmission.invalidate()
         if (!backendAvailable) {
             cancelPreparation()
@@ -886,7 +894,9 @@ internal class SessionController(
         }
         cancelPreparation()
         restoredPendingSource = null
-        if (trigger != LoadTrigger.RESTORE && trigger != LoadTrigger.TYPED) dismissedErrors = emptySet()
+        if (trigger != LoadTrigger.RESTORE && trigger != LoadTrigger.TYPED) {
+            dismissedErrors = emptySet()
+        }
         val source = value.trim()
         val valid = isHttpsSubscription(source)
         val alreadyAccepted = trigger == LoadTrigger.TYPED && valid &&
@@ -924,33 +934,41 @@ internal class SessionController(
                 val snapshotResponse = JSONObject(envelope)
                 requireOK(snapshotResponse)
                 val current = decodeSessionSnapshot(snapshotResponse, envelope)
-                val configured = JSONObject(NativeGoSession.configure(
-                    current.sessionId,
-                    current.sequence,
-                    request.source.toByteArray(Charsets.UTF_8),
-                ))
+                val savedSource = request.trigger == LoadTrigger.SAVED_SOURCE
+                if (savedSource && (current.serviceRestorePending || current.configured)) return@runCatching null
+                val raw = request.source.toByteArray(Charsets.UTF_8)
+                val response = if (savedSource) {
+                    NativeGoSession.configureSavedSource(current.sessionId, current.sequence, raw)
+                } else {
+                    NativeGoSession.configure(current.sessionId, current.sequence, raw)
+                }
+                val configured = JSONObject(response)
                 requireOK(configured)
-                configured.getJSONObject("result").getLong("sequence")
+                val result = configured.getJSONObject("result")
+                if (savedSource && result.optBoolean("deferred")) null else result.getLong("sequence")
             }
             val failure = outcome.exceptionOrNull()
+            val sequence = outcome.getOrNull()
+            val deferred = outcome.isSuccess && sequence == null
             val currentAtCompletion = !closed && request.revision == sourceLoads.revision
             val message = "Subscription revision=${request.revision} source=${request.source} " +
-                "current=$currentAtCompletion closed=$closed succeeded=${outcome.isSuccess}"
+                "current=$currentAtCompletion closed=$closed succeeded=${sequence != null} deferred=$deferred"
             NativeVpnBridge.recordDiagnostic(
                 activity.applicationContext, "subscription.load_completed", message, failure = failure)
             post {
-                sourceLoads.complete(request, succeeded = outcome.isSuccess) { current ->
+                sourceLoads.complete(request, succeeded = sequence != null) { current ->
                     // One step for the tile: loading ends together with the error or unapplied URL it leaves.
                     AppInUse.claim {
                         state = state.copy(loading = false)
-                        if (current && outcome.isSuccess) acceptedSequence = maxOf(acceptedSequence, outcome.getOrThrow())
-                        if (current) {
-                            state = if (outcome.isSuccess) state.copy(sourceDirty = false, loadError = "")
+                        if (current && deferred) restoredLoad = ""
+                        if (current && sequence != null) acceptedSequence = maxOf(acceptedSequence, sequence)
+                        if (current && !deferred) {
+                            state = if (sequence != null) state.copy(sourceDirty = false, loadError = "")
                             else {
                                 val accepted = state.session.sourceUrl
                                 val sameSource = state.session.configured && accepted.isNotEmpty() && accepted == request.source
                                 state.copy(
-                                    sourceDirty = !sameSource,
+                                    sourceDirty = !sameSource && request.trigger != LoadTrigger.SAVED_SOURCE,
                                     loadError = subscriptionLoadError(
                                         failure?.message,
                                         showingSavedProfiles = state.session.configured && !sameSource && accepted.isNotEmpty(),
@@ -1710,9 +1728,10 @@ internal class SessionController(
                     importSubscription(source, LoadTrigger.RESTORE)
                 }
                 val restoreKey = current.sessionId + "|" + state.source
-                if (!current.configured && !state.sourceDirty && state.source.isNotEmpty() && restoredLoad != restoreKey) {
+                if (!current.serviceRestorePending && !current.configured && !state.sourceDirty &&
+                    state.source.isNotEmpty() && restoredLoad != restoreKey) {
                     restoredLoad = restoreKey
-                    sourceChanged(state.source, LoadTrigger.RESTORE)
+                    sourceChanged(state.source, LoadTrigger.SAVED_SOURCE)
                 }
                 sourceLoads.sessionBecameReady()
             }

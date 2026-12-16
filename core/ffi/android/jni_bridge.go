@@ -530,6 +530,11 @@ func Java_com_dobby_nativebridge_NativeGoSession_configure(
 	return jniResult(env, mobileSessions.Configure(jniString(env, session), int64(sequence), jniBytes(env, raw)))
 }
 
+//export Java_com_dobby_nativebridge_NativeGoSession_configureSavedSource
+func Java_com_dobby_nativebridge_NativeGoSession_configureSavedSource(env *C.JNIEnv, _ C.jclass, session C.jstring, sequence C.jlong, raw C.jbyteArray) C.jstring {
+	return jniResult(env, mobileSessions.ConfigureSavedSource(jniString(env, session), int64(sequence), jniBytes(env, raw)))
+}
+
 //export Java_com_dobby_nativebridge_NativeGoSession_startSelection
 func Java_com_dobby_nativebridge_NativeGoSession_startSelection(
 	env *C.JNIEnv, _ C.jclass, session C.jstring, sequence C.jlong, mode C.jstring, index C.jint, digest C.jstring, replace C.jboolean,
@@ -569,7 +574,17 @@ func Java_com_dobby_nativebridge_NativeGoSession_resume(env *C.JNIEnv, _ C.jclas
 
 //export Java_com_dobby_nativebridge_NativeGoSession_restore
 func Java_com_dobby_nativebridge_NativeGoSession_restore(env *C.JNIEnv, _ C.jclass, onlyPreviouslyEnabled C.jboolean) C.jstring {
-	return jniResult(env, mobileSessions.Restore(onlyPreviouslyEnabled != 0))
+	return jniResult(env, mobileSessions.RestoreAndroid(onlyPreviouslyEnabled != 0))
+}
+
+//export Java_com_dobby_nativebridge_NativeGoSession_preparePackageRestore
+func Java_com_dobby_nativebridge_NativeGoSession_preparePackageRestore(env *C.JNIEnv, _ C.jclass) C.jstring {
+	return jniResult(env, mobileSessions.PreparePackageRestore())
+}
+
+//export Java_com_dobby_nativebridge_NativeGoSession_restorePackageUpdate
+func Java_com_dobby_nativebridge_NativeGoSession_restorePackageUpdate(env *C.JNIEnv, _ C.jclass, generation C.jlong, ready C.jboolean) C.jstring {
+	return jniResult(env, mobileSessions.RestorePackageUpdate(uint64(generation), ready != 0))
 }
 
 //export Java_com_dobby_nativebridge_NativeGoSession_prepareLogUpload
