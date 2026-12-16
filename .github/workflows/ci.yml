@@ -273,6 +273,15 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Check dependency notice updates
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 .github/scripts/dependency_notices.py \
+            --base-sha "$PR_BASE_SHA" \
+            --event-path "$GITHUB_EVENT_PATH"
+
       - name: Check release tooling syntax and safe imports
         if: ${{ needs.ci_scope.outputs.scope == 'full' || needs.ci_scope.outputs.scope == 'release' }}
         run: |

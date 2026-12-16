@@ -1,0 +1,5 @@
+- [ ] Checked PRD Non-Goals and affected TDD Intentionality, invariants and contracts; noted any inaccessible Specs.
+- [ ] Added no business logic, protocol parsing or retry policy to `ui/`; updated any changed IPC contract and all platform consumers atomically.
+- [ ] Redacted subscription URLs and network identifiers across CLI, UI, errors, logs and exports.
+- [ ] Checked dependency manifest changes for BSL 1.1 compatibility and updated `THIRD_PARTY_NOTICES`/`LICENSES/`, or explained with `Third-Party-Notices: unchanged (reason)` on its own line.
+- [ ] Included a 1–2 line proposed Hidden Information Log entry for non-obvious OS, platform, network, installer or lifecycle quirks, or stated “not applicable.”
