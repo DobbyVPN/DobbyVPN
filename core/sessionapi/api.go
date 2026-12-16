@@ -28,6 +28,7 @@ const (
 	ProtocolOutline     Protocol = "OUTLINE"
 	ProtocolXray        Protocol = "XRAY"
 	ProtocolTrustTunnel Protocol = "TRUST_TUNNEL"
+	ProtocolMieru       Protocol = "MIERU"
 )
 
 type State string

@@ -653,6 +653,7 @@ private fun protocolName(protocol: String): String? = when (protocol) {
     "OUTLINE" -> "Outline"
     "XRAY" -> "Xray"
     "TRUST_TUNNEL" -> "TrustTunnel"
+    "MIERU" -> "Mieru"
     else -> protocol
 }
 

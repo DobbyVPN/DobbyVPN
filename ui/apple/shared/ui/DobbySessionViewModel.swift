@@ -835,6 +835,7 @@ extension DobbySessionViewModel {
         case "OUTLINE": protocolName = "Outline"
         case "XRAY": protocolName = "Xray"
         case "TRUST_TUNNEL": protocolName = "TrustTunnel"
+        case "MIERU": protocolName = "Mieru"
         default: protocolName = profile.protocolName
         }
         return [protocolName, status?.rawValue, status == .failed ? rowFailureReason : nil,

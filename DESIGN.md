@@ -10,7 +10,7 @@ that every OS path has been exercised at runtime.
 ## 1. Product and trust boundaries
 
 DobbyVPN turns provider-supplied TOML into a system VPN on Windows, macOS,
-Linux, Android and iOS, using Outline/Shadowsocks, Xray and TrustTunnel engines.
+Linux, Android and iOS, using Outline/Shadowsocks, Xray, TrustTunnel and Mieru engines.
 Users load an HTTPS subscription and choose Auto connect or a profile.
 The provider controls protocol settings, exclusions and the upload destination.
 
@@ -99,12 +99,20 @@ discovery and MLD; established application flows have no general exemption.
 | `[[Outline]]` | Outline SDK: Shadowsocks, optional WebSocket and `DisguisePrefix`. `Cloak = true` is rejected as `UNSUPPORTED`. |
 | `[[Xray]]` | Xray-core: only `outbounds`, `dns`, `policy`, `log` pass through. The first outbound carries traffic and cannot be `freedom`; the adapter supplies its own local inbound. |
 | `[[TrustTunnel]]` | `go-go-tunnel` wrapper: endpoint certificate verification is mandatory; `skip_verification` must be false and belongs only under `endpoint`. |
+| `[[Mieru]]` | Apache-2.0 `mieru-dbby`: explicit TCP or safe nonce+1 UDP carrier, one server/port, username/password. No unsafe legacy mode or share-link conversion. |
 
 TrustTunnel replaces `listener.socks` with a loopback listener and random
 credentials, and reaches the endpoint through a protected local forwarder
 (`core/trusttunnel/trusttunnel_device.go`, `endpoint_forwarder.go`). Native
 start acceptance does not directly observe that listener's readiness;
 through-proxy readiness is checked by the runtime.
+
+Mieru wraps the engine's existing authenticated local SOCKS bridge
+(`core/mieru/mieru_device.go`). Construction reserves its loopback endpoint and
+resolves gateway addresses through the network-owned cache. Every carrier socket
+uses the attempt's protected dialer; application domains stay inside the proxy.
+The attempt owns both bridge and client, aborts client I/O before joining bridge
+cleanup, and retains ownership if a cleanup caller's context expires.
 
 `core/go.mod` explicitly replaces `golang.getoutline.org/sdk` and its `/x`
 module with `DobbyVPN/outline-sdk-dbby` modules, and `trusttunnel-go` with

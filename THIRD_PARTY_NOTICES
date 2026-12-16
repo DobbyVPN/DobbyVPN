@@ -36,3 +36,8 @@ The optional Kuznyechik-MGM Shadowsocks method uses go-gostcrypto, copyright
 (c) 2026 Tarantool AUTHORS, under the BSD 2-Clause License. Its full notice and
 license are included in LICENSES/go-gostcrypto-BSD-2-Clause.txt. This dependency
 retains its own license; DobbyVPN's BSL terms do not replace it.
+
+Mieru-dbby — https://github.com/DobbyVPN/mieru-dbby
+Version v0.2.0, commit 7ddad94e3ad3a8bc453a72372967cfd314623d4f.
+Licensed under the Apache License, Version 2.0; see LICENSES/Apache-2.0.txt.
+This component retains its own license; DobbyVPN's BSL terms do not replace it.
