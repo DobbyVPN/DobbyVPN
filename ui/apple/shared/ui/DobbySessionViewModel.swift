@@ -609,7 +609,7 @@ extension DobbySessionViewModel {
             dismissDiagnosticStorageWarning()
             return
         }
-        if event.isSubscription { pendingSubscriptionConfirmation?.noticeHiddenForRetry = false }
+        if event.isSubscription { pendingSubscriptionConfirmation?.showConfirmedNotice = false }
         logEventQueue?.close(event, suppressFailure: !uploading)
         if event.id == logEventQueue?.currentErrorID { uploadError = "" }
         if event.id == logEventQueue?.currentResultID { uploadResult = nil }
@@ -986,7 +986,9 @@ private struct PendingSubscriptionConfirmation {
     var revision: Int
     let source: String
     let receipt: SubscriptionReceipt?
-    var noticeHiddenForRetry = false
+    // A verified result can be shown even if a concurrent poll advanced the
+    // snapshot before the intermediate warning could be displayed.
+    var showConfirmedNotice = true
 }
 
 private extension DobbySessionSnapshot {
@@ -1057,7 +1059,6 @@ extension DobbySessionViewModel {
         if pendingSubscriptionConfirmation?.revision == previousRevision,
            pendingSubscriptionConfirmation?.source.utf8.elementsEqual(source.utf8) == true {
             pendingSubscriptionConfirmation?.revision = revision
-            if subscriptionNotice != nil { pendingSubscriptionConfirmation?.noticeHiddenForRetry = true }
         } else {
             pendingSubscriptionConfirmation = nil
         }
@@ -1218,7 +1219,7 @@ extension DobbySessionViewModel {
         let visible = value.allowsSubscriptionRefresh && subscriptionNotice != nil
         let message = pending.owner.configured && pending.owner.digest == value.digest
             ? "Subscription is up to date" : "Subscription updated"
-        let notify = value.allowsSubscriptionRefresh && (visible || pending.noticeHiddenForRetry)
+        let notify = value.allowsSubscriptionRefresh && pending.showConfirmedNotice
         return (notify && pending.receipt != nil ? message : nil, visible)
     }
 

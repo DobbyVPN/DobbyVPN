@@ -89,12 +89,7 @@ public sealed partial class MainWindow
         finally
         {
             _manualRefresh = null;
-            // A failed or superseded refresh of the accepted URL is not an edit.
-            // Release the dirty flag so the next authoritative poll can be applied.
-            if (_subscriptionLoad.SourceDirty && before.Configured && before.SourceUrl == source &&
-                _subscriptionLoad.IsCurrent(request))
-                _subscriptionLoad.MarkAccepted(request);
-            var next = _subscriptionLoad.Finish(request, LoadNow);
+            var next = _subscriptionLoad.FinishManual(request, before.Configured && before.SourceUrl == source, LoadNow);
             if (!_lifetime.IsClosing)
             {
                 _refreshSpin.Stop();

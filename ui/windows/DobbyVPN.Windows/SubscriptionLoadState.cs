@@ -183,11 +183,26 @@ internal sealed class SubscriptionLoadState
     /// <summary>Marks only the newest successful request accepted by the backend.</summary>
     internal bool MarkAccepted(Request request)
     {
+        if (!AcceptEditor(request)) return false;
+        _manualConfirmation = null;
+        return true;
+    }
+
+    private bool AcceptEditor(Request request)
+    {
         if (_inFlight != request || !IsCurrent(request)) return false;
         _acceptedSource = request.Source;
         SourceDirty = false;
-        _manualConfirmation = null;
         return true;
+    }
+
+    internal Request? FinishManual(Request request, bool wasAccepted, TimeSpan now)
+    {
+        // The accepted URL did not become an edit. Its latest receipt still
+        // needs to be matched against the next snapshot.
+        if (SourceDirty && wasAccepted)
+            AcceptEditor(request);
+        return Finish(request, now);
     }
 
     /// <summary>

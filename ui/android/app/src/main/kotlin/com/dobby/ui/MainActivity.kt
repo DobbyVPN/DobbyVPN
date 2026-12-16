@@ -974,7 +974,8 @@ internal class SessionController(
         val observed = result.snapshot()
         val notice = result.noticeFor(state.source.trim(), latest.refreshOwner(), observed?.refreshOwner(), freshSnapshot)
             ?.takeIf { state.pendingImport == null }
-        if (renderedManual === result.attempt() && (notice?.success() != true || notice == renderedManualNotice)) return
+        if (renderedManual === result.attempt() &&
+            (notice == null || notice == renderedManualNotice || renderedManualNotice?.success() == true)) return
         renderedManual = result.attempt()
         renderedManualNotice = notice
         localManualRequest = null

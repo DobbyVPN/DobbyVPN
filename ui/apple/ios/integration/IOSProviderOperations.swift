@@ -3,6 +3,18 @@ import Foundation
 /// The containing app's actual encoded command exchange. The transport closure
 /// is VpnManagerImpl in production and a controlled in-process boundary in tests.
 public enum IOSSessionExchange {
+    private struct ManualSubscriptionResponse: Decodable {
+        struct Failure: Decodable {
+            let code: String
+            let message: String
+        }
+
+        let ok: Bool
+        let error: Failure?
+
+        var hasOutcome: Bool { ok || error?.code.isEmpty == false }
+    }
+
     public static func execute(
         method: String, requestID: String, params: Data,
         attemptID: String? = nil, trace: Bool,
@@ -11,6 +23,8 @@ public enum IOSSessionExchange {
         log: (String, String) -> Void
     ) -> (response: String, isGoResult: Bool) {
         let started = ProcessInfo.processInfo.systemUptime
+        let manualSubscription = isManualSubscription(method: method, params: params)
+        let responseFailureCode = manualSubscription ? "RESPONSE_UNCONFIRMED" : "INTERNAL"
         var stage = "encode"
         do {
             let command = try IOSProviderCommand(method: method, requestID: requestID, params: params, attemptID: attemptID)
@@ -26,8 +40,15 @@ public enum IOSSessionExchange {
                 log("ERROR", "iOS session provider payload decoding failed request_id=\(requestID) method=\(method) "
                     + "stage=\(stage) elapsed=\(ProcessInfo.processInfo.systemUptime - started); "
                     + "reversible_payload=\(reversibleDiagnosticText(providerResponse.payload))\n\(diagnosticErrorDescription(error))")
-                return (failure(responseFailureCode(method: method, params: params),
+                return (failure(responseFailureCode,
                                 "iOS session provider response was not valid UTF-8"), false)
+            }
+            if manualSubscription {
+                let result = try? JSONDecoder().decode(ManualSubscriptionResponse.self, from: providerResponse.payload)
+                guard result?.hasOutcome == true else {
+                    log("ERROR", "iOS session provider response lacked a command outcome \(command.diagnosticIdentity)")
+                    return (failure(responseFailureCode, "iOS session provider response had no valid command outcome"), false)
+                }
             }
             // Readiness records Snapshot failures. Export records flush failures in the archive.
             if providerResponse.kind != .go && method != "Snapshot" && method != "FlushDiagnostics" {
@@ -38,17 +59,15 @@ public enum IOSSessionExchange {
             return (response, providerResponse.kind == .go)
         } catch {
             log("ERROR", "iOS session bridge failed request_id=\(requestID) method=\(method) stage=\(stage) elapsed=\(ProcessInfo.processInfo.systemUptime - started):\n\(diagnosticErrorDescription(error))")
-            return (failure(stage == "encode" ? "INTERNAL" : responseFailureCode(method: method, params: params),
+            return (failure(stage == "encode" ? "INTERNAL" : responseFailureCode,
                             "iOS session provider request failed"), false)
         }
     }
 
-    private static func responseFailureCode(method: String, params: Data) -> String {
+    private static func isManualSubscription(method: String, params: Data) -> Bool {
         let manualConfigure = method == "Configure" &&
             ((try? JSONSerialization.jsonObject(with: params)) as? [String: Any])?["manual_refresh"] as? Bool == true
-        // A transport failure can follow a completed write. Preserve Go's
-        // own rejection codes when the envelope was successfully decoded.
-        return manualConfigure || method == "RefreshSubscription" ? "RESPONSE_UNCONFIRMED" : "INTERNAL"
+        return manualConfigure || method == "RefreshSubscription"
     }
 }
 

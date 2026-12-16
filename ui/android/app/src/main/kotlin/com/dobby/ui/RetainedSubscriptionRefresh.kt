@@ -24,9 +24,9 @@ internal class RetainedSubscriptionRefresh : ViewModel() {
                 }
             } catch (failure: LinkageError) {
                 NativeVpnBridge.recordNativeFailure(context, "go.subscription_refresh_linkage_failed", failure)
-                SubscriptionRefresh.Outcome(SubscriptionRefresh.Notice("Could not check the subscription. Try again.", false), null)
+                SubscriptionRefresh.Outcome(SubscriptionRefresh.Notice("Could not check the subscription. Try again.", false), null, false)
             } catch (_: RuntimeException) {
-                SubscriptionRefresh.Outcome(SubscriptionRefresh.Notice("Could not check the subscription. Try again.", false), null)
+                SubscriptionRefresh.Outcome(SubscriptionRefresh.Notice("Could not check the subscription. Try again.", false), null, false)
             }
             main.post { delivery.finish(attempt, outcome, backend.observed) }
         }

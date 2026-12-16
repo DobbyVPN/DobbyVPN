@@ -63,7 +63,7 @@ public final class SubscriptionRefresh {
 
     public record Notice(String text, boolean success) {}
 
-    public record Outcome(Notice notice, Reply awaitingSnapshot) {}
+    public record Outcome(Notice notice, Reply receipt, boolean awaitingSnapshot) {}
 
     /** Retains one manual load and its outcome across UI observer replacement. */
     public static final class Retained<T> {
@@ -83,11 +83,15 @@ public final class SubscriptionRefresh {
         public record Completion<T>(Attempt attempt, Outcome outcome, T snapshot) {
             public Notice noticeFor(String editor, Owner owner, Owner observed, boolean freshSnapshot) {
                 if (!attempt.current() || !attempt.source.equals(editor) || outcome == null) return null;
-                var receipt = outcome.awaitingSnapshot();
-                if (freshSnapshot && receipt != null && attempt.owner.sameSession(owner) && owner.configured &&
-                        attempt.source.equals(owner.source) && owner.sequence >= receipt.sequence &&
-                        receipt.digest.equals(owner.digest)) {
-                    return success(attempt.owner, receipt);
+                if (freshSnapshot && outcome.awaitingSnapshot() && attempt.owner.sameSession(owner) &&
+                        owner.configured && attempt.source.equals(owner.source)) {
+                    var receipt = outcome.receipt();
+                    // The matching inventory can restore the warning when both
+                    // replies went missing, but cannot attribute the write.
+                    if (receipt == null && owner.sequence > attempt.owner.sequence) return outcome.notice();
+                    if (receipt != null && owner.sequence >= receipt.sequence && receipt.digest.equals(owner.digest)) {
+                        return success(attempt.owner, receipt);
+                    }
                 }
                 return attempt.owner.canPublish(owner, observed) ? outcome.notice() : null;
             }
@@ -179,7 +183,7 @@ public final class SubscriptionRefresh {
         try {
             if (!owner.equals(backend.snapshot()) || !current.getAsBoolean()) return null;
         } catch (Exception | LinkageError unavailable) {
-            return new Outcome(UNKNOWN, null);
+            return new Outcome(UNKNOWN, null, false);
         }
 
         Reply reply;
@@ -197,19 +201,19 @@ public final class SubscriptionRefresh {
             after = backend.snapshot();
         } catch (Exception | LinkageError unavailable) {
             var receipt = reply != null && !reply.digest.isEmpty() && reply.sequence >= owner.sequence ? reply : null;
-            return new Outcome(UNKNOWN, receipt);
+            return new Outcome(UNKNOWN, receipt, reply == null || receipt != null);
         }
         if (!current.getAsBoolean() || !owner.sameSession(after) || after.sequence < owner.sequence) return null;
         if (reply == null) {
-            return owner.equals(after) || source.equals(after.source) ? new Outcome(UNKNOWN, null) : null;
+            return owner.equals(after) || source.equals(after.source) ? new Outcome(UNKNOWN, null, false) : null;
         }
         if (reply.digest.isEmpty()) {
             if (!owner.equals(after)) return null;
-            return new Outcome(new Notice(failure(reply, owner.configured), false), null);
+            return new Outcome(new Notice(failure(reply, owner.configured), false), null, false);
         }
         if (!after.configured || !source.equals(after.source) || !reply.digest.equals(after.digest)
                 || reply.sequence != after.sequence) return null;
-        return new Outcome(success(owner, reply), null);
+        return new Outcome(success(owner, reply), null, false);
     }
 
     private static Notice success(Owner owner, Reply reply) {
