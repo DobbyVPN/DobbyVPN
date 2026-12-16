@@ -146,8 +146,8 @@ func canaryRedactionCaptureStdout(t *testing.T, invoke func() int) ([]byte, int)
 	t.Cleanup(func() {
 		os.Stdout = original
 		if !closed {
-			if err := file.Close(); err != nil {
-				t.Errorf("close stdout capture: %v", err)
+			if closeErr := file.Close(); closeErr != nil {
+				t.Errorf("close stdout capture: %v", closeErr)
 			}
 		}
 	})
@@ -185,8 +185,8 @@ func TestCanaryRedactionFormattedErrors(t *testing.T) {
 	}{
 		{"URL error", requestErr.Error(), "Get"},
 		{"wrapped error", fmt.Errorf("canary fetch failed: %w", requestErr).Error(), "canary fetch failed"},
-		{"string format", fmt.Errorf("canary string error: %s", requestErr).Error(), "canary string error"},
-		{"quoted format", fmt.Errorf("canary quoted error: %q", requestErr).Error(), "canary quoted error"},
+		{"string format", fmt.Sprintf("canary string error: %s", requestErr), "canary string error"},
+		{"quoted format", fmt.Sprintf("canary quoted error: %q", requestErr), "canary quoted error"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			redacted := diagnostics.RedactText(tc.text)
@@ -252,8 +252,8 @@ func canaryRedactionRetainedChild(t *testing.T) {
 	snapshot, err := diagnostics.Capture([]string{path})
 	if snapshot != nil {
 		t.Cleanup(func() {
-			if err := snapshot.Close(); err != nil {
-				t.Errorf("close diagnostic snapshot: %v", err)
+			if closeErr := snapshot.Close(); closeErr != nil {
+				t.Errorf("close diagnostic snapshot: %v", closeErr)
 			}
 		})
 	}
@@ -355,8 +355,8 @@ func canaryRedactionReadGzip(t *testing.T, path string) []byte {
 		t.Fatalf("open diagnostic gzip: %v", err)
 	}
 	defer func() {
-		if err := file.Close(); err != nil {
-			t.Errorf("close diagnostic gzip file: %v", err)
+		if closeErr := file.Close(); closeErr != nil {
+			t.Errorf("close diagnostic gzip file: %v", closeErr)
 		}
 	}()
 	reader, err := gzip.NewReader(file)
@@ -364,8 +364,8 @@ func canaryRedactionReadGzip(t *testing.T, path string) []byte {
 		t.Fatalf("open diagnostic gzip reader: %v", err)
 	}
 	defer func() {
-		if err := reader.Close(); err != nil {
-			t.Errorf("close diagnostic gzip reader: %v", err)
+		if closeErr := reader.Close(); closeErr != nil {
+			t.Errorf("close diagnostic gzip reader: %v", closeErr)
 		}
 	}()
 	// Reading through EOF validates the gzip trailer and checksum.
