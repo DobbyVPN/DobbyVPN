@@ -207,6 +207,13 @@ When building desktop packages from a source archive without Git metadata, pass
 `--source-sha` and `--source-tree` to `desktop_package.py build`. The tree identity
 can also be supplied as `SOURCE_TREE`; symbol bundles retain that identity.
 
+Release tooling derives the public asset allowlist from the
+[release inventory](.github/scripts/release/release_inventory.py). The
+[published-provenance commands](.github/scripts/release/release_provenance.py)
+select it with `--release-inventory`; explicit `--asset` lists remain supported.
+The [publication workflow](.github/workflows/publish.yml) independently verifies
+prepared, existing and downloaded release assets.
+
 Desktop Debug installers replace the regular installation. Android Debug uses
 a separate app named **DobbyVPN Debug** and a development certificate; a later
 Debug APK may require uninstalling the previous Debug app first. The iOS archive
