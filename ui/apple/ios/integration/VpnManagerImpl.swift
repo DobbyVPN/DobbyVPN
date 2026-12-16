@@ -154,8 +154,8 @@ public final class VpnManagerImpl: NSObject {
         if let networkObserver { NotificationCenter.default.removeObserver(networkObserver) }
     }
 
-    /// Sends one command to the provider. Stop composes guarded cleanup and
-    /// acknowledgement around the serialized native preference update.
+    /// Sends one command to the provider. Stop starts guarded cleanup without
+    /// waiting for preferences, then revalidates before disabling and acknowledging.
     /// `setUpVPN` marks a Snapshot the user started (Continue or Allow VPN):
     /// only it may create the VPN profile and show the iOS permission prompt.
     public func sendProviderMessage(_ messageData: Data, setUpVPN: Bool = false) -> Data {

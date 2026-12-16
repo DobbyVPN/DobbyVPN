@@ -150,10 +150,13 @@ upgrade over verified TLS, including reconnects. Failed handshakes and plain
 WebSocket connections do not produce this event; it contains no endpoint details.
 
 On Android, allowing notifications lets you retry a protected failure or
-disconnect from the VPN notification. You can still connect if you decline
+disconnect from the VPN notification. Disconnect targets the session displayed
+by that notification, not a later replacement. You can still connect if you decline
 notification permission. Android supports the system's **Always-on VPN** and
 **Block connections without VPN** settings. On iOS, connect once to save a selection, then enable **Connect on
 demand** to let the system start it automatically. Stop disables On Demand.
+Pending advisory Start preferences do not delay connection cleanup. A failed
+On Demand update leaves a failed session's Stop available for retry.
 
 Logs show timestamps and messages, with emphasis for warnings and errors.
 Complete exports retain severity and source fields.

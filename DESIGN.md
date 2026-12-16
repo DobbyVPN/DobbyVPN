@@ -302,14 +302,14 @@ all traffic. Go's tunnel-acquisition callback applies active network settings
 
 Every Start silently attempts to enable Connect On Demand with an always-connect
 rule for any interface. Only an authorized Stop disables it. Start preference
-updates and the complete Stop operation share the serialized preference boundary;
-Go Start dispatch does not wait for its advisory preference update.
-Stop first requests activation-fenced cleanup without acknowledging the failure,
-then disables On Demand and acknowledges that same activation only after the
-preference change succeeds. A stale or undelivered Stop does not change preferences.
-Disable failure returns `PLATFORM_FAILED` and leaves the failed row available for
-another Stop; retained diagnostics are not discarded. Enable failure remains
-logged without gating Start.
+updates and Stop's native preference effects share a serialized boundary, but
+neither Go Start nor activation-fenced Go cleanup waits for advisory callbacks.
+Stop requests cleanup without acknowledging the failure, then revalidates its
+captured identity when the preference transaction can run. It disables On Demand
+and acknowledges that same activation only after the preference change succeeds.
+A stale or undelivered Stop does not change preferences. Disable failure returns
+`PLATFORM_FAILED` and leaves the failed row available for another Stop; retained
+diagnostics are not discarded. Enable failure remains logged without gating Start.
 
 The app retains an unexpected provider-replacement notice through healthy
 snapshots until Close or explicit Stop acknowledges it. Only that replacement's
@@ -337,6 +337,9 @@ separate, dismissible notification with static failure guidance and an Open
 app action. It survives service cleanup; canceled or superseded attempts do
 not post it. Failures with a retained tunnel keep the existing protected
 notification and Retry/Disconnect actions.
+Disconnect carries the session, generation and activation captured for the
+displayed notification. Publishing a successor notification cannot retarget an
+already captured action to that successor.
 
 ### 5.2 Desktop
 

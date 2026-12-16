@@ -77,9 +77,9 @@ final class VPNPreferenceCoordinator {
         self.applyDefaults = apply ?? { [unowned self] in self.applyProtocolDefaults(manager: $0) }
     }
 
-    /// Keep authorization, the OS preference write, and acknowledgement in one
-    /// serialized operation. A rejected/undelivered cleanup cannot write
-    /// preferences; a failed write cannot acknowledge the failed activation.
+    /// Cleanup must not wait for an advisory Start preference callback. Once
+    /// preference ownership is available, revalidate the captured Stop before
+    /// writing; only successful persistence may acknowledge its failure.
     func performStop(until deadline: TimeInterval,
                      authorizeStop: @escaping () throws -> (Data, Bool),
                      acknowledgeStop: @escaping () throws -> Data) throws -> (Data, String?) {
@@ -87,23 +87,39 @@ final class VPNPreferenceCoordinator {
             do {
                 let (response, authorized) = try authorizeStop()
                 guard authorized else { complete(.success((response, nil))); return }
-                guard ProcessInfo.processInfo.systemUptime < deadline else {
-                    complete(.failure(self.commandDeadlineError())); return
-                }
-                self.performOnDemandChange(false) { error in
-                    self.preferenceQueue.async {
-                        if let error {
-                            self.log("ERROR", "[provider] Stop could not disable On Demand:\n\(self.describeError(error))")
-                            complete(.success((response, self.describeError(error))))
-                            return
-                        }
-                        do {
-                            guard ProcessInfo.processInfo.systemUptime < deadline else {
-                                throw self.commandDeadlineError()
-                            }
-                            complete(.success((try acknowledgeStop(), nil)))
-                        } catch { complete(.failure(error)) }
+                self.withPreferences { finished in
+                    let finish: (Result<(Data, String?), Error>) -> Void = { result in
+                        complete(result)
+                        finished()
                     }
+                    do {
+                        guard ProcessInfo.processInfo.systemUptime < deadline else {
+                            throw self.commandDeadlineError()
+                        }
+                        // A successor may have started while native callbacks
+                        // held the queue. The earlier cleanup is not authority
+                        // to change that successor's restart preferences.
+                        let (response, authorized) = try authorizeStop()
+                        guard authorized else { finish(.success((response, nil))); return }
+                        guard ProcessInfo.processInfo.systemUptime < deadline else {
+                            throw self.commandDeadlineError()
+                        }
+                        self.performOnDemandChange(false) { error in
+                            self.preferenceQueue.async {
+                                if let error {
+                                    self.log("ERROR", "[provider] Stop could not disable On Demand:\n\(self.describeError(error))")
+                                    finish(.success((response, self.describeError(error))))
+                                    return
+                                }
+                                do {
+                                    guard ProcessInfo.processInfo.systemUptime < deadline else {
+                                        throw self.commandDeadlineError()
+                                    }
+                                    finish(.success((try acknowledgeStop(), nil)))
+                                } catch { finish(.failure(error)) }
+                            }
+                        }
+                    } catch { finish(.failure(error)) }
                 }
             } catch { complete(.failure(error)) }
         }
@@ -119,17 +135,13 @@ final class VPNPreferenceCoordinator {
         let completed = DispatchSemaphore(value: 0)
         let lock = NSLock()
         var result: Result<T, Error>?
-        withPreferences { finished in
-            guard ProcessInfo.processInfo.systemUptime < deadline else {
-                finished()
-                return
-            }
+        // This worker queue remains runnable while a native callback owns the
+        // logical preference queue. Go cleanup never runs on the main thread.
+        preferenceQueue.async {
+            guard ProcessInfo.processInfo.systemUptime < deadline else { return }
             operation { value in
                 lock.lock(); result = value; lock.unlock()
                 completed.signal()
-                // Retain the queue until native callbacks finish even if the
-                // caller timed out, so a late save cannot overwrite a Start.
-                finished()
             }
         }
         guard completed.wait(timeout: .now() + max(0, deadline - ProcessInfo.processInfo.systemUptime)) == .success else {
