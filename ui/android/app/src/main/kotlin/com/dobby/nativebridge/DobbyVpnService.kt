@@ -1,11 +1,11 @@
 package com.dobby.nativebridge
 
 import android.app.Notification
-import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.net.VpnService
+import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import com.dobby.presentation.PartialTunnelCleanup
@@ -22,11 +22,16 @@ class DobbyVpnService : VpnService() {
         const val ACTION_PREPARE = "com.dobby.vpn.action.PREPARE"
         private const val ACTION_RETRY = "com.dobby.vpn.action.RETRY"
         private const val ACTION_DISCONNECT = "com.dobby.vpn.action.DISCONNECT"
-        private const val CHANNEL = "dobby_vpn"
+        internal const val ACTION_RESTORE_AFTER_UPDATE = "com.dobby.vpn.action.RESTORE_AFTER_UPDATE"
+        internal const val EXTRA_RESTORE_GENERATION = "restore_generation"
+        private const val EXTRA_NOTIFICATION_SESSION = "notification_session_id"
+        private const val EXTRA_NOTIFICATION_GENERATION = "notification_generation"
+        private const val EXTRA_NOTIFICATION_ACTIVATION = "notification_activation_id"
         private const val NOTIFICATION_ID = 101
-        private const val RESTORE_FAILURE_NOTIFICATION_ID = 102
         private const val TAG = "DobbyVpnService"
     }
+
+    private data class NotificationOwner(val sessionId: String, val generation: Long, val activationId: String?)
 
     @Volatile private var retiring = false
     @Volatile private var shuttingDown = false
@@ -36,6 +41,10 @@ class DobbyVpnService : VpnService() {
     private var goStopConfirmed = false
     @Volatile private var restorationRunning = false
     private var restoreNoticeSerial = 0L
+    private var restoreStartId = 0
+    private var runningPackageGeneration = 0L
+    private var packageRestorePreviousNetworkGeneration = -1L
+    private var queuedPackageGeneration = 0L
     private var operationFailure: Throwable? = null
     // The notification follows Go's state changes. Snapshot reads and the
     // notification actions run here, off the service lock and Go's callback.
@@ -44,6 +53,7 @@ class DobbyVpnService : VpnService() {
     @Volatile private var shownState = "CONNECTING"
     @Volatile private var shownRetryAt = 0L
     @Volatile private var shownCanRetry = false
+    private var shownOwner: NotificationOwner? = null
 
     private fun recordFailure(event: String, failure: Throwable) {
         operationFailure = failure
@@ -95,81 +105,154 @@ class DobbyVpnService : VpnService() {
         getSystemService(NotificationManager::class.java).cancel(RESTORE_FAILURE_NOTIFICATION_ID)
     }
 
+    @Synchronized
+    internal fun beginRestoreNotice(packageUpdate: Boolean = false): Long {
+        // A stale package token must not erase the warning from an earlier
+        // attempt. CONNECTED or a user command dismisses it independently.
+        if (packageUpdate) restoreNoticeSerial++ else dismissRestoreFailure()
+        return restoreNoticeSerial
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_PREPARE || intent?.action == ACTION_RETRY || intent?.action == ACTION_DISCONNECT) {
-            dismissRestoreFailure()
+        val action = intent?.action
+        val disconnectOwner = if (action == ACTION_DISCONNECT && intent != null) notificationOwner(intent) else null
+        val packageRestore = action == ACTION_RESTORE_AFTER_UPDATE
+        val packageGeneration = if (packageRestore) intent?.getLongExtra(EXTRA_RESTORE_GENERATION, 0) ?: 0 else 0
+        if (action == ACTION_PREPARE || action == ACTION_RETRY || action == ACTION_DISCONNECT) {
+            synchronized(this) {
+                if (action == ACTION_DISCONNECT && restorationRunning) {
+                    // The running restore will clean up its foreground
+                    // state after Stop, including this newer start ID.
+                    restoreStartId = startId
+                } else {
+                    dismissRestoreFailure()
+                }
+            }
         }
-        try {
-            ensureForeground()
-            foregroundReady = true
+        // A null intent restarts the sticky service. SERVICE_INTERFACE is
+        // Android's always-on start. PREPARE belongs to an app command.
+        val restore = intent == null || action == SERVICE_INTERFACE || packageGeneration > 0
+        val ready: Boolean
+        val serial = try {
+            val admitted = synchronized(this) {
+                // Earlier Restore cleanup takes the same lock. It must see
+                // the admitted request before it can remove its foreground.
+                ensureForeground()
+                foregroundReady = true
+                redrawNotification()
+                ready = isReadyForTunnel()
+                if (restore && ready) admitRestoreLocked(startId, packageGeneration) else null
+            }
             NativeVpnBridge.serviceReady(this)
+            admitted
         } catch (failure: Throwable) {
             retiring = true
             recordFailure("vpn.service.foreground_failed", failure)
             NativeVpnBridge.serviceFailed(this, failure)
+            refusePackageRestore(packageGeneration)
             stopSelf(startId)
             return START_NOT_STICKY
         }
-        if (!isReadyForTunnel()) {
+        // A queued Restore may already run or finish while serviceReady is
+        // delivered. Base its admission on the ready state captured above.
+        if (if (restore) !ready else !isReadyForTunnel()) {
+            refusePackageRestore(packageGeneration)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf(startId)
             return START_NOT_STICKY
         }
-        if (intent?.action == ACTION_RETRY || intent?.action == ACTION_DISCONNECT) {
-            val action = intent.action
-            onNotifier { runNotificationAction(action == ACTION_RETRY) }
+        if (action == ACTION_RETRY || action == ACTION_DISCONNECT) {
+            onNotifier { runNotificationAction(action == ACTION_RETRY, disconnectOwner) }
             return START_STICKY
         }
-        // PREPARE belongs to an app command; Go already has that selection.
-        // Android's always-on start has the VpnService action. A null intent
-        // restores a killed sticky service only if the user had left it on.
-        if (intent == null || intent.action == VpnService.SERVICE_INTERFACE) {
-            val serial = synchronized(this) {
-                if (restorationRunning || retiring || shuttingDown) null else {
-                    restorationRunning = true
-                    dismissRestoreFailure()
-                    restoreNoticeSerial
-                }
-            }
-            if (serial != null) {
-                val onlyPreviouslyEnabled = intent == null
-                Thread({
-                    try {
-                        // Restore invokes JNI callbacks that take this service's monitor.
-                        // Never hold it while calling Go.
-                        val reply = JSONObject(NativeGoSession.restore(onlyPreviouslyEnabled))
-                        if (reply.optBoolean("ok")) {
-                            NativeVpnBridge.recordServiceDiagnostic(this, "vpn.service.restored", reply.toString())
-                            if (reply.getJSONObject("result").optLong("generation") == 0L) {
-                                synchronized(this) {
-                                    if (serial == restoreNoticeSerial && !retiring && !shuttingDown) {
-                                        if (vpnInterface == null && underlyingNetwork == null) {
-                                            stopForeground(STOP_FOREGROUND_REMOVE)
-                                            foregroundReady = false
-                                            stopSelf(startId)
-                                        }
-                                        restoreNoticeSerial++
-                                    }
-                                }
-                            }
-                        } else {
-                            NativeVpnBridge.recordServiceDiagnostic(this, "vpn.service.restore_failed", reply.toString(), level = "ERROR")
-                            val error = reply.getJSONObject("error")
-                            finishRestoreFailure(serial, startId, error.getString("code"), error.getString("message"))
-                        }
-                    } catch (failure: Throwable) {
-                        recordFailure("vpn.service.restore_failed", failure)
-                        finishRestoreFailure(serial, startId, "INTERNAL", failure.message.orEmpty())
-                    } finally {
-                        synchronized(this) { restorationRunning = false }
-                    }
-                }, "dobby-vpn-restore").start()
-            }
-        }
+        if (serial != null) runRestore(intent == null, packageGeneration, serial)
         return START_STICKY
     }
 
-    private fun finishRestoreFailure(serial: Long, startId: Int, failureCode: String, failureMessage: String) {
+    private fun admitRestoreLocked(startId: Int, packageGeneration: Long): Long? {
+        restoreStartId = startId
+        if (!restorationRunning) return beginRestoreLocked(packageGeneration)
+        // Go can reserve the update once the previous call returns,
+        // while this service is still handling its result.
+        if (packageGeneration > 0 && packageGeneration != runningPackageGeneration) {
+            queuedPackageGeneration = packageGeneration
+        }
+        return null
+    }
+
+    private fun beginRestoreLocked(packageGeneration: Long): Long {
+        restorationRunning = true
+        runningPackageGeneration = packageGeneration
+        if (packageGeneration > 0) {
+            // The package token is not a network generation. A late state from the
+            // last released network must not retire this restore before it acquires.
+            packageRestorePreviousNetworkGeneration = lastClosedGeneration
+            goStopConfirmed = false
+        }
+        return beginRestoreNotice(packageGeneration > 0)
+    }
+
+    private fun runRestore(onlyPreviouslyEnabled: Boolean, packageGeneration: Long, serial: Long) {
+        Thread({
+            try {
+                // Restore invokes JNI callbacks that take this service's monitor.
+                // Never hold it while calling Go.
+                val raw = if (packageGeneration > 0) {
+                    NativeGoSession.restorePackageUpdate(packageGeneration, prepare(this) == null)
+                } else {
+                    NativeGoSession.restore(onlyPreviouslyEnabled)
+                }
+                val reply = JSONObject(raw)
+                if (reply.optBoolean("ok")) {
+                    NativeVpnBridge.recordServiceDiagnostic(this, "vpn.service.restored", reply.toString())
+                    if (reply.getJSONObject("result").optLong("generation") == 0L) {
+                        synchronized(this) {
+                            if (serial == restoreNoticeSerial && !retiring && !shuttingDown) {
+                                stopRestoreForegroundIfUnusedLocked()
+                                restoreNoticeSerial++
+                            }
+                        }
+                    }
+                } else {
+                    NativeVpnBridge.recordServiceDiagnostic(this, "vpn.service.restore_failed", reply.toString(), level = "ERROR")
+                    val error = reply.getJSONObject("error")
+                    finishRestoreFailure(serial, error.getString("code"), error.getString("message"))
+                }
+            } catch (failure: Throwable) {
+                recordFailure("vpn.service.restore_failed", failure)
+                finishRestoreFailure(serial, "INTERNAL", failure.message.orEmpty())
+            } finally {
+                finishRestoreWorker()
+            }
+        }, "dobby-vpn-restore").start()
+    }
+
+    private fun finishRestoreWorker() {
+        val generation: Long
+        val serial = synchronized(this) {
+            generation = queuedPackageGeneration
+            queuedPackageGeneration = 0
+            if (generation > 0 && isReadyForTunnel()) {
+                beginRestoreLocked(generation)
+            } else {
+                restorationRunning = false
+                runningPackageGeneration = 0
+                null
+            }
+        }
+        if (serial != null) runRestore(true, generation, serial) else refusePackageRestore(generation)
+        DobbyTileService.stateChanged(this)
+    }
+
+    private fun refusePackageRestore(generation: Long) {
+        if (generation <= 0) return
+        Thread({
+            runCatching { PackageReplacedReceiver.refuseStart(applicationContext, generation) }
+                .onFailure { NativeVpnBridge.recordNativeFailure(this, "vpn.package_restore.start_failed", it) }
+        }, "dobby-vpn-restore-refused").start()
+    }
+
+    internal fun finishRestoreFailure(serial: Long, failureCode: String, failureMessage: String) {
         synchronized(this) {
             if (serial != restoreNoticeSerial || retiring || shuttingDown) return
             val benign = failureCode == "CANCELED" || failureCode == "STALE_GENERATION" ||
@@ -178,20 +261,21 @@ class DobbyVpnService : VpnService() {
                 if (vpnInterface != null) {
                     redrawNotification()
                 } else {
-                    getSystemService(NotificationManager::class.java).notify(
-                        RESTORE_FAILURE_NOTIFICATION_ID, buildRestoreFailureNotification(failureCode),
-                    )
+                    postRestoreFailureNotification(this, failureCode)
                 }
             }
-            // Partial native cleanup must retain its owner and foreground service.
-            if (vpnInterface == null && underlyingNetwork == null) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                foregroundReady = false
-                stopSelf(startId)
-            }
+            stopRestoreForegroundIfUnusedLocked()
             // Consume this presentation only after its posting and cleanup decisions.
             restoreNoticeSerial++
         }
+    }
+
+    private fun stopRestoreForegroundIfUnusedLocked() {
+        // Pending package work and partial native cleanup both need this owner.
+        if (queuedPackageGeneration != 0L || vpnInterface != null || underlyingNetwork != null) return
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        foregroundReady = false
+        stopSelf(restoreStartId)
     }
 
     @Synchronized
@@ -401,13 +485,17 @@ class DobbyVpnService : VpnService() {
         if (vpnInterface != null) {
             redrawNotification()
         } else if (state == "IDLE" || state == "FAILED") {
+            if (state == "FAILED" && released && runningPackageGeneration != 0L &&
+                generation == packageRestorePreviousNetworkGeneration) return
             goStopConfirmed = released && underlyingNetwork == null
             // Explicit Stop releases the network, not this reusable Android
             // service instance. Queuing stopSelf here races an immediate Start
             // and can destroy the service after it accepts the new network.
             // Android still owns termination of the now-background service.
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            foregroundReady = false
+            if (queuedPackageGeneration == 0L) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                foregroundReady = false
+            }
         }
     }
 
@@ -489,8 +577,7 @@ class DobbyVpnService : VpnService() {
     }
 
     private fun ensureForeground() {
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(NotificationChannel(CHANNEL, "Dobby VPN", NotificationManager.IMPORTANCE_LOW))
+        vpnNotificationManager()
         startForeground(NOTIFICATION_ID, buildNotification())
     }
 
@@ -505,7 +592,7 @@ class DobbyVpnService : VpnService() {
 
     @Synchronized
     internal fun redrawNotification() {
-        if (vpnInterface == null || retiring || notificationPending) return
+        if (!foregroundReady || retiring || notificationPending) return
         // Android can discard frequent updates to one notification. Read the latest
         // snapshot once per burst so the final protected failure reaches the drawer.
         notificationPending = true
@@ -518,66 +605,57 @@ class DobbyVpnService : VpnService() {
         }, 1, TimeUnit.SECONDS)
     }
 
-    // Reads the state Go has just published, with the time of a scheduled
-    // automatic retry, and redraws the notification once per state change.
+    // Read off Go's callback and the service lock. Ownership changes require a
+    // new action even when the visible state and retry text remain identical.
     private fun refreshNotification() {
         synchronized(this) {
             notificationPending = false
-            if (vpnInterface == null || retiring) return
+            if (!foregroundReady || retiring) return
         }
         val envelope = NativeGoSession.snapshot("")
         val snapshot = JSONObject(envelope)
         val session = decodeSessionSnapshot(snapshot, envelope)
         val retryAt = snapshot.getJSONObject("result").optLong("next_retry_at_unix_ms")
         synchronized(this) {
-            if (vpnInterface == null || retiring) return
+            if (!foregroundReady || retiring) return
             shownState = session.state
             shownCanRetry = session.protectedFailure
             shownRetryAt = retryAt
+            shownOwner = NotificationOwner(session.sessionId, session.generation,
+                session.activationId?.takeIf { it > 0uL }?.toString())
             getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification())
         }
         NativeVpnBridge.recordServiceDiagnostic(this, "vpn.service.notification_updated",
             "state=${session.state} generation=${session.generation} retry=${session.protectedFailure} next_retry_at_unix_ms=$retryAt")
     }
 
-    // Retry repeats the failed selection, as the app's Retry does; Disconnect
-    // stops the session. Both act on the current snapshot.
-    private fun runNotificationAction(retry: Boolean) {
+    private fun notificationOwner(intent: Intent): NotificationOwner? {
+        val sessionId = intent.getStringExtra(EXTRA_NOTIFICATION_SESSION) ?: return null
+        if (!intent.hasExtra(EXTRA_NOTIFICATION_GENERATION)) return null
+        return NotificationOwner(sessionId, intent.getLongExtra(EXTRA_NOTIFICATION_GENERATION, -1),
+            intent.getStringExtra(EXTRA_NOTIFICATION_ACTIVATION))
+    }
+
+    // Retry repeats the current failed selection. Disconnect belongs only to
+    // the displayed notification; Go decides whether that captured owner is stale.
+    private fun runNotificationAction(retry: Boolean, owner: NotificationOwner?) {
         val outcome = runCatching {
-            val envelope = NativeGoSession.snapshot("")
-            val session = decodeSessionSnapshot(JSONObject(envelope), envelope)
-            when {
-                retry && session.protectedFailure && prepare(this) == null -> NativeGoSession.startSelection(
-                    session.sessionId, session.sequence, session.activeMode, session.activeIndex, session.activeDigest, false,
-                )
-                retry -> "retry skipped: state=${session.state} can_retry=${session.protectedFailure}"
-                else -> NativeGoSession.stop(session.sessionId, session.generation)
+            if (!retry) {
+                if (owner == null) "disconnect skipped: notification has no captured owner"
+                else NativeGoSession.stop(owner.sessionId, owner.generation, owner.activationId)
+            } else {
+                val envelope = NativeGoSession.snapshot("")
+                val session = decodeSessionSnapshot(JSONObject(envelope), envelope)
+                when {
+                    session.protectedFailure && prepare(this) == null -> NativeGoSession.startSelection(
+                        session.sessionId, session.sequence, session.activeMode, session.activeIndex, session.activeDigest, false,
+                    )
+                    else -> "retry skipped: state=${session.state} can_retry=${session.protectedFailure}"
+                }
             }
         }
         NativeVpnBridge.recordServiceDiagnostic(this, "vpn.service.notification_action",
             "action=${if (retry) "retry" else "disconnect"} reply=${outcome.getOrNull()}", outcome.exceptionOrNull())
-    }
-
-    private fun buildRestoreFailureNotification(failureCode: String): Notification {
-        val body = when (failureCode) {
-            "MALFORMED_CONFIG" -> R.string.vpn_notification_restore_invalid
-            "CONFLICT" -> R.string.vpn_notification_restore_selection_changed
-            "NOT_CONFIGURED" -> R.string.vpn_notification_restore_not_configured
-            else -> R.string.vpn_notification_restore_hint
-        }
-        val launcher = packageManager.getLaunchIntentForPackage(packageName)?.let {
-            PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_IMMUTABLE)
-        }
-        return Notification.Builder(this, CHANNEL)
-            .setSmallIcon(R.drawable.ic_notification_sock)
-            .setContentTitle(getString(R.string.vpn_notification_restore_failed))
-            .setContentText(getString(body))
-            .setOngoing(false)
-            .setAutoCancel(true)
-            .setShowWhen(false)
-            .setContentIntent(launcher)
-            .addAction(Notification.Action.Builder(null, getString(R.string.vpn_notification_open_app), launcher).build())
-            .build()
     }
 
     private fun buildNotification(): Notification {
@@ -589,7 +667,7 @@ class DobbyVpnService : VpnService() {
             "STOPPING" -> getString(R.string.vpn_notification_disconnecting)
             else -> getString(R.string.vpn_notification_connecting)
         }
-        val builder = Notification.Builder(this, CHANNEL)
+        val builder = Notification.Builder(this, VPN_NOTIFICATION_CHANNEL)
             .setSmallIcon(R.drawable.ic_notification_sock)
             .setContentTitle(title)
             .setOngoing(true)
@@ -607,12 +685,26 @@ class DobbyVpnService : VpnService() {
             builder.setShowWhen(false)
         }
         if (state == "FAILED" && shownCanRetry) builder.addAction(notificationAction(getString(R.string.vpn_notification_retry), ACTION_RETRY, 1))
-        if (state != "STOPPING") builder.addAction(notificationAction(getString(R.string.vpn_notification_disconnect), ACTION_DISCONNECT, 2))
+        // The first foreground notification can precede any Go snapshot. Until
+        // the notifier captures an owner it must not offer an unscoped Stop.
+        if (state != "STOPPING") shownOwner?.let {
+            builder.addAction(notificationAction(getString(R.string.vpn_notification_disconnect), ACTION_DISCONNECT, 2, it))
+        }
         return builder.build()
     }
 
-    private fun notificationAction(title: String, action: String, requestCode: Int): Notification.Action {
+    private fun notificationAction(title: String, action: String, requestCode: Int, owner: NotificationOwner? = null): Notification.Action {
         val intent = Intent(this, DobbyVpnService::class.java).setAction(action)
+        if (owner != null) {
+            // Extras are not part of PendingIntent identity. A successor must
+            // neither reuse A's extras nor update an already delivered A action.
+            intent.data = Uri.Builder().scheme("dobby-vpn").authority("notification-disconnect")
+                .appendPath(owner.sessionId).appendPath(owner.generation.toString())
+                .appendPath(owner.activationId ?: "none").build()
+            intent.putExtra(EXTRA_NOTIFICATION_SESSION, owner.sessionId)
+            intent.putExtra(EXTRA_NOTIFICATION_GENERATION, owner.generation)
+            owner.activationId?.let { intent.putExtra(EXTRA_NOTIFICATION_ACTIVATION, it) }
+        }
         val pending = PendingIntent.getService(this, requestCode, intent, PendingIntent.FLAG_IMMUTABLE)
         return Notification.Action.Builder(null, title, pending).build()
     }

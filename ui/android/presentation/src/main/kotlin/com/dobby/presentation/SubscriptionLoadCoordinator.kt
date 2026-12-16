@@ -6,9 +6,15 @@ enum class LoadTrigger(val delayMillis: Long) {
     IMPORT(0),
     RETRY(0),
     RESTORE(0),
+    SAVED_SOURCE(0),
 }
 
-data class SubscriptionRequest(val source: String, val revision: Long, val manual: Boolean = false)
+data class SubscriptionRequest(
+    val source: String,
+    val revision: Long,
+    val manual: Boolean = false,
+    val trigger: LoadTrigger = LoadTrigger.TYPED,
+)
 
 /**
  * Owns the UI's debounce and serial latest-request queue. The platform supplies
@@ -45,7 +51,7 @@ class SubscriptionLoadCoordinator(
         timer = null
         queued = null
         if (valid && !alreadyAccepted) {
-            val request = SubscriptionRequest(source, revisionValue)
+            val request = SubscriptionRequest(source, revisionValue, trigger = trigger)
             val nextTimer = Timer(request)
             timer = nextTimer
             nextTimer.cancel = schedule(trigger.delayMillis) { timerElapsed(nextTimer) }

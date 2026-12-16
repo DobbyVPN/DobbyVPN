@@ -51,7 +51,7 @@ struct DobbyProfileList: View {
                             let orphanConnected = snapshot.state == "CONNECTED" && snapshot.pendingTarget == nil
                             ConnectionButton(
                                 name: orphan.name,
-                                details: [protocolName(orphan.protocolName), model.sessionStatus?.rawValue, "not in subscription"],
+                                details: model.profileDetails(orphan, status: model.sessionStatus, orphan: true),
                                 on: isOn(model.sessionStatus),
                                 action: orphanConnected ? "Connected" : model.mainActionTitle
                             ) { dismissSourceFocus(); model.mainAction() }
@@ -63,7 +63,7 @@ struct DobbyProfileList: View {
                             let title = model.profileActionTitle(profile.index)
                             ConnectionButton(
                                 name: profile.name,
-                                details: [protocolName(profile.protocolName), status?.rawValue],
+                                details: model.profileDetails(profile, status: status),
                                 on: isOn(status),
                                 action: title
                             ) { dismissSourceFocus(); model.performPrimaryAction(profile.index) }
@@ -93,16 +93,6 @@ struct DobbyProfileList: View {
 
     private func isOn(_ status: DobbyProfileStatus?) -> Bool {
         status == .connected || status == .reconnecting
-    }
-
-    private func protocolName(_ value: String) -> String? {
-        switch value {
-        case "": return nil
-        case "OUTLINE": return "Outline"
-        case "XRAY": return "Xray"
-        case "TRUST_TUNNEL": return "TrustTunnel"
-        default: return value
-        }
     }
 
 }

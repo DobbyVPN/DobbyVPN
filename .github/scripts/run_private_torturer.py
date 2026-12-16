@@ -1703,14 +1703,11 @@ def execute(command: list[str], cwd: Path, environment: dict[str, str], log, tim
                         pass
 
 
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--product-root", type=Path, default=Path.cwd())
     parser.add_argument("--torturer-root", type=Path, required=True)
     parser.add_argument("--label", choices=LABELS, required=True)
-    parser.add_argument("--diagnostics-dir", type=Path,
-                        help="retain unfiltered candidate/mini output beneath the runner temp directory")
     parser.add_argument("--timeout-seconds", type=int, default=1800)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
@@ -1740,21 +1737,7 @@ def main(argv: list[str] | None = None) -> int:
         runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
         if any(runner_temp.is_relative_to(root) for root in (product, torturer)):
             raise ValueError("runner diagnostics must be outside the checkouts")
-        log_parent, log_prefix = runner_temp, "torturer-logs-"
-        if args.diagnostics_dir is not None:
-            # Fixture lifecycle children receive cloud/SSH credentials. Only
-            # credential-stripped candidate/mini children may enter a bundle.
-            if args.label not in {"candidate", "cli", "mini"} or args.diagnostics_dir.is_symlink():
-                raise ValueError("candidate/mini diagnostics directory required")
-            log_parent = args.diagnostics_dir.resolve()
-            if not log_parent.is_relative_to(runner_temp):
-                raise ValueError("diagnostics must be inside runner temp")
-            log_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            restrict(log_parent)
-            # A separate file per invocation preserves prepare/device/cleanup
-            # output as well as the failed run, even on timeout/cancellation.
-            log_prefix = f"launcher-{args.label}-"
-        log_dir = Path(tempfile.mkdtemp(prefix=log_prefix, dir=log_parent))
+        log_dir = Path(tempfile.mkdtemp(prefix="torturer-logs-", dir=runner_temp))
         restrict(log_dir)
         # Ownership fixtures run peer-user helpers beneath the child temp root.
         # Keep their parents traversable, independently of private diagnostics.
@@ -1835,10 +1818,11 @@ def main(argv: list[str] | None = None) -> int:
             for key in ("substep", "protocol", "routing_phase"):
                 if key in details:
                     status += f" {key}={details[key]}"
+        line = f"[torturer] {args.label}: {status}\n"
         if code and code != 130:
-            for line in report:
-                print(line, flush=True)
-        print(f"[torturer] {args.label}: {status}", flush=True)
+            for excerpt in report:
+                print(excerpt, flush=True)
+        print(line, end="", flush=True)
         print(f"::{token}::", flush=True)
     return code if 0 <= code <= 255 else 1
 

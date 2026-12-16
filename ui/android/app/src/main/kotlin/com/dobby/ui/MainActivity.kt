@@ -712,9 +712,16 @@ internal data class SessionData(
     val publicIPPresent: Boolean = false,
     val publicIPBefore: PublicIPMeasurement = PublicIPMeasurement(),
     val publicIPAfter: PublicIPMeasurement = PublicIPMeasurement(),
+    val activationId: ULong? = null,
+    val failureAcknowledged: Boolean = false,
+    val failureProfile: ProfileData? = null,
 ) {
     val protectedFailure: Boolean
         get() = state == "FAILED" && vpnActive && canRetry && primaryAction == "RETRY" && !cleanupComplete
+
+    val hasUnacknowledgedTerminalFailure: Boolean
+        get() = generation > 0 && failure.isNotEmpty() && !failureAcknowledged &&
+            cleanupComplete && !vpnActive && (state == "IDLE" || state == "FAILED")
 }
 
 private fun SessionData.permissionSnapshot(
@@ -900,6 +907,13 @@ internal class SessionController(
 
     fun sourceChanged(value: String, trigger: LoadTrigger = LoadTrigger.TYPED) {
         if (trigger == LoadTrigger.TYPED && sourceLoads.manualInFlight && value.trim() == state.source.trim()) return
+        if (trigger == LoadTrigger.SAVED_SOURCE) {
+            // A passive refresh does not edit the draft. A recreated Activity
+            // can read it again from Go instead of saving it as an import.
+            val source = value.trim()
+            selectionAdmission.sourceChanged { sourceLoads.change(source, trigger, isHttpsSubscription(source)) }
+            return
+        }
         selectionAdmission.invalidate()
         retainedSubscription.delivery.invalidate()
         state = state.copy(
@@ -919,7 +933,9 @@ internal class SessionController(
         }
         cancelPreparation()
         restoredPendingSource = null
-        if (trigger != LoadTrigger.RESTORE && trigger != LoadTrigger.TYPED) dismissedErrors = emptySet()
+        if (trigger != LoadTrigger.RESTORE && trigger != LoadTrigger.TYPED) {
+            dismissedErrors = emptySet()
+        }
         val source = value.trim()
         val valid = isHttpsSubscription(source)
         val alreadyAccepted = trigger == LoadTrigger.TYPED && valid &&
@@ -1038,33 +1054,41 @@ internal class SessionController(
                 val snapshotResponse = JSONObject(envelope)
                 requireOK(snapshotResponse)
                 val current = decodeSessionSnapshot(snapshotResponse, envelope)
-                val configured = JSONObject(NativeGoSession.configure(
-                    current.sessionId,
-                    current.sequence,
-                    request.source.toByteArray(Charsets.UTF_8),
-                ))
+                val savedSource = request.trigger == LoadTrigger.SAVED_SOURCE
+                if (savedSource && (current.serviceRestorePending || current.configured)) return@runCatching null
+                val raw = request.source.toByteArray(Charsets.UTF_8)
+                val response = if (savedSource) {
+                    NativeGoSession.configureSavedSource(current.sessionId, current.sequence, raw)
+                } else {
+                    NativeGoSession.configure(current.sessionId, current.sequence, raw)
+                }
+                val configured = JSONObject(response)
                 requireOK(configured)
-                configured.getJSONObject("result").getLong("sequence")
+                val result = configured.getJSONObject("result")
+                if (savedSource && result.optBoolean("deferred")) null else result.getLong("sequence")
             }
             val failure = outcome.exceptionOrNull()
+            val sequence = outcome.getOrNull()
+            val deferred = outcome.isSuccess && sequence == null
             val currentAtCompletion = !closed && request.revision == sourceLoads.revision
             val message = "Subscription revision=${request.revision} source=${request.source} " +
-                "current=$currentAtCompletion closed=$closed succeeded=${outcome.isSuccess}"
+                "current=$currentAtCompletion closed=$closed succeeded=${sequence != null} deferred=$deferred"
             NativeVpnBridge.recordDiagnostic(
                 activity.applicationContext, "subscription.load_completed", message, failure = failure)
             post {
-                sourceLoads.complete(request, succeeded = outcome.isSuccess) { current ->
+                sourceLoads.complete(request, succeeded = sequence != null) { current ->
                     // One step for the tile: loading ends together with the error or unapplied URL it leaves.
                     AppInUse.claim {
                         state = state.copy(loading = false)
-                        if (current && outcome.isSuccess) acceptedSequence = maxOf(acceptedSequence, outcome.getOrThrow())
-                        if (current) {
-                            state = if (outcome.isSuccess) state.copy(sourceDirty = false, loadError = "")
+                        if (current && deferred) restoredLoad = ""
+                        if (current && sequence != null) acceptedSequence = maxOf(acceptedSequence, sequence)
+                        if (current && !deferred) {
+                            state = if (sequence != null) state.copy(sourceDirty = false, loadError = "")
                             else {
                                 val accepted = state.session.sourceUrl
                                 val sameSource = state.session.configured && accepted.isNotEmpty() && accepted == request.source
                                 state.copy(
-                                    sourceDirty = !sameSource,
+                                    sourceDirty = !sameSource && request.trigger != LoadTrigger.SAVED_SOURCE,
                                     loadError = subscriptionLoadError(
                                         failure?.message,
                                         showingSavedProfiles = state.session.configured && !sameSource && accepted.isNotEmpty(),
@@ -1149,7 +1173,8 @@ internal class SessionController(
     val isProtectedFailure: Boolean get() = state.session.protectedFailure
     val retryActionEnabled: Boolean get() = isProtectedFailure && !state.busy && permissionTarget == null
     val stopActionEnabled: Boolean get() = !state.busy &&
-        (state.session.primaryAction == "STOP" || state.session.vpnActive && state.session.primaryAction == "RETRY")
+        (state.session.primaryAction == "STOP" || state.session.vpnActive && state.session.primaryAction == "RETRY" ||
+            state.session.hasUnacknowledgedTerminalFailure)
 
     fun actionTitle(index: Int? = null): String = if (isStopTarget(index)) {
         if (state.session.state == "CONNECTED" && state.session.pendingTarget == null) "Disconnect" else "Stop"
@@ -1198,15 +1223,20 @@ internal class SessionController(
 
     fun profileStatus(index: Int): ProfileStatus? {
         val session = state.session
-        val active = session.activeDigest == session.digest && (session.activeProfileIndex == index ||
-            session.activeProfileIndex < 0 && session.activeMode == "PROFILE_INDEX" && session.activeIndex == index)
-        return if (active) sessionStatus() else null
+        val status = sessionStatus()
+        val target = if (status == ProfileStatus.FAILED) session.failureProfile ?: session.activeProfile else session.activeProfile
+        val targetIndex = target?.index ?: session.activeProfileIndex
+        val active = session.activeDigest == session.digest && (targetIndex == index ||
+            targetIndex < 0 && session.activeMode == "PROFILE_INDEX" && session.activeIndex == index)
+        return if (active) status else null
     }
 
-    /** The connection still running from a subscription that has since been replaced. */
+    /** A running connection or unacknowledged failure from the previous subscription. */
     val orphanProfile: ProfileData? get() {
         val session = state.session
-        return session.activeProfile?.takeIf { connected && session.activeDigest != session.digest }
+        val failed = sessionStatus() == ProfileStatus.FAILED
+        val profile = if (failed) session.failureProfile ?: session.activeProfile else session.activeProfile
+        return profile?.takeIf { (connected || failed) && session.activeDigest != session.digest }
     }
 
     fun orphanStatus(): ProfileStatus? = sessionStatus()
@@ -1218,7 +1248,7 @@ internal class SessionController(
             session.state == "CONNECTED" -> ProfileStatus.CONNECTED
             session.state == "PROBING" || session.state == "PREPARING" -> ProfileStatus.CONNECTING
             session.state == "STOPPING" -> ProfileStatus.STOPPING
-            session.failure.isNotEmpty() -> ProfileStatus.FAILED
+            session.failure.isNotEmpty() && !session.failureAcknowledged -> ProfileStatus.FAILED
             else -> null
         }
     }
@@ -1307,16 +1337,17 @@ internal class SessionController(
         }
         // Read before cancelling: cancelling un-hides the session failure the user has not seen.
         val displayed = shownError(errors, dismissedErrors)
+        val current = state.session
         selectionAdmission.invalidate()
         cancelPreparation()
         permissionTarget = null
-        val current = latest
-        if (state.busy || (current.primaryAction != "STOP" && !current.vpnActive)) return
+        if (state.busy || (current.primaryAction != "STOP" && !current.vpnActive &&
+                !current.hasUnacknowledgedTerminalFailure)) return
         // Preserve closed errors and acknowledge only the displayed transport failure.
         if (!displayed.isNullOrEmpty() && displayed == state.session.failure) dismissError(displayed)
         state = state.copy(busy = true, error = "")
         worker.execute {
-            runCatching { NativeGoSession.stop(current.sessionId, current.generation) }
+            runCatching { NativeGoSession.stop(current.sessionId, current.generation, current.activationId?.takeIf { it > 0uL }?.toString()) }
                 .onSuccess { consumeSnapshotCommand(it, "Stop failed") }
                 .onFailure { report(it.message ?: "Stop failed", it) }
         }
@@ -1861,9 +1892,10 @@ internal class SessionController(
             importSubscription(source, LoadTrigger.RESTORE)
         }
         val restoreKey = current.sessionId + "|" + state.source
-        if (!current.configured && !state.sourceDirty && state.source.isNotEmpty() && restoredLoad != restoreKey) {
+        if (!current.serviceRestorePending && !current.configured && !state.sourceDirty &&
+            state.source.isNotEmpty() && restoredLoad != restoreKey) {
             restoredLoad = restoreKey
-            sourceChanged(state.source, LoadTrigger.RESTORE)
+            sourceChanged(state.source, LoadTrigger.SAVED_SOURCE)
         }
         sourceLoads.sessionBecameReady()
     }

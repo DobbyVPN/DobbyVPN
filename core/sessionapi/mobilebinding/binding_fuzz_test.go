@@ -45,6 +45,11 @@ func (m *fakeManager) StopActivation(_ context.Context, sessionID string, genera
 	return sessionapi.StopResult{}, nil
 }
 
+func (m *fakeManager) StopActivationForCleanup(_ context.Context, sessionID string, generation, activationID uint64) (sessionapi.StopResult, error) {
+	m.calls = append(m.calls, managerCall{method: "StopActivationForCleanup", sessionID: sessionID, generation: generation, activationID: activationID})
+	return sessionapi.StopResult{}, nil
+}
+
 func (m *fakeManager) Snapshot(_ context.Context, sessionID string) (sessionapi.SnapshotResult, error) {
 	m.calls = append(m.calls, managerCall{method: "Snapshot", sessionID: sessionID})
 	return sessionapi.SnapshotResult{}, nil
@@ -145,7 +150,7 @@ func assertSuccessfulDispatch(t *testing.T, method string, calls []managerCall) 
 			t.Fatalf("successful %s calls = %+v", method, calls)
 		}
 		dispatched := calls[0].method
-		if dispatched != method && (method != "Stop" || dispatched != "StopActivation") {
+		if dispatched != method && (method != "Stop" || dispatched != "StopActivation" && dispatched != "StopActivationForCleanup") {
 			t.Fatalf("successful %s dispatched %s", method, dispatched)
 		}
 	default:
@@ -167,6 +172,21 @@ func parameterDispatchCases() []parameterDispatchCase {
 		{
 			name: "snapshot", method: "Snapshot", params: `{"session_id":"session-703"}`,
 			want: managerCall{method: "Snapshot", sessionID: "session-703"},
+		},
+		{
+			name: "guarded automatic cleanup", method: "Stop",
+			params: `{"session_id":"session-703","generation":7,"activation_id":18446744073709551615,"acknowledge_failure":false}`,
+			want:   managerCall{method: "StopActivationForCleanup", sessionID: "session-703", generation: 7, activationID: ^uint64(0)},
+		},
+		{
+			name: "guarded preactivation cleanup", method: "Stop",
+			params: `{"session_id":"session-703","generation":7,"acknowledge_failure":false}`,
+			want:   managerCall{method: "StopActivationForCleanup", sessionID: "session-703", generation: 7},
+		},
+		{
+			name: "guarded null preactivation cleanup", method: "Stop",
+			params: `{"session_id":"session-703","generation":7,"activation_id":null,"acknowledge_failure":false}`,
+			want:   managerCall{method: "StopActivationForCleanup", sessionID: "session-703", generation: 7},
 		},
 		{
 			name: "selected start", method: "Start",

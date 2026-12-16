@@ -15,6 +15,7 @@ import re
 import sys
 from typing import Any, Iterable
 
+import release_inventory
 from version_metadata import parse_version
 
 
@@ -379,7 +380,9 @@ def _add_published_arguments(parser: argparse.ArgumentParser) -> None:
         parser.add_argument(f"--{name}", type=_positive_argument, required=True)
     for name in ("build-manifest-sha256", "test-result-sha256", "release-notes-sha256"):
         parser.add_argument(f"--{name}", required=True)
-    parser.add_argument("--asset", action="append", required=True, help="exact public asset filename; repeat as needed")
+    inventory = parser.add_mutually_exclusive_group(required=True)
+    inventory.add_argument("--asset", action="append", help="exact public asset filename; repeat as needed")
+    inventory.add_argument("--release-inventory", action="store_true", help="use the complete public inventory for this version")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -403,6 +406,7 @@ def main(argv: list[str] | None = None) -> int:
                 android_version_code=args.android_version_code, assets=args.asset,
             )
         else:
+            assets = release_inventory.expected_assets(args.version) if args.release_inventory else args.asset
             operation = create_published_manifest if args.command == "create-published" else verify_published_manifest
             manifest = operation(
                 args.directory, tag=args.tag, version=args.version, source_sha=args.source_sha,
@@ -412,9 +416,9 @@ def main(argv: list[str] | None = None) -> int:
                 publish_run_number=args.publish_run_number, android_version_code=args.android_version_code,
                 apple_build_number=args.apple_build_number, build_manifest_sha256=args.build_manifest_sha256,
                 test_result_sha256=args.test_result_sha256, release_notes_sha256=args.release_notes_sha256,
-                assets=args.asset,
+                assets=assets,
             )
-    except (OSError, ProvenanceError) as error:
+    except (OSError, ValueError) as error:
         print(f"release provenance error: {error}", file=sys.stderr)
         return 1
     print(manifest)

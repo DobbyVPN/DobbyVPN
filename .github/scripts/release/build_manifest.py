@@ -13,6 +13,7 @@ import subprocess
 import sys
 from typing import Any
 
+import release_inventory
 from artifact_attempts import ArtifactAttemptError, parse_artifact_name, select_artifacts
 from require_ci import find_reusable_ci_run
 
@@ -39,8 +40,6 @@ class BuildManifestError(ValueError):
 
 
 def required_artifacts(version: str) -> tuple[str, ...]:
-    from version_metadata import macos_package_names
-
     names = (
         "DobbyVPNRuntime.xcframework",
         "DobbyVPNRuntime-debug.xcframework",
@@ -58,7 +57,7 @@ def required_artifacts(version: str) -> tuple[str, ...]:
         "dobbyvpn-symbols-macos-universal.tar.gz",
         "dobbyvpn-symbols-android.tar.gz",
         "dobbyvpn-symbols-ios.tar.gz",
-        *macos_package_names(version),
+        *release_inventory.macos_package_names(version),
     )
     return tuple(sorted(names))
 

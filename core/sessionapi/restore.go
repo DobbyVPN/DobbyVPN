@@ -116,24 +116,51 @@ func (m *Manager) stopActivationLocked(ctx context.Context) error {
 // Auto uses the latest accepted source; manual selections require the saved
 // source and exact inventory, never a different profile at the same index.
 func (m *Manager) Restore(ctx context.Context, onlyPreviouslyEnabled bool) (StartResult, error) {
+	return m.restoreSystem(ctx, onlyPreviouslyEnabled, false)
+}
+
+// RestoreAndroid lets Disconnect stop a system-launched restore before any tunnel exists.
+func (m *Manager) RestoreAndroid(ctx context.Context, onlyPreviouslyEnabled bool) (StartResult, error) {
+	return m.restoreSystem(ctx, onlyPreviouslyEnabled, true)
+}
+
+func (m *Manager) restoreSystem(ctx context.Context, onlyPreviouslyEnabled, reserveAndroid bool) (StartResult, error) {
 	s := m.session
 	s.mu.Lock()
-	// The native caller can reach storage before Configure reserves its load.
-	// Keep a manual refresh from superseding this OS restore in that window.
-	s.osRestoresInFlight++
+	request := s.androidRestore
+	if request != nil && request.cancel != nil {
+		s.mu.Unlock()
+		return StartResult{}, failure(FailureCanceled, "Android VPN restore is already running")
+	}
+	// A system launch can reach the service before the package Intent.
+	// Carry its reservation over if it already exists.
+	packageUpdate := request != nil
+	reservedHere := request == nil && reserveAndroid && !configurationBlocked(s) && !s.vpnActive
+	if reservedHere {
+		request = s.reserveAndroidRestoreLocked()
+	}
+	if request != nil {
+		ctx, request.cancel = context.WithCancel(ctx)
+	}
+	s.systemRestores++
 	s.cancelRefreshLocked()
+	if reservedHere {
+		m.appendLocked(s)
+	}
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
-		s.osRestoresInFlight--
+		s.systemRestores--
 		s.mu.Unlock()
 	}()
-
+	if request != nil {
+		return m.runReservedAndroidRestore(ctx, request, onlyPreviouslyEnabled, true, packageUpdate)
+	}
 	return m.restoreAttempt(ctx, onlyPreviouslyEnabled, nil)
 }
 
 func (s *session) restorePendingLocked() bool {
-	return s.serviceRestorePending || s.osRestoresInFlight != 0
+	return s.serviceRestorePending || s.osRestorePending()
 }
 
 func (m *Manager) configureRestoreSource(ctx context.Context, s *session, sequence, epoch uint64, saved *savedActivation) (ConfigureResult, error) {
@@ -246,6 +273,7 @@ func (m *Manager) releaseProtectionLocked(ctx context.Context, s *session) error
 		return nil
 	}
 	if err := m.protection.SetEnabled(ctx, false); err != nil {
+		s.explicitStopRequested = false
 		return err
 	}
 	if s.retainedProtection || s.protectionCleanupPending {
@@ -254,7 +282,6 @@ func (m *Manager) releaseProtectionLocked(ctx context.Context, s *session) error
 	s.retainedProtection = false
 	if s.protectionCleanupPending {
 		s.protectionCleanupPending = false
-		s.lastFailure, s.lastFailureMessage = "", ""
 		m.appendLocked(s)
 	}
 	return nil
@@ -315,6 +342,7 @@ func (m *Manager) prepareRestoreProtection(ctx context.Context, s *session, sequ
 		s.cleanupBudget.finish()
 		s.protectionCleanupPending = cleanupErr != nil
 		if cleanupErr != nil {
+			s.explicitStopRequested = false
 			s.lastFailure, s.lastFailureMessage = FailureCleanup, cleanupErr.Error()
 		}
 	} else {

@@ -13,25 +13,12 @@ import sys
 from typing import Any
 
 import build_manifest
+import release_inventory
 import release_provenance
 import test_manifest
 
 PUBLISH_WORKFLOW_PATH = ".github/workflows/publish.yml"
 PUBLISH_RESULT_ARTIFACT = "publish-result"
-ASSET_NAMES = (
-    "DobbyVPN-v{version}-android-provenance.json",
-    "DobbyVPN-v{version}-sign.apk",
-    "dobbyVPN-android.apk",
-    "DobbyVPN-v{version}-unsign.apk",
-    "version.txt",
-    "dobbyVPN-linux.deb",
-    "dobbyVPN-windows-amd64.msi",
-    "dobbyVPN-linux-debug.deb",
-    "dobbyVPN-windows-amd64-debug.msi",
-    "DobbyVPN.xcarchive-debug.tar.gz",
-    "DobbyVPN-v{version}-debug.apk",
-    "DobbyVPN-v{version}-build-identity.json",
-)
 
 
 class PublishSelectionError(ValueError):
@@ -40,12 +27,6 @@ class PublishSelectionError(ValueError):
 
 def workflow_path_matches(value: Any, expected: str) -> bool:
     return isinstance(value, str) and (value == expected or value.startswith(expected + "@"))
-
-
-def expected_assets(version: str) -> tuple[str, ...]:
-    from version_metadata import macos_package_names
-
-    return tuple(sorted((*macos_package_names(version), *(name.format(version=version) for name in ASSET_NAMES))))
 
 
 def validate_publish_run(run: Any, *, repository: str, run_id: int) -> dict[str, Any]:
@@ -103,7 +84,7 @@ def validate_publish_manifest(
         raise PublishSelectionError("Publish result tag does not match the selected Build version")
     if not isinstance(payload.get("assets"), list):
         raise PublishSelectionError("Publish result contains no release asset inventory")
-    if {item.get("name") for item in payload["assets"] if isinstance(item, dict)} != set(expected_assets(build["version"])):
+    if {item.get("name") for item in payload["assets"] if isinstance(item, dict)} != set(release_inventory.expected_assets(build["version"])):
         raise PublishSelectionError("Publish result does not list the complete stable asset set")
 
 
@@ -155,7 +136,7 @@ def _assert_tag_source(repository: str, tag: str, source_sha: str) -> None:
 
 
 def _release_assets(directory: Path, version: str) -> None:
-    expected = set(expected_assets(version)) | {release_provenance.MANIFEST_NAME}
+    expected = set(release_inventory.expected_assets(version)) | {release_provenance.MANIFEST_NAME}
     optional = {f"DobbyVPN-v{version}-sign.apk.idsig"}
     children = list(directory.iterdir())
     actual = {path.name for path in children if path.is_file() and not path.is_symlink()}
@@ -234,7 +215,7 @@ def resolve_publish(repository: str, run_id: int, destination: Path) -> dict[str
         publish_run_id=run_id, publish_run_number=run["run_number"],
         android_version_code=build["android_version_code"], apple_build_number=build["apple_build_number"],
         build_manifest_sha256=build["manifest_sha256"], test_result_sha256=test["manifest_sha256"],
-        release_notes_sha256=payload["release_notes_sha256"], assets=expected_assets(version),
+        release_notes_sha256=payload["release_notes_sha256"], assets=release_inventory.expected_assets(version),
     )
     _assert_tag_source(repository, tag, build["source_sha"])
     return {

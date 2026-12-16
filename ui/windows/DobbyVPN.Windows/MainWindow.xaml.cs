@@ -511,12 +511,15 @@ public sealed partial class MainWindow : Window
         snapshot is { VpnActive: true, CleanupComplete: false };
 
     private static bool CanStopActive(Snapshot? snapshot) =>
-        snapshot?.PrimaryAction == "STOP" || HasUnfinishedActiveVpn(snapshot);
+        snapshot?.PrimaryAction == "STOP" || HasUnfinishedActiveVpn(snapshot) ||
+        snapshot?.HasUnacknowledgedTerminalFailure == true;
 
-    private bool ShowActiveFailure => HasUnfinishedActiveVpn(_snapshot) &&
-        (_snapshot?.State == "FAILED" || _snapshot?.LastFailure is not null);
+    private bool ShowActiveFailure => (HasUnfinishedActiveVpn(_snapshot) &&
+        (_snapshot?.State == "FAILED" || _snapshot?.LastFailure is not null)) ||
+        _snapshot?.HasUnacknowledgedTerminalFailure == true;
 
-    private bool ShowSeparateStop => HasUnfinishedActiveVpn(_snapshot) && _snapshot?.PrimaryAction != "STOP";
+    private bool ShowSeparateStop => (HasUnfinishedActiveVpn(_snapshot) ||
+        _snapshot?.HasUnacknowledgedTerminalFailure == true) && _snapshot?.PrimaryAction != "STOP";
 
     private string ActionTitle(int? index) => IsStopTarget(index)
         ? (_snapshot?.State == "CONNECTED" && _snapshot.PendingTarget is null ? "Connected" : "Stop")
@@ -543,20 +546,9 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private string? SessionStatus => _snapshot is not { } s ? null : s.Recovering ? "reconnecting" : s.State switch
-    {
-        "CONNECTED" => "connected",
-        "PROBING" or "PREPARING" => "connecting",
-        "STOPPING" => "stopping",
-        _ => s.LastFailure is null ? null : "failed"
-    };
+    private string? SessionStatus => _snapshot?.SessionStatus;
 
-    private string? ProfileStatus(int index)
-    {
-        if (_snapshot is not { } s || s.ActiveDigest != s.Digest) return null;
-        var active = s.ActiveProfile is { } profile ? profile.Index == index : s.ActiveMode == "PROFILE_INDEX" && s.ActiveIndex == index;
-        return active ? SessionStatus : null;
-    }
+    private string? ProfileStatus(int index) => _snapshot?.ProfileStatus(index);
 
     private string MainTitle
     {
@@ -588,7 +580,7 @@ public sealed partial class MainWindow : Window
         return ProfileStatus(index) == "connecting" || title == "Stop" ? "Connecting…" : title;
     }
 
-    private Profile? Orphan => Connected && _snapshot!.ActiveDigest != _snapshot.Digest ? _snapshot.ActiveProfile : null;
+    private Profile? Orphan => _snapshot?.Orphan;
 
     private static string ProfileName(Profile profile) =>
         profile.Description.Length == 0 ? $"Profile {profile.Index + 1}" : profile.Description;
@@ -740,6 +732,7 @@ public sealed partial class MainWindow : Window
             current.Recovering,
             current.VpnActive,
             current.NetworkGeneration,
+            current.ActivationId,
             current.CanRetry,
             current.CleanupComplete,
             current.ActiveDigest,
@@ -748,7 +741,9 @@ public sealed partial class MainWindow : Window
             Active = current.ActiveProfile?.Index,
             Pending = current.PendingTarget is { } pending ? $"{pending.Digest}:{pending.Mode}:{pending.Index}" : "",
             current.CanSwitch,
-            Failed = current.LastFailure is not null,
+            current.FailureAcknowledged,
+            current.FailureProfile,
+            current.LastFailure,
             ActionState = idleRows ? null : new
             {
                 _busy,
@@ -776,7 +771,9 @@ public sealed partial class MainWindow : Window
         {
             var orphanConnected = current.State == "CONNECTED" && current.PendingTarget is null;
             ProfileList.Children.Add(CreateRow("profile.active", ProfileName(orphan),
-                [ProtocolName(orphan.Protocol), SessionStatus, "not in subscription"],
+                [ProtocolName(orphan.Protocol), SessionStatus,
+                    SessionStatus == "failed" && current.LastFailure is { } orphanFailure ? $"{orphanFailure.Message} ({orphanFailure.Code})" : null,
+                    "not in subscription"],
                 IsOn(SessionStatus), orphanConnected ? "Connected" : MainTitle, MainEnabled && !orphanConnected, MainActionAsync));
         }
         foreach (var profile in current.Profiles)
@@ -785,7 +782,9 @@ public sealed partial class MainWindow : Window
             var status = ProfileStatus(index);
             var title = ProfileTitle(index);
             ProfileList.Children.Add(CreateRow(ProfileAutomationIds.Create(current.Digest, index, "action"), ProfileName(profile),
-                [ProtocolName(profile.Protocol), status], IsOn(status), title, CanAct(index) && title != "Connected",
+                [ProtocolName(profile.Protocol), status,
+                    status == "failed" && current.LastFailure is { } rowFailure ? $"{rowFailure.Message} ({rowFailure.Code})" : null],
+                IsOn(status), title, CanAct(index) && title != "Connected",
                 token => PerformActionAsync(index, false, token)));
         }
     }
@@ -1081,11 +1080,7 @@ public sealed partial class MainWindow : Window
             Render();
             try
             {
-                var stopTarget = current;
-                if (current.PrimaryAction != "STOP" || current.Sequence < _acceptedSequence)
-                    stopTarget = await ReadSnapshotAsync(cancellationToken);
-                if (_lifetime.IsClosing || !CanStopActive(stopTarget)) return;
-                await _control.CallAsync<JsonElement>("Stop", new { session_id = stopTarget.SessionId, generation = stopTarget.Generation }, cancellationToken);
+                await _control.CallAsync<JsonElement>("Stop", current.StopParameters(), cancellationToken);
             }
             catch (Exception error) when (!_lifetime.IsClosing)
             {

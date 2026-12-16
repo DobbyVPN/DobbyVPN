@@ -2,6 +2,7 @@ package com.dobby.nativebridge
 
 import android.app.PendingIntent
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.graphics.drawable.Icon
 import android.net.VpnService
@@ -51,7 +52,7 @@ open class DobbyTileService : TileService() {
 
     private fun refresh() {
         worker.execute {
-            val look = runCatching { snapshot().let { QuickTile.look(it.state, it.recovering) } }.getOrDefault(TileLook.OFF)
+            val look = runCatching { QuickTile.look(snapshot()) }.getOrDefault(TileLook.OFF)
             main.post { render(look) }
         }
     }
@@ -59,7 +60,13 @@ open class DobbyTileService : TileService() {
     private fun render(look: TileLook) {
         val tile = qsTile ?: return
         tile.state = if (look == TileLook.CONNECTED) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-        tile.label = getString(R.string.app_name)
+        tile.label = getString(
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q && look == TileLook.CONNECTING) {
+                R.string.vpn_notification_connecting
+            } else {
+                R.string.app_name
+            },
+        )
         tile.icon = Icon.createWithResource(this, R.drawable.ic_notification_sock)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = getString(when (look) {
@@ -84,6 +91,7 @@ open class DobbyTileService : TileService() {
         return TileSession(
             session.sessionId, session.sequence, session.generation, session.digest, session.state, session.primaryAction,
             session.vpnActive, session.configured, session.canSwitch, session.recovering,
+            activationId = session.activationId, serviceRestorePending = session.serviceRestorePending,
         )
     }
 
@@ -98,7 +106,7 @@ open class DobbyTileService : TileService() {
                     "action=$action state=${session.state} configured=${session.configured}")
                 when (action) {
                     // A refused Stop (the session changed meanwhile) needs nothing more: the tile redraws the state below.
-                    TileAction.STOP -> refused(NativeGoSession.stop(session.sessionId, session.generation))?.let {
+                    TileAction.STOP -> refused(NativeGoSession.stop(session.sessionId, session.generation, session.activationId?.takeIf { it > 0uL }?.toString()))?.let {
                         NativeVpnBridge.recordServiceDiagnostic(this, "tile.stop_refused", it)
                     }
                     TileAction.OPEN_APP -> main.post { openApp() }
@@ -168,10 +176,10 @@ open class DobbyTileService : TileService() {
         }
 
         /** The VPN service calls this when the session state changes: a shown tile redraws, a hidden one is asked to listen. */
-        internal fun stateChanged(service: DobbyVpnService) {
+        internal fun stateChanged(context: Context) {
             val shown = listening
             if (shown != null) shown.refresh()
-            else runCatching { requestListeningState(service, ComponentName(service, DobbyTileService::class.java)) }
+            else runCatching { requestListeningState(context, ComponentName(context, DobbyTileService::class.java)) }
         }
     }
 }
