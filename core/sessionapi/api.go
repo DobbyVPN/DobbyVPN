@@ -1022,10 +1022,9 @@ func (m *Manager) StopActivation(ctx context.Context, sessionID string, generati
 
 // StopActivationForCleanup releases only the captured activation without
 // acknowledging its retained failure or clearing an earlier explicit Stop.
+// A zero activation ID instead fences the captured generation before any
+// activation has been accepted.
 func (m *Manager) StopActivationForCleanup(ctx context.Context, sessionID string, generation, activationID uint64) (StopResult, error) {
-	if activationID == 0 {
-		return StopResult{}, failure(FailureInvalidArgument, "activation_id must be positive")
-	}
 	return m.stop(ctx, sessionID, generation, activationID, false)
 }
 
@@ -1052,7 +1051,7 @@ func (m *Manager) stop(ctx context.Context, sessionID string, generation, activa
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	generation, pendingRestore, err := resolveStopGenerationLocked(s, generation, activationID)
+	generation, pendingRestore, err := resolveStopGenerationLocked(s, generation, activationID, acknowledgeFailure)
 	if err != nil {
 		return StopResult{}, err
 	}
@@ -1128,7 +1127,15 @@ func (m *Manager) stop(ctx context.Context, sessionID string, generation, activa
 	return result, nil
 }
 
-func resolveStopGenerationLocked(s *session, generation, activationID uint64) (resolvedGeneration uint64, restorePending bool, err error) {
+func resolveStopGenerationLocked(s *session, generation, activationID uint64, acknowledgeFailure bool) (resolvedGeneration uint64, restorePending bool, err error) {
+	if !acknowledgeFailure && activationID == 0 {
+		if s.activationID != 0 {
+			return 0, false, failure(FailureConflict, "activation was replaced")
+		}
+		if generation != s.generation {
+			return 0, false, failure(FailureStaleGeneration, "generation is not active for this session")
+		}
+	}
 	if activationID != 0 {
 		if s.activationID != activationID {
 			return 0, false, failure(FailureConflict, "activation was replaced")

@@ -357,8 +357,11 @@ func (b *Binding) stopActivationTokenContext(ctx context.Context, sessionID stri
 }
 
 func (b *Binding) stopOptionalActivationContext(ctx context.Context, sessionID string, generation int64, activationID json.RawMessage, acknowledgeFailure bool) string {
-	if raw := bytes.TrimSpace(activationID); !acknowledgeFailure || len(raw) != 0 && !bytes.Equal(raw, []byte("null")) {
+	if raw := bytes.TrimSpace(activationID); len(raw) != 0 && !bytes.Equal(raw, []byte("null")) {
 		return b.stopActivationTokenContext(ctx, sessionID, generation, string(raw), acknowledgeFailure)
+	}
+	if !acknowledgeFailure {
+		return b.stopActivationContext(ctx, sessionID, generation, 0, false)
 	}
 	return b.StopContext(ctx, sessionID, generation)
 }

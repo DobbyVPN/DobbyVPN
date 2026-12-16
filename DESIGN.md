@@ -187,6 +187,8 @@ Stop's optional `acknowledge_failure` defaults to true. Automatic failed-Start
 cleanup sends false with a positive captured `activation_id`, releasing only
 that activation without acknowledging its retained row failure. Explicit Stop
 acknowledges the row only after cleanup; `last_failure` remains diagnostic history.
+Generation-only non-acknowledging cleanup is limited to pre-activation protection:
+no activation may have been accepted, and the captured generation must still match.
 
 Auto connect tries profiles in subscription order, accepting the first ready
 one. Explicit selection uses only that profile, including health recovery.

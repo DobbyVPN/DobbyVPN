@@ -179,6 +179,16 @@ func parameterDispatchCases() []parameterDispatchCase {
 			want:   managerCall{method: "StopActivationForCleanup", sessionID: "session-703", generation: 7, activationID: ^uint64(0)},
 		},
 		{
+			name: "guarded preactivation cleanup", method: "Stop",
+			params: `{"session_id":"session-703","generation":7,"acknowledge_failure":false}`,
+			want:   managerCall{method: "StopActivationForCleanup", sessionID: "session-703", generation: 7},
+		},
+		{
+			name: "guarded null preactivation cleanup", method: "Stop",
+			params: `{"session_id":"session-703","generation":7,"activation_id":null,"acknowledge_failure":false}`,
+			want:   managerCall{method: "StopActivationForCleanup", sessionID: "session-703", generation: 7},
+		},
+		{
 			name: "selected start", method: "Start",
 			params: `{"session_id":"session-703","expected_sequence":17,"mode":"PROFILE_INDEX","index":3,"replace_current":true,"digest":"inventory-703"}`,
 			want: managerCall{method: "Start", sessionID: "session-703", sequence: 17,
