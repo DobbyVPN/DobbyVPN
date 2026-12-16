@@ -21,6 +21,7 @@ func NewClientConfig(accepted protocol.MieruConfig) (mierudbby.ClientConfig, err
 			}},
 		}},
 		UnsafeLegacyUDP: false,
+		Limits:          mierudbby.Limits{MaxSessions: 1024},
 	}
 	if err := mierudbby.ValidateClientConfig(config); err != nil {
 		return mierudbby.ClientConfig{}, err
