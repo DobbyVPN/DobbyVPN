@@ -37,6 +37,7 @@ class DobbyVpnService : VpnService() {
     private var restoreNoticeSerial = 0L
     private var restoreStartId = 0
     private var runningPackageGeneration = 0L
+    private var packageRestorePreviousNetworkGeneration = -1L
     private var queuedPackageGeneration = 0L
     private var operationFailure: Throwable? = null
     // The notification follows Go's state changes. Snapshot reads and the
@@ -173,6 +174,12 @@ class DobbyVpnService : VpnService() {
     private fun beginRestoreLocked(packageGeneration: Long): Long {
         restorationRunning = true
         runningPackageGeneration = packageGeneration
+        if (packageGeneration > 0) {
+            // The package token is not a network generation. A late state from the
+            // last released network must not retire this restore before it acquires.
+            packageRestorePreviousNetworkGeneration = lastClosedGeneration
+            goStopConfirmed = false
+        }
         return beginRestoreNotice(packageGeneration > 0)
     }
 
@@ -469,6 +476,8 @@ class DobbyVpnService : VpnService() {
         if (vpnInterface != null) {
             redrawNotification()
         } else if (state == "IDLE" || state == "FAILED") {
+            if (state == "FAILED" && released && runningPackageGeneration != 0L &&
+                generation == packageRestorePreviousNetworkGeneration) return
             goStopConfirmed = released && underlyingNetwork == null
             // Explicit Stop releases the network, not this reusable Android
             // service instance. Queuing stopSelf here races an immediate Start
