@@ -1,13 +1,27 @@
 # doBBYVPN - do Better By VPN
 
-DobbyVPN is a VPN client for Outline, Xray, and TrustTunnel configurations.
+DobbyVPN is a VPN client for Outline, Xray, TrustTunnel, and Mieru configurations.
 
-DobbyVPN is source available under the [Business Source License 1.1](LICENSE),
-with an additional grant for non-commercial production use. Commercial
-production use requires a separate license from Alexander Potemkin. The
-Change Date is October 1, 2030, and the Change License is Apache 2.0; see the
-license for the conversion terms. [Third-party notices](THIRD_PARTY_NOTICES)
-identify components that retain their own licenses.
+**License:** DobbyVPN is source-available under the
+[PolyForm Perimeter License 1.0.1](LICENSE). Third-party components retain their
+respective licenses; see [Third-party notices](THIRD_PARTY_NOTICES).
+
+**For VPN Providers & Operators:** Commercial and free VPN services may recommend
+DobbyVPN, link to official downloads, mirror unmodified signed release packages
+(keeping `LICENSE` and its `Required Notice:` intact), and issue subscription URLs
+to paying or free users without a separate license. Rebranding, white-labeling,
+or distributing a competing/substitute client based on DobbyVPN is prohibited
+without written permission from Alexander Potemkin.
+
+**Open-Source Conversion (Countdown on Request):** If you require a binding
+time-delayed conversion to Apache-2.0 (via PolyForm Countdown) before adopting
+DobbyVPN, open a request in
+[GitHub Discussions](https://github.com/DobbyVPN/DobbyVPN/discussions) and this
+clause (`+2 years`) will be added immediately.
+
+**Discussions & Feedback:** Issues and external pull requests are closed. Use
+[GitHub Discussions](https://github.com/DobbyVPN/DobbyVPN/discussions) for bug
+reports, licensing requests, and proposals.
 
 ## Using DobbyVPN
 
@@ -126,6 +140,11 @@ retries the saved selection automatically. **Retry** starts the next attempt
 immediately. **Stop** cancels scheduled attempts and releases VPN protection.
 Existing application connections may need to reconnect after a transport failure.
 
+The public IP shown with a VPN connection is observed through that connection's
+authenticated proxy, including on macOS. A failed lookup shows **Unavailable**
+without interrupting the VPN or substituting an earlier address. Diagnostics
+retain redacted lookup errors, not the observed address.
+
 On Windows, protected-failure details scroll within a bounded area. **Stop**
 remains separate from those details during failure and retry. **Copy** beside
 the details copies the complete message; diagnostic exports retain it too.
@@ -143,8 +162,12 @@ including after profile switches. If IPv4 works but IPv6 does not, the tunnel
 refuses IPv6 connections immediately so dual-stack applications can use IPv4.
 An inconclusive check does not disable IPv6; the existing capability retry policy
 still applies.
-Stopping an Outline WebSocket connection interrupts pending stream I/O without
-waiting for a blocked application write.
+Stopping an Outline WebSocket connection interrupts pending stream and packet I/O,
+including on an unresponsive TLS peer. Full closure allows 100 ms for normal
+WebSocket/TLS shutdown before closing the underlying socket, including after
+a stream write-half close. Automatic Pong
+responses retain their own deadline even when an application's write deadline
+has expired; application writes keep their original deadline.
 Outline records `Outline WSS connected` at INFO after each successful WebSocket
 upgrade over verified TLS, including reconnects. Failed handshakes and plain
 WebSocket connections do not produce this event; it contains no endpoint details.
@@ -236,7 +259,7 @@ DeepWiki: https://deepwiki.com/DobbyVPN/DobbyVPN
 Subscriptions use TOML. The CLI also accepts TOML files and inline configuration.
 HTTP URLs are rejected, redirects must remain HTTPS, and downloaded or inline
 configuration is limited to 1 MiB. Add each connection variant in an ordered
-`[[Outline]]`, `[[Xray]]`, or `[[TrustTunnel]]` section. The optional root
+`[[Outline]]`, `[[Xray]]`, `[[TrustTunnel]]`, or `[[Mieru]]` section. The optional root
 `[ExcludeIPs]` section bypasses the VPN for connections you open to destinations in its `IPs` list.
 Listing a peer leaves the policy for incoming connections from that peer unchanged.
 An optional `logs_endpoint` root setting enables provider log uploads. Place it before the first table, including when piping the subscription to `dobby-cli configure -`. Other root sections or keys are rejected. TrustTunnel
@@ -256,6 +279,32 @@ name that cannot be resolved at connection time is ignored. Dropped traffic
 stays in the VPN, and the service log gets a warning with counts only.
 
 If a subscription is rejected, the error names the profile (its position in the file, counted from 1) and the field. A response that is not a DobbyVPN subscription (HTML, JSON, YAML, a base64 list or a single share link such as `vless://`) is reported as such; it is not converted. Unknown `[[Outline]]` fields, a non-string `DisguisePrefix`, and a `WebSocketPath` without `WebSocket = true` do not reject the subscription; they are written to the service log as warnings.
+
+<a id="mieru-profiles"></a>
+
+Mieru uses the Apache-2.0 clean-room `mieru-dbby` engine. Each `[[Mieru]]` requires
+`Server` (hostname or IP), integer `Port` (1–65535), `Username`, `Password`, and
+`Transport` (`"TCP"` or `"UDP"`). Credentials contain 1–64 UTF-8 bytes and are
+preserved unchanged; `Description` is optional. Unknown Mieru fields are rejected.
+Both carriers transport application TCP and UDP. UDP uses the safe nonce+1 wire
+mode and requires a compatible peer; it is not compatible with upstream legacy
+UDP payloads and never automatically downgrades. Unsafe legacy mode, share-link
+imports, and engine tuning fields are not supported.
+
+Mieru permits up to 1024 concurrent local connections and remote sessions per
+attempt. Failures produce credential-free warnings, limited to one per operation
+every five seconds. Server sockets use the shared protected dialer; Mieru adds no
+server-IP routing bypass.
+
+**Subscription compatibility:** Clients without Mieru support reject an entire
+subscription containing `[[Mieru]]`, even when the selected profile uses Outline,
+Xray, or TrustTunnel. This applies to online loads and saved-inventory inspection
+or offline restore after a rollback. Upgrade all readers before publishing a mixed
+subscription, or keep a separate subscription without Mieru for older clients and
+rollbacks. Rejection does not erase the saved record. Recovery requires a
+Mieru-capable client or an online load of a compatible subscription. If the
+compatible body's raw bytes differ, explicitly select the desired profile again
+instead of restoring its previous index.
 
 On Apple, Android, and Windows, subscription-load error dialogs use safe
 subscription labels and redact nested network identifiers. Copy preserves the
@@ -298,6 +347,22 @@ anti_dpi = true
 dns_upstreams = []
 [TrustTunnel.listener.socks]
 address = "127.0.0.1:10808"
+
+[[Mieru]] # Fourth variant; synthetic settings, replace with your provider's
+Description = "Mieru TCP"
+Server = "vpn.example.invalid"
+Port = 8964
+Username = "synthetic-user"
+Password = "synthetic-password"
+Transport = "TCP"
+
+[[Mieru]] # Safe UDP requires a compatible peer
+Description = "Mieru safe UDP"
+Server = "vpn.example.invalid"
+Port = 8965
+Username = "synthetic-user"
+Password = "synthetic-password"
+Transport = "UDP"
 
 [ExcludeIPs] # Optional; shared by all variants
 IPs = ["200.200.200.200/32"]
@@ -349,8 +414,8 @@ protection remains active. Five uninterrupted connected minutes reset this
 initial recovery allowance. After a retryable protected failure, DobbyVPN
 tries again after 5, 15, 30 and 60 seconds, then every two minutes. Thirty
 seconds of healthy connection reset the delay for the next protected failure.
-The same ordered `[[Outline]]`, `[[Xray]]`, and
-`[[TrustTunnel]]` section format works for one profile or several.
+The same ordered `[[Outline]]`, `[[Xray]]`, `[[TrustTunnel]]`, and `[[Mieru]]`
+section format works for one profile or several.
 
 `[ExcludeIPs]` intentionally bypasses the VPN for the destinations in `IPs`. The
 traffic still enters the tunnel on some platforms before the runtime routes it
@@ -427,8 +492,6 @@ dns_upstreams = []
 [TrustTunnel.listener.socks]
 address = "127.0.0.1:10808"
 ```
-
-Ideas, bugs fixes, features - are welcome as well prepared Pull Requests and nicely expressed Issues accordingly.
 
 Remote telemetry has been removed. `[Telemetry]` configuration blocks are not
 supported.

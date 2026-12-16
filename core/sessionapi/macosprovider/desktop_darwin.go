@@ -213,7 +213,7 @@ func (d *Desktop) Start(ctx context.Context, ref sessionapi.SessionRef, profile 
 	}
 	lifetime, cancel := context.WithCancel(context.Background())
 	a := &attempt{endpoint: n.endpoint, instance: identity, ref: ref, lifetime: lifetime, cancel: cancel, health: make(chan error, 1)}
-	_, err = n.call(ctx, operation{Action: "start", Instance: identity, Ref: ref, Summary: profile.Summary, Config: profile.Config,
+	a.proxyAddr, err = n.call(ctx, operation{Action: "start", Instance: identity, Ref: ref, Summary: profile.Summary, Config: profile.Config,
 		Excluded: profile.ExcludeSet.Ranges(), Hosts: profile.ExcludeHosts})
 	if err != nil {
 		return a, err
@@ -224,11 +224,12 @@ func (d *Desktop) Start(ctx context.Context, ref sessionapi.SessionRef, profile 
 
 type attempt struct {
 	endpoint
-	ref      sessionapi.SessionRef
-	instance string
-	lifetime context.Context
-	cancel   context.CancelFunc
-	health   chan error
+	ref       sessionapi.SessionRef
+	instance  string
+	proxyAddr string
+	lifetime  context.Context
+	cancel    context.CancelFunc
+	health    chan error
 }
 
 func (a *attempt) operation(ctx context.Context, action, reason string) error {
@@ -256,6 +257,7 @@ func (a *attempt) monitor() {
 	}
 }
 func (a *attempt) HealthFailures() <-chan error { return a.health }
+func (a *attempt) ProxyAddr() string            { return a.proxyAddr }
 func (a *attempt) ProbeNow(reason string) {
 	go func() {
 		if err := a.operation(a.lifetime, "probe", reason); err != nil && a.lifetime.Err() == nil {

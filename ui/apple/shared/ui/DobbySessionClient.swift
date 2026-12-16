@@ -204,7 +204,6 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
     public let cleanupComplete: Bool
     public let canRetry: Bool
     public let serviceRestorePending: Bool
-    let cleanupComplete: Bool
     public internal(set) var configured: Bool
     public internal(set) var sourceURL: String
     public var offlineAcceptedAt = ""
@@ -333,7 +332,6 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
         self.cleanupComplete = cleanupComplete
         self.canRetry = canRetry
         serviceRestorePending = false
-        cleanupComplete = true
         self.configured = configured
         self.sourceURL = sourceURL
         self.sourceError = sourceError

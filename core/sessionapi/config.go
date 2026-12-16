@@ -31,6 +31,7 @@ type configRoot struct {
 	Outline      []map[string]interface{} `toml:"Outline"`
 	Xray         []map[string]interface{} `toml:"Xray"`
 	TrustTunnel  []map[string]interface{} `toml:"TrustTunnel"`
+	Mieru        []map[string]interface{} `toml:"Mieru"`
 	// exclude is the parsed ExcludeIPs section, shared by every profile.
 	exclude excludeList
 }
@@ -54,6 +55,7 @@ const (
 	configSectionOutline     = "Outline"
 	configSectionXray        = "Xray"
 	configSectionTrustTunnel = "TrustTunnel"
+	configSectionMieru       = "Mieru"
 	maxConfigBytes           = 1 << 20
 )
 
@@ -206,7 +208,7 @@ func decodeConfig(raw []byte) (configRoot, []string, error) {
 		return configRoot{}, nil, failure(FailureMalformedConfig, "configuration exceeds the 1 MiB size limit")
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
-		return configRoot{}, nil, failure(FailureMalformedConfig, "The subscription is empty. Expected TOML with at least one [[Outline]], [[Xray]] or [[TrustTunnel]] profile, see "+subscriptionFormatURL)
+		return configRoot{}, nil, failure(FailureMalformedConfig, "The subscription is empty. Expected TOML with at least one [[Outline]], [[Xray]], [[TrustTunnel]] or [[Mieru]] profile, see "+subscriptionFormatURL)
 	}
 	var root configRoot
 	metadata, err := toml.Decode(string(raw), &root)
@@ -226,19 +228,19 @@ func decodeConfig(raw []byte) (configRoot, []string, error) {
 			continue
 		}
 		switch key[0] {
-		case configSectionOutline, configSectionXray, configSectionTrustTunnel:
+		case configSectionOutline, configSectionXray, configSectionTrustTunnel, configSectionMieru:
 			protocols = append(protocols, key[0])
 		}
 	}
 	if len(protocols) == 0 {
-		return configRoot{}, nil, failure(FailureMalformedConfig, "The subscription contains no profiles. Add at least one [[Outline]], [[Xray]] or [[TrustTunnel]] section, see "+subscriptionFormatURL)
+		return configRoot{}, nil, failure(FailureMalformedConfig, "The subscription contains no profiles. Add at least one [[Outline]], [[Xray]], [[TrustTunnel]] or [[Mieru]] section, see "+subscriptionFormatURL)
 	}
 
 	counts := map[string]int{}
 	for _, protocol := range protocols {
 		counts[protocol]++
 	}
-	if counts[configSectionOutline] != len(root.Outline) || counts[configSectionXray] != len(root.Xray) || counts[configSectionTrustTunnel] != len(root.TrustTunnel) {
+	if counts[configSectionOutline] != len(root.Outline) || counts[configSectionXray] != len(root.Xray) || counts[configSectionTrustTunnel] != len(root.TrustTunnel) || counts[configSectionMieru] != len(root.Mieru) {
 		return configRoot{}, nil, failure(FailureMalformedConfig, "protocol section count does not match TOML data")
 	}
 	return root, protocols, nil
@@ -313,6 +315,8 @@ func nextProfile(root configRoot, next map[string]int, name string) (map[string]
 		return root.Xray[next[name]], ProtocolXray
 	case configSectionTrustTunnel:
 		return root.TrustTunnel[next[name]], ProtocolTrustTunnel
+	case configSectionMieru:
+		return root.Mieru[next[name]], ProtocolMieru
 	default:
 		return nil, ""
 	}
@@ -330,7 +334,7 @@ func validateRootKeys(keys []toml.Key) error {
 			return failure(FailureUnsupported, "configuration contains an unsupported ExcludeIPs setting")
 		}
 		switch key[0] {
-		case configSectionOutline, configSectionXray, configSectionTrustTunnel, "ExcludeIPs", "logs_endpoint":
+		case configSectionOutline, configSectionXray, configSectionTrustTunnel, configSectionMieru, "ExcludeIPs", "logs_endpoint":
 		default:
 			return failure(FailureUnsupported, "configuration contains an unsupported section")
 		}
@@ -385,6 +389,9 @@ func normalizeProfile(kind Protocol, block map[string]any) (protocolconfig.Confi
 		return protocolconfig.Config{OutlineURL: normalized}, err
 	case ProtocolTrustTunnel:
 		return protocolconfig.Config{TrustTunnel: protocolconfig.CloneFields(block)}, nil
+	case ProtocolMieru:
+		normalized, err := normalizeMieruProfile(block)
+		return protocolconfig.Config{Mieru: normalized}, err
 	default:
 		return protocolconfig.Config{}, failure(FailureUnsupported, "unsupported protocol")
 	}
@@ -453,7 +460,7 @@ func normalizeOutlineURL(block map[string]interface{}) (string, error) {
 	if server == "" {
 		return "", invalidField(fieldServer, reasonRequired)
 	}
-	host, ok := outlineServerHost(server)
+	host, ok := profileServerHost(server)
 	if !ok {
 		return "", invalidField(fieldServer, "must be a hostname or IP address")
 	}
@@ -551,7 +558,7 @@ func outlinePort(value interface{}) (string, bool) {
 	return strconv.Itoa(int(number)), true
 }
 
-func outlineServerHost(server string) (string, bool) {
+func profileServerHost(server string) (string, bool) {
 	if strings.HasPrefix(server, "[") && strings.HasSuffix(server, "]") {
 		host := server[1 : len(server)-1]
 		ip := net.ParseIP(host)

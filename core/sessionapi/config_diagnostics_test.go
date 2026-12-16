@@ -90,13 +90,13 @@ func TestParseConfigRecognisesForeignFormats(t *testing.T) {
 func TestParseConfigEmptyAndNoProfilesTexts(t *testing.T) {
 	for _, body := range []string{"", " \n\t\n"} {
 		_, err := parseConfig([]byte(body))
-		want := "The subscription is empty. Expected TOML with at least one [[Outline]], [[Xray]] or [[TrustTunnel]] profile, see " + formatURL
+		want := "The subscription is empty. Expected TOML with at least one [[Outline]], [[Xray]], [[TrustTunnel]] or [[Mieru]] profile, see " + formatURL
 		if CodeOf(err) != FailureMalformedConfig || errMessage(err) != want {
 			t.Fatalf("%q: error = %v", body, err)
 		}
 	}
 	_, err := parseConfig([]byte("[ExcludeIPs]\nIPs = ['192.0.2.0/24']\n"))
-	want := "The subscription contains no profiles. Add at least one [[Outline]], [[Xray]] or [[TrustTunnel]] section, see " + formatURL
+	want := "The subscription contains no profiles. Add at least one [[Outline]], [[Xray]], [[TrustTunnel]] or [[Mieru]] section, see " + formatURL
 	if CodeOf(err) != FailureMalformedConfig || errMessage(err) != want {
 		t.Fatalf("no profiles error = %v", err)
 	}

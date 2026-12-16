@@ -132,6 +132,12 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	health, err := s.executeLocked(r.Context(), op)
+	var proxyAddr string
+	if err == nil && op.Action == "start" {
+		if lease, ok := s.attempt.(sessionapi.ProxyLease); ok {
+			proxyAddr = lease.ProxyAddr()
+		}
+	}
 	s.mu.Unlock()
 	if health != nil && err == nil {
 		select {
@@ -149,6 +155,9 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Dobby-Failure", string(sessionapi.CodeOf(err)))
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
+	}
+	if proxyAddr != "" {
+		_, _ = w.Write([]byte(proxyAddr))
 	}
 }
 

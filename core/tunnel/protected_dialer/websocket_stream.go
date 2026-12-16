@@ -62,7 +62,10 @@ func dialWebsocketStream(ctx context.Context, stream transport.StreamDialer, add
 		if err != nil {
 			return nil, err
 		}
-		wire = &packetWebsocketWire{Conn: transport.WrapConn(conn, io.TeeReader(conn, responseStatus), conn)}
+		wire = &packetWebsocketWire{
+			Conn:         transport.WrapConn(conn, io.TeeReader(conn, responseStatus), conn),
+			shutdownConn: websocketShutdownConn(conn),
+		}
 		return wire, nil
 	}}
 	endpoint := url.URL{Scheme: "ws", Host: address, Path: path}
@@ -183,9 +186,10 @@ func (c *websocketStreamConn) CloseWrite() error {
 	if c.writeClosed.Swap(true) {
 		return nil
 	}
+	deadline := c.wire.beginClose(time.Now().Add(time.Second))
 	_ = c.websocket.WriteControl(websocket.CloseMessage,
-		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
-	_ = c.wire.setApplicationWriteDeadline(time.Now())
+		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), deadline)
+	_ = c.wire.closeWrite()
 	return nil
 }
 
@@ -193,7 +197,7 @@ func (c *websocketStreamConn) Close() error {
 	c.readClosed.Store(true)
 	c.writeClosed.Store(true)
 	// Never wait for I/O locks: closing the socket is what releases their owners.
-	return c.websocket.Close()
+	return c.wire.closeWebsocket(c.websocket)
 }
 
 // Retain only the status line, without buffering or inspecting application data.
