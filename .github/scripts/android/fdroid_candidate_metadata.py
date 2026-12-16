@@ -481,7 +481,7 @@ def finalize_metadata(
     patched_build.update(recipe)
     finalized["Builds"] = [*builds[:-1], patched_build]
     finalized.pop("Binaries", None)
-    finalized["License"] = "BUSL-1.1"
+    finalized["License"] = "LicenseRef-PolyForm-Perimeter-1.0.1"
     _write_yaml(metadata_path, finalized)
     return {
         "phase": "finalize",

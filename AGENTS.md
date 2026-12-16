@@ -28,7 +28,7 @@ Product build and unit checks must not require Torturer.
 - Keep protocol parsing, profile selection, retry/backoff and session policy in Go, not ui/.
 - Update changed IPC contracts and every affected platform consumer atomically.
 - Redact subscription URLs and identifiers at output/write time across CLI, UI, logs and exports.
-- Review dependency changes for BSL 1.1 compatibility and update THIRD_PARTY_NOTICES or LICENSES/.
+- Review dependency changes for PolyForm Perimeter 1.0.1 compatibility and update THIRD_PARTY_NOTICES or LICENSES/.
   If notices truly do not change, explain with `Third-Party-Notices: unchanged (reason)`.
 - For non-obvious OS, network-stack, installer or lifecycle fixes, include a 1–2 line
   proposed entry for Specs TDD.md's Hidden Information Log in the PR.
