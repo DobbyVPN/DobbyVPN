@@ -109,7 +109,7 @@ public struct DobbyRootView: View {
     public var body: some View {
         GeometryReader { geometry in
             VStack(spacing: 0) {
-                VStack(spacing: pt(8)) {
+                VStack(spacing: controlsSpacing) {
                     subscriptionField
                     if !model.inventoryNotice.isEmpty {
                         Text(model.inventoryNotice)
@@ -140,11 +140,11 @@ public struct DobbyRootView: View {
                             Color.clear.preference(key: UploadLayoutSpaceKey.self, value: UploadLayoutSpace(tray: tray.size.height))
                         })
 #endif
-                        .padding(.top, pt(8))
+                        .padding(.top, controlsSpacing)
                 }
                 .padding(.horizontal, pt(12))
-                .padding(.top, pt(8))
-                .padding(.bottom, pt(8))
+                .padding(.top, controlsVerticalPadding)
+                .padding(.bottom, controlsVerticalPadding)
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("Connection controls")
                 // The controls, with the profile list up to its four rows, take
@@ -237,6 +237,36 @@ public struct DobbyRootView: View {
         let fourRows = 4 * max(rowHeight, pt(56)) + 5 * pt(8)
         return min(max(height - pt(180) - height / 4, pt(72)), fourRows)
     }
+
+    /// On a short landscape screen at accessibility text sizes the controls, the
+    /// log's 60-point floor and its footer cannot keep the default vertical gaps;
+    /// tighten the gaps and paddings before any child is pushed outside the window.
+#if os(iOS)
+    private var compactAccessibilityLayout: Bool {
+        verticalSizeClass == .compact && sizeCategory.isAccessibilityCategory
+    }
+
+    private var controlsSpacing: CGFloat {
+        compactAccessibilityLayout ? pt(4) : pt(8)
+    }
+
+    private var controlsVerticalPadding: CGFloat {
+        compactAccessibilityLayout ? pt(2) : pt(8)
+    }
+
+    private var logButtonsTopPadding: CGFloat {
+        compactAccessibilityLayout ? pt(2) : pt(8)
+    }
+
+    private var buildLineTopPadding: CGFloat {
+        compactAccessibilityLayout ? 0 : pt(5)
+    }
+#else
+    private let controlsSpacing = pt(8)
+    private let controlsVerticalPadding = pt(8)
+    private let logButtonsTopPadding = pt(8)
+    private let buildLineTopPadding = pt(5)
+#endif
 
     private func profileTrayLimit(_ height: CGFloat) -> CGFloat {
         let usualLimit = trayHeight(height)
@@ -487,7 +517,7 @@ public struct DobbyRootView: View {
                                id: "logs.upload", uploading: model.uploading, action: model.startLogsUpload)
             }
         }
-        .padding(.top, pt(8))
+        .padding(.top, logButtonsTopPadding)
         .padding(.horizontal, pt(12))
     }
 
@@ -497,10 +527,11 @@ public struct DobbyRootView: View {
             .dobbyFont(12)
             .foregroundColor(.muted)
             .multilineTextAlignment(.center)
-            .fixedSize(horizontal: false, vertical: true)
+            .lineLimit(1)
+            .minimumScaleFactor(0.5)
             .frame(maxWidth: .infinity)
             .padding(.horizontal, pt(8))
-            .padding(.top, pt(5))
+            .padding(.top, buildLineTopPadding)
 #if os(macOS)
             .padding(.bottom, pt(6))
 #endif
