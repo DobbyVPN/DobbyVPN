@@ -90,7 +90,7 @@ public final class NativeGoSession {
 
     public static native String startSelection(String sessionId, long expectedSequence, String mode, int index, String digest, boolean replaceCurrent);
 
-    public static native String stop(String sessionId, long generation);
+    public static native String stop(String sessionId, long generation, String activationId);
 
     static native String stopAndWait();
 

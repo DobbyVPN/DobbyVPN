@@ -313,7 +313,7 @@ private fun SubscriptionField(controller: SessionController) {
 
 @Composable
 private fun MainActions(controller: SessionController) {
-    if (controller.isProtectedFailure) {
+    if (controller.isProtectedFailure || controller.state.session.hasUnacknowledgedTerminalFailure) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             MainButton(controller, Modifier.weight(1f))
             StopButton(controller, Modifier.weight(0.5f))
@@ -583,7 +583,8 @@ private fun ConnectionRow(controller: SessionController, profile: ProfileData, d
     val title = controller.actionTitle(profile.index)
     ConnectionButton(
         name = profile.name,
-        details = listOfNotNull(protocolName(profile.protocol), status?.label),
+        details = listOfNotNull(protocolName(profile.protocol), status?.label,
+            controller.state.session.failure.takeIf { status == ProfileStatus.FAILED }),
         status = status,
         action = if (title == "Disconnect") "Connected" else if (status == ProfileStatus.CONNECTING || title == "Stop") "Connecting…" else title,
         enabled = title != "Disconnect" && controller.canAct(profile.index),
@@ -598,7 +599,8 @@ private fun OrphanRow(controller: SessionController, profile: ProfileData, modif
     val status = controller.orphanStatus()
     ConnectionButton(
         name = profile.name,
-        details = listOfNotNull(protocolName(profile.protocol), status?.label, "not in subscription"),
+        details = listOfNotNull(protocolName(profile.protocol), status?.label,
+            controller.state.session.failure.takeIf { status == ProfileStatus.FAILED }, "not in subscription"),
         status = status,
         action = if (controller.mainActionTitle == "Disconnect") "Connected" else controller.mainActionTitle,
         enabled = controller.mainActionTitle != "Disconnect" && controller.mainActionEnabled,
@@ -835,7 +837,8 @@ private fun ErrorDialog(controller: SessionController) {
     val noNetwork = !loadFailed && detail == controller.state.session.failure &&
         controller.state.session.failureCode == "NO_NETWORK"
     val protectedFailure = controller.isProtectedFailure
-    val showStop = controller.state.session.primaryAction == "STOP" && controller.state.session.vpnActive
+    val showStop = controller.state.session.primaryAction == "STOP" && controller.state.session.vpnActive ||
+        controller.state.session.hasUnacknowledgedTerminalFailure
     val close = { controller.dismissError(detail) }
     val status = controller.status
     Dialog(onDismissRequest = close) {

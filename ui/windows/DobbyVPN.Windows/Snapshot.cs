@@ -10,6 +10,7 @@ internal sealed class Snapshot : IJsonOnDeserialized
     [JsonRequired, JsonPropertyName("session_id")] public string SessionId { get; init; } = "";
     [JsonRequired, JsonPropertyName("sequence")] public long Sequence { get; init; }
     [JsonRequired, JsonPropertyName("generation")] public long Generation { get; init; }
+    [JsonPropertyName("activation_id")] public ulong? ActivationId { get; init; }
     [JsonRequired, JsonPropertyName("network_generation")] public ulong NetworkGeneration { get; init; }
     [JsonRequired, JsonPropertyName("vpn_active")] public bool VpnActive { get; init; }
     [JsonRequired, JsonPropertyName("can_retry")] public bool CanRetry { get; init; }
@@ -23,6 +24,8 @@ internal sealed class Snapshot : IJsonOnDeserialized
     [JsonPropertyName("source_error")] public string SourceError { get; init; } = "";
     [JsonPropertyName("active_profile")] public Profile? ActiveProfile { get; init; }
     [JsonPropertyName("last_failure")] public Failure? LastFailure { get; init; }
+    [JsonPropertyName("failure_acknowledged")] public bool FailureAcknowledged { get; init; }
+    [JsonPropertyName("failure_profile")] public Profile? FailureProfile { get; init; }
     [JsonRequired, JsonPropertyName("cleanup_complete")] public bool CleanupComplete { get; init; }
     [JsonRequired, JsonPropertyName("recovering")] public bool Recovering { get; init; }
     [JsonPropertyName("service_restore_pending")] public bool ServiceRestorePending { get; init; }
@@ -55,13 +58,40 @@ internal sealed class Snapshot : IJsonOnDeserialized
         static bool SameTarget(Selection? left, Selection? right) => left is null ? right is null
             : right is not null && left.Digest == right.Digest && left.Mode == right.Mode && left.Index == right.Index;
         if (latest.Sequence < Sequence || latest.SessionId != SessionId || latest.Digest != Digest ||
-            latest.Generation != Generation || latest.NetworkGeneration != NetworkGeneration ||
+            latest.Generation != Generation || latest.ActivationId != ActivationId || latest.NetworkGeneration != NetworkGeneration ||
             latest.VpnActive != VpnActive || latest.State != State || latest.PrimaryAction != PrimaryAction ||
             latest.ActiveDigest != ActiveDigest || latest.ActiveMode != ActiveMode || latest.ActiveIndex != ActiveIndex ||
             latest.CleanupComplete != CleanupComplete || latest.Recovering != Recovering ||
             !SameTarget(PendingTarget, latest.PendingTarget))
             throw new InvalidOperationException("Connection changed before Start. Refresh and try again.");
     }
+
+    internal bool HasUnacknowledgedTerminalFailure => Generation > 0 && LastFailure is not null &&
+        !FailureAcknowledged && CleanupComplete && !VpnActive && State is "IDLE" or "FAILED";
+
+    internal string? SessionStatus => Recovering ? "reconnecting" : State switch
+    {
+        "CONNECTED" => "connected",
+        "PROBING" or "PREPARING" => "connecting",
+        "STOPPING" => "stopping",
+        _ => LastFailure is not null && !FailureAcknowledged ? "failed" : null
+    };
+
+    internal string? ProfileStatus(int index)
+    {
+        if (ActiveDigest != Digest) return null;
+        var target = SessionStatus == "failed" ? FailureProfile ?? ActiveProfile : ActiveProfile;
+        var matches = target is not null ? target.Index == index : ActiveMode == "PROFILE_INDEX" && ActiveIndex == index;
+        return matches ? SessionStatus : null;
+    }
+
+    internal Profile? Orphan => ActiveDigest == Digest ? null
+        : SessionStatus == "failed" ? FailureProfile ?? ActiveProfile
+        : PrimaryAction == "STOP" && State != "FAILED" ? ActiveProfile : null;
+
+    internal object StopParameters() => ActivationId is { } activation && activation > 0
+        ? new { session_id = SessionId, generation = Generation, activation_id = activation }
+        : (object)new { session_id = SessionId, generation = Generation };
 
     private static readonly JsonSerializerOptions Options = new() { RespectNullableAnnotations = true };
 }

@@ -205,6 +205,8 @@ type SnapshotResult struct {
 	ActiveProfile       *ProfileSummary
 	LastFailure         FailureCode
 	LastFailureMessage  string
+	FailureAcknowledged bool
+	FailureProfile      *ProfileSummary
 	CleanupComplete     bool
 	Recovering          bool
 	PrimaryAction       string
@@ -377,6 +379,7 @@ type session struct {
 	vpnActive             bool
 	rollbackFirstStart    bool
 	stopRequested         bool
+	explicitStopRequested bool
 	startOriginGeneration uint64
 
 	id           string
@@ -398,6 +401,7 @@ type session struct {
 	active                     *ProfileSummary
 	lastFailure                FailureCode
 	lastFailureMessage         string
+	failureProfile             *ProfileSummary
 	startupFailure             *Error
 	cleanupDone                bool
 	cleanupFailed              bool
@@ -665,6 +669,7 @@ func (m *Manager) acceptConfigurationLocked(ctx context.Context, s *session, loa
 func resetConfiguredSessionLocked(s *session) {
 	if s.cleanupDone && !s.cleanupFailed && !s.recovering && s.pending == nil {
 		s.active, s.lastFailure, s.lastFailureMessage, s.state = nil, "", "", StateConfigured
+		s.explicitStopRequested, s.failureProfile = false, nil
 		if s.startupFailure != nil {
 			// Reported until the first Start; Configure must not hide it.
 			s.lastFailure, s.lastFailureMessage = s.startupFailure.Code, s.startupFailure.Message
@@ -803,6 +808,7 @@ func (m *Manager) start(requestCtx context.Context, sessionID string, expectedSe
 	}
 	s.acceptStartLocked(restoreEpoch)
 	s.activationID++
+	s.explicitStopRequested, s.failureProfile = false, nil
 	// On macOS the user can retry an unsuccessful first activation with
 	// ordinary internet restored. Retained and restored networks stay guarded.
 	_, rollback := m.protection.(FirstStartProtection)
@@ -881,6 +887,7 @@ func (m *Manager) retryLocked(requestCtx context.Context, s *session, target Sta
 		return StartResult{}, err
 	}
 	s.activationID++
+	s.explicitStopRequested, s.failureProfile = false, nil
 	s.switchOriginGeneration = 0
 	m.resetAutoRetryLocked(s)
 	// A user Retry starts a fresh record; the automatic retry below keeps the
@@ -929,6 +936,7 @@ func (m *Manager) replaceLocked(ctx context.Context, s *session, target StartTar
 		return StartResult{}, err
 	}
 	s.activationID++
+	s.explicitStopRequested, s.failureProfile = false, nil
 	m.resetAutoRetryLocked(s)
 	s.pending = &pendingStart{target: target, inventory: s.loaded}
 	s.switchOriginGeneration = s.generation
@@ -956,10 +964,9 @@ func (m *Manager) acknowledgeStoppedLocked(s *session, generation uint64) (StopR
 	// it must not turn a clean terminal state into a misleading stale-stop
 	// failure. Cleanup failures remain errors and still block restart.
 	if s.generation == generation && s.cleanupDone && !s.cleanupFailed && (s.state != StateConfigured || s.restorePrepared || s.retainedProtection) {
-		if s.recovering || s.recoveryOriginGeneration != 0 {
-			s.recovering, s.restartAfterCleanup, s.recoveryOriginGeneration = false, false, 0
-			m.appendLocked(s)
-		}
+		s.recovering, s.restartAfterCleanup, s.recoveryOriginGeneration = false, false, 0
+		s.state = StateIdle
+		m.appendLocked(s)
 		return StopResult{Generation: generation, Sequence: s.sequence}, nil
 	}
 	err := failure(FailureStaleGeneration, "generation is no longer active")
@@ -997,6 +1004,7 @@ func (m *Manager) stop(ctx context.Context, sessionID string, generation, activa
 	if stopGenerationInactive(s, generation) {
 		return StopResult{}, failure(FailureStaleGeneration, "generation is no longer active")
 	}
+	s.explicitStopRequested = true
 	log.StageMark("cancel", "stop-requested", s.attemptID, "")
 	s.restoreEpoch++
 	m.resetAutoRetryLocked(s)
@@ -1138,6 +1146,10 @@ func (m *Manager) prepareHealthRecoveryLocked(s *session, generation uint64, cau
 	healthFailure := fmt.Sprintf("connected health check failed: %v", cause)
 	if s.recovering && s.lastFailureMessage != "" {
 		healthFailure = s.lastFailureMessage + "; " + healthFailure
+	}
+	s.explicitStopRequested = false
+	if s.active != nil {
+		s.failureProfile = s.active
 	}
 	s.lastFailure = FailureRuntime
 	s.lastFailureMessage = healthFailure
@@ -1408,6 +1420,7 @@ func (m *Manager) advanceWithLease(s *session, generation uint64, state State, p
 		m.connectedForAutoRetryLocked(s)
 		s.rollbackFirstStart = false
 		s.lastFailure, s.lastFailureMessage = "", ""
+		s.explicitStopRequested, s.failureProfile = false, nil
 		s.recovering = false
 		s.recoveryOriginGeneration = 0
 	}
@@ -1448,6 +1461,10 @@ func (m *Manager) finish(s *session, generation uint64, cause error) {
 	s.attemptCtx, s.cancel = nil, nil
 	s.cleanupFailed = cleanupErr != nil || CodeOf(cause) == FailureCleanup
 	if s.cleanupFailed {
+		s.explicitStopRequested = false
+		if s.active != nil {
+			s.failureProfile = s.active
+		}
 		s.pending = nil
 		s.restartAfterCleanup, s.recovering = false, false
 		s.failureAfterCleanup, s.failureMessageAfterCleanup = "", ""
@@ -1525,6 +1542,10 @@ func (m *Manager) finishProtectedFailureLocked(s *session, cause error) {
 		code, message = s.failureAfterCleanup, s.failureMessageAfterCleanup
 	} else if s.recovering && s.lastFailureMessage != "" {
 		message = s.lastFailureMessage + "; automatic recovery failed: " + message
+	}
+	s.explicitStopRequested = false
+	if s.active != nil {
+		s.failureProfile = s.active
 	}
 	s.state, s.active, s.lastFailure, s.lastFailureMessage = StateFailed, nil, code, message
 	s.recovering, s.recoveryOriginGeneration = false, 0
@@ -1665,6 +1686,9 @@ func snapshotLocked(s *session) SnapshotResult {
 	if s.pending != nil {
 		pending = &Selection{Digest: s.pending.inventory.digest, Mode: s.pending.target.Mode, Index: s.pending.target.Index}
 	}
+	acknowledged := s.explicitStopRequested && s.cleanupDone && !s.cleanupFailed &&
+		!s.vpnActive && !s.retainedProtection && !s.protectionCleanupPending && s.protectionSetup == nil &&
+		(s.state == StateIdle || s.state == StateConfigured || s.state == StateFailed)
 	return SnapshotResult{
 		SessionID: s.id, Sequence: s.sequence, Generation: s.generation, ActivationID: s.activationID, State: s.state,
 		VPNActive: s.vpnActive, NetworkGeneration: s.networkGeneration, CanRetry: canRetry(s),
@@ -1673,6 +1697,7 @@ func snapshotLocked(s *session) SnapshotResult {
 		Profiles:      summaries(s.loaded.profiles),
 		ActiveProfile: cloneSummaryPtr(s.active), LastFailure: s.lastFailure,
 		LastFailureMessage: s.lastFailureMessage, CleanupComplete: s.cleanupDone,
+		FailureAcknowledged: acknowledged, FailureProfile: cloneSummaryPtr(s.failureProfile),
 		Recovering: s.recovering, PrimaryAction: primaryActionLocked(s),
 		ServiceRestorePending: s.serviceRestorePending, OfflineAcceptedAt: s.offlineAcceptedAt,
 		NextRetryAt: s.autoRetryAt, PublicIP: snapshotPublicIP(s),

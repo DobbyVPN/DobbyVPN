@@ -708,9 +708,16 @@ internal data class SessionData(
     val publicIPPresent: Boolean = false,
     val publicIPBefore: PublicIPMeasurement = PublicIPMeasurement(),
     val publicIPAfter: PublicIPMeasurement = PublicIPMeasurement(),
+    val activationId: ULong? = null,
+    val failureAcknowledged: Boolean = false,
+    val failureProfile: ProfileData? = null,
 ) {
     val protectedFailure: Boolean
         get() = state == "FAILED" && vpnActive && canRetry && primaryAction == "RETRY" && !cleanupComplete
+
+    val hasUnacknowledgedTerminalFailure: Boolean
+        get() = generation > 0 && failure.isNotEmpty() && !failureAcknowledged &&
+            cleanupComplete && !vpnActive && (state == "IDLE" || state == "FAILED")
 }
 
 private fun SessionData.permissionSnapshot(
@@ -1033,7 +1040,8 @@ internal class SessionController(
     val isProtectedFailure: Boolean get() = state.session.protectedFailure
     val retryActionEnabled: Boolean get() = isProtectedFailure && !state.busy && permissionTarget == null
     val stopActionEnabled: Boolean get() = !state.busy &&
-        (state.session.primaryAction == "STOP" || state.session.vpnActive && state.session.primaryAction == "RETRY")
+        (state.session.primaryAction == "STOP" || state.session.vpnActive && state.session.primaryAction == "RETRY" ||
+            state.session.hasUnacknowledgedTerminalFailure)
 
     fun actionTitle(index: Int? = null): String = if (isStopTarget(index)) {
         if (state.session.state == "CONNECTED" && state.session.pendingTarget == null) "Disconnect" else "Stop"
@@ -1082,15 +1090,20 @@ internal class SessionController(
 
     fun profileStatus(index: Int): ProfileStatus? {
         val session = state.session
-        val active = session.activeDigest == session.digest && (session.activeProfileIndex == index ||
-            session.activeProfileIndex < 0 && session.activeMode == "PROFILE_INDEX" && session.activeIndex == index)
-        return if (active) sessionStatus() else null
+        val status = sessionStatus()
+        val target = if (status == ProfileStatus.FAILED) session.failureProfile ?: session.activeProfile else session.activeProfile
+        val targetIndex = target?.index ?: session.activeProfileIndex
+        val active = session.activeDigest == session.digest && (targetIndex == index ||
+            targetIndex < 0 && session.activeMode == "PROFILE_INDEX" && session.activeIndex == index)
+        return if (active) status else null
     }
 
-    /** The connection still running from a subscription that has since been replaced. */
+    /** A running connection or unacknowledged failure from the previous subscription. */
     val orphanProfile: ProfileData? get() {
         val session = state.session
-        return session.activeProfile?.takeIf { connected && session.activeDigest != session.digest }
+        val failed = sessionStatus() == ProfileStatus.FAILED
+        val profile = if (failed) session.failureProfile ?: session.activeProfile else session.activeProfile
+        return profile?.takeIf { (connected || failed) && session.activeDigest != session.digest }
     }
 
     fun orphanStatus(): ProfileStatus? = sessionStatus()
@@ -1102,7 +1115,7 @@ internal class SessionController(
             session.state == "CONNECTED" -> ProfileStatus.CONNECTED
             session.state == "PROBING" || session.state == "PREPARING" -> ProfileStatus.CONNECTING
             session.state == "STOPPING" -> ProfileStatus.STOPPING
-            session.failure.isNotEmpty() -> ProfileStatus.FAILED
+            session.failure.isNotEmpty() && !session.failureAcknowledged -> ProfileStatus.FAILED
             else -> null
         }
     }
@@ -1191,16 +1204,17 @@ internal class SessionController(
         }
         // Read before cancelling: cancelling un-hides the session failure the user has not seen.
         val displayed = shownError(errors, dismissedErrors)
+        val current = state.session
         selectionAdmission.invalidate()
         cancelPreparation()
         permissionTarget = null
-        val current = latest
-        if (state.busy || (current.primaryAction != "STOP" && !current.vpnActive)) return
+        if (state.busy || (current.primaryAction != "STOP" && !current.vpnActive &&
+                !current.hasUnacknowledgedTerminalFailure)) return
         // Preserve closed errors and acknowledge only the displayed transport failure.
         if (!displayed.isNullOrEmpty() && displayed == state.session.failure) dismissError(displayed)
         state = state.copy(busy = true, error = "")
         worker.execute {
-            runCatching { NativeGoSession.stop(current.sessionId, current.generation) }
+            runCatching { NativeGoSession.stop(current.sessionId, current.generation, current.activationId?.takeIf { it > 0uL }?.toString()) }
                 .onSuccess { consumeSnapshotCommand(it, "Stop failed") }
                 .onFailure { report(it.message ?: "Stop failed", it) }
         }

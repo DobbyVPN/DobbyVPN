@@ -83,7 +83,7 @@ open class DobbyTileService : TileService() {
         val session = decodeSessionSnapshot(JSONObject(envelope), envelope)
         return TileSession(
             session.sessionId, session.sequence, session.generation, session.digest, session.state, session.primaryAction,
-            session.vpnActive, session.configured, session.canSwitch, session.recovering,
+            session.vpnActive, session.configured, session.canSwitch, session.recovering, session.activationId,
         )
     }
 
@@ -98,7 +98,7 @@ open class DobbyTileService : TileService() {
                     "action=$action state=${session.state} configured=${session.configured}")
                 when (action) {
                     // A refused Stop (the session changed meanwhile) needs nothing more: the tile redraws the state below.
-                    TileAction.STOP -> refused(NativeGoSession.stop(session.sessionId, session.generation))?.let {
+                    TileAction.STOP -> refused(NativeGoSession.stop(session.sessionId, session.generation, session.activationId?.takeIf { it > 0uL }?.toString()))?.let {
                         NativeVpnBridge.recordServiceDiagnostic(this, "tile.stop_refused", it)
                     }
                     TileAction.OPEN_APP -> main.post { openApp() }

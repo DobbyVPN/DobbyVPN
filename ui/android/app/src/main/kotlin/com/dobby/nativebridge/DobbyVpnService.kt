@@ -551,7 +551,7 @@ class DobbyVpnService : VpnService() {
                     session.sessionId, session.sequence, session.activeMode, session.activeIndex, session.activeDigest, false,
                 )
                 retry -> "retry skipped: state=${session.state} can_retry=${session.protectedFailure}"
-                else -> NativeGoSession.stop(session.sessionId, session.generation)
+                else -> NativeGoSession.stop(session.sessionId, session.generation, session.activationId?.takeIf { it > 0uL }?.toString())
             }
         }
         NativeVpnBridge.recordServiceDiagnostic(this, "vpn.service.notification_action",

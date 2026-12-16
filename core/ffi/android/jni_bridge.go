@@ -539,9 +539,14 @@ func Java_com_dobby_nativebridge_NativeGoSession_startSelection(
 
 //export Java_com_dobby_nativebridge_NativeGoSession_stop
 func Java_com_dobby_nativebridge_NativeGoSession_stop(
-	env *C.JNIEnv, _ C.jclass, session C.jstring, generation C.jlong,
+	env *C.JNIEnv, _ C.jclass, session C.jstring, generation C.jlong, activation C.jstring,
 ) C.jstring {
-	return jniResult(env, mobileSessions.Stop(jniString(env, session), int64(generation)))
+	id := jniString(env, session)
+	owner := jniString(env, activation)
+	if owner == "" {
+		return jniResult(env, mobileSessions.Stop(id, int64(generation)))
+	}
+	return jniResult(env, mobileSessions.StopActivation(id, int64(generation), owner))
 }
 
 //export Java_com_dobby_nativebridge_NativeGoSession_snapshot

@@ -15,6 +15,11 @@ DobbyVPN has native apps for Windows, macOS, Android and iOS. Linux uses the
 command-line interface. Desktop installations include a background VPN service
 and the `dobby-cli` command.
 
+A connection that fails by itself keeps its failed status and reason. Explicit
+Stop clears that profile row's failure status after cleanup, including when
+another client stops the session. The failure reason remains in error details
+and diagnostics; a new connection failure is shown again.
+
 ### Supported platforms
 
 | Platform | Minimum version | Architectures | Package |

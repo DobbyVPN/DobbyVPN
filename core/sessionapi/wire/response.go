@@ -73,6 +73,8 @@ type Snapshot struct {
 	Profiles            []Profile  `json:"profiles"`
 	ActiveProfile       *Profile   `json:"active_profile,omitempty"`
 	LastFailure         *Failure   `json:"last_failure,omitempty"`
+	FailureAcknowledged bool       `json:"failure_acknowledged,omitempty"`
+	FailureProfile      *Profile   `json:"failure_profile,omitempty"`
 	CleanupComplete     bool       `json:"cleanup_complete"`
 	Recovering          bool       `json:"recovering"`
 	PrimaryAction       string     `json:"primary_action"`
@@ -148,11 +150,13 @@ func SnapshotFrom(in sessionapi.SnapshotResult) Snapshot {
 		NetworkGeneration: in.NetworkGeneration, VPNActive: in.VPNActive, CanRetry: in.CanRetry,
 		State: string(in.State), Configured: in.Configured, LogsUploadAvailable: in.LogsUploadAvailable, Digest: in.Digest,
 		SourceKind: string(in.SourceKind), SourceURL: in.SourceURL, SourceError: in.SourceError,
-		Profiles:        profilesDTO(in.Profiles),
-		ActiveProfile:   profileResultPtr(in.ActiveProfile),
-		CleanupComplete: in.CleanupComplete,
-		Recovering:      in.Recovering,
-		PrimaryAction:   in.PrimaryAction,
+		Profiles:            profilesDTO(in.Profiles),
+		ActiveProfile:       profileResultPtr(in.ActiveProfile),
+		FailureAcknowledged: in.FailureAcknowledged,
+		FailureProfile:      profileResultPtr(in.FailureProfile),
+		CleanupComplete:     in.CleanupComplete,
+		Recovering:          in.Recovering,
+		PrimaryAction:       in.PrimaryAction,
 
 		ServiceRestorePending: in.ServiceRestorePending, OfflineAcceptedAt: in.OfflineAcceptedAt,
 	}

@@ -29,12 +29,12 @@ private fun JSONObject.optionalText(name: String): String = if (has(name)) field
 
 private fun JSONObject.profile() = ProfileData(index(), field("description"), field("protocol"))
 
-// Android JSONObject converts unsigned integers above Long.MAX_VALUE to Double.
-// Read that unusual value from its original JSON token to preserve the generation fence.
-private fun networkGeneration(snapshot: JSONObject, envelope: String): ULong {
-    if (snapshot.get("network_generation") !is Double) {
-        return snapshot.integer("network_generation").takeIf { it >= 0 }?.toULong()
-            ?: throw JSONException("Invalid network_generation")
+// JSONObject converts unsigned integers above Long.MAX_VALUE to Double.
+// Recover the original integer token rather than narrowing an ownership fence.
+private fun unsignedInteger(snapshot: JSONObject, envelope: String, name: String): ULong {
+    if (snapshot.get(name) !is Double) {
+        return snapshot.integer(name).takeIf { it >= 0 }?.toULong()
+            ?: throw JSONException("Invalid $name")
     }
     JsonReader(StringReader(envelope)).use { reader ->
         reader.beginObject()
@@ -45,15 +45,15 @@ private fun networkGeneration(snapshot: JSONObject, envelope: String): ULong {
             }
             reader.beginObject()
             while (reader.hasNext()) {
-                if (reader.nextName() == "network_generation" && reader.peek() == JsonToken.NUMBER) {
-                    return reader.nextString().toULongOrNull() ?: throw JSONException("Invalid network_generation")
+                if (reader.nextName() == name && reader.peek() == JsonToken.NUMBER) {
+                    return reader.nextString().toULongOrNull() ?: throw JSONException("Invalid $name")
                 }
                 reader.skipValue()
             }
             reader.endObject()
         }
     }
-    throw JSONException("Missing network_generation")
+    throw JSONException("Missing $name")
 }
 
 internal fun decodeSessionSnapshot(response: JSONObject, envelope: String): SessionData {
@@ -74,7 +74,10 @@ internal fun decodeSessionSnapshot(response: JSONObject, envelope: String): Sess
         sessionId = snapshot.field("session_id"),
         sequence = snapshot.integer("sequence").also { require(it >= 0) },
         generation = snapshot.integer("generation").also { require(it >= 0) },
-        networkGeneration = networkGeneration(snapshot, envelope),
+        networkGeneration = unsignedInteger(snapshot, envelope, "network_generation"),
+        activationId = if (snapshot.isNull("activation_id")) null else unsignedInteger(snapshot, envelope, "activation_id"),
+        failureAcknowledged = if (snapshot.has("failure_acknowledged")) snapshot.field("failure_acknowledged") else false,
+        failureProfile = snapshot.optionalObject("failure_profile")?.profile(),
         state = snapshot.field("state"),
         primaryAction = snapshot.field("primary_action"),
         vpnActive = snapshot.field("vpn_active"),

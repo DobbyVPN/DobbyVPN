@@ -339,11 +339,11 @@ public struct DobbyRootView: View {
 
     @ViewBuilder
     private var mainButton: some View {
-        // While macOS waits for System Settings approval, Stop stays next to the main button.
-        if approval.pending || model.snapshot.vpnActive && model.snapshot.state == "FAILED" && model.snapshot.canRetry {
-            // Retry and Stop share one row, 2:1 as Android's weights 1 and 0.5. A hidden
-            // copy of the Retry title sets the row height, so larger text grows the row;
-            // both titles stay on one line, so the copy's width does not change the height.
+        // Approval, protected Retry, and a cleaned failure keep Stop beside the primary action.
+        if approval.pending || model.snapshot.vpnActive && model.snapshot.state == "FAILED" && model.snapshot.canRetry ||
+            model.hasUnacknowledgedTerminalFailure {
+            // The primary action and Stop share one row, 2:1 as Android's weights 1 and 0.5.
+            // A hidden title sets the row height while both buttons stay on one line.
             Text(mainTitle)
                 .dobbyFont(20, .semibold)
                 .lineLimit(1)
