@@ -669,7 +669,7 @@ func cleanupStopError(ctx context.Context, client controljson.Client, sessionID 
 
 func cleanupFailure(snapshot *wire.Snapshot) error {
 	if snapshot.LastFailure != nil && snapshot.LastFailure.Code == string(sessionapi.FailureCleanup) &&
-		!(snapshot.CleanupComplete && snapshot.FailureAcknowledged) {
+		(!snapshot.CleanupComplete || !snapshot.FailureAcknowledged) {
 		return failureError(snapshot.LastFailure)
 	}
 	return nil

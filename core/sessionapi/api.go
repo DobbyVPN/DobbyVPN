@@ -1029,17 +1029,7 @@ func (m *Manager) StopActivationForCleanup(ctx context.Context, sessionID string
 	return m.stop(ctx, sessionID, generation, activationID, false)
 }
 
-func (m *Manager) stop(ctx context.Context, sessionID string, generation, activationID uint64, acknowledgeFailure bool) (result StopResult, err error) {
-	s, err := m.get(sessionID)
-	if err != nil {
-		return StopResult{}, err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	generation, pendingRestore, err := resolveStopGenerationLocked(s, generation, activationID)
-	if err != nil {
-		return StopResult{}, err
-	}
+func (m *Manager) beginStopLocked(ctx context.Context, s *session, acknowledgeFailure bool) error {
 	if acknowledgeFailure {
 		s.explicitStopRequested = true
 	}
@@ -1052,7 +1042,21 @@ func (m *Manager) stop(ctx context.Context, sessionID string, generation, activa
 	s.configureRequest++
 	// A persistence failure is reported, but cannot prevent the requested
 	// release of app-owned protection. OS teardown does not call this path.
-	persistErr := m.stopActivationLocked(ctx)
+	return m.stopActivationLocked(ctx)
+}
+
+func (m *Manager) stop(ctx context.Context, sessionID string, generation, activationID uint64, acknowledgeFailure bool) (result StopResult, err error) {
+	s, err := m.get(sessionID)
+	if err != nil {
+		return StopResult{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	generation, pendingRestore, err := resolveStopGenerationLocked(s, generation, activationID)
+	if err != nil {
+		return StopResult{}, err
+	}
+	persistErr := m.beginStopLocked(ctx, s, acknowledgeFailure)
 	if pendingRestore && s.cleanupDone && !s.vpnActive {
 		m.appendLocked(s)
 		return StopResult{Generation: generation, Sequence: s.sequence}, persistErr
