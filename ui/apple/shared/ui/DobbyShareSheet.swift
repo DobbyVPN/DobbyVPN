@@ -329,6 +329,64 @@ final class DobbyLogTextView: UITextView, UIGestureRecognizerDelegate {
         isRestoringReadingPosition = false
         readingPositionRestoreCount += 1
     }
+
+    private func hasMatchingLogTextAttributes(_ attributed: NSAttributedString) -> Bool {
+        guard attributed.string == textStorage.string,
+              attributed.length == textStorage.length else { return false }
+        let full = NSRange(location: 0, length: attributed.length)
+        let originalFontKey = NSAttributedString.Key("NSOriginalFont")
+        var index = 0
+        while index < full.length {
+            var attributedRange = NSRange()
+            var storageRange = NSRange()
+            let left = attributed.attributes(
+                at: index, longestEffectiveRange: &attributedRange, in: full
+            )
+            let right = textStorage.attributes(
+                at: index, longestEffectiveRange: &storageRange, in: full
+            )
+            guard let leftFont = (left[originalFontKey] as? UIFont) ?? (left[.font] as? UIFont),
+                  let rightFont = (right[originalFontKey] as? UIFont) ?? (right[.font] as? UIFont),
+                  let leftColor = left[.foregroundColor] as? UIColor,
+                  let rightColor = right[.foregroundColor] as? UIColor,
+                  let leftStyle = left[.paragraphStyle] as? NSParagraphStyle,
+                  let rightStyle = right[.paragraphStyle] as? NSParagraphStyle,
+                  leftColor.isEqual(rightColor),
+                  leftFont.pointSize == rightFont.pointSize,
+                  leftFont.fontName == rightFont.fontName,
+                  leftFont.fontDescriptor.symbolicTraits == rightFont.fontDescriptor.symbolicTraits,
+                  leftStyle.lineSpacing == rightStyle.lineSpacing,
+                  leftStyle.firstLineHeadIndent == rightStyle.firstLineHeadIndent,
+                  (left[logHighlightKey] as? DobbyLogHighlight) ==
+                      (right[logHighlightKey] as? DobbyLogHighlight),
+                  (left[logRecordIDKey] as? String) == (right[logRecordIDKey] as? String)
+            else { return false }
+            index = min(NSMaxRange(attributedRange), NSMaxRange(storageRange))
+        }
+        return true
+    }
+
+    func refreshLogTextAttributes(_ attributed: NSAttributedString) {
+        guard attributed.string == textStorage.string,
+              !hasMatchingLogTextAttributes(attributed) else { return }
+        let selection = selectedRange
+        let restoresBefore = readingPositionRestoreCount
+        if preservesReadingPosition && anchorRecordID == nil {
+            captureReadingPosition()
+        }
+        textStorage.setAttributedString(attributed)
+        setNeedsDisplay()
+        setNeedsLayout()
+        if NSMaxRange(selection) <= textStorage.length {
+            selectedRange = selection
+        }
+        guard preservesReadingPosition else { return }
+        layoutManager.ensureLayout(for: textContainer)
+        layoutIfNeeded()
+        if readingPositionRestoreCount == restoresBefore {
+            restoreReadingPosition()
+        }
+    }
 }
 
 struct DobbyLogView: UIViewRepresentable {
@@ -358,7 +416,10 @@ struct DobbyLogView: UIViewRepresentable {
     }
 
     func updateUIView(_ view: UITextView, context: Context) {
-        let coordinator = context.coordinator
+        updateLogContent(view, coordinator: context.coordinator)
+    }
+
+    func updateLogContent(_ view: UITextView, coordinator: Coordinator) {
         if let logView = view as? DobbyLogTextView {
             logView.onShowMenu = onShowMenu
             logView.onClear = onClear
@@ -378,7 +439,10 @@ struct DobbyLogView: UIViewRepresentable {
             logView.updateFollowingAccessibilityHint(isFollowing: coordinator.followingState.isFollowing)
         }
         let restoreCountBeforeLayout = (view as? DobbyLogTextView)?.readingPositionRestoreCount
-        let attributed = logText(coordinator.displayedEntries)
+        var attributed: NSAttributedString!
+        view.traitCollection.performAsCurrent {
+            attributed = logText(coordinator.displayedEntries)
+        }
         let text = attributed.string
         coordinator.updating = true
         let offset = view.contentOffset
@@ -387,6 +451,8 @@ struct DobbyLogView: UIViewRepresentable {
             view.attributedText = attributed
             view.selectedRange = NSRange(location: min(selection.location, view.textStorage.length), length: 0)
             if NSMaxRange(selection) <= view.textStorage.length { view.selectedRange = selection }
+        } else if let logView = view as? DobbyLogTextView {
+            logView.refreshLogTextAttributes(attributed)
         }
         view.layoutIfNeeded()
         if let logView = view as? DobbyLogTextView {
@@ -459,7 +525,10 @@ struct DobbyLogView: UIViewRepresentable {
 
         private func displayLatestEntries(in logView: DobbyLogTextView) {
             displayedEntries = latestEntries
-            let attributed = logText(displayedEntries)
+            var attributed: NSAttributedString!
+            logView.traitCollection.performAsCurrent {
+                attributed = logText(self.displayedEntries)
+            }
             let selection = logView.selectedRange
             updating = true
             if logView.text != attributed.string {
@@ -470,6 +539,8 @@ struct DobbyLogView: UIViewRepresentable {
                 if NSMaxRange(selection) <= logView.textStorage.length {
                     logView.selectedRange = selection
                 }
+            } else {
+                logView.refreshLogTextAttributes(attributed)
             }
             logView.layoutIfNeeded()
             _ = effectiveContentHeight(for: logView)
@@ -843,10 +914,16 @@ enum DobbyPalette {
 
 #if os(iOS)
 var logFont: UIFont {
-    UIFontMetrics(forTextStyle: .caption1).scaledFont(for: .monospacedSystemFont(ofSize: 11.5, weight: .regular))
+    UIFontMetrics(forTextStyle: .caption1).scaledFont(
+        for: .monospacedSystemFont(ofSize: 11.5, weight: .regular),
+        compatibleWith: UITraitCollection.current
+    )
 }
 private var boldLogFont: UIFont {
-    UIFontMetrics(forTextStyle: .caption1).scaledFont(for: .monospacedSystemFont(ofSize: 11.5, weight: .bold))
+    UIFontMetrics(forTextStyle: .caption1).scaledFont(
+        for: .monospacedSystemFont(ofSize: 11.5, weight: .bold),
+        compatibleWith: UITraitCollection.current
+    )
 }
 #elseif os(macOS)
 let logFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)

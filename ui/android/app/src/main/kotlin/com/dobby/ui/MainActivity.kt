@@ -2106,6 +2106,7 @@ internal class LiveLogView(context: android.content.Context) : android.widget.Sc
         rendered = entries
         val text = android.text.SpannableStringBuilder()
         val muted = Muted.toArgb()
+        val highlightRanges = IntArray(entries.size * 2) { -1 }
         entries.forEachIndexed { index, entry ->
             // Separate records without allocating an empty line after the last.
             if (index > 0) text.append("\n")
@@ -2123,25 +2124,37 @@ internal class LiveLogView(context: android.content.Context) : android.widget.Sc
             }?.let { text.setSpan(it, start, text.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE) }
             val highlight = entry.highlight ?: logHighlightForLevel(entry.level)
             if (highlight != LogHighlight.NEUTRAL && entry.message.isNotEmpty()) {
-                val label = when (highlight) {
-                    LogHighlight.CONNECTED -> "Connected"
-                    LogHighlight.WARNING -> "Warning"
-                    LogHighlight.ERROR -> "Error"
-                    LogHighlight.NEUTRAL -> ""
-                }
-                val color = when (highlight) {
-                    LogHighlight.CONNECTED -> LogConnected.toArgb()
-                    LogHighlight.WARNING -> LogWarning.toArgb()
-                    LogHighlight.ERROR -> LogError.toArgb()
-                    LogHighlight.NEUTRAL -> Muted.toArgb()
-                }
                 val firstNewline = entry.message.indexOf('\n')
-                val paragraphEnd = if (firstNewline >= 0) start + firstNewline + 1 else text.length
-                text.setSpan(
-                    LogHighlightSpan(highlight, label, color, content),
-                    recordStart, paragraphEnd, android.text.Spanned.SPAN_PARAGRAPH,
-                )
+                highlightRanges[index * 2] = recordStart
+                highlightRanges[index * 2 + 1] = when {
+                    firstNewline >= 0 -> start + firstNewline + 1
+                    index < entries.lastIndex -> text.length + 1
+                    else -> text.length
+                }
             }
+        }
+        // Paragraph spans ending at a growing builder's end expand over later
+        // appends, so apply them only after every record's text is complete.
+        entries.forEachIndexed { index, entry ->
+            val recordStart = highlightRanges[index * 2]
+            if (recordStart < 0) return@forEachIndexed
+            val highlight = entry.highlight ?: logHighlightForLevel(entry.level)
+            val label = when (highlight) {
+                LogHighlight.CONNECTED -> "Connected"
+                LogHighlight.WARNING -> "Warning"
+                LogHighlight.ERROR -> "Error"
+                LogHighlight.NEUTRAL -> ""
+            }
+            val color = when (highlight) {
+                LogHighlight.CONNECTED -> LogConnected.toArgb()
+                LogHighlight.WARNING -> LogWarning.toArgb()
+                LogHighlight.ERROR -> LogError.toArgb()
+                LogHighlight.NEUTRAL -> Muted.toArgb()
+            }
+            text.setSpan(
+                LogHighlightSpan(highlight, label, color, content),
+                recordStart, highlightRanges[index * 2 + 1], android.text.Spanned.SPAN_PARAGRAPH,
+            )
         }
         val offset = restoredScrollY ?: scrollY
         restoredScrollY = null
