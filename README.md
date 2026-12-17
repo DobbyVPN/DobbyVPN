@@ -400,13 +400,12 @@ always emit one final JSON result; failed or canceled Start cleanup cannot
 stop a newer activation.
 
 On macOS, Start exits with code 6 and a `PENDING_APPROVAL` JSON failure when
-setup is waiting for system-extension approval or initial content-filter
-authorization. The message names the permission to approve. The accepted
-connection remains pending: approve the macOS prompt, then use `dobby-cli snapshot`
-to check its progress, or `dobby-cli stop` to cancel. Snapshot includes optional
-`pending_approval` data with `kind` set to `system_extension` or `content_filter`;
-the field disappears when that setup operation ends. Initial filter setup
-indicates an outstanding authorization operation, not proof that a prompt is visible.
+setup needs system-extension approval or initial content-filter authorization.
+The message names the permission to approve. The accepted connection remains
+pending: approve the requested permission in macOS, then use `dobby-cli snapshot`
+to check progress, or `dobby-cli stop` to cancel. See the
+[macOS approval lifecycle](https://github.com/DobbyVPN/Specs/blob/main/subsystems/architecture.md#native-networking)
+for setup and cancellation ownership.
 
 `dobby-cli` exits with one of these codes, so scripts can tell the cases apart:
 
