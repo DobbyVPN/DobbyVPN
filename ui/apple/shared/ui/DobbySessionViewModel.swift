@@ -42,6 +42,24 @@ struct DobbySourceReceipt {
     let typed: Bool
 }
 
+struct DobbySourceLoadFailure: Sendable {
+    let revision: Int
+    let sessionID: String
+    let sequence: Int64
+    let configured: Bool
+    let sourceURL: String
+    let digest: String
+
+    init(revision: Int, snapshot: DobbySessionSnapshot) {
+        self.revision = revision
+        sessionID = snapshot.sessionID
+        sequence = snapshot.sequence
+        configured = snapshot.configured
+        sourceURL = snapshot.sourceURL
+        digest = snapshot.digest
+    }
+}
+
 public enum DobbyProfileStatus: String {
     case connecting, connected, reconnecting, stopping, failed
 }
@@ -112,6 +130,8 @@ public final class DobbySessionViewModel: ObservableObject {
     var feedbackRecovery: (any DobbySessionScheduledWork)?
     var acceptedSequence: Int64 = 0
     var pendingSourceReceipt: DobbySourceReceipt?
+    var sourceLoadFailure: DobbySourceLoadFailure?
+    var lastInventoryReadinessObservation: DobbyInventoryReadinessObservation?
 
     public let client: DobbySessionClient
     let worker = DispatchQueue(label: "com.dobbyvpn.native-ui.session")
@@ -285,19 +305,25 @@ public final class DobbySessionViewModel: ObservableObject {
         let client = client
         loadWorker.async { [weak self, client] in
             var configuredSessionID = ownerSessionID
+            var dispatchedFailureOwner: DobbySourceLoadFailure?
             let result = Result { () -> Int64? in
-                let current = try DobbyResponse.result(from: client.call("Snapshot", parameters: ["session_id": ""]), as: DobbySessionSnapshot.self)
+                let current = try DobbyResponse.result(
+                    from: client.call("Snapshot", parameters: ["session_id": ""]),
+                    as: DobbySessionSnapshot.self
+                )
                 configuredSessionID = current.sessionID
                 if let automaticOwner, current.sessionID != automaticOwner || current.serviceRestorePending || current.configured {
                     // Recheck the live owner before loading its saved source. Configure supersedes its restore.
                     return nil
                 }
+                dispatchedFailureOwner = DobbySourceLoadFailure(revision: revision, snapshot: current)
                 let response = client.call("Configure", parameters: [
                     "session_id": current.sessionID, "expected_sequence": current.sequence, "source": source,
                 ])
                 return try DobbyResponse.result(from: response, as: ConfigurationReceipt.self).sequence
             }
             let completedSessionID = configuredSessionID
+            let completedFailureOwner = dispatchedFailureOwner
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.loadInFlight = false
@@ -326,7 +352,13 @@ public final class DobbySessionViewModel: ObservableObject {
                         let owner = self.snapshot.configured && !sameSource && !accepted.isEmpty
                             ? " Showing profiles from the previously accepted subscription." : ""
                         let detail = DobbyDiagnosticRedaction.redact(failure.localizedDescription)
-                        self.rejectSource("Could not load the subscription link: \(detail).\(owner)", inline: typed)
+                        self.rejectSource("Could not load the subscription link: \(detail).\(owner)",
+                                          inline: typed, owner: completedFailureOwner)
+                        if self.sourceLoadFailureIsSuperseded(by: self.snapshot) {
+                            self.acceptedSequence = self.snapshot.sequence
+                            self.markSourceAccepted(self.snapshot.sourceURL)
+                            self.pruneClosedFailures()
+                        }
                     }
                 } else if revision == self.loadRevision {
                     switch result {
@@ -349,6 +381,7 @@ public final class DobbySessionViewModel: ObservableObject {
                     }
                 }
                 self.recoverSourceFeedbackAfterAdoption()
+                self.recordInventoryReadiness()
                 if self.snapshotInFlight {
                     self.snapshotRefreshPending = true
                 } else {
