@@ -55,7 +55,15 @@ extension DobbySessionViewModel {
 
     func clearSubscriptionNotice() {
         cancelSubscriptionExpiry()
+        subscriptionPreflightNoticeSnapshot = nil
         logEventQueue?.removeSubscription()
+    }
+
+    func keepsSubscriptionPreflightNotice(for value: DobbySessionSnapshot) -> Bool {
+        guard sourceIsDirty, let rejected = subscriptionPreflightNoticeSnapshot else { return false }
+        // Polls still carry the service's inventory while the editor displays the previous profiles.
+        return value.sameRefreshOwner(as: rejected) && value.configured &&
+            value.sourceURL.utf8.elementsEqual(rejected.sourceURL.utf8) && value.digest == rejected.digest
     }
 
     private var subscriptionURL: String { sourceText.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -131,7 +139,12 @@ extension DobbySessionViewModel {
                     self.endSubscriptionRefresh()
                     return
                 }
-                guard current.sameRefreshOwner(as: owner), current.sameInventory(as: owner) else {
+                let sameOwner = current.sameRefreshOwner(as: owner)
+                guard sameOwner, current.sameInventory(as: owner) else {
+                    if sameOwner, !refresh, self.sourceIsDirty, current.configured,
+                       current.sourceURL.utf8.elementsEqual(source.utf8) {
+                        self.showSubscriptionNotice(unconfirmedSubscriptionNotice, failed: true, preflight: current)
+                    }
                     self.endSubscriptionRefresh()
                     self.refreshSnapshot(retryingVPNSetup: false, subscriptionRefresh: true)
                     return
@@ -319,8 +332,9 @@ extension DobbySessionViewModel {
         return code != "PLATFORM_FAILED" && code != "RESPONSE_UNCONFIRMED"
     }
 
-    func showSubscriptionNotice(_ message: String, failed: Bool) {
+    func showSubscriptionNotice(_ message: String, failed: Bool, preflight: DobbySessionSnapshot? = nil) {
         cancelSubscriptionExpiry()
+        subscriptionPreflightNoticeSnapshot = preflight
         logEventQueue?.showSubscription(message, failed: failed)
         let dismissal: DobbyNoticeDismissal = failed ? .manual : .success
         if let id = subscriptionNotice?.id, let delay = dismissal.delayNanoseconds {

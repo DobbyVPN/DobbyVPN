@@ -227,8 +227,8 @@ extension DobbySessionViewModel {
 
     private func applyDisplayedInventory(_ value: DobbySessionSnapshot, sameSession: Bool) {
         let confirmation = self.reconcileSubscriptionConfirmation(value)
-        if confirmation?.keepNotice != true &&
-            (!sameSession || value.sourceURL != self.snapshot.sourceURL || value.digest != self.snapshot.digest) {
+        if confirmation?.keepNotice != true, !self.keepsSubscriptionPreflightNotice(for: value),
+           (!sameSession || value.sourceURL != self.snapshot.sourceURL || value.digest != self.snapshot.digest) {
             self.clearSubscriptionNotice()
         }
         var displayedValue = value

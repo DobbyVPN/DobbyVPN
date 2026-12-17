@@ -83,6 +83,7 @@ public final class DobbySessionViewModel: ObservableObject {
     var announcedSubscriptionID: UUID?
     let noticeScheduler: any DobbySessionDebounceScheduling
     var subscriptionExpiry: (any DobbySessionScheduledWork)?
+    var subscriptionPreflightNoticeSnapshot: DobbySessionSnapshot?
     var announcedUploadReference = ""
     private var uploadTask: Task<Void, Never>?
     private static var cleanedUploadDirectories = false
