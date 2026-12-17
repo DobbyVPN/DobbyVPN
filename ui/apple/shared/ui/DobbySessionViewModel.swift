@@ -274,29 +274,32 @@ public final class DobbySessionViewModel: ObservableObject {
         let ownerSessionID = snapshot.sessionID
         let client = client
         loadWorker.async { [weak self, client] in
-            let result = Result { () -> (sessionID: String, sequence: Int64?) in
+            var configuredSessionID = ownerSessionID
+            let result = Result { () -> Int64? in
                 let current = try DobbyResponse.result(from: client.call("Snapshot", parameters: ["session_id": ""]), as: DobbySessionSnapshot.self)
+                configuredSessionID = current.sessionID
                 if let automaticOwner, current.sessionID != automaticOwner || current.serviceRestorePending || current.configured {
                     // Recheck the live owner before loading its saved source. Configure supersedes its restore.
-                    return (current.sessionID, nil)
+                    return nil
                 }
                 let response = client.call("Configure", parameters: [
                     "session_id": current.sessionID, "expected_sequence": current.sequence, "source": source,
                 ])
-                return (current.sessionID, try DobbyResponse.result(from: response, as: ConfigurationReceipt.self).sequence)
+                return try DobbyResponse.result(from: response, as: ConfigurationReceipt.self).sequence
             }
+            let completedSessionID = configuredSessionID
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.loadInFlight = false
                 self.loading = false
-                let configuredSessionID = (try? result.get())?.sessionID
+                // Preflight may have adopted a replacement before the main-thread poll.
                 if revision == self.loadRevision &&
-                    (ownerSessionID == self.snapshot.sessionID || configuredSessionID == self.snapshot.sessionID) {
+                    (ownerSessionID == self.snapshot.sessionID || completedSessionID == self.snapshot.sessionID) {
                     switch result {
-                    case let .success((_, sequence?)):
+                    case let .success(sequence?):
                         self.acceptedSequence = sequence
                         self.markSourceAccepted(source)
-                    case .success((_, nil)):
+                    case .success(nil):
                         self.sourceIsDirty = false
                     case let .failure(failure) where automaticOwner != nil && self.isOfflineSnapshotFailure(failure):
                         self.sourceIsDirty = false

@@ -1395,6 +1395,7 @@ public sealed partial class MainWindow : Window
     {
         if (_lifetime.IsClosing) return;
         var source = request.Source;
+        string? configureSession = null;
         _diagnostics.RecordInfo(
             "subscription.load-started",
             "Started a subscription load",
@@ -1441,6 +1442,7 @@ public sealed partial class MainWindow : Window
                     session_id = current.SessionId,
                     expected_sequence = current.Sequence
                 });
+            configureSession = current.SessionId;
             var configured = await _control.CallAsync<JsonElement>("Configure", new { session_id = current.SessionId, expected_sequence = current.Sequence, source }, cancellationToken);
             if (_lifetime.IsClosing) return;
             if (_subscriptionLoad.MarkAccepted(request))
@@ -1479,6 +1481,12 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception error) when (!_lifetime.IsClosing)
         {
+            // Adopt any replacement session before deciding who owns this failure.
+            // A Configure submitted to that very session remains current even if the
+            // polling snapshot invalidated the old session's feedback while it ran.
+            if (configureSession is not null && configureSession != _snapshot?.SessionId)
+                await RefreshSnapshotAsync(cancellationToken);
+            _subscriptionLoad.AdoptRequestFeedback(request, configureSession, _snapshot?.SessionId);
             _diagnostics.RecordInfo(
                 "subscription.load-failed",
                 "A subscription load failed",

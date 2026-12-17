@@ -23,7 +23,7 @@ internal sealed class SubscriptionLoadState
 
     internal sealed record Request(long Revision, string Source, SubscriptionInputKind Kind)
     {
-        internal long FeedbackRevision { get; init; }
+        internal long FeedbackRevision { get; set; }
     }
 
     internal sealed record EditResult(long Revision, bool DuplicateSuppressed, bool DroppedQueued);
@@ -37,6 +37,7 @@ internal sealed class SubscriptionLoadState
     private string? _latestEditorSource;
     private string? _acceptedSource;
     private TimeSpan? _feedbackDeadline;
+    private long _lastEditFeedbackRevision;
     internal long FeedbackRevision { get; private set; }
     internal bool ReplacementRejected { get; private set; }
     internal bool CanUseAcceptedInventory => !IsLoading && (!SourceDirty || ReplacementRejected);
@@ -44,6 +45,7 @@ internal sealed class SubscriptionLoadState
     internal long ClearFeedbackForEdit(TimeSpan now)
     {
         FeedbackRevision++;
+        _lastEditFeedbackRevision = FeedbackRevision;
         ReplacementRejected = false;
         _feedbackDeadline = now + TimeSpan.FromMilliseconds(DebounceMilliseconds);
         return FeedbackRevision;
@@ -61,6 +63,17 @@ internal sealed class SubscriptionLoadState
         if (!ReferenceEquals(_inFlight, request) || !IsCurrent(request) ||
             feedbackRevision != FeedbackRevision || request.FeedbackRevision != feedbackRevision) return false;
         ReplacementRejected = true;
+        return true;
+    }
+
+    // A preflight may already target the replacement backend before polling adopts
+    // it. Only session invalidations, never later editor changes, may transfer ownership.
+    internal bool AdoptRequestFeedback(Request request, string? targetSession, string? adoptedSession)
+    {
+        if (!ReferenceEquals(_inFlight, request) || !IsCurrent(request) ||
+            string.IsNullOrEmpty(targetSession) || targetSession != adoptedSession ||
+            request.FeedbackRevision < _lastEditFeedbackRevision) return false;
+        request.FeedbackRevision = FeedbackRevision;
         return true;
     }
 
