@@ -274,27 +274,29 @@ public final class DobbySessionViewModel: ObservableObject {
         let ownerSessionID = snapshot.sessionID
         let client = client
         loadWorker.async { [weak self, client] in
-            let result = Result { () -> Int64? in
+            let result = Result { () -> (sessionID: String, sequence: Int64?) in
                 let current = try DobbyResponse.result(from: client.call("Snapshot", parameters: ["session_id": ""]), as: DobbySessionSnapshot.self)
                 if let automaticOwner, current.sessionID != automaticOwner || current.serviceRestorePending || current.configured {
                     // Recheck the live owner before loading its saved source. Configure supersedes its restore.
-                    return nil
+                    return (current.sessionID, nil)
                 }
                 let response = client.call("Configure", parameters: [
                     "session_id": current.sessionID, "expected_sequence": current.sequence, "source": source,
                 ])
-                return try DobbyResponse.result(from: response, as: ConfigurationReceipt.self).sequence
+                return (current.sessionID, try DobbyResponse.result(from: response, as: ConfigurationReceipt.self).sequence)
             }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.loadInFlight = false
                 self.loading = false
-                if revision == self.loadRevision && ownerSessionID == self.snapshot.sessionID {
+                let configuredSessionID = (try? result.get())?.sessionID
+                if revision == self.loadRevision &&
+                    (ownerSessionID == self.snapshot.sessionID || configuredSessionID == self.snapshot.sessionID) {
                     switch result {
-                    case let .success(sequence?):
+                    case let .success((_, sequence?)):
                         self.acceptedSequence = sequence
                         self.markSourceAccepted(source)
-                    case .success(nil):
+                    case .success((_, nil)):
                         self.sourceIsDirty = false
                     case let .failure(failure) where automaticOwner != nil && self.isOfflineSnapshotFailure(failure):
                         self.sourceIsDirty = false
@@ -570,9 +572,11 @@ extension DobbySessionViewModel {
 
     var sourceBlocksInventory: Bool { loading || (sourceIsDirty && !hasCurrentSourceRejection) }
 
-    func clearSourceFeedback() {
-        loadError = ""
-        loadErrorInline = false
+    func clearSourceFeedback(preservingExplicitFailure: Bool = false) {
+        if !preservingExplicitFailure || loadErrorInline {
+            loadError = ""
+            loadErrorInline = false
+        }
         sourceRejection = nil
     }
 

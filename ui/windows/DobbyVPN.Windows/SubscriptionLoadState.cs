@@ -76,6 +76,11 @@ internal sealed class SubscriptionLoadState
     internal bool IsLoading => _inFlight is not null;
     internal string? AcceptedSource => _acceptedSource;
 
+    internal bool IsDuplicateTypedEdit(string source, bool valid, SubscriptionInputKind kind) =>
+        valid && kind == SubscriptionInputKind.Typed &&
+        (string.Equals(_inFlight?.Source, source, StringComparison.Ordinal) ||
+         string.Equals(_latestRequest?.Source, source, StringComparison.Ordinal));
+
     internal EditResult Edit(string source, bool valid, SubscriptionInputKind kind, TimeSpan now)
     {
         _latestEditorSource = source;
@@ -84,9 +89,7 @@ internal sealed class SubscriptionLoadState
         // supersede an in-flight or queued load (#331). It also drops any queued request for a
         // superseded source, so the editor intent that is on screen is the only one that can
         // start. Explicit Retry/Paste/Import/Restore always proceed.
-        var duplicate = valid && kind == SubscriptionInputKind.Typed &&
-            (string.Equals(_inFlight?.Source, source, StringComparison.Ordinal) ||
-             string.Equals(_latestRequest?.Source, source, StringComparison.Ordinal));
+        var duplicate = IsDuplicateTypedEdit(source, valid, kind);
         if (duplicate)
         {
             var dropped = false;

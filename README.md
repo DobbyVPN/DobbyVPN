@@ -306,12 +306,11 @@ Mieru-capable client or an online load of a compatible subscription. If the
 compatible body's raw bytes differ, explicitly select the desired profile again
 instead of restoring its previous index.
 
-On Apple, Android, and Windows, invalid typed subscription input shows a safe,
-specific reason beneath the sock illustration after a 400 ms pause when the
-profile list is empty. Editing clears the previous reason immediately; typing
-does not open an error dialog. A rejected replacement keeps accepted profiles
-and connection controls usable. Paste, import and explicit Retry retain their
-existing error feedback.
+On Apple, Android, and Windows, invalid typed subscription input shows a safe
+reason beneath the sock illustration instead of opening a dialog. Rejected
+replacements preserve accepted profiles and their actions. See the authoritative
+[native UI contract](https://github.com/DobbyVPN/Specs/blob/main/subsystems/ui.md)
+and [typing-feedback decision](https://github.com/DobbyVPN/DobbyVPN/issues/704).
 
 On Apple, Android, and Windows, subscription-load error dialogs use safe
 subscription labels and redact nested network identifiers. Copy preserves the

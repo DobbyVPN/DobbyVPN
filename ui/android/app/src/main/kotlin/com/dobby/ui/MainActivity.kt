@@ -888,6 +888,11 @@ internal class SessionController(
         }
         NativeVpnBridge.recordDiagnostic(activity, "startup.diagnostic_store_ready", "Android diagnostic store resolved")
         logWorker.scheduleWithFixedDelay({ if (visible) readLogs() }, 0, 750, TimeUnit.MILLISECONDS)
+        // Validation-only work needs no backend session and must retain typing's
+        // debounce/inline ownership rather than becoming an explicit import.
+        restoredPendingSource?.takeUnless(::isHttpsSubscription)?.let {
+            sourceChanged(it, LoadTrigger.TYPED)
+        }
         consentRecovery.resumeInterrupted()
     }
 
@@ -1060,7 +1065,10 @@ internal class SessionController(
 
     fun canAct(index: Int? = null): Boolean = !state.busy && permissionTarget == null &&
         (isStopTarget(index) || (!state.sourceBlocksInventory && state.session.sequence >= acceptedSequence && state.session.configured &&
-            (state.session.primaryAction == "START" || state.session.canSwitch)))
+            PermissionTargetFence.mayStartAfterConsent(
+                PermissionTarget(state.session.sessionId, state.session.digest, state.session.generation, sourceLoads.revision),
+                latest.permissionSnapshot(sourceLoads.revision, state.sourceBlocksInventory),
+            )))
 
     val isProtectedFailure: Boolean get() = state.session.protectedFailure
     val retryActionEnabled: Boolean get() = isProtectedFailure && !state.busy && permissionTarget == null
@@ -1186,7 +1194,9 @@ internal class SessionController(
         if (!allowed) return
         if (isStopTarget(index)) { stop(); return }
         dismissedErrors = emptySet()
-        val current = latest
+        // Submit the inventory the user saw, never an unseen backend replacement.
+        // Permission preparation rechecks this identity against the backend.
+        val current = state.session
         state = state.copy(busy = true, error = "")
         permissionTarget = PendingPermissionAction(
             current,
@@ -1697,6 +1707,15 @@ internal class SessionController(
         loadWorker.shutdownNow()
     }
 
+    private fun fenceSourceForSessionReplacement() {
+        val source = state.source.trim()
+        val resume = state.sourceDirty && sourceLoads.hasOutstanding(source)
+        // Fence the old session's callbacks without orphaning the visible draft.
+        sourceLoads.change(if (resume) source else "", LoadTrigger.TYPED,
+            valid = resume && isHttpsSubscription(source))
+        if (resume && state.loadErrorInline) state = state.copy(loadError = "", loadErrorInline = false)
+    }
+
     private fun refreshSnapshot(clearBusy: Boolean = false) {
         if (closed) return
         if (!backendAvailable) {
@@ -1721,8 +1740,7 @@ internal class SessionController(
                 latest = current
                 if (current.sessionId != state.session.sessionId) acceptedSequence = 0
                 if (state.session.sessionId.isNotEmpty() && current.sessionId != state.session.sessionId) {
-                    sourceLoads.change("", LoadTrigger.TYPED, valid = false)
-                    if (state.loadErrorInline) state = state.copy(loadError = "", loadErrorInline = false)
+                    fenceSourceForSessionReplacement()
                 }
                 sourceLoads.snapshotObserved()
                 val displayedSession = if (state.sourceDirty && current.sessionId == state.session.sessionId) {

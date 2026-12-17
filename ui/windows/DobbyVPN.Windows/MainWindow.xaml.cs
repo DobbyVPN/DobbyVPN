@@ -366,6 +366,7 @@ public sealed partial class MainWindow : Window
             var result = await ReadSnapshotAsync(cancellationToken);
             if (_lifetime.IsClosing) return;
             var previous = _snapshot;
+            var sessionReplaced = !string.IsNullOrEmpty(previous?.SessionId) && result.SessionId != previous.SessionId;
             if (result.SessionId == previous?.SessionId && result.Sequence < Math.Max(previous.Sequence, _acceptedSequence)) return;
             if (result.SessionId != previous?.SessionId)
             {
@@ -405,6 +406,13 @@ public sealed partial class MainWindow : Window
                 SetSourceText(sourceToDisplay);
                 _renderedSource = sourceToDisplay;
                 _sourceInitialized = true;
+            }
+            // Session fencing cancels the old validation owner. Re-arm only invalid
+            // retained text; valid accepted drafts must not become new Configure requests.
+            if (sessionReplaced && _sourceText.Trim().Length > 0 && !ValidSubscription(_sourceText.Trim()))
+            {
+                _feedbackEditorText = null;
+                SourceChanged();
             }
             var restoreKey = result.SessionId + "|" + _sourceText;
             if (result.ServiceRestorePending && (previous?.ServiceRestorePending != true || previous?.SessionId != result.SessionId))
@@ -1139,6 +1147,16 @@ public sealed partial class MainWindow : Window
         if (_lifetime.IsClosing) return;
         var source = _sourceText.Trim();
         var valid = ValidSubscription(source);
+        // Preserve the request's feedback ownership for trim-equivalent notifications,
+        // including a settled rejection. Edit still drops superseded queued work.
+        if (string.Equals(_feedbackEditorText?.Trim(), source, StringComparison.Ordinal) &&
+            _subscriptionLoad.IsDuplicateTypedEdit(source, valid, kind))
+        {
+            _feedbackEditorText = _sourceText;
+            _subscriptionLoad.Edit(source, valid, kind, LoadNow);
+            Render();
+            return;
+        }
         var feedbackChanged = kind != SubscriptionInputKind.Typed ||
             !string.Equals(_feedbackEditorText, _sourceText, StringComparison.Ordinal);
         if (feedbackChanged)
@@ -1175,7 +1193,6 @@ public sealed partial class MainWindow : Window
                 editor_focus_state = SourceEditor.FocusState.ToString(),
                 busy = Busy
             });
-        // Raw-equivalent edits restart feedback timing without changing dispatch identity.
         if (kind != SubscriptionInputKind.Typed) _errors.Operation = "";
         _importError = "";
         _debounce?.Cancel();

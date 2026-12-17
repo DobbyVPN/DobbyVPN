@@ -241,7 +241,7 @@ extension DobbySessionViewModel {
                         )
                     }
                     if !sameSession {
-                        if !self.snapshot.sessionID.isEmpty { self.clearSourceFeedback() }
+                        if !self.snapshot.sessionID.isEmpty { self.clearSourceFeedback(preservingExplicitFailure: true) }
                         self.acceptedSequence = 0
                         self.clearError(from: .sourceSnapshot)
                     }
