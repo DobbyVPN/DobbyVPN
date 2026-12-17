@@ -45,7 +45,7 @@ func samePendingApproval(left, right *PendingApproval) bool {
 
 // acquisitionApprovalLocked captures identity while s.mu is held. Retirement is
 // deliberately independent of cancellation so canceled work still clears itself.
-func (m *Manager) acquisitionApprovalLocked(ctx context.Context, s *session) (context.Context, func()) {
+func (m *Manager) acquisitionApprovalLocked(ctx context.Context, s *session) (acquisitionCtx context.Context, retire func()) {
 	id, attempt, network, activation, work := s.id, s.generation, s.networkGeneration, s.activationID, s.networkLedger
 	retired := false
 	matches := func() bool {
@@ -63,7 +63,7 @@ func (m *Manager) acquisitionApprovalLocked(ctx context.Context, s *session) (co
 		s.pendingApproval = clonePendingApproval(pending)
 		m.appendLocked(s)
 	})
-	retire := func() {
+	retire = func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if retired {
