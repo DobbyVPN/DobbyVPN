@@ -25,6 +25,13 @@ internal class RetainedSubscriptionRefresh : ViewModel() {
     }
 
     private var currentOperation: Operation? = null
+    // Go may have committed an edited URL before the old Activity sees its reply.
+    var acceptedSourceNeedsReadBack = false
+        private set
+
+    fun acceptedSourceObserved() {
+        acceptedSourceNeedsReadBack = false
+    }
 
     fun invalidateSource() {
         delivery.invalidate()
@@ -34,6 +41,7 @@ internal class RetainedSubscriptionRefresh : ViewModel() {
     }
 
     fun start(context: Context, owner: SubscriptionRefresh.Owner, source: String): Boolean {
+        if (delivery.inFlight()) return false
         val attempt = delivery.begin(owner, source) ?: return false
         val operation = Operation(owner.session(), nextOperation.incrementAndGet())
         val admitted = try {
@@ -43,10 +51,13 @@ internal class RetainedSubscriptionRefresh : ViewModel() {
             false
         }
         if (!admitted) {
-            delivery.invalidate()
-            return false
+            // There is no duplicate while this attempt owns delivery. Report
+            // native rejection after the controller records its request.
+            main.post { delivery.finish(attempt, checkFailed(), null) }
+            return true
         }
         currentOperation = operation
+        if (owner.source() != source) acceptedSourceNeedsReadBack = true
         worker.execute {
             val backend = SubscriptionRefreshBackend(
                 renew = { session, sequence, digest ->
@@ -62,9 +73,9 @@ internal class RetainedSubscriptionRefresh : ViewModel() {
                 }
             } catch (failure: LinkageError) {
                 NativeVpnBridge.recordNativeFailure(context, "go.subscription_refresh_linkage_failed", failure)
-                SubscriptionRefresh.Outcome(SubscriptionRefresh.Notice("Could not check the subscription. Try again.", false), null, false)
+                checkFailed()
             } catch (_: RuntimeException) {
-                SubscriptionRefresh.Outcome(SubscriptionRefresh.Notice("Could not check the subscription. Try again.", false), null, false)
+                checkFailed()
             } finally {
                 operation.end()
             }
@@ -75,6 +86,10 @@ internal class RetainedSubscriptionRefresh : ViewModel() {
         }
         return true
     }
+
+    private fun checkFailed() = SubscriptionRefresh.Outcome(
+        SubscriptionRefresh.Notice("Could not check the subscription. Try again.", false), null, false,
+    )
 
     fun presentSuccess(attempt: SubscriptionRefresh.Retained.Attempt): Boolean =
         delivery.presentSuccess(attempt) { delay, task ->

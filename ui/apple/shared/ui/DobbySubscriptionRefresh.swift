@@ -1,5 +1,7 @@
 import Foundation
 
+private let unconfirmedSubscriptionNotice = "Could not confirm the update. Check your profiles before connecting."
+
 struct SubscriptionReceipt: Decodable {
     let digest: String
     let sequence: Int64
@@ -139,9 +141,9 @@ extension DobbySessionViewModel {
                         defer { self.endSubscriptionRefresh() }
                         guard self.ownsRefresh(revision, source, owner) else { return }
                         if presentation != self.refreshPresentationRevision {
-                            // Closing the window or starting an import suppresses presentation,
-                            // but a verified commit still belongs to this editor and session.
-                            guard !refresh, case .success = receipt else { return }
+                            // A changed source can commit despite losing its reply. Keep
+                            // reconciling for the same editor without presenting a notice.
+                            guard !refresh else { return }
                             self.finishSubscriptionRefresh(source, owner: owner, receipt: receipt, after: after,
                                                            showsNotice: false)
                             return
@@ -175,19 +177,17 @@ extension DobbySessionViewModel {
     private func finishSubscriptionRefresh(_ source: String, owner: DobbySessionSnapshot,
                                            receipt: Result<SubscriptionReceipt, Error>,
                                            after: Result<DobbySessionSnapshot, Error>, showsNotice: Bool = true) {
-        let uncertain = "Could not confirm the update. Check your profiles before connecting."
         guard case .success(var latest) = after else {
+            var notice = unconfirmedSubscriptionNotice
             if case .success(let result) = receipt, result.sequence >= owner.sequence {
                 pendingSubscriptionConfirmation = PendingSubscriptionConfirmation(
                     owner: owner, revision: loadRevision, source: source, receipt: result, showConfirmedNotice: showsNotice
                 )
-            } else if case .failure(let failure) = receipt, !definitelyRejected(failure),
-                      pendingSubscriptionConfirmation == nil, !owner.sourceURL.utf8.elementsEqual(source.utf8) {
-                pendingSubscriptionConfirmation = PendingSubscriptionConfirmation(
-                    owner: owner, revision: loadRevision, source: source, receipt: nil
-                )
+            } else if case .failure(let failure) = receipt {
+                retainUnconfirmedSubscription(source, owner: owner, failure: failure)
+                notice = subscriptionFailure(failure, saved: owner.configured)
             }
-            if showsNotice && snapshot.sameInventory(as: owner) { showSubscriptionNotice(uncertain, failed: true) }
+            if showsNotice && snapshot.sameInventory(as: owner) { showSubscriptionNotice(notice, failed: true) }
             return
         }
         // While an edited URL is dirty, a poll keeps the previous visible profiles
@@ -201,8 +201,12 @@ extension DobbySessionViewModel {
         }
         if case .failure(let failure) = receipt {
             if latest.sameInventory(as: owner) {
+                // A transport failure can precede a commit even when this read still shows the old inventory.
+                retainUnconfirmedSubscription(source, owner: owner, failure: failure)
                 if owner.sourceURL == source { markSourceAccepted(source) }
-                showSubscriptionNotice(subscriptionFailure(failure, saved: owner.configured), failed: true)
+                if showsNotice {
+                    showSubscriptionNotice(subscriptionFailure(failure, saved: owner.configured), failed: true)
+                }
                 return
             }
             // A rejected command cannot claim a newer inventory belonging to another request.
@@ -234,8 +238,16 @@ extension DobbySessionViewModel {
         if case .success = receipt {
             showSubscriptionNotice(unchanged ? "Subscription is up to date" : "Subscription updated", failed: false)
         } else {
-            showSubscriptionNotice(uncertain, failed: true)
+            showSubscriptionNotice(unconfirmedSubscriptionNotice, failed: true)
         }
+    }
+
+    private func retainUnconfirmedSubscription(_ source: String, owner: DobbySessionSnapshot, failure: Error) {
+        guard !definitelyRejected(failure), pendingSubscriptionConfirmation == nil,
+              !owner.sourceURL.utf8.elementsEqual(source.utf8) else { return }
+        pendingSubscriptionConfirmation = PendingSubscriptionConfirmation(
+            owner: owner, revision: loadRevision, source: source, receipt: nil
+        )
     }
 
     func reconcileSubscriptionConfirmation(_ value: DobbySessionSnapshot) -> (message: String?, keepNotice: Bool)? {
@@ -288,8 +300,8 @@ extension DobbySessionViewModel {
 
     // Only fixed, address-free text reaches the notice and diagnostic record.
     private func subscriptionFailure(_ failure: Error, saved: Bool) -> String {
-        guard case let DobbyClientError.command(code, message) = failure else {
-            return "Could not confirm the update. Check your profiles before connecting."
+        guard definitelyRejected(failure), case let DobbyClientError.command(code, message) = failure else {
+            return unconfirmedSubscriptionNotice
         }
         let timeout = "The server took too long to respond. Try again."
         let hint = message.lowercased()
@@ -302,7 +314,7 @@ extension DobbySessionViewModel {
             reason = "Invalid subscription."
         case "INVALID_ARGUMENT":
             reason = "Could not update the subscription."
-        case "PLATFORM_FAILED", "SAVE_FAILED", "PERSIST_FAILED":
+        case "SAVE_FAILED", "PERSIST_FAILED":
             reason = "Could not save the subscription."
         default:
             if hint.contains("timeout") || hint.contains("timed out") || hint.contains("deadline exceeded") {

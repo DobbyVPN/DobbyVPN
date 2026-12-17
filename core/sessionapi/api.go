@@ -1334,6 +1334,16 @@ func (m *Manager) prepareHealthRecoveryLocked(s *session, generation uint64, cau
 // generation is monitored it triggers an immediate health check. An offline inventory can request
 // one fresh load through the current protected connection.
 func (m *Manager) NetworkEvent(_ context.Context, sessionID, reason string) error {
+	return m.networkEvent(sessionID, reason, true)
+}
+
+// DesktopNetworkEvent runs the debounced health work. The watcher already
+// fenced subscription work at the time it observed the system notification.
+func (m *Manager) DesktopNetworkEvent(reason string) error {
+	return m.networkEvent("", reason, false)
+}
+
+func (m *Manager) networkEvent(sessionID, reason string, cancelSubscription bool) error {
 	s, err := m.get(sessionID)
 	if err != nil {
 		return err
@@ -1347,7 +1357,9 @@ func (m *Manager) NetworkEvent(_ context.Context, sessionID, reason string) erro
 		network.NetworkChanged()
 	}
 	s.mu.Lock()
-	s.cancelRefreshLocked()
+	if cancelSubscription {
+		s.cancelRefreshLocked()
+	}
 	state, generation := s.state, s.generation
 	if s.offlineRefreshPending && s.attemptCtx != nil && s.vpnActive && state == StateConnected && !s.stopRequested && !s.closing {
 		s.offlineRefreshPending = false

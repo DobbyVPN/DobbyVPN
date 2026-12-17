@@ -30,7 +30,9 @@ func (m *Manager) BeginSubscriptionOperation(sessionID string, operation int64) 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closing || s.activeSubscriptionOperation != 0 {
+	// Refresh is application work. After the provider's resources are
+	// released it can run while Start remains fenced until service Resume.
+	if s.cleanupFailed || (s.closing && (!s.cleanupDone || s.protectionSetup != nil)) || s.activeSubscriptionOperation != 0 {
 		return false
 	}
 	s.activeSubscriptionOperation = operation

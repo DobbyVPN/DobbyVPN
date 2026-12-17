@@ -847,6 +847,7 @@ internal class SessionController(
         },
         sessionReady = { latest.sessionId.isNotEmpty() },
         start = ::startSourceLoad,
+        acceptedSourceNeedsReadBack = { retainedSubscription.acceptedSourceNeedsReadBack },
     )
     private var restoredLoad = ""
     private var acceptedSequence = 0L
@@ -1027,6 +1028,7 @@ internal class SessionController(
                     !current || notice == null -> finished
                     accepted != null -> {
                         manualSnapshotSource = null
+                        retainedSubscription.acceptedSourceObserved()
                         latest = accepted
                         acceptedSequence = maxOf(acceptedSequence, accepted.sequence)
                         finished.copy(
@@ -1065,6 +1067,9 @@ internal class SessionController(
                 val current = decodeSessionSnapshot(snapshotResponse, envelope)
                 val savedSource = request.trigger == LoadTrigger.SAVED_SOURCE
                 if (savedSource && (current.serviceRestorePending || current.configured)) return@runCatching null
+                request.confirmedSequence(current.configured, current.sourceUrl, current.sequence)?.let {
+                    return@runCatching it
+                }
                 val raw = request.source.toByteArray(Charsets.UTF_8)
                 val response = if (savedSource) {
                     NativeGoSession.configureSavedSource(current.sessionId, current.sequence, raw)
@@ -1090,7 +1095,10 @@ internal class SessionController(
                     AppInUse.claim {
                         state = state.copy(loading = false)
                         if (current && deferred) restoredLoad = ""
-                        if (current && sequence != null) acceptedSequence = maxOf(acceptedSequence, sequence)
+                        if (current && sequence != null) {
+                            acceptedSequence = maxOf(acceptedSequence, sequence)
+                            retainedSubscription.acceptedSourceObserved()
+                        }
                         if (current && !deferred) {
                             state = if (sequence != null) state.copy(sourceDirty = false, loadError = "")
                             else {
@@ -1862,6 +1870,7 @@ internal class SessionController(
         )
         if (reconciledManual) {
             manualSnapshotSource = null
+            retainedSubscription.acceptedSourceObserved()
             acceptedSequence = current.sequence
         }
         val sourceDirty = state.sourceDirty && !reconciledManual

@@ -79,6 +79,16 @@ func (b *Binding) NetworkEvent(ctx context.Context, sessionID, reason string) er
 	return b.manager.NetworkEvent(ctx, sessionID, reason)
 }
 
+// DesktopNetworkEvent forwards the debounced health update after the watcher
+// has already invalidated subscription refresh work tied to its old path.
+func (b *Binding) DesktopNetworkEvent(reason string) error {
+	owner, ok := b.manager.(interface{ DesktopNetworkEvent(string) error })
+	if !ok {
+		return &sessionapi.Error{Code: sessionapi.FailureUnsupported, Message: "desktop network event owner is unavailable"}
+	}
+	return owner.DesktopNetworkEvent(reason)
+}
+
 // StopAndWait is reserved for OS lifecycle callbacks.
 func (b *Binding) StopAndWait(ctx context.Context) error {
 	defer func() { _ = log.Flush() }()

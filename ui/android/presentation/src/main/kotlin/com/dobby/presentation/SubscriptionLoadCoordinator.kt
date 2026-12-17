@@ -14,7 +14,11 @@ data class SubscriptionRequest(
     val revision: Long,
     val manual: Boolean = false,
     val trigger: LoadTrigger = LoadTrigger.TYPED,
-)
+    val confirmAcceptedFromSnapshot: Boolean = false,
+) {
+    fun confirmedSequence(configured: Boolean, acceptedSource: String, sequence: Long): Long? =
+        sequence.takeIf { confirmAcceptedFromSnapshot && configured && source == acceptedSource }
+}
 
 /**
  * Owns the UI's debounce and serial latest-request queue. The platform supplies
@@ -24,6 +28,7 @@ class SubscriptionLoadCoordinator(
     private val schedule: (Long, () -> Unit) -> (() -> Unit),
     private val sessionReady: () -> Boolean,
     private val start: (SubscriptionRequest) -> Unit,
+    private val acceptedSourceNeedsReadBack: () -> Boolean = { false },
 ) {
     private data class Timer(val request: SubscriptionRequest, var cancel: () -> Unit = {})
 
@@ -51,7 +56,11 @@ class SubscriptionLoadCoordinator(
         timer = null
         queued = null
         if (valid && !alreadyAccepted) {
-            val request = SubscriptionRequest(source, revisionValue, trigger = trigger)
+            val request = SubscriptionRequest(
+                source, revisionValue, trigger = trigger,
+                confirmAcceptedFromSnapshot = trigger != LoadTrigger.RETRY && trigger != LoadTrigger.SAVED_SOURCE &&
+                    acceptedSourceNeedsReadBack(),
+            )
             val nextTimer = Timer(request)
             timer = nextTimer
             nextTimer.cancel = schedule(trigger.delayMillis) { timerElapsed(nextTimer) }
@@ -79,7 +88,8 @@ class SubscriptionLoadCoordinator(
 
     /** A current successful configure can be newer than the next backend snapshot. */
     fun isAlreadyAccepted(source: String, snapshotConfigured: Boolean, snapshotSource: String): Boolean =
-        acceptedSource == source || (!snapshotPending && snapshotConfigured && snapshotSource == source)
+        !acceptedSourceNeedsReadBack() &&
+            (acceptedSource == source || (!snapshotPending && snapshotConfigured && snapshotSource == source))
 
     /** Clear accepted-source and pending-configure state after a fresh backend snapshot. */
     fun snapshotObserved() {
