@@ -406,6 +406,8 @@ extension DobbySessionViewModel {
         if !preservingExplicitFailure || loadErrorInline {
             loadError = ""
             loadErrorInline = false
+        }
+        if !preservingExplicitFailure {
             sourceLoadFailure = nil
         }
         sourceRejection = nil
@@ -430,7 +432,8 @@ extension DobbySessionViewModel {
             let source = self.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
             self.rejectSource(validSubscription(source)
                 ? "The service session changed. Retry the subscription link."
-                : "Paste an HTTPS subscription URL with a host", inline: true)
+                : "Paste an HTTPS subscription URL with a host", inline: true,
+                owner: self.sourceLoadFailure)
         }
     }
 
@@ -442,7 +445,7 @@ extension DobbySessionViewModel {
     }
 
     func sourceLoadFailureIsSuperseded(by value: DobbySessionSnapshot) -> Bool {
-        guard let owner = sourceLoadFailure, !loadError.isEmpty,
+        guard let owner = sourceLoadFailure,
               owner.revision == loadRevision,
               value.sessionID == owner.sessionID, value.configured, value.sequence > owner.sequence,
               value.configured != owner.configured || value.sourceURL != owner.sourceURL || value.digest != owner.digest,
