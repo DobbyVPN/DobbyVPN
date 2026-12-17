@@ -203,6 +203,7 @@ type SnapshotResult struct {
 	ActiveMode          StartMode
 	ActiveIndex         int
 	PendingTarget       *Selection
+	PendingApproval     *PendingApproval
 	CanSwitch           bool
 	ActiveProfile       *ProfileSummary
 	LastFailure         FailureCode
@@ -379,6 +380,7 @@ type session struct {
 	networkGeneration     uint64
 	networkLedger         *ledger
 	vpnActive             bool
+	pendingApproval       *PendingApproval
 	rollbackFirstStart    bool
 	stopRequested         bool
 	explicitStopRequested bool
@@ -893,6 +895,7 @@ func (m *Manager) start(requestCtx context.Context, sessionID string, expectedSe
 
 // An accepted manual start supersedes any pending automatic restore.
 func (s *session) acceptStartLocked(restoreEpoch *uint64) {
+	s.pendingApproval = nil
 	s.restorePrepared = false
 	if restoreEpoch == nil {
 		s.restoreStopGeneration = 0
@@ -1030,6 +1033,7 @@ func (m *Manager) StopActivationForCleanup(ctx context.Context, sessionID string
 }
 
 func (m *Manager) beginStopLocked(ctx context.Context, s *session, acknowledgeFailure bool) error {
+	s.pendingApproval = nil
 	if acknowledgeFailure {
 		s.explicitStopRequested = true
 	}
@@ -1304,8 +1308,10 @@ func (m *Manager) prepareNetwork(ctx context.Context, s *session) error {
 		profile = s.activeInventory.profiles[s.activeTarget.Index]
 	}
 	work := s.networkLedger
+	acquisitionCtx, retireApproval := m.acquisitionApprovalLocked(ctx, s)
 	s.mu.Unlock()
-	platform, err := m.platform.PrepareTunnel(ctx, ref)
+	defer retireApproval()
+	platform, err := m.platform.PrepareTunnel(acquisitionCtx, ref)
 	if platform != nil {
 		work.push(platform.Release)
 	}
@@ -1316,7 +1322,7 @@ func (m *Manager) prepareNetwork(ctx context.Context, s *session) error {
 		return failure(FailurePlatform, "platform returned an empty network lease")
 	}
 	if networkRuntime, ok := m.runtime.(NetworkRuntime); ok {
-		network, err := networkRuntime.PrepareNetwork(ctx, ref, profile)
+		network, err := networkRuntime.PrepareNetwork(acquisitionCtx, ref, profile)
 		if network != nil {
 			work.push(network.Stop)
 		}
@@ -1327,6 +1333,7 @@ func (m *Manager) prepareNetwork(ctx context.Context, s *session) error {
 			return failure(FailurePlatform, "runtime returned an empty network lease")
 		}
 	}
+	retireApproval()
 	s.mu.Lock()
 	s.vpnActive = true
 	if m.protection != nil && !s.stopRequested && !s.closing {
@@ -1693,6 +1700,7 @@ func stageResult(err error) string {
 }
 
 func (m *Manager) beginAttemptLocked(s *session, target StartTarget) (attemptContext context.Context, generation uint64, attempt string) {
+	s.pendingApproval = nil
 	s.generation++
 	// A continued attempt keeps its record but must not present the previous
 	// generation's through-tunnel observation as current while the new
@@ -1724,6 +1732,9 @@ func (config profileInventory) retainPolicy(keepDetails ...string) {
 }
 
 func (m *Manager) appendLocked(s *session) {
+	if s.state != StateProbing && s.state != StatePreparing {
+		s.pendingApproval = nil
+	}
 	close(s.changed)
 	s.changed = make(chan struct{})
 	s.sequence++
@@ -1733,6 +1744,9 @@ func (m *Manager) appendLocked(s *session) {
 		digest = s.loaded.digest
 	}
 	details := map[string]any{logSessionID: s.id, logGeneration: s.generation, "configuration_digest": digest, "loaded_configuration_digest": s.loaded.digest, "sequence": s.sequence, logState: s.state, "cleanup_complete": s.cleanupDone, "vpn_active": s.vpnActive, "network_generation": s.networkGeneration, "recovering": s.recovering, "active_profile": s.active}
+	if s.pendingApproval != nil {
+		details["pending_approval_kind"] = s.pendingApproval.Kind
+	}
 	if !s.lastTransitionAt.IsZero() {
 		details["previous_state_duration_ms"] = now.Sub(s.lastTransitionAt).Milliseconds()
 	}
@@ -1772,8 +1786,9 @@ func snapshotLocked(s *session) SnapshotResult {
 		VPNActive: s.vpnActive, NetworkGeneration: s.networkGeneration, CanRetry: canRetry(s),
 		Configured: s.loaded.digest != "", LogsUploadAvailable: s.logsEndpoint != "", Digest: s.loaded.digest, SourceKind: s.loaded.sourceKind, SourceURL: s.loaded.sourceURL, SourceError: s.sourceError,
 		ActiveDigest: s.activeInventory.digest, ActiveMode: s.activeTarget.Mode, ActiveIndex: s.activeTarget.Index, PendingTarget: pending, CanSwitch: canSwitch(s),
-		Profiles:      summaries(s.loaded.profiles),
-		ActiveProfile: cloneSummaryPtr(s.active), LastFailure: s.lastFailure,
+		PendingApproval: clonePendingApproval(s.pendingApproval),
+		Profiles:        summaries(s.loaded.profiles),
+		ActiveProfile:   cloneSummaryPtr(s.active), LastFailure: s.lastFailure,
 		LastFailureMessage: s.lastFailureMessage, CleanupComplete: s.cleanupDone,
 		FailureAcknowledged: acknowledged, FailureProfile: cloneSummaryPtr(s.failureProfile),
 		Recovering: s.recovering, PrimaryAction: primaryActionLocked(s),

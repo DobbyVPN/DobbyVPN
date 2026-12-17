@@ -39,6 +39,9 @@ const (
 	exitRuntime = 4
 	// exitPermission: the service rejected the caller's authorization.
 	exitPermission = 5
+	// exitApproval: macOS setup needs approval; the activation remains pending.
+	exitApproval           = 6
+	failurePendingApproval = "PENDING_APPROVAL"
 	// exitConflict: the accepted configuration or session generation changed.
 	exitConflict             = 8
 	stderrLabel              = "stderr"
@@ -350,12 +353,12 @@ func (options startOptions) start(ctx context.Context, client controljson.Client
 }
 
 func waitForConnection(ctx context.Context, client controljson.Client, sessionID string, started wire.Generation) int {
-	connected := false
+	cleanupRequired := true
 	began := time.Now()
 	reason := "control_error"
 	var observed wire.Snapshot
 	defer func() {
-		if !connected && started.ActivationID != 0 {
+		if cleanupRequired && started.ActivationID != 0 {
 			if cleanupErr := cleanupSession(client, sessionID, started.Generation, started.ActivationID); cleanupErr != nil {
 				reportCLIError("failed connection session cleanup failed", cleanupErr)
 			}
@@ -385,10 +388,14 @@ func waitForConnection(ctx context.Context, client controljson.Client, sessionID
 			reason = "superseded"
 			return writeJSONFailure(&controljson.CallError{Code: string(sessionapi.FailureConflict), Message: "activation was replaced"})
 		}
+		if message := pendingApprovalMessage(&snapshot); message != "" {
+			cleanupRequired, reason = false, "pending_approval"
+			return writeJSONFailure(&controljson.CallError{Code: failurePendingApproval, Message: message})
+		}
 		switch snapshot.State {
 		case string(sessionapi.StateConnected):
 			if snapshot.PendingTarget == nil {
-				connected, reason = true, "connected"
+				cleanupRequired, reason = false, "connected"
 				return writeJSONResult(snapshot)
 			}
 		case string(sessionapi.StateFailed):
@@ -412,6 +419,22 @@ func waitForConnection(ctx context.Context, client controljson.Client, sessionID
 	}
 }
 
+func pendingApprovalMessage(snapshot *wire.Snapshot) string {
+	if snapshot.PendingApproval == nil ||
+		(snapshot.State != string(sessionapi.StateProbing) && snapshot.State != string(sessionapi.StatePreparing)) {
+		return ""
+	}
+	const pending = " The connection is still pending; use dobby-cli snapshot to check it or dobby-cli stop to cancel."
+	switch snapshot.PendingApproval.Kind {
+	case string(sessionapi.ApprovalSystemExtension):
+		return "Approve DobbyVPN Protection and DobbyVPN PacketTunnel in System Settings to connect." + pending
+	case string(sessionapi.ApprovalContentFilter):
+		return "Complete Dobby VPN's content-filter setup: click Allow in the \"filter network content\" macOS prompt, if shown." + pending
+	default:
+		return ""
+	}
+}
+
 func logStartWaitCompletion(started wire.Generation, observed *wire.Snapshot, began time.Time, reason string) {
 	if !applicationlog.IsInitialized() {
 		return
@@ -420,12 +443,16 @@ func logStartWaitCompletion(started wire.Generation, observed *wire.Snapshot, be
 	if observed.ActivationID != nil {
 		observedActivation = *observed.ActivationID
 	}
-	applicationlog.Info("CLI", "start_wait_completed", map[string]any{
+	fields := map[string]any{
 		"activation_id": started.ActivationID, "generation": started.Generation,
 		"observed_activation_id": observedActivation, "observed_generation": observed.Generation,
 		"state": observed.State, "cleanup_complete": observed.CleanupComplete,
 		"elapsed_ms": time.Since(began).Milliseconds(), "reason": reason,
-	})
+	}
+	if observed.PendingApproval != nil {
+		fields["pending_approval_kind"] = observed.PendingApproval.Kind
+	}
+	applicationlog.Info("CLI", "start_wait_completed", fields)
 }
 
 func takeOptionValue(args []string) (value string, remaining []string, found bool) {
@@ -852,6 +879,8 @@ func reportFailure(err error) int {
 			rejectedExit = exitArgs
 		case controljson.PermissionDeniedCode:
 			rejectedExit = exitPermission
+		case failurePendingApproval:
+			rejectedExit = exitApproval
 		}
 		if rejectedExit != exitRuntime {
 			fmt.Fprintf(os.Stderr, "dobby-cli: operation rejected failureCode=%s failureMessage=%q\n", remote.Code, remote.Message)
