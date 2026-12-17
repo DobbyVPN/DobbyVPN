@@ -406,9 +406,7 @@ prompt, approve it. The accepted connection remains pending; use
 `dobby-cli snapshot` to check progress, including when no prompt appears, or
 `dobby-cli stop` to cancel. See the
 [public owner-approved contract](https://github.com/DobbyVPN/DobbyVPN/issues/700#issuecomment-7800336242)
-for approval reporting and cancellation requirements. The
-[macOS approval lifecycle](https://github.com/DobbyVPN/Specs/blob/main/subsystems/architecture.md#native-networking)
-describes setup ownership and requires private Specs repository access.
+for approval reporting and cancellation requirements.
 
 `dobby-cli` exits with one of these codes, so scripts can tell the cases apart:
 

@@ -1,6 +1,9 @@
 package sessionapi
 
-import "context"
+import (
+	"context"
+	"sync"
+)
 
 // ApprovalKind identifies an outstanding native authorization operation.
 type ApprovalKind string
@@ -51,18 +54,66 @@ func (m *Manager) acquisitionApprovalLocked(ctx context.Context, s *session) (ac
 	matches := func() bool {
 		return s.id == id && s.generation == attempt && s.networkGeneration == network && s.activationID == activation && s.networkLedger == work
 	}
+	var mailbox sync.Mutex
+	var latest ApprovalKind
+	dirty := false
+	wake := make(chan struct{}, 1)
+	done := make(chan struct{})
 	report := approvalReporter(func(pending *PendingApproval) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if retired || !matches() || s.stopRequested || s.closing || ctx.Err() != nil || (s.state != StateProbing && s.state != StatePreparing) {
+		if !validPendingApproval(pending) {
 			return
 		}
-		if !validPendingApproval(pending) || samePendingApproval(pending, s.pendingApproval) {
-			return
+		kind := ApprovalKind("")
+		if pending != nil {
+			kind = pending.Kind
 		}
-		s.pendingApproval = clonePendingApproval(pending)
-		m.appendLocked(s)
+		select {
+		case <-done:
+			return
+		default:
+		}
+		mailbox.Lock()
+		latest, dirty = kind, true
+		mailbox.Unlock()
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
 	})
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-wake:
+			}
+			s.mu.Lock()
+			if retired || !matches() || s.stopRequested || s.closing || ctx.Err() != nil || (s.state != StateProbing && s.state != StatePreparing) {
+				s.mu.Unlock()
+				return
+			}
+			mailbox.Lock()
+			if !dirty {
+				mailbox.Unlock()
+				s.mu.Unlock()
+				continue
+			}
+			kind := latest
+			dirty = false
+			mailbox.Unlock()
+			var target *PendingApproval
+			if kind != "" {
+				target = &PendingApproval{Kind: kind}
+			}
+			if !samePendingApproval(target, s.pendingApproval) {
+				s.pendingApproval = target
+				m.appendLocked(s)
+			}
+			s.mu.Unlock()
+		}
+	}()
 	retire = func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -70,6 +121,7 @@ func (m *Manager) acquisitionApprovalLocked(ctx context.Context, s *session) (ac
 			return
 		}
 		retired = true
+		close(done)
 		if matches() && s.pendingApproval != nil {
 			s.pendingApproval = nil
 			m.appendLocked(s)
