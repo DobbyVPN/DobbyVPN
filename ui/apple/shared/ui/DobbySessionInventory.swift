@@ -234,19 +234,22 @@ extension DobbySessionViewModel {
                         self.disconnectFailure = observer.disconnectFailure
                     }
                     let sameSession = value.sessionID == self.snapshot.sessionID
+                    let admitsInitialInventory = sameSession && !self.snapshot.configured && value.configured
                     if value.serviceRestorePending && (!sameSession || !self.snapshot.serviceRestorePending) {
                         self.recordDiagnostic(
                             "Waiting for the service to restore its saved VPN session. session_id=\(value.sessionID)",
                             event: "subscription.restore-pending", level: "INFO"
                         )
                     }
-                    if !sameSession {
+                    if !sameSession || admitsInitialInventory {
                         self.clearSourceFeedback(preservingExplicitFailure: true)
+                    }
+                    if !sameSession {
                         self.acceptedSequence = 0
                         self.clearError(from: .sourceSnapshot)
                     }
                     var displayedValue = value
-                    if sameSession && self.sourceIsDirty {
+                    if sameSession && self.sourceIsDirty && self.snapshot.configured {
                         displayedValue.configured = self.snapshot.configured
                         displayedValue.sourceURL = self.snapshot.sourceURL
                         displayedValue.offlineAcceptedAt = self.snapshot.offlineAcceptedAt
@@ -280,7 +283,7 @@ extension DobbySessionViewModel {
                         self.restoredLoad = restoreKey
                         self.scheduleSourceLoad(self.sourceText, immediate: true, automaticOwner: value.sessionID)
                     }
-                    if !sameSession { self.recoverSourceFeedbackAfterAdoption() }
+                    if !sameSession || admitsInitialInventory { self.recoverSourceFeedbackAfterAdoption() }
                     self.loadNext()
                     if reattached || recoveringFromSnapshotFailure { self.clearSnapshotFailure() }
                     self.observeSourceError(value.sourceError, sessionID: value.sessionID)

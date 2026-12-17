@@ -389,7 +389,7 @@ public sealed partial class MainWindow : Window
                     _loadErrorInline = false;
                 }
             }
-            else if (_subscriptionLoad.SourceDirty && previous is not null)
+            else if (_subscriptionLoad.SourceDirty && previous is { Configured: true })
             {
                 // Preserve the accepted inventory while the URL editor is dirty, but keep
                 // active-selection and recovery fields from this fresh backend snapshot.

@@ -1747,7 +1747,8 @@ internal class SessionController(
                 latest = current
                 if (current.sessionId != state.session.sessionId) acceptedSequence = 0
                 sourceLoads.snapshotObserved()
-                val displayedSession = if (state.sourceDirty && current.sessionId == state.session.sessionId) {
+                val displayedSession = if (state.sourceDirty && state.session.configured &&
+                    current.sessionId == state.session.sessionId) {
                     current.copy(
                         configured = state.session.configured,
                         sourceUrl = state.session.sourceUrl,
