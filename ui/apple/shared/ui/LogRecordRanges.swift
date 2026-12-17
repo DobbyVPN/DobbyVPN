@@ -84,7 +84,8 @@ func drawLogHighlights(in view: NSTextView, dirtyRect: CGRect) {
 private func drawLogHighlightMarks(layoutManager: NSLayoutManager, textStorage: NSTextStorage,
                                    textContainer: NSTextContainer, containerOrigin: CGPoint,
                                    visibleRect: CGRect, dirtyRect: CGRect, context: CGContext) {
-    let clip = visibleRect.intersection(dirtyRect)
+    let visibleClip = visibleRect.intersection(dirtyRect)
+    let clip = visibleClip.isNull || visibleClip.isEmpty ? dirtyRect : visibleClip
     guard !clip.isNull, !clip.isEmpty, textStorage.length > 0 else { return }
     layoutManager.ensureLayout(for: textContainer)
     var marks: [(Int, DobbyLogHighlight)] = []
