@@ -61,7 +61,7 @@ public sealed partial class MainWindow
                     !HasCurrentRefreshSource(source) || !SubscriptionRefresh.SameOwner(before, _snapshot))
                     attempt.Cancel();
                 token.ThrowIfCancellationRequested();
-                return _control.CallAsync<JsonElement>(method, parameters, token);
+                return _control.CallAsync<JsonElement>(method, parameters, token, closePipeOnCancellation: method == "Configure");
             }
 
             var result = await SubscriptionRefresh.RunAsync(before, source, ReadSnapshotAsync, Submit, attempt.Token);

@@ -11,7 +11,8 @@ internal sealed class DesktopControlClient(NativeDiagnostics diagnostics)
     private const string PipeName = "DobbyVPN.Control";
     private readonly DesktopControlDiagnostics _requests = new();
 
-    internal async Task<T> CallAsync<T>(string method, object parameters, CancellationToken cancellationToken)
+    internal async Task<T> CallAsync<T>(string method, object parameters, CancellationToken cancellationToken,
+        bool closePipeOnCancellation = false)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromMinutes(2));
@@ -26,6 +27,8 @@ internal sealed class DesktopControlClient(NativeDiagnostics diagnostics)
         try
         {
             await using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+            // Edited Refresh owns this pipe through the service's commit check.
+            using var closeOnCancel = closePipeOnCancellation ? timeout.Token.Register(pipe.Dispose) : default;
             if (method == "Configure") diagnostics.RecordInfo("subscription.configure-pipe-connect-start", "Started connecting the Configure named pipe", new { method, identity = operation.Identity });
             await pipe.ConnectAsync(3000, timeout.Token);
             if (method == "Configure") diagnostics.RecordInfo("subscription.configure-pipe-connect-end", "Connected the Configure named pipe", new { method, identity = operation.Identity });
@@ -50,6 +53,10 @@ internal sealed class DesktopControlClient(NativeDiagnostics diagnostics)
             if (result is null) throw new InvalidDataException("Go backend returned an empty result.");
             if (operation.Sampled) diagnostics.RecordInfo("control.command.complete", "Completed desktop control command", fields());
             return result;
+        }
+        catch (Exception error) when (closePipeOnCancellation && cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException("The subscription editor superseded the request.", error, cancellationToken);
         }
         catch (Exception error)
         {

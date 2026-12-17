@@ -1175,6 +1175,7 @@ public sealed partial class MainWindow : Window
         var source = _sourceText.Trim();
         var valid = ValidSubscription(source);
         var edit = _subscriptionLoad.Edit(source, valid, kind, LoadNow);
+        if (!edit.DuplicateSuppressed) _manualRefresh?.Cancel();
         var revision = edit.Revision;
         _diagnostics.RecordInfo(
             "subscription.source-edited",
@@ -1201,7 +1202,6 @@ public sealed partial class MainWindow : Window
             Render();
             return;
         }
-        _manualRefresh?.Cancel();
         HideSubscriptionNotice();
         _loadError = "";
         _errors.Operation = "";

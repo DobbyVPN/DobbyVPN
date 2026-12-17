@@ -7,6 +7,7 @@ type subscriptionFenceKey uint8
 const (
 	subscriptionOperationKey subscriptionFenceKey = iota
 	subscriptionPathKey
+	subscriptionPeerKey
 )
 
 // WithSubscriptionOperation binds an Android manual request to the editor operation that admitted it.
@@ -17,6 +18,16 @@ func WithSubscriptionOperation(ctx context.Context, operation int64) context.Con
 // WithSubscriptionPath binds a provider command to the path observed before it was dispatched.
 func WithSubscriptionPath(ctx context.Context, revision int64) context.Context {
 	return context.WithValue(ctx, subscriptionPathKey, revision)
+}
+
+// WithSubscriptionPeer binds an edited Windows refresh to its one-request pipe.
+func WithSubscriptionPeer(ctx context.Context, connected func() bool) context.Context {
+	return context.WithValue(ctx, subscriptionPeerKey, connected)
+}
+
+func subscriptionPeerConnected(ctx context.Context) bool {
+	connected, _ := ctx.Value(subscriptionPeerKey).(func() bool)
+	return connected == nil || connected()
 }
 
 // BeginSubscriptionOperation registers the editor's identity before its worker can issue JNI.
@@ -67,6 +78,9 @@ func (m *Manager) SubscriptionPathRevision() int64 {
 }
 
 func (s *session) validateSubscriptionFenceLocked(ctx context.Context) error {
+	if !subscriptionPeerConnected(ctx) {
+		return failure(FailureConflict, "subscription refresh was superseded")
+	}
 	if operation, fenced := ctx.Value(subscriptionOperationKey).(int64); fenced &&
 		(operation <= 0 || operation != s.activeSubscriptionOperation) {
 		return failure(FailureConflict, "subscription refresh was superseded")

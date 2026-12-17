@@ -6,12 +6,28 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"runtime"
 
 	winio "github.com/Microsoft/go-winio"
 	"golang.org/x/sys/windows"
 )
 
 const desktopControlPipeName = `\\.\pipe\DobbyVPN.Control`
+
+var peekNamedPipe = windows.NewLazySystemDLL("kernel32.dll").NewProc("PeekNamedPipe")
+
+// DesktopControlPeerConnected probes the specific pipe without consuming or
+// sending bytes. go-winio opens the server handle for overlapped I/O, and the
+// control handler owns and keeps the handle open until the command returns.
+func DesktopControlPeerConnected(conn net.Conn) bool {
+	pipe, ok := conn.(interface{ Fd() uintptr })
+	if !ok {
+		return false
+	}
+	result, _, _ := peekNamedPipe.Call(pipe.Fd(), 0, 0, 0, 0, 0)
+	runtime.KeepAlive(conn)
+	return result != 0
+}
 
 // DesktopControlPipeName returns the fixed native desktop endpoint.
 func DesktopControlPipeName() string {
