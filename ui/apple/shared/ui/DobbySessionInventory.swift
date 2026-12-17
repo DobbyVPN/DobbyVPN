@@ -1,9 +1,31 @@
 import Foundation
 
+struct DobbyInventoryReadinessObservation: Equatable {
+    let sessionID: String
+    let sequence: Int64
+    let digest: String
+    let acceptedSequence: Int64
+    let loadErrorSet: Bool
+    let failedSequence: Int64?
+    let failedSessionCurrent: Bool
+    let inventoryReady: Bool
+    let reason: String
+}
+
 extension DobbySessionViewModel {
     public var inventoryReady: Bool {
-        snapshot.configured && snapshot.sequence >= acceptedSequence && !sourceBlocksInventory &&
-            (loadError.isEmpty || snapshot.sourceURL == sourceText || hasCurrentSourceRejection)
+        inventoryReadinessReason == "ready"
+    }
+
+    var inventoryReadinessReason: String {
+        if !snapshot.configured { return "not_configured" }
+        if snapshot.sequence < acceptedSequence { return "before_accepted_sequence" }
+        if loading { return "loading" }
+        if sourceIsDirty && !hasCurrentSourceRejection { return "dirty_source" }
+        if !(loadError.isEmpty || snapshot.sourceURL == sourceText || hasCurrentSourceRejection) {
+            return "load_error_source_mismatch"
+        }
+        return "ready"
     }
 
     var protectedRetryState: Bool {
@@ -159,6 +181,32 @@ extension DobbySessionViewModel {
                          event: "subscription.inventory", level: "INFO")
     }
 
+    func recordInventoryReadiness() {
+        let reason = inventoryReadinessReason
+        let failure = sourceLoadFailure
+        let observation = DobbyInventoryReadinessObservation(
+            sessionID: snapshot.sessionID,
+            sequence: snapshot.sequence,
+            digest: snapshot.digest,
+            acceptedSequence: acceptedSequence,
+            loadErrorSet: !loadError.isEmpty,
+            failedSequence: failure?.sequence,
+            failedSessionCurrent: failure.map { $0.sessionID == snapshot.sessionID } ?? false,
+            inventoryReady: reason == "ready",
+            reason: reason
+        )
+        guard observation != lastInventoryReadinessObservation else { return }
+        lastInventoryReadinessObservation = observation
+        let failedSequence = observation.failedSequence.map { String($0) } ?? "none"
+        recordDiagnostic(
+            "snapshot_sequence=\(observation.sequence) snapshot_digest=\(observation.digest) " +
+                "accepted_sequence=\(observation.acceptedSequence) load_error_set=\(observation.loadErrorSet) " +
+                "failed_sequence=\(failedSequence) failed_session_current=\(observation.failedSessionCurrent) " +
+                "inventory_ready=\(observation.inventoryReady) reason=\(observation.reason)",
+            event: "subscription.inventory-readiness", level: "INFO"
+        )
+    }
+
     var canUseSavedSelection: Bool {
         guard client is DobbyVPNSetupProviding, !busy, !sourceBlocksInventory,
               snapshot.sessionID.isEmpty || !snapshot.configured || inventoryIsOffline,
@@ -236,6 +284,7 @@ extension DobbySessionViewModel {
                     let sameSession = value.sessionID == self.snapshot.sessionID
                     let inventoryChanged = value.configured != self.snapshot.configured ||
                         value.digest != self.snapshot.digest || value.sourceURL != self.snapshot.sourceURL
+                    let adoptExternalInventory = self.sourceLoadFailureIsSuperseded(by: value)
                     if value.serviceRestorePending && (!sameSession || !self.snapshot.serviceRestorePending) {
                         self.recordDiagnostic(
                             "Waiting for the service to restore its saved VPN session. session_id=\(value.sessionID)",
@@ -252,6 +301,10 @@ extension DobbySessionViewModel {
                     self.snapshot = value
                     self.rememberInventory(value)
                     self.reconcileSourceReceipt(value)
+                    if adoptExternalInventory {
+                        self.acceptedSequence = value.sequence
+                        self.markSourceAccepted(value.sourceURL)
+                    }
                     if let failure = value.lastFailure {
                         let details = "\(failure.message) (\(failure.code))"
                         if self.lastFailure != details { self.recordError(details) }
@@ -287,6 +340,7 @@ extension DobbySessionViewModel {
                     self.reconcileSourceReceipt(nil)
                 }
                 self.pruneClosedFailures()
+                self.recordInventoryReadiness()
                 if retryPending, case .failure = decoded {
                     self.refreshSnapshot(retryingVPNSetup: true)
                 }
@@ -352,6 +406,7 @@ extension DobbySessionViewModel {
         if !preservingExplicitFailure || loadErrorInline {
             loadError = ""
             loadErrorInline = false
+            sourceLoadFailure = nil
         }
         sourceRejection = nil
     }
@@ -383,6 +438,17 @@ extension DobbySessionViewModel {
         loadErrorInline = typed
         loadError = "Subscription loading was interrupted because the service session changed. Retry the subscription link."
         sourceRejection = nil
+        sourceLoadFailure = nil
+    }
+
+    func sourceLoadFailureIsSuperseded(by value: DobbySessionSnapshot) -> Bool {
+        guard let owner = sourceLoadFailure, !loadError.isEmpty,
+              owner.revision == loadRevision,
+              value.sessionID == owner.sessionID, value.configured, value.sequence > owner.sequence,
+              value.configured != owner.configured || value.sourceURL != owner.sourceURL || value.digest != owner.digest,
+              !loading, !loadInFlight,
+              pendingLoad == nil, pendingSourceReceipt == nil, debounce == nil else { return false }
+        return true
     }
 
     func reconcileSourceReceipt(_ value: DobbySessionSnapshot?) {
@@ -406,10 +472,11 @@ extension DobbySessionViewModel {
         }
     }
 
-    func rejectSource(_ message: String, inline: Bool) {
+    func rejectSource(_ message: String, inline: Bool, owner: DobbySourceLoadFailure? = nil) {
         loadErrorInline = inline
         loadError = message
         sourceRejection = (loadRevision, snapshot.sessionID, displayedInventory?.digest ?? "")
+        sourceLoadFailure = owner
         recordError(message)
     }
 }
