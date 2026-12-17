@@ -199,14 +199,12 @@ public enum IOSProviderCommandHandler {
             log("INFO", "[tunnel:\(tunnelID)] Go dispatch end \(identity) ok=true elapsed=\(ProcessInfo.processInfo.systemUptime - started)")
         }
         completed = true
-        let reservedID = reserveSubscription(command, succeeded: goSucceeded, subscription: subscription)
-        return response(.go, result, reservedID: reservedID)
-    }
-
-    private static func reserveSubscription(_ command: IOSProviderCommand, succeeded: Bool,
-                                            subscription: IOSSubscriptionConfigureOperations?) -> String? {
-        guard command.method == "Snapshot", succeeded, let requestID = command.subscriptionRequestID,
-              subscription?.reserve(requestID) == true else { return nil }
-        return requestID
+        guard command.method == "Snapshot", goSucceeded, let requestID = command.subscriptionRequestID,
+              let subscription else { return response(.go, result) }
+        guard subscription.reserve(requestID) else {
+            // An untagged successful Snapshot is the fallback for providers without reservation support.
+            return response(.go, failure("CONFLICT", "Subscription refresh reservation is unavailable."))
+        }
+        return response(.go, result, reservedID: requestID)
     }
 }

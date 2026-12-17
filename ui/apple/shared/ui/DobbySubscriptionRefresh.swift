@@ -200,13 +200,9 @@ extension DobbySessionViewModel {
                                            receipt: Result<SubscriptionReceipt, Error>,
                                            after: Result<DobbySessionSnapshot, Error>, showsNotice: Bool = true) {
         guard case .success(var latest) = after else {
+            retainSubscriptionConfirmation(source, owner: owner, receipt: receipt, showsNotice: showsNotice)
             var notice = unconfirmedSubscriptionNotice
-            if case .success(let result) = receipt, result.sequence >= owner.sequence {
-                pendingSubscriptionConfirmation = PendingSubscriptionConfirmation(
-                    owner: owner, revision: loadRevision, source: source, receipt: result, showConfirmedNotice: showsNotice
-                )
-            } else if case .failure(let failure) = receipt {
-                retainUnconfirmedSubscription(source, owner: owner, failure: failure)
+            if case .failure(let failure) = receipt {
                 notice = subscriptionFailure(failure, saved: owner.configured)
             }
             if showsNotice && snapshot.sameInventory(as: owner) { showSubscriptionNotice(notice, failed: true) }
@@ -216,6 +212,11 @@ extension DobbySessionViewModel {
         // but may already carry the accepted receipt's new sequence.
         let polledWhileEditing = sourceIsDirty && snapshot.sequence == latest.sequence &&
             snapshot.digest == owner.digest && snapshot.sourceURL == owner.sourceURL
+        if sourceIsDirty, !owner.sourceURL.utf8.elementsEqual(source.utf8),
+           latest.sameRefreshOwner(as: owner), latest.sameInventory(as: owner), latest.sequence < snapshot.sequence {
+            // A newer poll can advance the sequence while the dirty editor still displays the old profiles.
+            retainSubscriptionConfirmation(source, owner: owner, receipt: receipt, showsNotice: showsNotice)
+        }
         guard latest.sameRefreshOwner(as: owner), latest.sequence >= snapshot.sequence,
               snapshot.sameInventory(as: owner) || snapshot.sameInventory(as: latest) || polledWhileEditing else {
             refreshSnapshot(retryingVPNSetup: false, subscriptionRefresh: true)
@@ -261,6 +262,17 @@ extension DobbySessionViewModel {
             showSubscriptionNotice(unchanged ? "Subscription is up to date" : "Subscription updated", failed: false)
         } else {
             showSubscriptionNotice(unconfirmedSubscriptionNotice, failed: true)
+        }
+    }
+
+    private func retainSubscriptionConfirmation(_ source: String, owner: DobbySessionSnapshot,
+                                                receipt: Result<SubscriptionReceipt, Error>, showsNotice: Bool) {
+        if case .success(let result) = receipt, result.sequence >= owner.sequence {
+            pendingSubscriptionConfirmation = PendingSubscriptionConfirmation(
+                owner: owner, revision: loadRevision, source: source, receipt: result, showConfirmedNotice: showsNotice
+            )
+        } else if case .failure(let failure) = receipt {
+            retainUnconfirmedSubscription(source, owner: owner, failure: failure)
         }
     }
 
