@@ -225,12 +225,23 @@ extension DobbySessionViewModel {
         // but may already carry the accepted receipt's new sequence.
         let polledWhileEditing = sourceIsDirty && snapshot.sequence == latest.sequence &&
             snapshot.digest == owner.digest && snapshot.sourceURL == owner.sourceURL
-        if sourceIsDirty, !owner.sourceURL.utf8.elementsEqual(source.utf8),
-           latest.sameRefreshOwner(as: owner), latest.sameInventory(as: owner), latest.sequence < snapshot.sequence {
-            // A newer poll can advance the sequence while the dirty editor still displays the old profiles.
-            retainSubscriptionConfirmation(source, owner: owner, receipt: receipt, showsNotice: showsNotice)
+        let sameOwner = latest.sameRefreshOwner(as: owner)
+        let stalePostflight = latest.sequence < snapshot.sequence
+        if sourceIsDirty, sameOwner, !owner.sourceURL.utf8.elementsEqual(source.utf8) {
+            let staleOriginal = stalePostflight && latest.sameInventory(as: owner)
+            let overtakenReceipt = if case .success(let result) = receipt {
+                latest.configured && latest.sourceURL.utf8.elementsEqual(source.utf8) &&
+                    latest.digest == result.digest && latest.sequence >= result.sequence &&
+                    (stalePostflight || latest.sequence > result.sequence)
+            } else {
+                false
+            }
+            // Another Configure can advance the sequence while keeping the exact accepted inventory.
+            if staleOriginal || overtakenReceipt {
+                retainSubscriptionConfirmation(source, owner: owner, receipt: receipt, showsNotice: showsNotice)
+            }
         }
-        guard latest.sameRefreshOwner(as: owner), latest.sequence >= snapshot.sequence,
+        guard sameOwner, !stalePostflight,
               snapshot.sameInventory(as: owner) || snapshot.sameInventory(as: latest) || polledWhileEditing else {
             refreshSnapshot(retryingVPNSetup: false, subscriptionRefresh: true)
             return
