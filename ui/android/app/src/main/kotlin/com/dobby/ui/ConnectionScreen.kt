@@ -525,7 +525,11 @@ private fun Connections(
     val tray = modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Tray)
         .testTag("connection.profiles")
     if (session.profiles.isEmpty() && orphan == null && controller.state.loadError.isNotEmpty()) {
-        FailedSubscriptionTray(trayHeight, tray, controller::retryLoad)
+        FailedSubscriptionTray(trayHeight, controller.state.loadError, tray,
+            onRetry = (controller::retryLoad).takeIf {
+                runCatching { java.net.URI(controller.state.source.trim()) }.getOrNull()
+                    .let { it?.scheme?.lowercase() == "https" && !it.host.isNullOrEmpty() }
+            })
         return
     }
     Box(tray.height(trayHeight)) {
@@ -562,17 +566,19 @@ private fun Connections(
 }
 
 @Composable
-internal fun FailedSubscriptionTray(trayHeight: Dp, modifier: Modifier = Modifier, onRetry: () -> Unit) {
+internal fun FailedSubscriptionTray(trayHeight: Dp, reason: String, modifier: Modifier = Modifier, onRetry: (() -> Unit)? = null) {
     // The surrounding controls already scroll. Let the failure card measure
     // its Retry target even when the ordinary profiles tray is very short.
     Box(modifier.heightIn(min = trayHeight), contentAlignment = Alignment.Center) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxWidth().padding(12.dp),
         ) {
             SockIcon(holey = true, width = 40.dp)
-            Text("Couldn't load the subscription", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-            Box(
+            Text(displayErrorDetail(com.dobby.presentation.DiagnosticRedaction.redact(reason)), color = Ink, fontSize = 15.sp,
+                textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().testTag("tray.subscription-error"))
+            if (onRetry != null) Box(
                 Modifier.heightIn(min = 40.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .background(Ink)

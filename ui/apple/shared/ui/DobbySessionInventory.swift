@@ -1,6 +1,83 @@
 import Foundation
 
+struct DobbyInventoryReadinessObservation: Equatable {
+    let sessionID: String
+    let sequence: Int64
+    let digest: String
+    let acceptedSequence: Int64
+    let loadErrorSet: Bool
+    let failedSequence: Int64?
+    let failedSessionCurrent: Bool
+    let inventoryReady: Bool
+    let reason: String
+}
+
 extension DobbySessionViewModel {
+    public var inventoryReady: Bool {
+        inventoryReadinessReason == "ready"
+    }
+
+    var inventoryReadinessReason: String {
+        if !snapshot.configured { return "not_configured" }
+        if snapshot.sequence < acceptedSequence { return "before_accepted_sequence" }
+        if loading { return "loading" }
+        if sourceIsDirty && !hasCurrentSourceRejection { return "dirty_source" }
+        if !(loadError.isEmpty || snapshot.sourceURL == sourceText || hasCurrentSourceRejection) {
+            return "load_error_source_mismatch"
+        }
+        return "ready"
+    }
+
+    var protectedRetryState: Bool {
+        snapshot.state == "FAILED" && snapshot.vpnActive && snapshot.canRetry && snapshot.primaryAction == "RETRY"
+    }
+
+    public var canRetryActiveSelection: Bool {
+        !busy && !snapshot.sessionID.isEmpty && protectedRetryState
+    }
+
+    var networkCanBeStopped: Bool {
+        snapshot.vpnActive || snapshot.primaryAction == "STOP"
+    }
+
+    public var hasUnacknowledgedTerminalFailure: Bool {
+        snapshot.generation > 0 && snapshot.lastFailure != nil && !snapshot.failureAcknowledged &&
+            snapshot.cleanupComplete && !snapshot.vpnActive &&
+            (snapshot.state == "IDLE" || snapshot.state == "FAILED")
+    }
+
+    public var canStop: Bool {
+        pendingSavedSelection != nil ||
+            (!busy && !snapshot.sessionID.isEmpty && (networkCanBeStopped || hasUnacknowledgedTerminalFailure))
+    }
+
+    public func isStopTarget(_ index: Int?) -> Bool {
+        if let pending = snapshot.pendingTarget {
+            return pending.digest == snapshot.digest && (index == nil ? pending.mode == "AUTO_SELECT" : pending.mode == "PROFILE_INDEX" && pending.index == index)
+        }
+        guard snapshot.primaryAction == "STOP" else { return false }
+        if index == nil { return snapshot.activeMode == "AUTO_SELECT" && snapshot.activeDigest == snapshot.digest }
+        guard snapshot.activeDigest == snapshot.digest else { return false }
+        return snapshot.state == "CONNECTED" ? snapshot.activeProfile?.index == index : snapshot.activeMode == "PROFILE_INDEX" && snapshot.activeIndex == index
+    }
+
+    public func actionTitle(_ index: Int? = nil) -> String {
+        if let pending = pendingSavedSelection, index == nil || pending.index == index { return "Cancel" }
+        if isStopTarget(index) { return snapshot.state == "CONNECTED" && snapshot.pendingTarget == nil ? "Connected" : "Stop" }
+        return index == nil ? "Auto connect" : snapshot.state == "CONNECTED" && snapshot.pendingTarget == nil ? "Switch" : "Connect"
+    }
+
+    public func canAct(_ index: Int? = nil) -> Bool {
+        if let pending = pendingSavedSelection, index == nil || pending.index == index { return true }
+        if canUseSavedSelection {
+            return index == nil || displayedInventory?.profiles.contains(where: { $0.index == index }) == true
+        }
+        guard !busy, !snapshot.sessionID.isEmpty else { return false }
+        if isStopTarget(index) { return true }
+        if protectedRetryState { return index == nil && canRetryActiveSelection }
+        return inventoryReady && (snapshot.primaryAction == "START" || snapshot.canSwitch)
+    }
+
     public var displayedInventory: DobbySavedInventory? {
         if snapshot.configured {
             return DobbySavedInventory(sourceURL: snapshot.sourceURL, digest: snapshot.digest,
@@ -33,7 +110,8 @@ extension DobbySessionViewModel {
         guard client is DobbyVPNSetupProviding else { return true }
         if snapshot.configured && snapshot.profiles.isEmpty { return true }
         return !savedInventoryLoading && savedInventoryError.isEmpty &&
-            (hasLiveSnapshot || savedInventoryRead) && displayedInventory == nil && sourceText.isEmpty
+            (hasLiveSnapshot || savedInventoryRead) && displayedInventory == nil &&
+            sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     func bootstrapSavedInventory(_ saved: DobbySavedInventoryProviding) {
@@ -103,12 +181,38 @@ extension DobbySessionViewModel {
                          event: "subscription.inventory", level: "INFO")
     }
 
+    func recordInventoryReadiness() {
+        let reason = inventoryReadinessReason
+        let failure = sourceLoadFailure
+        let observation = DobbyInventoryReadinessObservation(
+            sessionID: snapshot.sessionID,
+            sequence: snapshot.sequence,
+            digest: snapshot.digest,
+            acceptedSequence: acceptedSequence,
+            loadErrorSet: !loadError.isEmpty,
+            failedSequence: failure?.sequence,
+            failedSessionCurrent: failure.map { $0.sessionID == snapshot.sessionID } ?? false,
+            inventoryReady: reason == "ready",
+            reason: reason
+        )
+        guard observation != lastInventoryReadinessObservation else { return }
+        lastInventoryReadinessObservation = observation
+        let failedSequence = observation.failedSequence.map { String($0) } ?? "none"
+        recordDiagnostic(
+            "snapshot_sequence=\(observation.sequence) snapshot_digest=\(observation.digest) " +
+                "accepted_sequence=\(observation.acceptedSequence) load_error_set=\(observation.loadErrorSet) " +
+                "failed_sequence=\(failedSequence) failed_session_current=\(observation.failedSessionCurrent) " +
+                "inventory_ready=\(observation.inventoryReady) reason=\(observation.reason)",
+            event: "subscription.inventory-readiness", level: "INFO"
+        )
+    }
+
     var canUseSavedSelection: Bool {
-        guard client is DobbyVPNSetupProviding, !busy, !loading, !sourceIsDirty,
+        guard client is DobbyVPNSetupProviding, !busy, !sourceBlocksInventory,
               snapshot.sessionID.isEmpty || !snapshot.configured || inventoryIsOffline,
               snapshot.state != "STOPPING",
               !networkCanBeStopped, let inventory = displayedInventory,
-              !inventory.sourceURL.isEmpty, inventory.sourceURL == sourceText,
+              !inventory.sourceURL.isEmpty, (inventory.sourceURL == sourceText || hasCurrentSourceRejection),
               !inventory.digest.isEmpty, !inventory.profiles.isEmpty else { return false }
         return true
     }
@@ -179,8 +283,10 @@ extension DobbySessionViewModel {
                                                     observer: observer, ticket: ticket) else { return }
                 case let .failure(failure):
                     self.observeSnapshotFailure(failure)
+                    self.reconcileSourceReceipt(nil)
                 }
                 self.pruneClosedFailures()
+                self.recordInventoryReadiness()
                 if !subscriptionRefresh, retryPending, case .failure = decoded {
                     self.refreshSnapshot(retryingVPNSetup: true)
                 }
@@ -200,17 +306,31 @@ extension DobbySessionViewModel {
             self.disconnectFailure = observer.disconnectFailure
         }
         let sameSession = value.sessionID == self.snapshot.sessionID
+        let inventoryChanged = value.configured != self.snapshot.configured ||
+            value.digest != self.snapshot.digest || value.sourceURL != self.snapshot.sourceURL
+        // A manual read-back can finish after another edit. Its snapshot must
+        // not replace the profiles shown for that editor revision.
+        let preserveManualInventory = pendingSourceReceipt == nil && (manualSubscriptionOwnsEditor || subscriptionRefresh)
+        let adoptExternalInventory = !preserveManualInventory && sourceLoadFailureIsSuperseded(by: value)
         if value.serviceRestorePending && (!sameSession || !self.snapshot.serviceRestorePending) {
             self.recordDiagnostic(
                 "Waiting for the service to restore its saved VPN session. session_id=\(value.sessionID)",
                 event: "subscription.restore-pending", level: "INFO"
             )
         }
+        if !sameSession || (inventoryChanged && !preserveManualInventory) {
+            clearSourceFeedback(preservingExplicitFailure: true)
+        }
         if !sameSession {
             self.acceptedSequence = 0
             self.clearError(from: .sourceSnapshot)
         }
-        applyDisplayedInventory(value, sameSession: sameSession)
+        applyDisplayedInventory(value, sameSession: sameSession, preserveManualInventory: preserveManualInventory)
+        reconcileSourceReceipt(value)
+        if adoptExternalInventory {
+            acceptedSequence = value.sequence
+            markSourceAccepted(value.sourceURL)
+        }
         if let failure = value.lastFailure {
             let details = "\(failure.message) (\(failure.code))"
             if self.lastFailure != details { self.recordError(details) }
@@ -218,6 +338,7 @@ extension DobbySessionViewModel {
         }
         if value.lastFailure == nil { self.lastFailure = "" }
         applySnapshotSource(value, subscriptionRefresh: subscriptionRefresh)
+        if !preserveManualInventory { recoverSourceFeedbackAfterAdoption() }
         self.loadNext()
         if reattached || recovering { self.clearSnapshotFailure() }
         self.observeSourceError(value.sourceError, sessionID: value.sessionID)
@@ -225,14 +346,14 @@ extension DobbySessionViewModel {
         return true
     }
 
-    private func applyDisplayedInventory(_ value: DobbySessionSnapshot, sameSession: Bool) {
+    private func applyDisplayedInventory(_ value: DobbySessionSnapshot, sameSession: Bool, preserveManualInventory: Bool) {
         let confirmation = self.reconcileSubscriptionConfirmation(value)
         if confirmation?.keepNotice != true, !self.keepsSubscriptionPreflightNotice(for: value),
            (!sameSession || value.sourceURL != self.snapshot.sourceURL || value.digest != self.snapshot.digest) {
             self.clearSubscriptionNotice()
         }
         var displayedValue = value
-        if sameSession && self.sourceIsDirty {
+        if sameSession && sourceIsDirty && preserveManualInventory {
             displayedValue.configured = self.snapshot.configured
             displayedValue.sourceURL = self.snapshot.sourceURL
             displayedValue.offlineAcceptedAt = self.snapshot.offlineAcceptedAt
@@ -264,5 +385,143 @@ extension DobbySessionViewModel {
             self.restoredLoad = restoreKey
             self.scheduleSourceLoad(self.sourceText, immediate: true, automaticOwner: value.sessionID)
         }
+    }
+}
+
+extension DobbySessionViewModel {
+    func scheduleSourceLoad(_ value: String, immediate: Bool, automaticOwner: String?) {
+        if !immediate && value == sourceText { return }
+        if refreshingSubscription && value == sourceText { return }
+        cancelEditedSubscriptionIfChangingSource(to: value)
+        clearSubscriptionNotice()
+        if automaticOwner == nil { cancelSavedSelection() }
+        sourceText = value
+        sourceIsDirty = true
+        if automaticOwner == nil {
+            if !importError.isEmpty && error == importError { setError("", origin: .other) }
+            importError = ""
+        }
+        clearSourceFeedback()
+        // Typing only forgets the closed failures it cleared; persistent ones stay dismissed.
+        pruneClosedFailures()
+        loadRevision += 1
+        let revision = loadRevision
+        pendingLoad = nil
+        pendingSourceReceipt = nil
+        debounce?.cancel()
+        debounce = nil
+        let source = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let typed = !immediate && automaticOwner == nil
+        guard !source.isEmpty else { return }
+        let valid = validSubscription(source)
+        guard valid || typed else { return }
+        let settle: @MainActor () -> Void = { [weak self] in
+            guard let self, self.loadRevision == revision else { return }
+            self.debounce = nil
+            guard valid else {
+                self.rejectSource("Paste an HTTPS subscription URL with a host", inline: true)
+                return
+            }
+            self.pendingLoad = (source, automaticOwner, typed)
+            // A subscription entered before setup is the user action that starts it.
+            self.requestVPNSetup()
+            self.loadNext()
+        }
+        if immediate {
+            settle()
+        } else {
+            debounce = debounceScheduler.schedule(afterNanoseconds: 400_000_000, action: settle)
+        }
+    }
+
+    var hasCurrentSourceRejection: Bool {
+        guard let rejection = sourceRejection else { return false }
+        return rejection.revision == loadRevision && rejection.sessionID == snapshot.sessionID &&
+            rejection.inventoryDigest == (displayedInventory?.digest ?? "")
+    }
+
+    var sourceBlocksInventory: Bool { loading || (sourceIsDirty && !hasCurrentSourceRejection) }
+
+    func clearSourceFeedback(preservingExplicitFailure: Bool = false) {
+        feedbackRecovery?.cancel()
+        feedbackRecovery = nil
+        if !preservingExplicitFailure || loadErrorInline {
+            loadError = ""
+            loadErrorInline = false
+        }
+        if !preservingExplicitFailure {
+            sourceLoadFailure = nil
+        }
+        sourceRejection = nil
+    }
+
+    func recoverSourceFeedbackAfterAdoption() {
+        guard sourceIsDirty, !hasCurrentSourceRejection, !snapshot.sessionID.isEmpty, !loadInFlight,
+              pendingLoad == nil, pendingSourceReceipt == nil, debounce == nil, feedbackRecovery == nil,
+              !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let revision = loadRevision
+        let sessionID = snapshot.sessionID
+        let inventoryDigest = displayedInventory?.digest ?? ""
+        feedbackRecovery = debounceScheduler.schedule(afterNanoseconds: 400_000_000) { [weak self] in
+            guard let self, self.loadRevision == revision, self.snapshot.sessionID == sessionID,
+                  (self.displayedInventory?.digest ?? "") == inventoryDigest else { return }
+            self.feedbackRecovery = nil
+            guard self.sourceIsDirty, !self.loadInFlight, self.pendingLoad == nil else { return }
+            if !self.loadError.isEmpty && !self.loadErrorInline {
+                self.sourceRejection = (revision, sessionID, self.displayedInventory?.digest ?? "")
+                return
+            }
+            let source = self.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.rejectSource(validSubscription(source)
+                ? "The service session changed. Retry the subscription link."
+                : "Paste an HTTPS subscription URL with a host", inline: true,
+                owner: self.sourceLoadFailure)
+        }
+    }
+
+    func interruptSourceLoad(typed: Bool) {
+        loadErrorInline = typed
+        loadError = "Subscription loading was interrupted because the service session changed. Retry the subscription link."
+        sourceRejection = nil
+        sourceLoadFailure = nil
+    }
+
+    func sourceLoadFailureIsSuperseded(by value: DobbySessionSnapshot) -> Bool {
+        guard let owner = sourceLoadFailure,
+              owner.revision == loadRevision,
+              value.sessionID == owner.sessionID, value.configured, value.sequence > owner.sequence,
+              value.configured != owner.configured || value.sourceURL != owner.sourceURL || value.digest != owner.digest,
+              !loading, !loadInFlight,
+              pendingLoad == nil, pendingSourceReceipt == nil, debounce == nil else { return false }
+        return true
+    }
+
+    func reconcileSourceReceipt(_ value: DobbySessionSnapshot?) {
+        guard let receipt = pendingSourceReceipt else { return }
+        guard receipt.revision == loadRevision else {
+            pendingSourceReceipt = nil
+            return
+        }
+        guard let value else {
+            interruptSourceLoad(typed: receipt.typed)
+            return
+        }
+        if value.sessionID == receipt.sessionID, value.sequence < receipt.sequence { return }
+        pendingSourceReceipt = nil
+        if value.sessionID == receipt.sessionID, value.sequence >= receipt.sequence,
+           value.configured, value.sourceURL == receipt.source {
+            acceptedSequence = receipt.sequence
+            markSourceAccepted(receipt.source)
+        } else {
+            interruptSourceLoad(typed: receipt.typed)
+        }
+    }
+
+    func rejectSource(_ message: String, inline: Bool, owner: DobbySourceLoadFailure? = nil) {
+        loadErrorInline = inline
+        loadError = message
+        sourceRejection = (loadRevision, snapshot.sessionID, displayedInventory?.digest ?? "")
+        sourceLoadFailure = owner
+        recordError(message)
     }
 }

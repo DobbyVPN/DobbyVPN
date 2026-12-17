@@ -66,6 +66,8 @@ extension DobbySessionViewModel {
             value.sourceURL.utf8.elementsEqual(rejected.sourceURL.utf8) && value.digest == rejected.digest
     }
 
+    var manualSubscriptionOwnsEditor: Bool { manualSubscriptionEditorRevision == loadRevision }
+
     private var subscriptionURL: String { sourceText.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var showsSubscriptionRefresh: Bool {
@@ -108,6 +110,7 @@ extension DobbySessionViewModel {
         let previousRevision = loadRevision
         loadRevision &+= 1
         let revision = loadRevision
+        manualSubscriptionEditorRevision = refresh ? nil : revision
         if pendingSubscriptionConfirmation?.revision == previousRevision,
            pendingSubscriptionConfirmation?.source.utf8.elementsEqual(source.utf8) == true {
             pendingSubscriptionConfirmation?.revision = revision
@@ -117,7 +120,7 @@ extension DobbySessionViewModel {
         loadInFlight = true
         refreshingSubscription = true
         loading = true
-        loadError = ""
+        clearSourceFeedback()
         clearSubscriptionNotice()
         let client = client
         loadWorker.async { [weak self] in

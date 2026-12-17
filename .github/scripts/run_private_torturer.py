@@ -1000,10 +1000,33 @@ class _Parser:
                 record = json.loads(text)
             except (ValueError, RecursionError):
                 record = None
+            if isinstance(record, dict) and record.get("kind") == "dobbyvpn.go-mutation.v1":
+                self.acknowledge_mutation(record)
+                return
             if isinstance(record, dict) and isinstance(record.get("Action"), str):
                 self.event(record)
                 return
         self.line("text", canonical_line(text))
+
+    def acknowledge_mutation(self, record):
+        """Exclude only the just-completed, verified single-test negative control.
+
+        Earlier failures, unexpected mutant outcomes and interrupted runs remain
+        failures. No test names or human-readable log messages are special-cased.
+        """
+        for owner, line in self.guard.flush():
+            self.deliver(owner, line)
+        if (record.get("outcome") != "rejected" or len(self.text_groups) < 2 or
+                self.text.tests or self.text.build is not None):
+            return
+        group = self.text_groups[-2]
+        if group.package != record.get("package") or list(group.tests) != [record.get("test")]:
+            return
+        failures = [failure for failure in self.failures if failure.group is group]
+        if (len(failures) == 1 and failures[0].kind == "FAIL" and
+                failures[0].name == record.get("test") and
+                group.tests[failures[0].name].terminal == "fail"):
+            self.failures.remove(failures[0])
 
     def omit(self):
         """Input was discarded. Whatever block it opened is unknown, so later

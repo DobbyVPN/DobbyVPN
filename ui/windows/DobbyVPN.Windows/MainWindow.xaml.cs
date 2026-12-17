@@ -27,6 +27,7 @@ public sealed partial class MainWindow : Window
     private readonly long _loadClockOrigin = Stopwatch.GetTimestamp();
     private readonly SubscriptionLoadState _subscriptionLoad = new();
     private Snapshot? _snapshot;
+    private string? _feedbackSessionId;
     private bool _updatingSource;
     private string _sourceText = "";
     private bool _windowActive;
@@ -34,7 +35,7 @@ public sealed partial class MainWindow : Window
     private string? _programmaticSourceText;
     private bool _busy;
     private bool _stopInFlight;
-    private bool _snapshotInFlight;
+    private TaskCompletionSource<bool>? _snapshotApplied;
     private string? _acceptedInThisWindow;
     private string? _renderedSource;
     private bool _sourceInitialized;
@@ -64,6 +65,8 @@ public sealed partial class MainWindow : Window
     private string _lastSourceError = "";
     private bool _canPaste;
     private string _loadError = "";
+    private bool _loadErrorInline;
+    private string? _feedbackEditorText;
     private string _restoredLoad = "";
     private CancellationTokenSource? _debounce;
     private readonly LogViewport _logs;
@@ -360,8 +363,13 @@ public sealed partial class MainWindow : Window
     private async Task RefreshSnapshotAsync(CancellationToken cancellationToken)
     {
         if (_lifetime.IsClosing) return;
-        if (_snapshotInFlight) return;
-        _snapshotInFlight = true;
+        if (_snapshotApplied is { } pendingSnapshot)
+        {
+            await pendingSnapshot.Task.WaitAsync(cancellationToken);
+            return;
+        }
+        var snapshotApplied = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _snapshotApplied = snapshotApplied;
         var refreshVersion = _refreshVersion;
         try
         {
@@ -369,8 +377,24 @@ public sealed partial class MainWindow : Window
             if (_lifetime.IsClosing) return;
             if (refreshVersion != _refreshVersion) return;
             var previous = _snapshot;
+            var sessionReplaced = !string.IsNullOrEmpty(_feedbackSessionId) && result.SessionId != _feedbackSessionId;
+            var rearmRejected = !_subscriptionLoad.IsLoading && _subscriptionLoad.SourceDirty &&
+                _loadError.Length > 0 && ValidSubscription(_sourceText.Trim()) &&
+                (sessionReplaced || !_subscriptionLoad.ReplacementRejected);
+            var rearmInline = _loadErrorInline;
+            if (result.SessionId == _feedbackSessionId &&
+                result.Sequence < Math.Max(previous?.Sequence ?? 0, _acceptedSequence)) return;
+            if (result.SessionId != _feedbackSessionId)
+            {
+                _acceptedSequence = 0;
+                if (sessionReplaced)
+                {
+                    _subscriptionLoad.InvalidateSessionFeedback();
+                    if (_loadErrorInline) _loadError = "";
+                    _loadErrorInline = false;
+                }
+            }
             var subscriptionNoticeWasVisible = SubscriptionNotice.Visibility == Visibility.Visible;
-            if (result.SessionId == previous?.SessionId && result.Sequence < Math.Max(previous.Sequence, _acceptedSequence)) return;
             var source = _sourceText.Trim();
             var confirmation = HasCurrentRefreshSource(source)
                 ? _subscriptionLoad.ReconcileManualConfirmation(result, source, subscriptionNoticeWasVisible)
@@ -390,8 +414,7 @@ public sealed partial class MainWindow : Window
                 MarkSourceAccepted(source);
                 if (receipt.Message is { } message) ShowSubscriptionNotice(message, true);
             }
-            else if (result.SessionId != previous?.SessionId) _acceptedSequence = 0;
-            else if (_subscriptionLoad.SourceDirty && previous is not null)
+            else if (!sessionReplaced && _subscriptionLoad.SourceDirty && previous is { Configured: true })
             {
                 // Preserve the accepted inventory while the URL editor is dirty, but keep
                 // active-selection and recovery fields from this fresh backend snapshot.
@@ -401,6 +424,12 @@ public sealed partial class MainWindow : Window
                 result.Profiles = previous.Profiles;
             }
             _snapshot = result;
+            _feedbackSessionId = result.SessionId;
+            if (rearmRejected && _subscriptionLoad.RearmSettledRejection() && rearmInline)
+            {
+                _loadError = "The service session changed. Retry the subscription link to load it in this session.";
+                _loadErrorInline = true;
+            }
             SetUploadAvailable(result.LogsUploadAvailable);
             _diagnostics.Record(result.LastFailure is null ? "" : $"{result.LastFailure.Message} ({result.LastFailure.Code})", "backend.failure");
             if (!_subscriptionLoad.SourceDirty && SourceEditor.FocusState == FocusState.Unfocused &&
@@ -420,6 +449,20 @@ public sealed partial class MainWindow : Window
                 _renderedSource = sourceToDisplay;
                 _sourceInitialized = true;
             }
+            // Session fencing cancels the old validation owner. Re-arm only invalid
+            // retained text; valid accepted drafts must not become new Configure requests.
+            if (sessionReplaced && _sourceText.Trim().Length > 0 && !ValidSubscription(_sourceText.Trim()))
+            {
+                _feedbackEditorText = null;
+                SourceChanged();
+            }
+            // Report a backend error once, so Close keeps the popup closed between polls.
+            if (_errors.RecoverSnapshot()) _lastSourceError = "";
+            if (result.SourceError != _lastSourceError && result.SourceError.Length > 0) SetError(result.SourceError, result.SourceError, "source.failure");
+            else if (result.SourceError.Length == 0) _diagnostics.Record("", "source.failure");
+            _lastSourceError = result.SourceError;
+            if (ReferenceEquals(_snapshotApplied, snapshotApplied)) _snapshotApplied = null;
+            snapshotApplied.TrySetResult(true);
             var restoreKey = result.SessionId + "|" + _sourceText;
             if (result.ServiceRestorePending && (previous?.ServiceRestorePending != true || previous?.SessionId != result.SessionId))
                 _diagnostics.RecordInfo("subscription.restore-pending", "Waiting for the service to restore its saved VPN session",
@@ -432,11 +475,6 @@ public sealed partial class MainWindow : Window
             }
             await LoadNextAsync(cancellationToken);
             if (_lifetime.IsClosing) return;
-            // Report a backend error once, so Close keeps the popup closed between polls.
-            if (_errors.RecoverSnapshot()) _lastSourceError = "";
-            if (result.SourceError != _lastSourceError && result.SourceError.Length > 0) SetError(result.SourceError, result.SourceError, "source.failure");
-            else if (result.SourceError.Length == 0) _diagnostics.Record("", "source.failure");
-            _lastSourceError = result.SourceError;
             Render();
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -449,6 +487,7 @@ public sealed partial class MainWindow : Window
             // The manual request owns recovery until its post-command read completes.
             if (refreshVersion != _refreshVersion || _manualRefresh is not null) return;
             _snapshot = null;
+            snapshotApplied.TrySetResult(false);
             SetUploadAvailable(false);
             var failure = error is SessionProtocolMismatchException
                 ? SnapshotFailure.ProtocolMismatch
@@ -458,7 +497,8 @@ public sealed partial class MainWindow : Window
         }
         finally
         {
-            _snapshotInFlight = false;
+            snapshotApplied.TrySetResult(false);
+            if (ReferenceEquals(_snapshotApplied, snapshotApplied)) _snapshotApplied = null;
         }
     }
 
@@ -716,6 +756,8 @@ public sealed partial class MainWindow : Window
         var empty = (current?.Profiles.Length ?? 0) == 0 && orphan is null;
         var failed = empty && _loadError.Length > 0;
         LoadFailed.Visibility = failed ? Visibility.Visible : Visibility.Collapsed;
+        LoadFailedReason.Text = ErrorDisplayText.ForDisplay(_loadError);
+        LoadFailedRetry.Visibility = ValidSubscription(_sourceText.Trim()) ? Visibility.Visible : Visibility.Collapsed;
         EmptyState.Visibility = empty && !failed ? Visibility.Visible : Visibility.Collapsed;
         ProfilesScroll.Visibility = empty ? Visibility.Collapsed : Visibility.Visible;
         if (current is null) return;
@@ -918,7 +960,7 @@ public sealed partial class MainWindow : Window
         get
         {
             var failure = !ShowActiveFailure && _snapshot?.LastFailure is { } value ? $"{value.Message} ({value.Code})" : "";
-            return new[] { _importError, _loadError, _errors.Operation, _errors.Snapshot, failure, _logsError, _clearLogsError, _exportError }
+            return new[] { _importError, _loadErrorInline ? "" : _loadError, _errors.Operation, _errors.Snapshot, failure, _logsError, _clearLogsError, _exportError }
                 .Where(text => text.Length > 0).Distinct().ToList();
         }
     }
@@ -1109,7 +1151,7 @@ public sealed partial class MainWindow : Window
             // Observations such as public IP advance sequence independently of
             // the rendered connection. Refresh it without retargeting the click.
             var latest = await ReadSnapshotAsync(cancellationToken);
-            if (_lifetime.IsClosing || sourceRevision != _subscriptionLoad.Revision || _subscriptionLoad.SourceDirty) return;
+            if (_lifetime.IsClosing || sourceRevision != _subscriptionLoad.Revision || !_subscriptionLoad.CanUseAcceptedInventory) return;
             current.RequireUnchangedConnection(latest);
             await _control.CallAsync<JsonElement>("Start", new {
                 session_id = current.SessionId, expected_sequence = latest.Sequence,
@@ -1174,6 +1216,32 @@ public sealed partial class MainWindow : Window
         if (_lifetime.IsClosing) return;
         var source = _sourceText.Trim();
         var valid = ValidSubscription(source);
+        // Preserve the request's feedback ownership for trim-equivalent notifications,
+        // including a settled rejection. Edit still drops superseded queued work.
+        if (string.Equals(_feedbackEditorText?.Trim(), source, StringComparison.Ordinal) &&
+            _subscriptionLoad.IsDuplicateTypedEdit(source, valid, kind))
+        {
+            _feedbackEditorText = _sourceText;
+            _subscriptionLoad.Edit(source, valid, kind, LoadNow);
+            Render();
+            return;
+        }
+        var feedbackChanged = kind != SubscriptionInputKind.Typed ||
+            !string.Equals(_feedbackEditorText, _sourceText, StringComparison.Ordinal);
+        if (feedbackChanged)
+        {
+            _feedbackEditorText = _sourceText;
+            _subscriptionLoad.ClearFeedbackForEdit(LoadNow);
+            _loadError = "";
+            _loadErrorInline = false;
+            _debounce?.Cancel();
+        }
+        var feedbackRevision = _subscriptionLoad.FeedbackRevision;
+        if (!feedbackChanged)
+        {
+            Render();
+            return;
+        }
         var edit = _subscriptionLoad.Edit(source, valid, kind, LoadNow);
         if (!edit.DuplicateSuppressed) _manualRefresh?.Cancel();
         var revision = edit.Revision;
@@ -1195,30 +1263,37 @@ public sealed partial class MainWindow : Window
                 editor_focus_state = SourceEditor.FocusState.ToString(),
                 busy = Busy
             });
-        // A duplicate notification did not start a new attempt. Keep any load
-        // error and its Retry action until the editor intent actually changes.
-        if (edit.DuplicateSuppressed)
-        {
-            Render();
-            return;
-        }
         HideSubscriptionNotice();
-        _loadError = "";
-        _errors.Operation = "";
+        if (kind != SubscriptionInputKind.Typed) _errors.Operation = "";
         _importError = "";
         _debounce?.Cancel();
-        _debounce?.Dispose();
+        // Each invocation disposes its own cancellation source in finally.
         var debounce = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _debounce = debounce;
         var cancellation = debounce.Token;
         Render();
-        if (!valid) return;
         try
         {
+            if (!valid)
+            {
+                if (source.Length == 0) return;
+                if (kind == SubscriptionInputKind.Typed)
+                    await Task.Delay(SubscriptionLoadState.DebounceMilliseconds, cancellation);
+                cancellation.ThrowIfCancellationRequested();
+                if (_lifetime.IsClosing || feedbackRevision != _subscriptionLoad.FeedbackRevision) return;
+                if (kind != SubscriptionInputKind.Typed ||
+                    _subscriptionLoad.PublishValidation(feedbackRevision, LoadNow))
+                {
+                    _loadError = "Enter an HTTPS subscription URL with a host";
+                    _loadErrorInline = kind == SubscriptionInputKind.Typed;
+                    Render();
+                }
+                return;
+            }
             if (kind == SubscriptionInputKind.Typed)
                 await Task.Delay(SubscriptionLoadState.DebounceMilliseconds, cancellation);
             cancellation.ThrowIfCancellationRequested();
-            if (revision != _subscriptionLoad.Revision) return;
+            if (_lifetime.IsClosing || revision != _subscriptionLoad.Revision) return;
             await LoadNextAsync(cancellationToken);
         }
         catch (OperationCanceledException) { }
@@ -1392,6 +1467,8 @@ public sealed partial class MainWindow : Window
     {
         if (_lifetime.IsClosing) return;
         var source = request.Source;
+        string? configureSession = null;
+        Exception? loadFailure = null;
         _diagnostics.RecordInfo(
             "subscription.load-started",
             "Started a subscription load",
@@ -1438,12 +1515,18 @@ public sealed partial class MainWindow : Window
                     session_id = current.SessionId,
                     expected_sequence = current.Sequence
                 });
+            configureSession = current.SessionId;
             var configured = await _control.CallAsync<JsonElement>("Configure", new { session_id = current.SessionId, expected_sequence = current.Sequence, source }, cancellationToken);
             if (_lifetime.IsClosing) return;
             if (_subscriptionLoad.MarkAccepted(request))
             {
                 _acceptedSequence = configured.GetProperty("sequence").GetInt64();
                 MarkSourceAccepted(source);
+                if (request.FeedbackRevision == _subscriptionLoad.FeedbackRevision)
+                {
+                    _loadError = "";
+                    _loadErrorInline = false;
+                }
                 _diagnostics.RecordInfo(
                     "subscription.load-accepted",
                     "Accepted a subscription load",
@@ -1471,6 +1554,18 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception error) when (!_lifetime.IsClosing)
         {
+            loadFailure = error;
+            // Adopt any replacement session before deciding who owns this failure.
+            // A Configure submitted to that very session remains current even if the
+            // polling snapshot invalidated the old session's feedback while it ran.
+            if (!cancellationToken.IsCancellationRequested)
+            {
+                if (configureSession is not null && configureSession != _snapshot?.SessionId &&
+                    _snapshotApplied is { } pendingSnapshot)
+                    await pendingSnapshot.Task.WaitAsync(cancellationToken);
+                if (configureSession is not null && configureSession != _snapshot?.SessionId)
+                    await RefreshSnapshotAsync(cancellationToken);
+            }
             _diagnostics.RecordInfo(
                 "subscription.load-failed",
                 "A subscription load failed",
@@ -1481,16 +1576,6 @@ public sealed partial class MainWindow : Window
                     request_revision = request.Revision,
                     latest_revision = _subscriptionLoad.Revision
                 });
-            if (_subscriptionLoad.IsCurrent(request))
-            {
-                var accepted = _snapshot?.SourceUrl ?? "";
-                bool sameSource = _snapshot?.Configured == true && accepted.Length > 0 && request.Source == accepted;
-                if (sameSource) _subscriptionLoad.MarkAccepted(request);
-                var owner = _snapshot?.Configured == true && !sameSource && accepted.Length > 0
-                    ? " Showing profiles from the previously accepted subscription." : "";
-                _loadError = $"Could not load the subscription link: {DiagnosticRedaction.Redact(error.Message)}.{owner}";
-                RecordError(error.ToString());
-            }
         }
         finally
         {
@@ -1498,10 +1583,38 @@ public sealed partial class MainWindow : Window
             try
             {
                 if (!_lifetime.IsClosing) await RefreshSnapshotAsync(cancellationToken);
+                if (loadFailure is not null && !_lifetime.IsClosing)
+                    while (_subscriptionLoad.FeedbackDelay(request, LoadNow) is var delay && delay > TimeSpan.Zero)
+                        await Task.Delay(delay, cancellationToken);
             }
             finally
             {
+                if (loadFailure is not null && !_lifetime.IsClosing && !cancellationToken.IsCancellationRequested &&
+                    _subscriptionLoad.OwnsEditorFeedback(request))
+                {
+                    _subscriptionLoad.AdoptRequestFeedback(request, configureSession, _snapshot?.SessionId);
+                    if ((configureSession is null || configureSession == _snapshot?.SessionId) &&
+                        _subscriptionLoad.MarkRejected(request, request.FeedbackRevision))
+                    {
+                        var accepted = _snapshot?.SourceUrl ?? "";
+                        bool sameSource = _snapshot?.Configured == true && accepted.Length > 0 && request.Source == accepted;
+                        if (sameSource) _subscriptionLoad.MarkAccepted(request);
+                        var owner = _snapshot?.Configured == true && !sameSource && accepted.Length > 0
+                            ? " Showing profiles from the previously accepted subscription." : "";
+                        _loadError = $"Could not load the subscription link: {DiagnosticRedaction.Redact(loadFailure.Message)}.{owner}";
+                        _loadErrorInline = request.FeedbackKind == SubscriptionInputKind.Typed;
+                        RecordError(loadFailure.ToString());
+                    }
+                    else if (_subscriptionLoad.SourceDirty && _loadError.Length == 0)
+                    {
+                        _loadError = "Could not confirm the subscription link in the current service session. Retry to load it again.";
+                        _loadErrorInline = request.FeedbackKind == SubscriptionInputKind.Typed;
+                    }
+                }
                 next = _subscriptionLoad.Finish(request, LoadNow);
+                if (loadFailure is not null && !_lifetime.IsClosing && !cancellationToken.IsCancellationRequested &&
+                    _snapshot is not null && _loadError.Length > 0 && _subscriptionLoad.OwnsEditorFeedback(request))
+                    _subscriptionLoad.RearmSettledRejection();
                 _diagnostics.RecordInfo(
                     "subscription.load-finished",
                     "Finished a subscription load",
