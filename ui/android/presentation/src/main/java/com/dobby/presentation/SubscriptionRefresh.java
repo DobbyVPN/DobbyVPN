@@ -249,9 +249,11 @@ public final class SubscriptionRefresh {
 
     // Only fixed text goes on screen. Native diagnostics can contain the complete URL.
     private static String failure(Reply reply, boolean saved) {
+        String timeout = "The server took too long to respond. Try again.";
         String detail = reply.message.toLowerCase(Locale.ROOT);
-        if (reply.code.equals("TIMEOUT") || detail.contains("timeout") || detail.contains("timed out")
-                || detail.contains("deadline exceeded")) return "The server took too long to respond. Try again.";
+        if (reply.code.equals("TIMEOUT") || (reply.code.equals("CANCELED") && reply.message.equals(timeout))
+                || detail.contains("timeout") || detail.contains("timed out")
+                || detail.contains("deadline exceeded")) return timeout;
         String reason;
         if (reply.code.equals("NO_NETWORK") || detail.contains("network is unreachable")
                 || detail.contains("no internet") || detail.contains("no route to host")) {

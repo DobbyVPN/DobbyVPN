@@ -1294,11 +1294,13 @@ extension DobbySessionViewModel {
         guard case let DobbyClientError.command(code, message) = failure else {
             return "Could not confirm the update. Check your profiles before connecting."
         }
+        let timeout = "The server took too long to respond. Try again."
         let hint = message.lowercased()
         let reason: String
         switch code {
         case "CONFLICT": return "The session changed. Try again."
-        case "TIMEOUT", "DEADLINE_EXCEEDED": return "The server took too long to respond. Try again."
+        case "TIMEOUT", "DEADLINE_EXCEEDED": return timeout
+        case "CANCELED" where message == timeout: return timeout
         case "MALFORMED_CONFIG", "INVALID_CONFIG", "INVALID_CONFIGURATION", "PARSE_FAILED":
             reason = "Invalid subscription."
         case "INVALID_ARGUMENT":
@@ -1307,7 +1309,7 @@ extension DobbySessionViewModel {
             reason = "Could not save the subscription."
         default:
             if hint.contains("timeout") || hint.contains("timed out") || hint.contains("deadline exceeded") {
-                return "The server took too long to respond. Try again."
+                return timeout
             } else if hint.contains("offline") || hint.contains("network is unreachable") || hint.contains("no internet") {
                 reason = "No internet connection."
             } else if hint.contains("http status") || hint.contains("http 4") || hint.contains("http 5") {
