@@ -15,7 +15,7 @@ func logRecordRange(_ id: String, in text: NSAttributedString) -> NSRange? {
     return result
 }
 
-private struct LogHighlightMetrics {
+struct LogHighlightMetrics {
     let markerDiameter: CGFloat
     let markerGap: CGFloat
     let totalWidth: CGFloat
@@ -43,7 +43,7 @@ private func logHighlightLabelSize(_ label: String) -> CGSize {
     (label as NSString).size(withAttributes: [.font: logFont])
 }
 
-private func logHighlightMetrics(_ highlight: DobbyLogHighlight) -> LogHighlightMetrics {
+func logHighlightMetrics(_ highlight: DobbyLogHighlight) -> LogHighlightMetrics {
     let pointSize = logFont.pointSize
     let markerDiameter = ceil(pointSize * 0.55)
     let markerGap = max(2, ceil(pointSize * 0.35))
