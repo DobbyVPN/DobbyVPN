@@ -296,3 +296,93 @@ extension DobbySessionViewModel {
         }
     }
 }
+
+extension DobbySessionViewModel {
+    func scheduleSourceLoad(_ value: String, immediate: Bool, automaticOwner: String?) {
+        if !immediate && value == sourceText { return }
+        if automaticOwner == nil { cancelSavedSelection() }
+        sourceText = value
+        sourceIsDirty = true
+        if automaticOwner == nil {
+            if !importError.isEmpty && error == importError { setError("", origin: .other) }
+            importError = ""
+        }
+        clearSourceFeedback()
+        // Typing only forgets the closed failures it cleared; persistent ones stay dismissed.
+        pruneClosedFailures()
+        loadRevision += 1
+        let revision = loadRevision
+        pendingLoad = nil
+        debounce?.cancel()
+        debounce = nil
+        let source = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let typed = !immediate && automaticOwner == nil
+        guard !source.isEmpty else { return }
+        let valid = validSubscription(source)
+        guard valid || typed else { return }
+        let settle: @MainActor () -> Void = { [weak self] in
+            guard let self, self.loadRevision == revision else { return }
+            self.debounce = nil
+            guard valid else {
+                self.rejectSource("Paste an HTTPS subscription URL with a host", inline: true)
+                return
+            }
+            self.pendingLoad = (source, automaticOwner, typed)
+            // A subscription entered before setup is the user action that starts it.
+            self.requestVPNSetup()
+            self.loadNext()
+        }
+        if immediate {
+            settle()
+        } else {
+            debounce = debounceScheduler.schedule(afterNanoseconds: 400_000_000, action: settle)
+        }
+    }
+
+    var hasCurrentSourceRejection: Bool {
+        guard let rejection = sourceRejection else { return false }
+        return rejection.revision == loadRevision && rejection.sessionID == snapshot.sessionID &&
+            rejection.inventoryDigest == (displayedInventory?.digest ?? "")
+    }
+
+    var sourceBlocksInventory: Bool { loading || (sourceIsDirty && !hasCurrentSourceRejection) }
+
+    func clearSourceFeedback(preservingExplicitFailure: Bool = false) {
+        feedbackRecovery?.cancel()
+        feedbackRecovery = nil
+        if !preservingExplicitFailure || loadErrorInline {
+            loadError = ""
+            loadErrorInline = false
+        }
+        sourceRejection = nil
+    }
+
+    func recoverSourceFeedbackAfterAdoption() {
+        guard sourceIsDirty, !snapshot.sessionID.isEmpty, !loadInFlight,
+              pendingLoad == nil, debounce == nil, feedbackRecovery == nil,
+              !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let revision = loadRevision
+        let sessionID = snapshot.sessionID
+        feedbackRecovery = debounceScheduler.schedule(afterNanoseconds: 400_000_000) { [weak self] in
+            guard let self, self.loadRevision == revision, self.snapshot.sessionID == sessionID else { return }
+            self.feedbackRecovery = nil
+            guard self.sourceIsDirty, !self.loadInFlight, self.pendingLoad == nil else { return }
+            if !self.loadError.isEmpty && !self.loadErrorInline {
+                self.sourceRejection = (revision, sessionID, self.displayedInventory?.digest ?? "")
+                return
+            }
+            let source = self.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.rejectSource(validSubscription(source)
+                ? "The service session changed. Retry the subscription link."
+                : "Paste an HTTPS subscription URL with a host", inline: true)
+        }
+    }
+
+    func rejectSource(_ message: String, inline: Bool) {
+        loadErrorInline = inline
+        loadError = message
+        sourceRejection = (loadRevision, snapshot.sessionID, displayedInventory?.digest ?? "")
+        recordError(message)
+    }
+}
+

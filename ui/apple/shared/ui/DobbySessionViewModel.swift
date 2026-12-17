@@ -61,7 +61,7 @@ public final class DobbySessionViewModel: ObservableObject {
     var reconnect = ReconnectStatus() // read by reconnectText(now:) in DobbySessionClient.swift
     @Published public private(set) var busy = false
     @Published public private(set) var error = ""
-    @Published public private(set) var importError = ""
+    @Published public internal(set) var importError = ""
     /// An import link waits here until the user confirms that it may replace the saved subscription.
     @Published public private(set) var pendingImport: String?
     @Published var logEntries: [DobbyLogEntry] = []
@@ -91,17 +91,17 @@ public final class DobbySessionViewModel: ObservableObject {
     }
 
     @Published public private(set) var loading = false
-    @Published public private(set) var loadError = ""
-    @Published private(set) var loadErrorInline = false
+    @Published public internal(set) var loadError = ""
+    @Published var loadErrorInline = false
     @Published private var dismissedFailures = Set<String>()
     private let loadWorker = DispatchQueue(label: "com.dobbyvpn.native-ui.configuration")
-    private var loadInFlight = false
+    var loadInFlight = false
     var loadRevision = 0
     var pendingLoad: (source: String, automaticOwner: String?, typed: Bool)?
-    private let debounceScheduler: any DobbySessionDebounceScheduling
-    private var debounce: (any DobbySessionScheduledWork)?
+    let debounceScheduler: any DobbySessionDebounceScheduling
+    var debounce: (any DobbySessionScheduledWork)?
     var restoredLoad = ""
-    private var feedbackRecovery: (any DobbySessionScheduledWork)?
+    var feedbackRecovery: (any DobbySessionScheduledWork)?
     var acceptedSequence: Int64 = 0
 
     public let client: DobbySessionClient
@@ -120,7 +120,7 @@ public final class DobbySessionViewModel: ObservableObject {
     var lastFailure = ""
     private var errorOrigin: DobbySessionErrorOrigin?
     private var lastSourceErrorIdentity: DobbySourceErrorIdentity?
-    private var sourceRejection: (revision: Int, sessionID: String, inventoryDigest: String)?
+    var sourceRejection: (revision: Int, sessionID: String, inventoryDigest: String)?
     var snapshotFailureMessage: String?
     @Published var vpnSetup = DobbyVPNSetupFlow()
     private var diagnosticWriteError = ""
@@ -334,6 +334,7 @@ public final class DobbySessionViewModel: ObservableObject {
                         self.loadErrorInline = typed
                         self.loadError = "Subscription loading was interrupted because the service session changed. Retry the subscription link."
                         self.sourceRejection = nil
+                        self.recoverSourceFeedbackAfterAdoption()
                     }
                 }
                 self.refreshSnapshot()
@@ -539,94 +540,6 @@ public final class DobbySessionViewModel: ObservableObject {
                 self.refreshLogs()
             }
         }
-    }
-}
-
-extension DobbySessionViewModel {
-    func scheduleSourceLoad(_ value: String, immediate: Bool, automaticOwner: String?) {
-        if !immediate && value == sourceText { return }
-        if automaticOwner == nil { cancelSavedSelection() }
-        sourceText = value
-        sourceIsDirty = true
-        if automaticOwner == nil {
-            if !importError.isEmpty && error == importError { setError("", origin: .other) }
-            importError = ""
-        }
-        clearSourceFeedback()
-        // Typing only forgets the closed failures it cleared; persistent ones stay dismissed.
-        pruneClosedFailures()
-        loadRevision += 1
-        let revision = loadRevision
-        pendingLoad = nil
-        debounce?.cancel()
-        debounce = nil
-        let source = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        let typed = !immediate && automaticOwner == nil
-        guard !source.isEmpty else { return }
-        let valid = validSubscription(source)
-        guard valid || typed else { return }
-        let settle: @MainActor () -> Void = { [weak self] in
-            guard let self, self.loadRevision == revision else { return }
-            self.debounce = nil
-            guard valid else {
-                self.rejectSource("Paste an HTTPS subscription URL with a host", inline: true)
-                return
-            }
-            self.pendingLoad = (source, automaticOwner, typed)
-            // A subscription entered before setup is the user action that starts it.
-            self.requestVPNSetup()
-            self.loadNext()
-        }
-        if immediate {
-            settle()
-        } else {
-            debounce = debounceScheduler.schedule(afterNanoseconds: 400_000_000, action: settle)
-        }
-    }
-
-    var hasCurrentSourceRejection: Bool {
-        guard let rejection = sourceRejection else { return false }
-        return rejection.revision == loadRevision && rejection.sessionID == snapshot.sessionID &&
-            rejection.inventoryDigest == (displayedInventory?.digest ?? "")
-    }
-
-    var sourceBlocksInventory: Bool { loading || (sourceIsDirty && !hasCurrentSourceRejection) }
-
-    func clearSourceFeedback(preservingExplicitFailure: Bool = false) {
-        feedbackRecovery?.cancel()
-        feedbackRecovery = nil
-        if !preservingExplicitFailure || loadErrorInline {
-            loadError = ""
-            loadErrorInline = false
-        }
-        sourceRejection = nil
-    }
-
-    func recoverSourceFeedbackAfterAdoption() {
-        guard sourceIsDirty, !loadInFlight, pendingLoad == nil, debounce == nil,
-              !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        let revision = loadRevision
-        let sessionID = snapshot.sessionID
-        feedbackRecovery = debounceScheduler.schedule(afterNanoseconds: 400_000_000) { [weak self] in
-            guard let self, self.loadRevision == revision, self.snapshot.sessionID == sessionID else { return }
-            self.feedbackRecovery = nil
-            guard self.sourceIsDirty, !self.loadInFlight, self.pendingLoad == nil else { return }
-            if !self.loadError.isEmpty && !self.loadErrorInline {
-                self.sourceRejection = (revision, sessionID, self.displayedInventory?.digest ?? "")
-                return
-            }
-            let source = self.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
-            self.rejectSource(validSubscription(source)
-                ? "The service session changed. Retry the subscription link."
-                : "Paste an HTTPS subscription URL with a host", inline: true)
-        }
-    }
-
-    private func rejectSource(_ message: String, inline: Bool) {
-        loadErrorInline = inline
-        loadError = message
-        sourceRejection = (loadRevision, snapshot.sessionID, displayedInventory?.digest ?? "")
-        recordError(message)
     }
 }
 

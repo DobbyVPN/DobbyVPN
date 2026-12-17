@@ -373,8 +373,9 @@ public sealed partial class MainWindow : Window
             if (_lifetime.IsClosing) return;
             var previous = _snapshot;
             var sessionReplaced = !string.IsNullOrEmpty(_feedbackSessionId) && result.SessionId != _feedbackSessionId;
-            var rearmRejected = sessionReplaced && _subscriptionLoad.ReplacementRejected &&
-                !_subscriptionLoad.IsLoading && ValidSubscription(_sourceText.Trim());
+            var rearmRejected = !_subscriptionLoad.IsLoading && _subscriptionLoad.SourceDirty &&
+                _loadError.Length > 0 && ValidSubscription(_sourceText.Trim()) &&
+                (sessionReplaced || !_subscriptionLoad.ReplacementRejected);
             var rearmInline = _loadErrorInline;
             if (result.SessionId == _feedbackSessionId &&
                 result.Sequence < Math.Max(previous?.Sequence ?? 0, _acceptedSequence)) return;
@@ -1556,10 +1557,13 @@ public sealed partial class MainWindow : Window
                     else if (_subscriptionLoad.SourceDirty && _loadError.Length == 0)
                     {
                         _loadError = "Could not confirm the subscription link in the current service session. Retry to load it again.";
-                        _loadErrorInline = true;
+                        _loadErrorInline = request.FeedbackKind == SubscriptionInputKind.Typed;
                     }
                 }
                 next = _subscriptionLoad.Finish(request, LoadNow);
+                if (loadFailure is not null && !_lifetime.IsClosing && !cancellationToken.IsCancellationRequested &&
+                    _snapshot is not null && _loadError.Length > 0 && _subscriptionLoad.OwnsEditorFeedback(request))
+                    _subscriptionLoad.RearmSettledRejection();
                 _diagnostics.RecordInfo(
                     "subscription.load-finished",
                     "Finished a subscription load",

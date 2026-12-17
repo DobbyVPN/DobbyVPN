@@ -838,13 +838,10 @@ internal class SessionController(
         set(value) = AppInUse.claim { field = value }
     private val selectionAdmission = SelectionAdmission<PendingPermissionAction>()
     private val loadWorker = Executors.newSingleThreadExecutor()
-    private var sourceTrigger = LoadTrigger.TYPED
-    private var sourceDebounceDeadline = 0L
     private val sourceLoads = SubscriptionLoadCoordinator(
         schedule = { delayMillis, callback ->
             val task = Runnable(callback)
-            main.postDelayed(task, if (delayMillis == 0L) 0L else
-                (sourceDebounceDeadline - android.os.SystemClock.uptimeMillis()).coerceAtLeast(0L))
+            main.postDelayed(task, delayMillis)
             ({ main.removeCallbacks(task) })
         },
         sessionReady = { !backendAvailable || latest.sessionId.isNotEmpty() },
@@ -901,8 +898,6 @@ internal class SessionController(
     }
 
     fun sourceChanged(value: String, trigger: LoadTrigger = LoadTrigger.TYPED) {
-        sourceTrigger = trigger
-        sourceDebounceDeadline = android.os.SystemClock.uptimeMillis() + trigger.delayMillis
         if (trigger == LoadTrigger.SAVED_SOURCE) {
             // A passive refresh does not edit the draft. A recreated Activity
             // can read it again from Go instead of saving it as an import.
@@ -952,11 +947,13 @@ internal class SessionController(
             "Loading subscription revision=${request.revision} source=${request.source}")
         AppInUse.claim { state = state.copy(loading = true) }
         loadWorker.execute {
+            var targetSessionId: String? = null
             val outcome = runCatching {
                 val envelope = NativeGoSession.snapshot("")
                 val snapshotResponse = JSONObject(envelope)
                 requireOK(snapshotResponse)
                 val current = decodeSessionSnapshot(snapshotResponse, envelope)
+                targetSessionId = current.sessionId
                 val savedSource = request.trigger == LoadTrigger.SAVED_SOURCE
                 if (savedSource && (current.serviceRestorePending || current.configured)) return@runCatching null
                 val raw = request.source.toByteArray(Charsets.UTF_8)
@@ -979,31 +976,44 @@ internal class SessionController(
             NativeVpnBridge.recordDiagnostic(
                 activity.applicationContext, "subscription.load_completed", message, failure = failure)
             post {
-                sourceLoads.complete(request, succeeded = sequence != null) { current ->
-                    // One step for the tile: loading ends together with the error or unapplied URL it leaves.
-                    AppInUse.claim {
-                        state = state.copy(loading = false)
-                        if (current && deferred) restoredLoad = ""
-                        if (current && sequence != null) acceptedSequence = maxOf(acceptedSequence, sequence)
-                        if (current && !deferred) {
-                            state = if (sequence != null) state.copy(sourceDirty = false, loadError = "", loadErrorInline = false)
-                            else {
-                                val accepted = state.session.sourceUrl
-                                val sameSource = state.session.configured && accepted.isNotEmpty() && accepted == request.source
-                                state.copy(
-                                    sourceDirty = !sameSource && request.trigger != LoadTrigger.SAVED_SOURCE,
-                                    loadError = subscriptionLoadError(
-                                        failure?.message,
-                                        showingSavedProfiles = state.session.configured && !sameSource && accepted.isNotEmpty(),
-                                    ),
-                                    loadErrorInline = request.trigger == LoadTrigger.TYPED,
-                                )
-                            }
-                        }
+                completeSourceLoad(request, targetSessionId, sequence, deferred, failure)
+            }
+        }
+    }
+
+    private fun completeSourceLoad(
+        request: SubscriptionRequest,
+        targetSessionId: String?,
+        sequence: Long?,
+        deferred: Boolean,
+        failure: Throwable?,
+    ) {
+        val targetCurrent = targetSessionId == null ||
+            (targetSessionId == latest.sessionId && targetSessionId == state.session.sessionId)
+        sourceLoads.complete(request, succeeded = targetCurrent && sequence != null) { current ->
+            AppInUse.claim {
+                state = state.copy(loading = false)
+                if (current && deferred && targetCurrent) restoredLoad = ""
+                if (current && targetCurrent && sequence != null) acceptedSequence = maxOf(acceptedSequence, sequence)
+                if (current && (!deferred || !targetCurrent)) {
+                    val accepted = state.session.sourceUrl
+                    val sameSource = targetCurrent && state.session.configured &&
+                        accepted.isNotEmpty() && accepted == request.source
+                    state = if (targetCurrent && sequence != null) {
+                        state.copy(sourceDirty = false, loadError = "", loadErrorInline = false)
+                    } else {
+                        state.copy(
+                            sourceDirty = !sameSource && request.trigger != LoadTrigger.SAVED_SOURCE,
+                            loadError = subscriptionLoadError(
+                                if (targetCurrent) failure?.message else "VPN session changed. Try again",
+                                showingSavedProfiles = state.session.configured && !sameSource && accepted.isNotEmpty(),
+                            ),
+                            loadErrorInline = request.trigger == LoadTrigger.TYPED,
+                        )
                     }
-                    worker.execute { refreshSnapshot() }
                 }
             }
+            worker.execute { refreshSnapshot() }
         }
     }
 
@@ -1713,15 +1723,6 @@ internal class SessionController(
         loadWorker.shutdownNow()
     }
 
-    private fun fenceSourceForSessionReplacement() {
-        val source = state.source.trim()
-        val resume = state.sourceDirty && sourceLoads.hasOutstanding(source)
-        // Fence the old session's callbacks without orphaning the visible draft.
-        sourceLoads.change(if (resume) source else "", sourceTrigger,
-            valid = resume && isHttpsSubscription(source))
-        if (resume && state.loadErrorInline) state = state.copy(loadError = "", loadErrorInline = false)
-    }
-
     private fun refreshSnapshot(clearBusy: Boolean = false) {
         if (closed) return
         if (!backendAvailable) {
@@ -1745,9 +1746,6 @@ internal class SessionController(
                 if (current.sessionId == state.session.sessionId && current.sequence < maxOf(state.session.sequence, acceptedSequence)) return@post
                 latest = current
                 if (current.sessionId != state.session.sessionId) acceptedSequence = 0
-                if (state.session.sessionId.isNotEmpty() && current.sessionId != state.session.sessionId) {
-                    fenceSourceForSessionReplacement()
-                }
                 sourceLoads.snapshotObserved()
                 val displayedSession = if (state.sourceDirty && current.sessionId == state.session.sessionId) {
                     current.copy(
