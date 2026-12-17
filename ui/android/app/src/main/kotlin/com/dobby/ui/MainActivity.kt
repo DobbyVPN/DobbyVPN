@@ -988,6 +988,23 @@ internal class SessionController(
         deferred: Boolean,
         failure: Throwable?,
     ) {
+        if (sequence == null) {
+            applySourceLoadReceipt(request, targetSessionId, sequence, deferred, failure)
+            return
+        }
+        worker.execute {
+            refreshSnapshotFrom("", false)
+            post { applySourceLoadReceipt(request, targetSessionId, sequence, deferred, failure) }
+        }
+    }
+
+    private fun applySourceLoadReceipt(
+        request: SubscriptionRequest,
+        targetSessionId: String?,
+        sequence: Long?,
+        deferred: Boolean,
+        failure: Throwable?,
+    ) {
         val targetCurrent = targetSessionId == null ||
             (targetSessionId == latest.sessionId && targetSessionId == state.session.sessionId)
         sourceLoads.complete(request, succeeded = targetCurrent && sequence != null) { current ->
@@ -1723,14 +1740,15 @@ internal class SessionController(
         loadWorker.shutdownNow()
     }
 
-    private fun refreshSnapshot(clearBusy: Boolean = false) {
+    private fun refreshSnapshot(clearBusy: Boolean = false) = refreshSnapshotFrom(latest.sessionId, clearBusy)
+
+    private fun refreshSnapshotFrom(sessionId: String, clearBusy: Boolean) {
         if (closed) return
         if (!backendAvailable) {
             if (clearBusy) post { state = state.copy(busy = false) }
             return
         }
         try {
-            val sessionId = latest.sessionId
             var envelope = NativeGoSession.snapshot(sessionId)
             var response = JSONObject(envelope)
             val failureCode = response.optJSONObject("error")?.optString("code").orEmpty()
@@ -1740,27 +1758,13 @@ internal class SessionController(
             }
             requireOK(response)
             val current = decodeSessionSnapshot(response, envelope)
-            // Command policy consumes only the backend snapshot. The UI projection
-            // below preserves inventory while a source edit is still pending.
             post {
                 if (current.sessionId == state.session.sessionId && current.sequence < maxOf(state.session.sequence, acceptedSequence)) return@post
                 latest = current
                 if (current.sessionId != state.session.sessionId) acceptedSequence = 0
                 sourceLoads.snapshotObserved()
-                val displayedSession = if (state.sourceDirty && state.session.configured &&
-                    current.sessionId == state.session.sessionId) {
-                    current.copy(
-                        configured = state.session.configured,
-                        sourceUrl = state.session.sourceUrl,
-                        offlineAcceptedAt = state.session.offlineAcceptedAt,
-                        digest = state.session.digest,
-                        profiles = state.session.profiles,
-                    )
-                } else {
-                    current
-                }
                 state = state.copy(
-                    session = displayedSession,
+                    session = current,
                     source = if (state.sourceDirty || current.sourceUrl.isEmpty()) state.source else current.sourceUrl,
                     error = when {
                         current.sourceError.isNotEmpty() -> current.sourceError

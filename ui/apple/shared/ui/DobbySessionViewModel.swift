@@ -103,6 +103,7 @@ public final class DobbySessionViewModel: ObservableObject {
     var restoredLoad = ""
     var feedbackRecovery: (any DobbySessionScheduledWork)?
     var acceptedSequence: Int64 = 0
+    var pendingSourceReceipt: (revision: Int, sessionID: String, source: String, sequence: Int64, typed: Bool)?
 
     public let client: DobbySessionClient
     let worker = DispatchQueue(label: "com.dobbyvpn.native-ui.session")
@@ -298,7 +299,7 @@ public final class DobbySessionViewModel: ObservableObject {
                     switch result {
                     case let .success(sequence?):
                         self.acceptedSequence = sequence
-                        self.markSourceAccepted(source)
+                        self.pendingSourceReceipt = (revision, completedSessionID, source, sequence, typed)
                     case .success(nil):
                         self.sourceIsDirty = false
                     case let .failure(failure) where automaticOwner != nil && self.isOfflineSnapshotFailure(failure):
@@ -326,17 +327,18 @@ public final class DobbySessionViewModel: ObservableObject {
                         self.observeSnapshotFailure(failure)
                     case let .failure(failure) where DobbyVPNSetupFlow.report(failure, client: client) != nil:
                         self.pendingLoad = (source, automaticOwner, typed)
+                    case let .success(sequence?) where automaticOwner == nil &&
+                        (self.snapshot.sessionID.isEmpty || self.snapshot.sessionID == ownerSessionID):
+                        self.pendingSourceReceipt = (revision, completedSessionID, source, sequence, typed)
                     case .success(nil):
                         self.sourceIsDirty = false
                     case .success where automaticOwner != nil:
                         self.sourceIsDirty = false
                     default:
-                        self.loadErrorInline = typed
-                        self.loadError = "Subscription loading was interrupted because the service session changed. Retry the subscription link."
-                        self.sourceRejection = nil
-                        self.recoverSourceFeedbackAfterAdoption()
+                        self.interruptSourceLoad(typed: typed)
                     }
                 }
+                self.recoverSourceFeedbackAfterAdoption()
                 if self.snapshotInFlight {
                     self.snapshotRefreshPending = true
                 } else {

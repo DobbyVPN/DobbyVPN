@@ -234,30 +234,24 @@ extension DobbySessionViewModel {
                         self.disconnectFailure = observer.disconnectFailure
                     }
                     let sameSession = value.sessionID == self.snapshot.sessionID
-                    let admitsInitialInventory = sameSession && !self.snapshot.configured && value.configured
+                    let inventoryChanged = value.configured != self.snapshot.configured ||
+                        value.digest != self.snapshot.digest || value.sourceURL != self.snapshot.sourceURL
                     if value.serviceRestorePending && (!sameSession || !self.snapshot.serviceRestorePending) {
                         self.recordDiagnostic(
                             "Waiting for the service to restore its saved VPN session. session_id=\(value.sessionID)",
                             event: "subscription.restore-pending", level: "INFO"
                         )
                     }
-                    if !sameSession || admitsInitialInventory {
+                    if !sameSession || inventoryChanged {
                         self.clearSourceFeedback(preservingExplicitFailure: true)
                     }
                     if !sameSession {
                         self.acceptedSequence = 0
                         self.clearError(from: .sourceSnapshot)
                     }
-                    var displayedValue = value
-                    if sameSession && self.sourceIsDirty && self.snapshot.configured {
-                        displayedValue.configured = self.snapshot.configured
-                        displayedValue.sourceURL = self.snapshot.sourceURL
-                        displayedValue.offlineAcceptedAt = self.snapshot.offlineAcceptedAt
-                        displayedValue.digest = self.snapshot.digest
-                        displayedValue.profiles = self.snapshot.profiles
-                    }
-                    self.snapshot = displayedValue
-                    self.rememberInventory(displayedValue)
+                    self.snapshot = value
+                    self.rememberInventory(value)
+                    self.reconcileSourceReceipt(value)
                     if let failure = value.lastFailure {
                         let details = "\(failure.message) (\(failure.code))"
                         if self.lastFailure != details { self.recordError(details) }
@@ -283,13 +277,14 @@ extension DobbySessionViewModel {
                         self.restoredLoad = restoreKey
                         self.scheduleSourceLoad(self.sourceText, immediate: true, automaticOwner: value.sessionID)
                     }
-                    if !sameSession || admitsInitialInventory { self.recoverSourceFeedbackAfterAdoption() }
+                    self.recoverSourceFeedbackAfterAdoption()
                     self.loadNext()
                     if reattached || recoveringFromSnapshotFailure { self.clearSnapshotFailure() }
                     self.observeSourceError(value.sourceError, sessionID: value.sessionID)
                     self.resumeSavedSelection()
                 case let .failure(failure):
                     self.observeSnapshotFailure(failure)
+                    self.reconcileSourceReceipt(nil)
                 }
                 self.pruneClosedFailures()
                 if retryPending, case .failure = decoded {
@@ -316,6 +311,7 @@ extension DobbySessionViewModel {
         loadRevision += 1
         let revision = loadRevision
         pendingLoad = nil
+        pendingSourceReceipt = nil
         debounce?.cancel()
         debounce = nil
         let source = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -361,13 +357,15 @@ extension DobbySessionViewModel {
     }
 
     func recoverSourceFeedbackAfterAdoption() {
-        guard sourceIsDirty, !snapshot.sessionID.isEmpty, !loadInFlight,
-              pendingLoad == nil, debounce == nil, feedbackRecovery == nil,
+        guard sourceIsDirty, !hasCurrentSourceRejection, !snapshot.sessionID.isEmpty, !loadInFlight,
+              pendingLoad == nil, pendingSourceReceipt == nil, debounce == nil, feedbackRecovery == nil,
               !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let revision = loadRevision
         let sessionID = snapshot.sessionID
+        let inventoryDigest = displayedInventory?.digest ?? ""
         feedbackRecovery = debounceScheduler.schedule(afterNanoseconds: 400_000_000) { [weak self] in
-            guard let self, self.loadRevision == revision, self.snapshot.sessionID == sessionID else { return }
+            guard let self, self.loadRevision == revision, self.snapshot.sessionID == sessionID,
+                  (self.displayedInventory?.digest ?? "") == inventoryDigest else { return }
             self.feedbackRecovery = nil
             guard self.sourceIsDirty, !self.loadInFlight, self.pendingLoad == nil else { return }
             if !self.loadError.isEmpty && !self.loadErrorInline {
@@ -378,6 +376,33 @@ extension DobbySessionViewModel {
             self.rejectSource(validSubscription(source)
                 ? "The service session changed. Retry the subscription link."
                 : "Paste an HTTPS subscription URL with a host", inline: true)
+        }
+    }
+
+    func interruptSourceLoad(typed: Bool) {
+        loadErrorInline = typed
+        loadError = "Subscription loading was interrupted because the service session changed. Retry the subscription link."
+        sourceRejection = nil
+    }
+
+    func reconcileSourceReceipt(_ value: DobbySessionSnapshot?) {
+        guard let receipt = pendingSourceReceipt else { return }
+        guard receipt.revision == loadRevision else {
+            pendingSourceReceipt = nil
+            return
+        }
+        guard let value else {
+            interruptSourceLoad(typed: receipt.typed)
+            return
+        }
+        if value.sessionID == receipt.sessionID, value.sequence < receipt.sequence { return }
+        pendingSourceReceipt = nil
+        if value.sessionID == receipt.sessionID, value.sequence >= receipt.sequence,
+           value.configured, value.sourceURL == receipt.source {
+            acceptedSequence = receipt.sequence
+            markSourceAccepted(receipt.source)
+        } else {
+            interruptSourceLoad(typed: receipt.typed)
         }
     }
 
