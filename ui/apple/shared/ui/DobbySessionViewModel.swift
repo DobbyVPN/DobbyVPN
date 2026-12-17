@@ -577,8 +577,8 @@ extension DobbySessionViewModel {
     }
 
     private func rejectSource(_ message: String, inline: Bool) {
-        loadError = message
         loadErrorInline = inline
+        loadError = message
         sourceRejection = (loadRevision, snapshot.sessionID, displayedInventory?.digest ?? "")
         recordError(message)
     }
