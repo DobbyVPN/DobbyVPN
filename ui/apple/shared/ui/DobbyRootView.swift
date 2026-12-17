@@ -109,7 +109,7 @@ public struct DobbyRootView: View {
     public var body: some View {
         GeometryReader { geometry in
             VStack(spacing: 0) {
-                VStack(spacing: pt(8)) {
+                VStack(spacing: controlsSpacing) {
                     subscriptionField
                     if !model.inventoryNotice.isEmpty {
                         Text(model.inventoryNotice)
@@ -140,11 +140,11 @@ public struct DobbyRootView: View {
                             Color.clear.preference(key: UploadLayoutSpaceKey.self, value: UploadLayoutSpace(tray: tray.size.height))
                         })
 #endif
-                        .padding(.top, pt(8))
+                        .padding(.top, controlsSpacing)
                 }
                 .padding(.horizontal, pt(12))
-                .padding(.top, pt(8))
-                .padding(.bottom, pt(8))
+                .padding(.top, controlsVerticalPadding)
+                .padding(.bottom, controlsVerticalPadding)
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("Connection controls")
                 // The controls, with the profile list up to its four rows, take
@@ -237,6 +237,16 @@ public struct DobbyRootView: View {
         let fourRows = 4 * max(rowHeight, pt(56)) + 5 * pt(8)
         return min(max(height - pt(180) - height / 4, pt(72)), fourRows)
     }
+
+    // Compact accessibility iOS windows tighten vertical gaps so controls, the 60pt log floor, and footer fit.
+#if os(iOS)
+    private var compactA11y: Bool { verticalSizeClass == .compact && sizeCategory.isAccessibilityCategory }
+#else
+    private let compactA11y = false
+#endif
+    private var controlsSpacing: CGFloat { compactA11y ? pt(4) : pt(8) }
+    private var controlsVerticalPadding: CGFloat { compactA11y ? pt(2) : pt(8) }
+    private var buildLineTopPadding: CGFloat { compactA11y ? 0 : pt(5) }
 
     private func profileTrayLimit(_ height: CGFloat) -> CGFloat {
         let usualLimit = trayHeight(height)
@@ -487,7 +497,7 @@ public struct DobbyRootView: View {
                                id: "logs.upload", uploading: model.uploading, action: model.startLogsUpload)
             }
         }
-        .padding(.top, pt(8))
+        .padding(.top, controlsVerticalPadding)
         .padding(.horizontal, pt(12))
     }
 
@@ -497,10 +507,11 @@ public struct DobbyRootView: View {
             .dobbyFont(12)
             .foregroundColor(.muted)
             .multilineTextAlignment(.center)
-            .fixedSize(horizontal: false, vertical: true)
+            .lineLimit(1)
+            .minimumScaleFactor(0.5)
             .frame(maxWidth: .infinity)
             .padding(.horizontal, pt(8))
-            .padding(.top, pt(5))
+            .padding(.top, buildLineTopPadding)
 #if os(macOS)
             .padding(.bottom, pt(6))
 #endif
