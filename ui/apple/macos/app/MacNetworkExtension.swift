@@ -22,18 +22,26 @@ private func hostError(_ message: String) -> NSError {
     NSError(domain: "vpn.dobby.desktop", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
 }
 
+enum MacPendingApproval: String {
+    case systemExtension = "system_extension"
+    case contentFilter = "content_filter"
+}
+
 @MainActor
 final class ExtensionRequest: NSObject, OSSystemExtensionRequestDelegate {
     private var completion: CheckedContinuation<Void, Error>?
     private var inventoryCompletion: CheckedContinuation<Bool, Error>?
     private let approval: MacExtensionApproval
     private let submitRequest: (OSSystemExtensionRequest) -> Void
+    private let reportApproval: (MacPendingApproval?) -> Void
 
     /// Tests replace the system submission and the approval record's location.
     init(approval: MacExtensionApproval? = nil,
-         submitRequest: @escaping (OSSystemExtensionRequest) -> Void = { OSSystemExtensionManager.shared.submitRequest($0) }) {
+         submitRequest: @escaping (OSSystemExtensionRequest) -> Void = { OSSystemExtensionManager.shared.submitRequest($0) },
+         reportApproval: @escaping (MacPendingApproval?) -> Void = { _ in }) {
         self.approval = approval ?? MacExtensionApproval(uiLogPath: preferenceDiagnostics.uiDiagnosticPath)
         self.submitRequest = submitRequest
+        self.reportApproval = reportApproval
     }
 
     func requiresDeactivation(_ id: String) async throws -> Bool {
@@ -60,22 +68,26 @@ final class ExtensionRequest: NSObject, OSSystemExtensionRequestDelegate {
         recordPreference("Waiting for System Settings approval", fields: ["identifier": request.identifier])
         NSLog("DobbyVPN needs System Settings approval for %@", request.identifier)
         // The window shows the approval step while this request waits (#586).
-        let identifier = request.identifier
-        Task { @MainActor in approval.begin(identifier: identifier) }
+        MainActor.assumeIsolated {
+            approval.begin(identifier: request.identifier)
+            reportApproval(.systemExtension)
+        }
     }
     nonisolated func request(_ request: OSSystemExtensionRequest, actionForReplacingExtension existing: OSSystemExtensionProperties,
                              withExtension replacement: OSSystemExtensionProperties) -> OSSystemExtensionRequest.ReplacementAction { .replace }
     nonisolated func request(_ request: OSSystemExtensionRequest, didFinishWithResult result: OSSystemExtensionRequest.Result) {
-        Task { @MainActor in
+        MainActor.assumeIsolated {
             approval.end()
+            reportApproval(nil)
             if result == .completed { completion?.resume() }
             else { completion?.resume(throwing: hostError("Restart the Mac to finish the system extension request")) }
             completion = nil
         }
     }
     nonisolated func request(_ request: OSSystemExtensionRequest, didFailWithError error: Error) {
-        Task { @MainActor in
+        MainActor.assumeIsolated {
             approval.end()
+            reportApproval(nil)
             completion?.resume(throwing: error)
             completion = nil
             inventoryCompletion?.resume(throwing: error)
@@ -94,6 +106,16 @@ final class ExtensionRequest: NSObject, OSSystemExtensionRequestDelegate {
 
 @MainActor
 enum MacNetworkExtension {
+    static func reportPendingApproval(_ approval: MacPendingApproval?) {
+        let record: String
+        switch approval {
+        case .systemExtension?: record = "{\"pending_approval\":{\"kind\":\"system_extension\"}}\n"
+        case .contentFilter?: record = "{\"pending_approval\":{\"kind\":\"content_filter\"}}\n"
+        case nil: record = "{\"pending_approval\":null}\n"
+        }
+        FileHandle.standardOutput.write(Data(record.utf8))
+    }
+
     static func run(_ args: [String]) -> Never {
         // The preference command runs alongside the user-facing app. Keep it
         // off the window server so its exit cannot replace the window identity.
@@ -222,11 +244,19 @@ enum MacNetworkExtension {
         for id in [protectionID, tunnelID] { try await request.submit(id) }
     }
 
-    private static func arm() async throws {
+    static func saveContentFilter(installing: Bool, reportApproval: (MacPendingApproval?) -> Void,
+                                  save: () async throws -> Void) async rethrows {
+        if installing { reportApproval(.contentFilter) }
+        defer { if installing { reportApproval(nil) } }
+        try await save()
+    }
+
+    private static func arm(reportApproval: (MacPendingApproval?) -> Void = { _ in }) async throws {
         let guardManager = try await filter()
         if let current = guardManager.providerConfiguration, current.filterPacketProviderBundleIdentifier != protectionID {
             throw hostError("A different content filter owns these preferences")
         }
+        let installing = !owned(guardManager)
         if !owned(guardManager) || !guardManager.isEnabled {
             let config = NEFilterProviderConfiguration()
             config.filterPackets = true
@@ -236,7 +266,9 @@ enum MacNetworkExtension {
             guardManager.providerConfiguration = config
             guardManager.isEnabled = true
             recordPreference("Saving enabled content filter preferences")
-            try await guardManager.saveToPreferences()
+            try await saveContentFilter(installing: installing, reportApproval: reportApproval) {
+                try await guardManager.saveToPreferences()
+            }
             recordPreference("Saved enabled content filter preferences")
         }
     }
@@ -306,13 +338,14 @@ enum MacNetworkExtension {
         case "connect":
             guard args.count == 4, args[1].count == 32, args[1].allSatisfy(\.isHexDigit),
                   !args[2].isEmpty, UInt64(args[3]) != nil else { throw hostError("Invalid network generation") }
-            try await activateExtensions()
+            let reporter: (MacPendingApproval?) -> Void = { reportPendingApproval($0) }
+            try await activateExtensions(ExtensionRequest(reportApproval: reporter))
             let vpn = try await ownedVPN() ?? NETunnelProviderManager()
             try await transition(vpn.connection, start: false)
             try await saveVPN(vpn, configuration: ["connection": args[1], "session": args[2], "generation": args[3]])
             // Both preference approvals precede traffic interruption. The
             // packet provider waits for the independently running filter.
-            try await arm()
+            try await arm(reportApproval: reporter)
             try await transition(vpn.connection, start: true)
         case "reconnect":
             guard args.count == 2, let vpn = try await ownedVPN(),

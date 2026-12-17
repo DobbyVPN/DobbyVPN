@@ -3,9 +3,12 @@
 package macosprovider
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -31,6 +34,10 @@ func host(ctx context.Context, args ...string) (string, error) {
 		return "", errors.New("macOS VPN installation owner unavailable")
 	}
 	cmd := exec.CommandContext(ctx, "/bin/launchctl", append([]string{"asuser", uid, "/usr/bin/sudo", "-n", "-H", "-u", "#" + uid, hostPath, "--network-extension"}, args...)...)
+	return runHost(ctx, cmd, args[0])
+}
+
+func runHost(ctx context.Context, cmd *exec.Cmd, operation string) (string, error) {
 	// launchctl and sudo run the signed preference helper as the GUI user.
 	// Stop must retire the whole operation before it reconciles preferences.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -41,14 +48,74 @@ func host(ctx context.Context, args ...string) (string, error) {
 		}
 		return err
 	}
-	output, err := cmd.Output()
-	if exit, ok := err.(*exec.ExitError); ok {
-		output = append(output, exit.Stderr...)
+	if operation != "connect" {
+		output, err := cmd.Output()
+		if exit, ok := err.(*exec.ExitError); ok {
+			output = append(output, exit.Stderr...)
+		}
+		if err != nil {
+			return "", fmt.Errorf("macOS VPN %s: %w: %s", operation, err, output)
+		}
+		return strings.TrimSpace(string(output)), nil
 	}
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return "", fmt.Errorf("macOS VPN %s: %w: %s", args[0], err, output)
+		return "", fmt.Errorf("macOS VPN %s: %w", operation, err)
 	}
-	return strings.TrimSpace(string(output)), nil
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return "", fmt.Errorf("macOS VPN %s: %w", operation, err)
+	}
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 4097), 4097)
+	var progressErr error
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) > 4096 {
+			progressErr = errors.New("approval progress exceeds 4096 bytes")
+			break
+		}
+		var record struct {
+			PendingApproval json.RawMessage `json:"pending_approval"`
+		}
+		if err := json.Unmarshal(line, &record); err != nil {
+			progressErr = fmt.Errorf("invalid approval progress: %w", err)
+			break
+		}
+		raw := record.PendingApproval
+		if len(raw) == 0 {
+			progressErr = errors.New("approval progress missing pending_approval")
+			break
+		}
+		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			sessionapi.ReportPendingApproval(ctx, nil)
+			continue
+		}
+		var pending struct {
+			Kind sessionapi.ApprovalKind `json:"kind"`
+		}
+		if err := json.Unmarshal(raw, &pending); err != nil {
+			progressErr = fmt.Errorf("invalid pending approval: %w", err)
+			break
+		}
+		if pending.Kind != sessionapi.ApprovalSystemExtension && pending.Kind != sessionapi.ApprovalContentFilter {
+			progressErr = errors.New("unknown pending approval kind")
+			break
+		}
+		sessionapi.ReportPendingApproval(ctx, &sessionapi.PendingApproval{Kind: pending.Kind})
+	}
+	if progressErr == nil {
+		progressErr = scanner.Err()
+	}
+	if progressErr != nil {
+		_ = cmd.Cancel()
+	}
+	waitErr := cmd.Wait()
+	if err := errors.Join(progressErr, waitErr); err != nil {
+		return "", fmt.Errorf("macOS VPN %s: %w: %s", operation, err, stderr.String())
+	}
+	return "", nil
 }
 
 type Desktop struct {

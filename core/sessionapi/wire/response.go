@@ -47,37 +47,43 @@ type Selection struct {
 	Index  int    `json:"index"`
 }
 
+// PendingApproval describes an outstanding native authorization operation.
+type PendingApproval struct {
+	Kind string `json:"kind"`
+}
+
 type Snapshot struct {
-	OfflineAcceptedAt   string     `json:"offline_accepted_at,omitempty"`
-	ProtocolVersion     int        `json:"protocol_version"`
-	ServiceVersion      string     `json:"service_version"`
-	ActiveDigest        string     `json:"active_digest"`
-	ActiveMode          string     `json:"active_mode"`
-	ActiveIndex         int        `json:"active_index"`
-	PendingTarget       *Selection `json:"pending_target,omitempty"`
-	CanSwitch           bool       `json:"can_switch"`
-	SessionID           string     `json:"session_id"`
-	Sequence            uint64     `json:"sequence"`
-	Generation          uint64     `json:"generation"`
-	ActivationID        *uint64    `json:"activation_id,omitempty"`
-	NetworkGeneration   uint64     `json:"network_generation"`
-	VPNActive           bool       `json:"vpn_active"`
-	CanRetry            bool       `json:"can_retry"`
-	State               string     `json:"state"`
-	Configured          bool       `json:"configured"`
-	LogsUploadAvailable bool       `json:"logs_upload_available"`
-	Digest              string     `json:"digest"`
-	SourceKind          string     `json:"source_kind"`
-	SourceURL           string     `json:"source_url,omitempty"`
-	SourceError         string     `json:"source_error,omitempty"`
-	Profiles            []Profile  `json:"profiles"`
-	ActiveProfile       *Profile   `json:"active_profile,omitempty"`
-	LastFailure         *Failure   `json:"last_failure,omitempty"`
-	FailureAcknowledged bool       `json:"failure_acknowledged,omitempty"`
-	FailureProfile      *Profile   `json:"failure_profile,omitempty"`
-	CleanupComplete     bool       `json:"cleanup_complete"`
-	Recovering          bool       `json:"recovering"`
-	PrimaryAction       string     `json:"primary_action"`
+	OfflineAcceptedAt   string           `json:"offline_accepted_at,omitempty"`
+	ProtocolVersion     int              `json:"protocol_version"`
+	ServiceVersion      string           `json:"service_version"`
+	ActiveDigest        string           `json:"active_digest"`
+	ActiveMode          string           `json:"active_mode"`
+	ActiveIndex         int              `json:"active_index"`
+	PendingTarget       *Selection       `json:"pending_target,omitempty"`
+	PendingApproval     *PendingApproval `json:"pending_approval,omitempty"`
+	CanSwitch           bool             `json:"can_switch"`
+	SessionID           string           `json:"session_id"`
+	Sequence            uint64           `json:"sequence"`
+	Generation          uint64           `json:"generation"`
+	ActivationID        *uint64          `json:"activation_id,omitempty"`
+	NetworkGeneration   uint64           `json:"network_generation"`
+	VPNActive           bool             `json:"vpn_active"`
+	CanRetry            bool             `json:"can_retry"`
+	State               string           `json:"state"`
+	Configured          bool             `json:"configured"`
+	LogsUploadAvailable bool             `json:"logs_upload_available"`
+	Digest              string           `json:"digest"`
+	SourceKind          string           `json:"source_kind"`
+	SourceURL           string           `json:"source_url,omitempty"`
+	SourceError         string           `json:"source_error,omitempty"`
+	Profiles            []Profile        `json:"profiles"`
+	ActiveProfile       *Profile         `json:"active_profile,omitempty"`
+	LastFailure         *Failure         `json:"last_failure,omitempty"`
+	FailureAcknowledged bool             `json:"failure_acknowledged,omitempty"`
+	FailureProfile      *Profile         `json:"failure_profile,omitempty"`
+	CleanupComplete     bool             `json:"cleanup_complete"`
+	Recovering          bool             `json:"recovering"`
+	PrimaryAction       string           `json:"primary_action"`
 
 	ServiceRestorePending bool `json:"service_restore_pending,omitempty"`
 	// NextRetryAtUnixMs is when a FAILED session retries by itself, in Unix
@@ -159,6 +165,9 @@ func SnapshotFrom(in sessionapi.SnapshotResult) Snapshot {
 		PrimaryAction:       in.PrimaryAction,
 
 		ServiceRestorePending: in.ServiceRestorePending, OfflineAcceptedAt: in.OfflineAcceptedAt,
+	}
+	if in.PendingApproval != nil {
+		out.PendingApproval = &PendingApproval{Kind: string(in.PendingApproval.Kind)}
 	}
 	if !in.NextRetryAt.IsZero() {
 		out.NextRetryAtUnixMs = in.NextRetryAt.UnixMilli()

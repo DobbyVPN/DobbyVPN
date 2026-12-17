@@ -399,6 +399,15 @@ configuration guards still check the loaded inventory. Session commands
 always emit one final JSON result; failed or canceled Start cleanup cannot
 stop a newer activation.
 
+On macOS, Start exits with code 6 and a `PENDING_APPROVAL` JSON failure when
+setup is waiting for system-extension approval or initial content-filter
+authorization. The message names the permission to approve. The accepted
+connection remains pending: approve the macOS prompt, then use `dobby-cli snapshot`
+to check its progress, or `dobby-cli stop` to cancel. Snapshot includes optional
+`pending_approval` data with `kind` set to `system_extension` or `content_filter`;
+the field disappears when that setup operation ends. Initial filter setup
+indicates an outstanding authorization operation, not proof that a prompt is visible.
+
 `dobby-cli` exits with one of these codes, so scripts can tell the cases apart:
 
 | Code | Meaning |
@@ -408,6 +417,7 @@ stop a newer activation.
 | 3 | The Dobby VPN service is unavailable: it is stopped, not installed, or access to it was denied. The message names the check to run, and JSON commands print the failure code `SERVICE_UNAVAILABLE`. |
 | 4 | The operation failed, including timeouts and failures reported by the service. |
 | 5 | The service rejected the caller's authorization (`PERMISSION_DENIED`). For installed-user-pinned services, run as the user Dobby VPN was installed for, without sudo or another account. Unpinned headless Linux services still allow root. |
+| 6 | macOS setup needs approval. The message names the permission; the accepted connection remains pending until approved or stopped. |
 | 8 | Conflict: the accepted configuration or the session generation changed; take a new `snapshot` and retry. |
 
 The command line is checked before anything is written or connected, so a typo
