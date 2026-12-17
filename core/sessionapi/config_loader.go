@@ -135,7 +135,7 @@ func (l DefaultConfigLoader) loadURL(ctx context.Context, source string) (Loaded
 		return LoadedConfig{}, failureWithCause(FailureInvalidArgument, "configuration URL could not be fetched", err)
 	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return LoadedConfig{}, rejectConfigHTTPResponse(response, requestCtx, trace)
+		return LoadedConfig{}, rejectConfigHTTPResponse(requestCtx, response, trace)
 	}
 	body, readErr := io.ReadAll(io.LimitReader(response.Body, maxConfigBytes+1))
 	closeErr := response.Body.Close()
@@ -159,7 +159,7 @@ func (l DefaultConfigLoader) loadURL(ctx context.Context, source string) (Loaded
 	return LoadedConfig{Raw: body, Kind: ConfigSourceURL, SourceURL: source}, nil
 }
 
-func rejectConfigHTTPResponse(response *http.Response, requestCtx context.Context, trace *configFetchTrace) error {
+func rejectConfigHTTPResponse(requestCtx context.Context, response *http.Response, trace *configFetchTrace) error {
 	drainedBytes, drainErr := io.Copy(io.Discard, io.LimitReader(response.Body, maxConfigBytes+1))
 	if drainedBytes > maxConfigBytes {
 		drainErr = errors.Join(
