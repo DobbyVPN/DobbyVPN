@@ -241,7 +241,7 @@ extension DobbySessionViewModel {
                         )
                     }
                     if !sameSession {
-                        if !self.snapshot.sessionID.isEmpty { self.clearSourceFeedback(preservingExplicitFailure: true) }
+                        self.clearSourceFeedback(preservingExplicitFailure: true)
                         self.acceptedSequence = 0
                         self.clearError(from: .sourceSnapshot)
                     }
@@ -280,6 +280,7 @@ extension DobbySessionViewModel {
                         self.restoredLoad = restoreKey
                         self.scheduleSourceLoad(self.sourceText, immediate: true, automaticOwner: value.sessionID)
                     }
+                    if !sameSession { self.recoverSourceFeedbackAfterAdoption() }
                     self.loadNext()
                     if reattached || recoveringFromSnapshotFailure { self.clearSnapshotFailure() }
                     self.observeSourceError(value.sourceError, sessionID: value.sessionID)

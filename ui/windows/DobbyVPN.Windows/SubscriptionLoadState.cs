@@ -24,6 +24,8 @@ internal sealed class SubscriptionLoadState
     internal sealed record Request(long Revision, string Source, SubscriptionInputKind Kind)
     {
         internal long FeedbackRevision { get; set; }
+        internal TimeSpan? FeedbackReadyAt { get; set; }
+        internal SubscriptionInputKind FeedbackKind { get; set; } = Kind;
     }
 
     internal sealed record EditResult(long Revision, bool DuplicateSuppressed, bool DroppedQueued);
@@ -84,6 +86,20 @@ internal sealed class SubscriptionLoadState
         _feedbackDeadline = null;
     }
 
+    internal bool RearmSettledRejection()
+    {
+        if (!SourceDirty || IsLoading || _latestRequest is null ||
+            !string.Equals(_latestRequest.Source, _latestEditorSource, StringComparison.Ordinal)) return false;
+        ReplacementRejected = true;
+        return true;
+    }
+
+    internal TimeSpan FeedbackDelay(Request request, TimeSpan now) =>
+        IsCurrent(request) && request.FeedbackReadyAt is { } due && due > now ? due - now : TimeSpan.Zero;
+
+    internal bool OwnsEditorFeedback(Request request) =>
+        IsCurrent(request) && request.FeedbackRevision >= _lastEditFeedbackRevision;
+
     internal long Revision => _revision;
     internal bool SourceDirty { get; private set; }
     internal bool IsLoading => _inFlight is not null;
@@ -96,6 +112,7 @@ internal sealed class SubscriptionLoadState
 
     internal EditResult Edit(string source, bool valid, SubscriptionInputKind kind, TimeSpan now)
     {
+        var returning = !string.Equals(_latestEditorSource, source, StringComparison.Ordinal);
         _latestEditorSource = source;
 
         // A duplicate typed edit for the latest intent (e.g. a spurious TextChanged) must not
@@ -119,7 +136,15 @@ internal sealed class SubscriptionLoadState
             }
             if (_scheduled is null && _pending is null &&
                 string.Equals(_inFlight?.Source, source, StringComparison.Ordinal))
+            {
                 _latestRequest = _inFlight;
+                if (returning)
+                {
+                    _inFlight.FeedbackRevision = FeedbackRevision;
+                    _inFlight.FeedbackReadyAt = now + TimeSpan.FromMilliseconds(DebounceMilliseconds);
+                    _inFlight.FeedbackKind = SubscriptionInputKind.Typed;
+                }
+            }
             if (_inFlight is null && string.Equals(_acceptedSource, source, StringComparison.Ordinal))
                 SourceDirty = false;
             return new EditResult(_revision, true, dropped);

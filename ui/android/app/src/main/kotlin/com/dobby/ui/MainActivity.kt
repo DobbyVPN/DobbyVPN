@@ -747,6 +747,7 @@ internal data class ScreenState(
     val busy: Boolean = false,
     val waitingForVpnPermission: Boolean = false,
     val error: String = "",
+    val sourceErrorSessionId: String? = null,
     val logs: List<LogEntry> = emptyList(),
     val clearRevision: Int = 0,
     val logsError: String = "",
@@ -837,10 +838,13 @@ internal class SessionController(
         set(value) = AppInUse.claim { field = value }
     private val selectionAdmission = SelectionAdmission<PendingPermissionAction>()
     private val loadWorker = Executors.newSingleThreadExecutor()
+    private var sourceTrigger = LoadTrigger.TYPED
+    private var sourceDebounceDeadline = 0L
     private val sourceLoads = SubscriptionLoadCoordinator(
         schedule = { delayMillis, callback ->
             val task = Runnable(callback)
-            main.postDelayed(task, delayMillis)
+            main.postDelayed(task, if (delayMillis == 0L) 0L else
+                (sourceDebounceDeadline - android.os.SystemClock.uptimeMillis()).coerceAtLeast(0L))
             ({ main.removeCallbacks(task) })
         },
         sessionReady = { !backendAvailable || latest.sessionId.isNotEmpty() },
@@ -883,7 +887,7 @@ internal class SessionController(
             }, 0, 500, TimeUnit.MILLISECONDS)
         } else {
             post {
-                state = state.copy(error = backendUnavailableMessage.ifBlank { "Go backend is unavailable" })
+                state = state.copy(error = backendUnavailableMessage.ifBlank { "Go backend is unavailable" }, sourceErrorSessionId = null)
             }
         }
         NativeVpnBridge.recordDiagnostic(activity, "startup.diagnostic_store_ready", "Android diagnostic store resolved")
@@ -897,6 +901,8 @@ internal class SessionController(
     }
 
     fun sourceChanged(value: String, trigger: LoadTrigger = LoadTrigger.TYPED) {
+        sourceTrigger = trigger
+        sourceDebounceDeadline = android.os.SystemClock.uptimeMillis() + trigger.delayMillis
         if (trigger == LoadTrigger.SAVED_SOURCE) {
             // A passive refresh does not edit the draft. A recreated Activity
             // can read it again from Go instead of saving it as an import.
@@ -1197,7 +1203,7 @@ internal class SessionController(
         // Submit the inventory the user saw, never an unseen backend replacement.
         // Permission preparation rechecks this identity against the backend.
         val current = state.session
-        state = state.copy(busy = true, error = "")
+        state = state.copy(busy = true, error = "", sourceErrorSessionId = null)
         permissionTarget = PendingPermissionAction(
             current,
             SelectionData(
@@ -1222,7 +1228,7 @@ internal class SessionController(
             return
         }
         dismissedErrors = emptySet()
-        state = state.copy(busy = true, error = "")
+        state = state.copy(busy = true, error = "", sourceErrorSessionId = null)
         permissionTarget = PendingPermissionAction(
             session = current,
             selection = SelectionData(current.activeDigest, current.activeMode, current.activeIndex),
@@ -1247,7 +1253,7 @@ internal class SessionController(
                 !current.hasUnacknowledgedTerminalFailure)) return
         // Preserve closed errors and acknowledge only the displayed transport failure.
         if (!displayed.isNullOrEmpty() && displayed == state.session.failure) dismissError(displayed)
-        state = state.copy(busy = true, error = "")
+        state = state.copy(busy = true, error = "", sourceErrorSessionId = null)
         worker.execute {
             runCatching { NativeGoSession.stop(current.sessionId, current.generation, current.activationId?.takeIf { it > 0uL }?.toString()) }
                 .onSuccess { consumeSnapshotCommand(it, "Stop failed") }
@@ -1271,7 +1277,7 @@ internal class SessionController(
                 }
                 NativeVpnBridge.PreparationResult.PermissionRequired -> {
                     consentRecovery.handoffComplete()
-                    state = state.copy(busy = true, waitingForVpnPermission = true, error = "")
+                    state = state.copy(busy = true, waitingForVpnPermission = true, error = "", sourceErrorSessionId = null)
                 }
                 NativeVpnBridge.PreparationResult.Cancelled -> { consentRecovery.handoffComplete(); selectionAdmission.invalidate(target); preparation = null; permissionTarget = null; state = state.copy(busy = false, waitingForVpnPermission = false) }
                 NativeVpnBridge.PreparationResult.PermissionDenied -> {
@@ -1309,7 +1315,7 @@ internal class SessionController(
 
     fun consentLaunched() {
         consentRecovery.dialogLaunched()
-        state = state.copy(busy = true, waitingForVpnPermission = true, error = "")
+        state = state.copy(busy = true, waitingForVpnPermission = true, error = "", sourceErrorSessionId = null)
     }
 
     /**
@@ -1358,7 +1364,7 @@ internal class SessionController(
             worker.execute { refreshSnapshot(clearBusy = true) }
             return
         }
-        state = state.copy(busy = true, error = "")
+        state = state.copy(busy = true, error = "", sourceErrorSessionId = null)
         worker.execute {
             var admitted = false
             val command = runCatching {
@@ -1504,7 +1510,7 @@ internal class SessionController(
         if (noOutstandingLoad && state.loadError.isEmpty() &&
             sourceLoads.isAlreadyAccepted(source, latest.configured, latest.sourceUrl)
         ) {
-            state = state.copy(source = source, sourceDirty = false, loadError = "", loadErrorInline = false, error = "")
+            state = state.copy(source = source, sourceDirty = false, loadError = "", loadErrorInline = false, error = "", sourceErrorSessionId = null)
             return
         }
         sourceChanged(value, trigger)
@@ -1711,7 +1717,7 @@ internal class SessionController(
         val source = state.source.trim()
         val resume = state.sourceDirty && sourceLoads.hasOutstanding(source)
         // Fence the old session's callbacks without orphaning the visible draft.
-        sourceLoads.change(if (resume) source else "", LoadTrigger.TYPED,
+        sourceLoads.change(if (resume) source else "", sourceTrigger,
             valid = resume && isHttpsSubscription(source))
         if (resume && state.loadErrorInline) state = state.copy(loadError = "", loadErrorInline = false)
     }
@@ -1759,7 +1765,13 @@ internal class SessionController(
                     source = if (state.sourceDirty || current.sourceUrl.isEmpty()) state.source else current.sourceUrl,
                     error = when {
                         current.sourceError.isNotEmpty() -> current.sourceError
+                        state.sourceErrorSessionId != null && state.sourceErrorSessionId != current.sessionId -> ""
                         else -> state.error
+                    },
+                    sourceErrorSessionId = when {
+                        current.sourceError.isNotEmpty() -> current.sessionId
+                        state.sourceErrorSessionId == current.sessionId -> state.sourceErrorSessionId
+                        else -> null
                     },
                     busy = if (clearBusy) false else state.busy,
                 )
@@ -1780,7 +1792,7 @@ internal class SessionController(
         } catch (failure: Exception) {
             val message = commandError(failure)
             NativeVpnBridge.recordDiagnostic(activity, "ui.snapshot_failed", message, failure)
-            post { latest = SessionData(); state = state.copy(session = SessionData(), busy = false, error = message) }
+            post { latest = SessionData(); state = state.copy(session = SessionData(), busy = false, error = message, sourceErrorSessionId = null) }
         }
     }
 
@@ -1792,7 +1804,7 @@ internal class SessionController(
             backendUnavailableMessage = message
             backendAvailable = false
             latest = SessionData()
-            state = state.copy(session = SessionData(), busy = false, error = message)
+            state = state.copy(session = SessionData(), busy = false, error = message, sourceErrorSessionId = null)
         }
     }
 
@@ -1822,7 +1834,7 @@ internal class SessionController(
         NativeVpnBridge.recordDiagnostic(activity, "ui.failure", message, failure)
         post {
             dismissedErrors = dismissedErrors - message
-            state = state.copy(busy = false, waitingForVpnPermission = false, error = message)
+            state = state.copy(busy = false, waitingForVpnPermission = false, error = message, sourceErrorSessionId = null)
         }
     }
 }

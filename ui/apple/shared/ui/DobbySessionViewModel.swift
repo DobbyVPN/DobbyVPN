@@ -101,6 +101,7 @@ public final class DobbySessionViewModel: ObservableObject {
     private let debounceScheduler: any DobbySessionDebounceScheduling
     private var debounce: (any DobbySessionScheduledWork)?
     var restoredLoad = ""
+    private var feedbackRecovery: (any DobbySessionScheduledWork)?
     var acceptedSequence: Int64 = 0
 
     public let client: DobbySessionClient
@@ -292,9 +293,8 @@ public final class DobbySessionViewModel: ObservableObject {
                 guard let self else { return }
                 self.loadInFlight = false
                 self.loading = false
-                // Preflight may have adopted a replacement before the main-thread poll.
-                if revision == self.loadRevision &&
-                    (ownerSessionID == self.snapshot.sessionID || completedSessionID == self.snapshot.sessionID) {
+                // Preflight identifies the only session allowed to accept this receipt.
+                if revision == self.loadRevision && completedSessionID == self.snapshot.sessionID {
                     switch result {
                     case let .success(sequence?):
                         self.acceptedSequence = sequence
@@ -317,6 +317,23 @@ public final class DobbySessionViewModel: ObservableObject {
                             ? " Showing profiles from the previously accepted subscription." : ""
                         let detail = DobbyDiagnosticRedaction.redact(failure.localizedDescription)
                         self.rejectSource("Could not load the subscription link: \(detail).\(owner)", inline: typed)
+                    }
+                } else if revision == self.loadRevision {
+                    switch result {
+                    case let .failure(failure) where automaticOwner != nil && self.isOfflineSnapshotFailure(failure):
+                        self.sourceIsDirty = false
+                        self.pendingLoad = (source, automaticOwner, typed)
+                        self.observeSnapshotFailure(failure)
+                    case let .failure(failure) where DobbyVPNSetupFlow.report(failure, client: client) != nil:
+                        self.pendingLoad = (source, automaticOwner, typed)
+                    case .success(nil):
+                        self.sourceIsDirty = false
+                    case .success where automaticOwner != nil:
+                        self.sourceIsDirty = false
+                    default:
+                        self.loadErrorInline = typed
+                        self.loadError = "Subscription loading was interrupted because the service session changed. Retry the subscription link."
+                        self.sourceRejection = nil
                     }
                 }
                 self.refreshSnapshot()
@@ -576,11 +593,33 @@ extension DobbySessionViewModel {
     var sourceBlocksInventory: Bool { loading || (sourceIsDirty && !hasCurrentSourceRejection) }
 
     func clearSourceFeedback(preservingExplicitFailure: Bool = false) {
+        feedbackRecovery?.cancel()
+        feedbackRecovery = nil
         if !preservingExplicitFailure || loadErrorInline {
             loadError = ""
             loadErrorInline = false
         }
         sourceRejection = nil
+    }
+
+    func recoverSourceFeedbackAfterAdoption() {
+        guard sourceIsDirty, !loadInFlight, pendingLoad == nil, debounce == nil,
+              !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let revision = loadRevision
+        let sessionID = snapshot.sessionID
+        feedbackRecovery = debounceScheduler.schedule(afterNanoseconds: 400_000_000) { [weak self] in
+            guard let self, self.loadRevision == revision, self.snapshot.sessionID == sessionID else { return }
+            self.feedbackRecovery = nil
+            guard self.sourceIsDirty, !self.loadInFlight, self.pendingLoad == nil else { return }
+            if !self.loadError.isEmpty && !self.loadErrorInline {
+                self.sourceRejection = (revision, sessionID, self.displayedInventory?.digest ?? "")
+                return
+            }
+            let source = self.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.rejectSource(validSubscription(source)
+                ? "The service session changed. Retry the subscription link."
+                : "Paste an HTTPS subscription URL with a host", inline: true)
+        }
     }
 
     private func rejectSource(_ message: String, inline: Bool) {
