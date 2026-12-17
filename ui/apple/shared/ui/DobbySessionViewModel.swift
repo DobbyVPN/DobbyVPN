@@ -337,7 +337,11 @@ public final class DobbySessionViewModel: ObservableObject {
                         self.recoverSourceFeedbackAfterAdoption()
                     }
                 }
-                self.refreshSnapshot()
+                if self.snapshotInFlight {
+                    self.snapshotRefreshPending = true
+                } else {
+                    self.refreshSnapshot()
+                }
                 self.loadNext()
             }
         }
