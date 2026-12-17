@@ -110,9 +110,10 @@ func controlFailure(fields map[string]any, phase string, err error) {
 }
 
 type Handler struct {
-	Binding                   *mobilebinding.Binding
-	StreamLogs                StreamLogsFunc
-	SubscriptionPeerConnected func(net.Conn) bool
+	Binding                      *mobilebinding.Binding
+	StreamLogs                   StreamLogsFunc
+	SubscriptionPeerConnected    func(net.Conn) bool
+	SubscriptionPeerCanHalfClose bool
 }
 
 func (h Handler) ServeConn(conn net.Conn) (resultErr error) {
@@ -172,9 +173,8 @@ func (h Handler) ServeConn(conn net.Conn) (resultErr error) {
 	return writeCommandResponse(conn, response, fields, sampled, started)
 }
 
-// Windows uses one named pipe per command. Watch its peer while the fetch
-// runs, and check the same peer synchronously at the storage boundary in case
-// Windows has closed it before the outstanding read completion is delivered.
+// Desktop clients use one connection per command. Watch its peer during the
+// fetch and check again at the storage boundary before replacing the record.
 func (h Handler) fenceEditedSubscription(ctx context.Context, cancel context.CancelFunc, conn net.Conn, request Request) context.Context {
 	if h.SubscriptionPeerConnected == nil || request.Method != "Configure" {
 		return ctx
@@ -187,7 +187,8 @@ func (h Handler) fenceEditedSubscription(ctx context.Context, cancel context.Can
 	}
 	go func() {
 		var extra [1]byte
-		if _, err := conn.Read(extra[:]); err != nil {
+		if _, err := conn.Read(extra[:]); err != nil &&
+			(!h.SubscriptionPeerCanHalfClose || !h.SubscriptionPeerConnected(conn)) {
 			cancel()
 		}
 	}()

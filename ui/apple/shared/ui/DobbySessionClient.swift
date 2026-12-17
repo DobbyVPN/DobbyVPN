@@ -23,6 +23,41 @@ public extension DobbySessionClient {
     func flushDiagnostics() throws {}
 }
 
+public protocol DobbyEditedSubscriptionClient: DobbySessionClient {
+    func configureEditedSubscription(parameters: [String: Any], cancellation: DobbySubscriptionCancellation) -> String
+}
+
+/// One editor operation can interrupt its own transport from the UI thread.
+public final class DobbySubscriptionCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var canceled = false
+    private var interrupt: (@Sendable () -> Void)?
+
+    public init() {}
+
+    public func installInterrupt(_ action: @escaping @Sendable () -> Void) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !canceled else { return false }
+        interrupt = action
+        return true
+    }
+
+    public func removeInterrupt() {
+        lock.lock()
+        defer { lock.unlock() }
+        interrupt = nil
+    }
+
+    func cancel() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !canceled else { return }
+        canceled = true
+        interrupt?()
+    }
+}
+
 /// A platform whose VPN profile is created by the app after the user's consent (iOS).
 /// Snapshot fails with `VPN_NOT_SET_UP` until then, or with `VPN_SETUP_FAILED`
 /// after a refused or timed-out setup. Only `setUpVPNSnapshot` may create the

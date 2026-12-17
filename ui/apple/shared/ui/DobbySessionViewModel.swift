@@ -112,6 +112,7 @@ public final class DobbySessionViewModel: ObservableObject {
     var snapshotInFlight = false
     var refreshCommitRevision = 0
     var refreshPresentationRevision = 0
+    var editedSubscriptionCancellation: DobbySubscriptionCancellation?
     var pendingSubscriptionConfirmation: PendingSubscriptionConfirmation?
     var sourceIsDirty = false
     var acceptedSource = ""
@@ -578,6 +579,7 @@ extension DobbySessionViewModel {
     func scheduleSourceLoad(_ value: String, immediate: Bool, automaticOwner: String?) {
         if !immediate && value == sourceText { return }
         if refreshingSubscription && value == sourceText { return }
+        cancelEditedSubscriptionIfChangingSource(to: value)
         clearSubscriptionNotice()
         if automaticOwner == nil { cancelSavedSelection() }
         sourceText = value

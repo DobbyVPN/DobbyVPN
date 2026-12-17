@@ -4,7 +4,7 @@ import Foundation
 
 // The only mutable field is protected by samplingLock; the injected clock is
 // Sendable so callers can share this client across UI and recovery operations.
-final class MacDesktopSessionClient: DobbySystemApprovalProviding, @unchecked Sendable {
+final class MacDesktopSessionClient: DobbySystemApprovalProviding, DobbyEditedSubscriptionClient, @unchecked Sendable {
     private let socketPath: String
     private let backendLogPath: String
     private let uiLogPath: String
@@ -76,6 +76,14 @@ final class MacDesktopSessionClient: DobbySystemApprovalProviding, @unchecked Se
     }
 
     func call(_ method: String, parameters: [String: Any]) -> String {
+        call(method, parameters: parameters, cancellation: nil)
+    }
+
+    func configureEditedSubscription(parameters: [String: Any], cancellation: DobbySubscriptionCancellation) -> String {
+        call("Configure", parameters: parameters, cancellation: cancellation)
+    }
+
+    private func call(_ method: String, parameters: [String: Any], cancellation: DobbySubscriptionCancellation?) -> String {
         if method == "ParseImportLink" {
             let snapshot = call("Snapshot", parameters: ["session_id": ""])
             do {
@@ -114,7 +122,12 @@ final class MacDesktopSessionClient: DobbySystemApprovalProviding, @unchecked Se
                                                                        "request_id": requestID, "diagnostic_sampled": sampled])
             var payload = request
             payload.append(0x0A)
-            response = try UnixControlSocket(path: socketPath).exchange(payload)
+            let interrupt = cancellation.map {
+                UnixControlSocket.Cancellation(install: $0.installInterrupt, remove: $0.removeInterrupt)
+            }
+            response = try UnixControlSocket(path: socketPath).exchange(payload, cancellation: interrupt)
+        } catch let error as POSIXError where error.code == .ECANCELED && cancellation != nil {
+            return #"{"ok":false,"error":{"code":"CANCELED","message":"The subscription editor superseded the request."}}"#
         } catch {
             record("control.command.failure", "ERROR", "Desktop control exchange failed", error: String(reflecting: error))
             let envelope: [String: Any] = ["ok": false, "error": ["code": "PLATFORM_FAILED", "message": error.localizedDescription]]

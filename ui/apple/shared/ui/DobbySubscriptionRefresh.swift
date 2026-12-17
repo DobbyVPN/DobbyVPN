@@ -77,6 +77,11 @@ extension DobbySessionViewModel {
         if refreshingSubscription { refreshPresentationRevision &+= 1 }
     }
 
+    func cancelEditedSubscriptionIfChangingSource(to value: String) {
+        let source = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !subscriptionURL.utf8.elementsEqual(source.utf8) { editedSubscriptionCancellation?.cancel() }
+    }
+
     /// The service owns the accepted URL. A typed but unaccepted URL still uses Configure.
     func refreshSubscription() {
         guard canRefreshSubscription else { return }
@@ -84,6 +89,9 @@ extension DobbySessionViewModel {
         let owner = snapshot
         let presentation = refreshPresentationRevision
         let refresh = owner.configured && owner.sourceURL.utf8.elementsEqual(source.utf8)
+        let editedClient = refresh ? nil : client as? any DobbyEditedSubscriptionClient
+        let cancellation = editedClient.map { _ in DobbySubscriptionCancellation() }
+        editedSubscriptionCancellation = cancellation
         debounce?.cancel()
         debounce = nil
         let previousRevision = loadRevision
@@ -128,8 +136,11 @@ extension DobbySessionViewModel {
                         params["source"] = source
                         params["manual_refresh"] = true
                     }
-                    let reply = client.callForSubscriptionRefresh(refresh ? "RefreshSubscription" : "Configure",
-                                                                  parameters: params)
+                    let reply = if let editedClient, let cancellation {
+                        editedClient.configureEditedSubscription(parameters: params, cancellation: cancellation)
+                    } else {
+                        client.callForSubscriptionRefresh(refresh ? "RefreshSubscription" : "Configure", parameters: params)
+                    }
                     let receipt = Result {
                         let result = try DobbyResponse.result(from: reply, as: SubscriptionReceipt.self)
                         guard !result.digest.isEmpty else { throw DobbyClientError.invalidResponse }
@@ -168,6 +179,7 @@ extension DobbySessionViewModel {
     }
 
     private func endSubscriptionRefresh() {
+        editedSubscriptionCancellation = nil
         refreshingSubscription = false
         loading = false
         loadInFlight = false

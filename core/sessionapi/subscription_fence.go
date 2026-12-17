@@ -20,7 +20,7 @@ func WithSubscriptionPath(ctx context.Context, revision int64) context.Context {
 	return context.WithValue(ctx, subscriptionPathKey, revision)
 }
 
-// WithSubscriptionPeer binds an edited Windows refresh to its one-request pipe.
+// WithSubscriptionPeer binds an edited desktop refresh to its one-request connection.
 func WithSubscriptionPeer(ctx context.Context, connected func() bool) context.Context {
 	return context.WithValue(ctx, subscriptionPeerKey, connected)
 }
