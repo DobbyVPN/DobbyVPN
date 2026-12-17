@@ -595,33 +595,11 @@ func (m *Manager) configureSource(ctx context.Context, sessionID string, expecte
 		return ConfigureResult{}, ErrSavedSourceDeferred
 	}
 	generation := s.generation
-	preloadErr := validateConfigureBeforeLoad(ctx, s, expectedSequence)
-	if preloadErr == nil && restoreEpoch != nil && s.restoreEpoch != *restoreEpoch {
-		preloadErr = failure(FailureConflict, "automatic startup was superseded")
-	}
-	if preloadErr == nil && manual {
-		preloadErr = s.disconnectedSubscriptionLocked()
-		if preloadErr == nil && (s.cancelRefresh != nil || s.configurationLoads != 0) {
-			preloadErr = failure(FailureConflict, "a subscription load is already in progress")
-		}
-	}
+	preloadErr := s.validateSourceLoadLocked(ctx, expectedSequence, restoreEpoch, manual)
 	loader := m.loader
 	var cancelFetch context.CancelFunc
 	if preloadErr == nil {
-		ctx, cancelFetch, loader = m.configurationLoaderLocked(ctx, s, restoreEpoch != nil)
-		if manual {
-			ctx, cancelFetch = context.WithCancel(ctx)
-			s.cancelRefresh = cancelFetch
-		}
-		if manual || restoreEpoch != nil {
-			loader = freshSubscriptionLoader(loader)
-		}
-		if restoreEpoch == nil {
-			s.offlineRefreshPending = false
-			s.restoreEpoch++
-		}
-		s.configureRequest++
-		s.configurationLoads++
+		ctx, cancelFetch, loader = m.beginSourceLoadLocked(ctx, s, restoreEpoch != nil, manual)
 	}
 	cache, _ := m.sourceStore.(AcceptedStore)
 	request := s.configureRequest
@@ -644,17 +622,8 @@ func (m *Manager) configureSource(ctx context.Context, sessionID string, expecte
 	}
 	if manual {
 		s.cancelRefresh = nil
-		if ctx.Err() != nil && requestCtx.Err() == nil {
-			return ConfigureResult{}, failure(FailureConflict, "network or session changed during refresh")
-		}
-		if err := s.disconnectedSubscriptionLocked(); err != nil {
-			return ConfigureResult{}, err
-		}
-		if loadErr != nil {
-			return ConfigureResult{}, refreshLoadError(loadErr)
-		}
-		if loaded.Kind != ConfigSourceURL {
-			return ConfigureResult{}, failure(FailureInvalidArgument, "refresh requires a subscription URL")
+		if manualErr := s.validateManualSourceAfterLoad(requestCtx, ctx, loaded, loadErr); manualErr != nil {
+			return ConfigureResult{}, manualErr
 		}
 	}
 	if loadErr != nil {
@@ -667,6 +636,43 @@ func (m *Manager) configureSource(ctx context.Context, sessionID string, expecte
 		return ConfigureResult{}, acceptErr
 	}
 	return m.acceptConfigurationLocked(ctx, s, loaded, parsed, restoreEpoch != nil)
+}
+
+// validateSourceLoadLocked checks admission while the accepted source and
+// configuration request counters still belong to this operation.
+func (s *session) validateSourceLoadLocked(ctx context.Context, sequence uint64, restoreEpoch *uint64, manual bool) error {
+	if err := validateConfigureBeforeLoad(ctx, s, sequence); err != nil {
+		return err
+	}
+	if restoreEpoch != nil && s.restoreEpoch != *restoreEpoch {
+		return failure(FailureConflict, "automatic startup was superseded")
+	}
+	if !manual {
+		return nil
+	}
+	if err := s.disconnectedSubscriptionLocked(); err != nil {
+		return err
+	}
+	if s.cancelRefresh != nil || s.configurationLoads != 0 {
+		return failure(FailureConflict, "a subscription load is already in progress")
+	}
+	return nil
+}
+
+func (s *session) validateManualSourceAfterLoad(requestCtx, fetchCtx context.Context, loaded LoadedConfig, loadErr error) error {
+	if fetchCtx.Err() != nil && requestCtx.Err() == nil {
+		return failure(FailureConflict, "network or session changed during refresh")
+	}
+	if err := s.disconnectedSubscriptionLocked(); err != nil {
+		return err
+	}
+	if loadErr != nil {
+		return refreshLoadError(loadErr)
+	}
+	if loaded.Kind != ConfigSourceURL {
+		return failure(FailureInvalidArgument, "refresh requires a subscription URL")
+	}
+	return nil
 }
 
 func (m *Manager) loadSourceConfiguration(ctx context.Context, loader ConfigLoader, rawConfig []byte, restoring bool, cache AcceptedStore) (LoadedConfig, parsedConfig, error) {
@@ -697,6 +703,24 @@ func (s *session) finishProtectedFetch(request uint64, cancel context.CancelFunc
 	if s.configureRequest == request {
 		s.cancelRestoreFetch = nil
 	}
+}
+
+func (m *Manager) beginSourceLoadLocked(ctx context.Context, s *session, restoring, manual bool) (context.Context, context.CancelFunc, ConfigLoader) {
+	ctx, cancelFetch, loader := m.configurationLoaderLocked(ctx, s, restoring)
+	if manual {
+		ctx, cancelFetch = context.WithCancel(ctx)
+		s.cancelRefresh = cancelFetch
+	}
+	if manual || restoring {
+		loader = freshSubscriptionLoader(loader)
+	}
+	if !restoring {
+		s.offlineRefreshPending = false
+		s.restoreEpoch++
+	}
+	s.configureRequest++
+	s.configurationLoads++
+	return ctx, cancelFetch, loader
 }
 
 func (m *Manager) configurationLoaderLocked(ctx context.Context, s *session, restoring bool) (context.Context, context.CancelFunc, ConfigLoader) {

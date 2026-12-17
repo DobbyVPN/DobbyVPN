@@ -14,9 +14,9 @@ func (m *Manager) RefreshSubscription(ctx context.Context, sessionID string, seq
 	if sessionID == "" || digest == "" {
 		return ConfigureResult{}, failure(FailureInvalidArgument, "refresh requires a session and configuration digest")
 	}
-	s, err := m.get(sessionID)
-	if err != nil {
-		return ConfigureResult{}, err
+	s, lookupErr := m.get(sessionID)
+	if lookupErr != nil {
+		return ConfigureResult{}, lookupErr
 	}
 	s.mu.Lock()
 	if err := s.validateRefreshLocked(ctx, sequence, digest); err != nil {

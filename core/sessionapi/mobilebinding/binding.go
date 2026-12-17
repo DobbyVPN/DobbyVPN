@@ -525,31 +525,9 @@ func (b *Binding) CallJSONWithConfiguration(
 	rawConfiguration []byte,
 	hasConfiguration bool,
 ) string {
-	var value struct {
-		SessionID          string          `json:"session_id"`
-		Link               string          `json:"link"`
-		ExpectedSequence   int64           `json:"expected_sequence"`
-		ManualRefresh      bool            `json:"manual_refresh"`
-		Generation         int64           `json:"generation"`
-		ActivationID       json.RawMessage `json:"activation_id"`
-		AcknowledgeFailure *bool           `json:"acknowledge_failure"`
-		Source             *string         `json:"source"`
-		Mode               string          `json:"mode"`
-		Index              int32           `json:"index"`
-		ReplaceCurrent     bool            `json:"replace_current"`
-		Digest             string          `json:"digest"`
-		Reason             string          `json:"reason"`
-		ArchiveBytes       int64           `json:"archive_bytes"`
-	}
-	if len(params) != 0 {
-		decoder := json.NewDecoder(bytes.NewReader(params))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&value); err != nil {
-			return failed(&sessionapi.Error{Code: sessionapi.FailureInvalidArgument, Message: "command parameters are invalid", Cause: err})
-		}
-		if err := requireParameterEOF(decoder); err != nil {
-			return failed(&sessionapi.Error{Code: sessionapi.FailureInvalidArgument, Message: "command parameters are invalid", Cause: err})
-		}
+	value, decodeErr := decodeConfigurationCommand(params)
+	if decodeErr != nil {
+		return failed(&sessionapi.Error{Code: sessionapi.FailureInvalidArgument, Message: "command parameters are invalid", Cause: decodeErr})
 	}
 	switch method {
 	case "ParseImportLink":
@@ -573,13 +551,8 @@ func (b *Binding) CallJSONWithConfiguration(
 		}
 		return b.refreshSubscription(ctx, value.SessionID, value.ExpectedSequence, value.Digest)
 	case "Configure":
-		if !hasConfiguration {
-			rawConfiguration = nil
-			if value.Source != nil {
-				rawConfiguration = []byte(*value.Source)
-			}
-		}
-		return b.configureContext(ctx, value.SessionID, value.ExpectedSequence, rawConfiguration, value.ManualRefresh)
+		return b.configureContext(ctx, value.SessionID, value.ExpectedSequence,
+			configurationBytes(value.Source, rawConfiguration, hasConfiguration), value.ManualRefresh)
 	case "Start":
 		if hasConfiguration || value.Source != nil {
 			return failed(&sessionapi.Error{Code: sessionapi.FailureInvalidArgument, Message: "configure the session before starting"})
@@ -596,6 +569,46 @@ func (b *Binding) CallJSONWithConfiguration(
 	default:
 		return failed(&sessionapi.Error{Code: sessionapi.FailureInvalidArgument, Message: "unknown command"})
 	}
+}
+
+func configurationBytes(source *string, raw []byte, hasConfiguration bool) []byte {
+	if hasConfiguration {
+		return raw
+	}
+	if source != nil {
+		return []byte(*source)
+	}
+	return nil
+}
+
+type configurationCommandParams struct {
+	SessionID          string          `json:"session_id"`
+	Link               string          `json:"link"`
+	ExpectedSequence   int64           `json:"expected_sequence"`
+	ManualRefresh      bool            `json:"manual_refresh"`
+	Generation         int64           `json:"generation"`
+	ActivationID       json.RawMessage `json:"activation_id"`
+	AcknowledgeFailure *bool           `json:"acknowledge_failure"`
+	Source             *string         `json:"source"`
+	Mode               string          `json:"mode"`
+	Index              int32           `json:"index"`
+	ReplaceCurrent     bool            `json:"replace_current"`
+	Digest             string          `json:"digest"`
+	Reason             string          `json:"reason"`
+	ArchiveBytes       int64           `json:"archive_bytes"`
+}
+
+func decodeConfigurationCommand(params json.RawMessage) (configurationCommandParams, error) {
+	var value configurationCommandParams
+	if len(params) == 0 {
+		return value, nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(params))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&value); err != nil {
+		return value, err
+	}
+	return value, requireParameterEOF(decoder)
 }
 
 func nonNegative(value int64, name string) (uint64, error) {

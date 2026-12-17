@@ -4,6 +4,7 @@ import Foundation
 /// The Go session manager owns all connection state and configuration rules.
 public protocol DobbySessionClient: AnyObject, Sendable {
     func call(_ method: String, parameters: [String: Any]) -> String
+    var subscriptionRefreshProviderReady: Bool { get }
     func callForSubscriptionRefresh(_ method: String, parameters: [String: Any]) -> String
     func flushDiagnostics() throws
     var diagnosticPaths: [URL] { get }
@@ -13,6 +14,8 @@ public protocol DobbySessionClient: AnyObject, Sendable {
 }
 
 public extension DobbySessionClient {
+    var subscriptionRefreshProviderReady: Bool { true }
+
     func callForSubscriptionRefresh(_ method: String, parameters: [String: Any]) -> String {
         call(method, parameters: parameters)
     }

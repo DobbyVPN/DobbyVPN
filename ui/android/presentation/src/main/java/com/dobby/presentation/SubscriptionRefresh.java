@@ -72,6 +72,7 @@ public final class SubscriptionRefresh {
             public final Owner owner;
             public final String source;
             private volatile boolean current = true;
+            private boolean noticeDismissed;
 
             private Attempt(Owner owner, String source) {
                 this.owner = owner;
@@ -83,7 +84,7 @@ public final class SubscriptionRefresh {
 
         public record Completion<T>(Attempt attempt, Outcome outcome, T snapshot) {
             public Notice noticeFor(String editor, Owner owner, Owner observed, boolean freshSnapshot) {
-                if (!attempt.current() || !attempt.source.equals(editor) || outcome == null) return null;
+                if (!attempt.current() || attempt.noticeDismissed || !attempt.source.equals(editor) || outcome == null) return null;
                 if (freshSnapshot && outcome.awaitingSnapshot() && attempt.owner.sameSession(owner) &&
                         owner.configured && attempt.source.equals(owner.source)) {
                     var receipt = outcome.receipt();
@@ -101,12 +102,14 @@ public final class SubscriptionRefresh {
         private Attempt attempt;
         private Completion<T> completion;
         private Runnable observer;
+        private volatile Attempt awaitingReadBack;
         private Attempt timedSuccess;
         private Runnable cancelSuccessExpiry;
         private boolean successExpired;
 
         // The owner updates and observes these fields on the UI thread.
         public Attempt begin(Owner owner, String source) {
+            if (awaitingReadBack != null) return null;
             invalidate();
             attempt = new Attempt(owner, source);
             completion = null;
@@ -116,20 +119,39 @@ public final class SubscriptionRefresh {
         public void finish(Attempt completed, Outcome outcome, T snapshot) {
             if (attempt != completed) return;
             completion = new Completion<>(completed, outcome, snapshot);
+            awaitingReadBack = completed.current() && outcome != null && outcome.awaitingSnapshot() ? completed : null;
             if (observer != null) observer.run();
         }
 
         public void invalidate() {
             if (attempt != null) attempt.current = false;
+            awaitingReadBack = null;
+            dismissNotice();
+        }
+
+        public void dismissNotice() {
+            if (attempt != null) attempt.noticeDismissed = true;
             if (cancelSuccessExpiry != null) cancelSuccessExpiry.run();
             cancelSuccessExpiry = null;
             timedSuccess = null;
             successExpired = false;
         }
 
+        public Attempt awaitingReadBack() { return awaitingReadBack; }
+
+        /** Only a read started after this completion may release its admission fence. */
+        public void readBack(Attempt readFor, Owner owner) {
+            if (readFor == null || awaitingReadBack != readFor) return;
+            var receipt = completion.outcome().receipt();
+            long expectedSequence = receipt == null ? readFor.owner.sequence : receipt.sequence;
+            if (!readFor.owner.sameSession(owner) || owner.sequence >= expectedSequence) {
+                awaitingReadBack = null;
+            }
+        }
+
         /** First display starts the timeout. A new Activity sees the same deadline. */
         public boolean presentSuccess(Attempt displayed, BiFunction<Long, Runnable, Runnable> schedule) {
-            if (attempt != displayed || !displayed.current()) return false;
+            if (attempt != displayed || !displayed.current() || displayed.noticeDismissed) return false;
             if (timedSuccess == displayed) return !successExpired;
 
             timedSuccess = displayed;

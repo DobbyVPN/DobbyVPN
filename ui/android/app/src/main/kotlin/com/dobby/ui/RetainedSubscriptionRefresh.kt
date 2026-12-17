@@ -14,8 +14,8 @@ internal class RetainedSubscriptionRefresh : ViewModel() {
     private val worker = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
 
-    fun start(context: Context, owner: SubscriptionRefresh.Owner, source: String) {
-        val attempt = delivery.begin(owner, source)
+    fun start(context: Context, owner: SubscriptionRefresh.Owner, source: String): Boolean {
+        val attempt = delivery.begin(owner, source) ?: return false
         worker.execute {
             val backend = SubscriptionRefreshBackend()
             val outcome = try {
@@ -30,6 +30,7 @@ internal class RetainedSubscriptionRefresh : ViewModel() {
             }
             main.post { delivery.finish(attempt, outcome, backend.observed) }
         }
+        return true
     }
 
     fun presentSuccess(attempt: SubscriptionRefresh.Retained.Attempt): Boolean =

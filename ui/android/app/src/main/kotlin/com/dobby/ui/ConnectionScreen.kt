@@ -118,6 +118,7 @@ import androidx.compose.ui.window.PopupProperties
 import androidx.core.view.ViewCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import com.dobby.presentation.scrollableLogStackHeight
 import com.dobby.presentation.shownError
 import com.dobby.nativebridge.NativeVpnBridge
 import com.dobby.presentation.SubscriptionSourcePresentation
@@ -188,10 +189,13 @@ internal fun DobbyApp(controller: SessionController, controlsInsets: WindowInset
                 .coerceAtMost((controlsRoom - controlsHeight).coerceAtLeast(MinTrayHeight))
             // With the IME open even one action row can lose its entire viewport.
             // Only then let the whole stack scroll, keeping a bounded area for Logs.
-            val minimumStack = topInset + MinControlsRoom + LogRuleHeight + notices.actionRow + 1.dp + logFooterHeight
-            val stackScroll = if (notices.minimum > 0.dp && maxHeight < minimumStack) rememberScrollState() else null
-            val stack = if (stackScroll != null) {
-                Modifier.fillMaxSize().verticalScroll(stackScroll).height(minimumStack)
+            val fixedLogStack = topInset + MinControlsRoom + LogRuleHeight + notices.actionRow + 1.dp + logFooterHeight
+            val scrollHeight = scrollableLogStackHeight(
+                maxHeight.value, fixedLogStack.value, notices.minimum.value, subscriptionRoom.value,
+            )?.dp
+            val stackScroll = if (scrollHeight != null) rememberScrollState() else null
+            val stack = if (stackScroll != null && scrollHeight != null) {
+                Modifier.fillMaxSize().verticalScroll(stackScroll).height(scrollHeight)
             } else Modifier.fillMaxSize()
             val controlsScroll = rememberScrollState()
             Column(stack) {

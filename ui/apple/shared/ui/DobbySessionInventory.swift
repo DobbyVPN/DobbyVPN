@@ -173,70 +173,10 @@ extension DobbySessionViewModel {
                 self.disconnectFailure = observer?.disconnectFailure ?? ""
                 switch decoded {
                 case let .success((value, reattached)):
-                    if value.sessionID == self.snapshot.sessionID && value.sequence < max(self.snapshot.sequence, self.acceptedSequence) { return }
-                    self.updateVPNSetup { $0.ready() }
-                    self.hasLiveSnapshot = true
-                    self.providerOffline = false
-                    if let observer, let ticket {
-                        observer.observedSnapshot(value, ticket: ticket)
-                        self.disconnectFailure = observer.disconnectFailure
-                    }
-                    let sameSession = value.sessionID == self.snapshot.sessionID
-                    if value.serviceRestorePending && (!sameSession || !self.snapshot.serviceRestorePending) {
-                        self.recordDiagnostic(
-                            "Waiting for the service to restore its saved VPN session. session_id=\(value.sessionID)",
-                            event: "subscription.restore-pending", level: "INFO"
-                        )
-                    }
-                    if !sameSession {
-                        self.acceptedSequence = 0
-                        self.clearError(from: .sourceSnapshot)
-                    }
-                    let confirmation = self.reconcileSubscriptionConfirmation(value)
-                    if confirmation?.keepNotice != true &&
-                        (!sameSession || value.sourceURL != self.snapshot.sourceURL || value.digest != self.snapshot.digest) {
-                        self.clearSubscriptionNotice()
-                    }
-                    var displayedValue = value
-                    if sameSession && self.sourceIsDirty {
-                        displayedValue.configured = self.snapshot.configured
-                        displayedValue.sourceURL = self.snapshot.sourceURL
-                        displayedValue.offlineAcceptedAt = self.snapshot.offlineAcceptedAt
-                        displayedValue.digest = self.snapshot.digest
-                        displayedValue.profiles = self.snapshot.profiles
-                    }
-                    self.snapshot = displayedValue
-                    self.rememberInventory(displayedValue)
-                    if let message = confirmation?.message { self.showSubscriptionNotice(message, failed: false) }
-                    if let failure = value.lastFailure {
-                        let details = "\(failure.message) (\(failure.code))"
-                        if self.lastFailure != details { self.recordError(details) }
-                        self.lastFailure = details
-                    }
-                    if value.lastFailure == nil { self.lastFailure = "" }
-                    if !self.sourceIsDirty {
-                        if !value.sourceURL.isEmpty {
-                            self.acceptedSource = value.sourceURL
-                            self.sourceText = value.sourceURL
-                        } else if !value.configured {
-                            self.acceptedSource = ""
-                            self.sourceText = ""
-                            if !value.serviceRestorePending && self.pendingLoad == nil {
-                                self.savedInventory = nil
-                                self.cancelSavedSelection()
-                            }
-                        }
-                    }
-                    let restoreKey = value.sessionID + "|" + self.sourceText
-                    if !subscriptionRefresh && !value.configured && !value.serviceRestorePending && !self.sourceIsDirty &&
-                        !self.sourceText.isEmpty && self.restoredLoad != restoreKey {
-                        self.restoredLoad = restoreKey
-                        self.scheduleSourceLoad(self.sourceText, immediate: true, automaticOwner: value.sessionID)
-                    }
-                    self.loadNext()
-                    if reattached || recoveringFromSnapshotFailure { self.clearSnapshotFailure() }
-                    self.observeSourceError(value.sourceError, sessionID: value.sessionID)
-                    if !subscriptionRefresh { self.resumeSavedSelection() }
+                    guard self.applySessionSnapshot(value, reattached: reattached,
+                                                    recovering: recoveringFromSnapshotFailure,
+                                                    subscriptionRefresh: subscriptionRefresh,
+                                                    observer: observer, ticket: ticket) else { return }
                 case let .failure(failure):
                     self.observeSnapshotFailure(failure)
                 }
@@ -245,6 +185,84 @@ extension DobbySessionViewModel {
                     self.refreshSnapshot(retryingVPNSetup: true)
                 }
             }
+        }
+    }
+
+    private func applySessionSnapshot(_ value: DobbySessionSnapshot, reattached: Bool, recovering: Bool,
+                                      subscriptionRefresh: Bool, observer: DobbyDisconnectObserving?,
+                                      ticket: UInt64?) -> Bool {
+        if value.sessionID == self.snapshot.sessionID && value.sequence < max(self.snapshot.sequence, self.acceptedSequence) { return false }
+        self.updateVPNSetup { $0.ready() }
+        self.hasLiveSnapshot = true
+        self.providerOffline = false
+        if let observer, let ticket {
+            observer.observedSnapshot(value, ticket: ticket)
+            self.disconnectFailure = observer.disconnectFailure
+        }
+        let sameSession = value.sessionID == self.snapshot.sessionID
+        if value.serviceRestorePending && (!sameSession || !self.snapshot.serviceRestorePending) {
+            self.recordDiagnostic(
+                "Waiting for the service to restore its saved VPN session. session_id=\(value.sessionID)",
+                event: "subscription.restore-pending", level: "INFO"
+            )
+        }
+        if !sameSession {
+            self.acceptedSequence = 0
+            self.clearError(from: .sourceSnapshot)
+        }
+        applyDisplayedInventory(value, sameSession: sameSession)
+        if let failure = value.lastFailure {
+            let details = "\(failure.message) (\(failure.code))"
+            if self.lastFailure != details { self.recordError(details) }
+            self.lastFailure = details
+        }
+        if value.lastFailure == nil { self.lastFailure = "" }
+        applySnapshotSource(value, subscriptionRefresh: subscriptionRefresh)
+        self.loadNext()
+        if reattached || recovering { self.clearSnapshotFailure() }
+        self.observeSourceError(value.sourceError, sessionID: value.sessionID)
+        if !subscriptionRefresh { self.resumeSavedSelection() }
+        return true
+    }
+
+    private func applyDisplayedInventory(_ value: DobbySessionSnapshot, sameSession: Bool) {
+        let confirmation = self.reconcileSubscriptionConfirmation(value)
+        if confirmation?.keepNotice != true &&
+            (!sameSession || value.sourceURL != self.snapshot.sourceURL || value.digest != self.snapshot.digest) {
+            self.clearSubscriptionNotice()
+        }
+        var displayedValue = value
+        if sameSession && self.sourceIsDirty {
+            displayedValue.configured = self.snapshot.configured
+            displayedValue.sourceURL = self.snapshot.sourceURL
+            displayedValue.offlineAcceptedAt = self.snapshot.offlineAcceptedAt
+            displayedValue.digest = self.snapshot.digest
+            displayedValue.profiles = self.snapshot.profiles
+        }
+        self.snapshot = displayedValue
+        self.rememberInventory(displayedValue)
+        if let message = confirmation?.message { self.showSubscriptionNotice(message, failed: false) }
+    }
+
+    private func applySnapshotSource(_ value: DobbySessionSnapshot, subscriptionRefresh: Bool) {
+        if !self.sourceIsDirty {
+            if !value.sourceURL.isEmpty {
+                self.acceptedSource = value.sourceURL
+                self.sourceText = value.sourceURL
+            } else if !value.configured {
+                self.acceptedSource = ""
+                self.sourceText = ""
+                if !value.serviceRestorePending && self.pendingLoad == nil {
+                    self.savedInventory = nil
+                    self.cancelSavedSelection()
+                }
+            }
+        }
+        let restoreKey = value.sessionID + "|" + self.sourceText
+        if !subscriptionRefresh && !value.configured && !value.serviceRestorePending && !self.sourceIsDirty &&
+            !self.sourceText.isEmpty && self.restoredLoad != restoreKey {
+            self.restoredLoad = restoreKey
+            self.scheduleSourceLoad(self.sourceText, immediate: true, automaticOwner: value.sessionID)
         }
     }
 }

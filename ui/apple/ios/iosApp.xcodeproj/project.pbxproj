@@ -32,6 +32,8 @@
 		F20000000000000000000074 /* DobbyLogEventQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000074 /* DobbyLogEventQueue.swift */; };
 		F20000000000000000000075 /* DobbySessionScheduling.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000075 /* DobbySessionScheduling.swift */; };
 		588000000000000000000001 /* DobbySessionInventory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 588000000000000000000002 /* DobbySessionInventory.swift */; };
+		588000000000000000000005 /* DobbyActionControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = 588000000000000000000006 /* DobbyActionControls.swift */; };
+		588000000000000000000003 /* DobbySubscriptionRefresh.swift in Sources */ = {isa = PBXBuildFile; fileRef = 588000000000000000000004 /* DobbySubscriptionRefresh.swift */; };
 		F2000000000000000000000A /* DobbyShareSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000007 /* DobbyShareSheet.swift */; };
 		F20000000000000000000047 /* LogRecordRanges.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000047 /* LogRecordRanges.swift */; };
 		F20000000000000000000046 /* IOSLogAccessibility.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000046 /* IOSLogAccessibility.swift */; };
@@ -90,6 +92,8 @@
 		F10000000000000000000074 /* DobbyLogEventQueue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DobbyLogEventQueue.swift; sourceTree = "<group>"; };
 		F10000000000000000000075 /* DobbySessionScheduling.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DobbySessionScheduling.swift; sourceTree = "<group>"; };
 		588000000000000000000002 /* DobbySessionInventory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DobbySessionInventory.swift; sourceTree = "<group>"; };
+		588000000000000000000006 /* DobbyActionControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DobbyActionControls.swift; sourceTree = "<group>"; };
+		588000000000000000000004 /* DobbySubscriptionRefresh.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DobbySubscriptionRefresh.swift; sourceTree = "<group>"; };
 		F10000000000000000000007 /* DobbyShareSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DobbyShareSheet.swift; sourceTree = "<group>"; };
 		F10000000000000000000047 /* LogRecordRanges.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogRecordRanges.swift; sourceTree = "<group>"; };
 		F10000000000000000000046 /* IOSLogAccessibility.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSLogAccessibility.swift; sourceTree = "<group>"; };
@@ -249,6 +253,8 @@
 				F10000000000000000000074 /* DobbyLogEventQueue.swift */,
 				F10000000000000000000075 /* DobbySessionScheduling.swift */,
 				588000000000000000000002 /* DobbySessionInventory.swift */,
+				588000000000000000000006 /* DobbyActionControls.swift */,
+				588000000000000000000004 /* DobbySubscriptionRefresh.swift */,
 				F10000000000000000000007 /* DobbyShareSheet.swift */,
 				F10000000000000000000047 /* LogRecordRanges.swift */,
 				F10000000000000000000046 /* IOSLogAccessibility.swift */,
@@ -461,6 +467,8 @@
 				F20000000000000000000074 /* DobbyLogEventQueue.swift in Sources */,
 				F20000000000000000000075 /* DobbySessionScheduling.swift in Sources */,
 				588000000000000000000001 /* DobbySessionInventory.swift in Sources */,
+				588000000000000000000005 /* DobbyActionControls.swift in Sources */,
+				588000000000000000000003 /* DobbySubscriptionRefresh.swift in Sources */,
 				F2000000000000000000000A /* DobbyShareSheet.swift in Sources */,
 				F20000000000000000000047 /* LogRecordRanges.swift in Sources */,
 				F20000000000000000000046 /* IOSLogAccessibility.swift in Sources */,

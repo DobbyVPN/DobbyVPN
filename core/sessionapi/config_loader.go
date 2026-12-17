@@ -135,20 +135,7 @@ func (l DefaultConfigLoader) loadURL(ctx context.Context, source string) (Loaded
 		return LoadedConfig{}, failureWithCause(FailureInvalidArgument, "configuration URL could not be fetched", err)
 	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		drainedBytes, drainErr := io.Copy(io.Discard, io.LimitReader(response.Body, maxConfigBytes+1))
-		if drainedBytes > maxConfigBytes {
-			drainErr = errors.Join(
-				drainErr,
-				fmt.Errorf("configuration error response exceeded the %d-byte drain limit", maxConfigBytes),
-			)
-		}
-		closeErr := response.Body.Close()
-		trace.record("body completed", map[string]any{"bytes_received": drainedBytes, "read_error": errorText(drainErr), "close_error": errorText(closeErr), configLogContextError: errorText(requestCtx.Err()), "error_response": true})
-		return LoadedConfig{}, failureWithCause(
-			FailureInvalidArgument,
-			"configuration URL returned a non-success response",
-			errors.Join(fmt.Errorf("configuration URL returned HTTP %d", response.StatusCode), drainErr, closeErr),
-		)
+		return LoadedConfig{}, rejectConfigHTTPResponse(response, requestCtx, trace)
 	}
 	body, readErr := io.ReadAll(io.LimitReader(response.Body, maxConfigBytes+1))
 	closeErr := response.Body.Close()
@@ -170,6 +157,23 @@ func (l DefaultConfigLoader) loadURL(ctx context.Context, source string) (Loaded
 		return LoadedConfig{}, failureWithCause(FailureInvalidArgument, "configuration URL response could not be closed", closeErr)
 	}
 	return LoadedConfig{Raw: body, Kind: ConfigSourceURL, SourceURL: source}, nil
+}
+
+func rejectConfigHTTPResponse(response *http.Response, requestCtx context.Context, trace *configFetchTrace) error {
+	drainedBytes, drainErr := io.Copy(io.Discard, io.LimitReader(response.Body, maxConfigBytes+1))
+	if drainedBytes > maxConfigBytes {
+		drainErr = errors.Join(
+			drainErr,
+			fmt.Errorf("configuration error response exceeded the %d-byte drain limit", maxConfigBytes),
+		)
+	}
+	closeErr := response.Body.Close()
+	trace.record("body completed", map[string]any{"bytes_received": drainedBytes, "read_error": errorText(drainErr), "close_error": errorText(closeErr), configLogContextError: errorText(requestCtx.Err()), "error_response": true})
+	return failureWithCause(
+		FailureInvalidArgument,
+		"configuration URL returned a non-success response",
+		errors.Join(fmt.Errorf("configuration URL returned HTTP %d", response.StatusCode), drainErr, closeErr),
+	)
 }
 
 func setConfigRedirectPolicy(client *http.Client, request *http.Request, trace *configFetchTrace, sameOrigin *bool) {
