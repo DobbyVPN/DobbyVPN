@@ -430,6 +430,11 @@ public sealed partial class MainWindow : Window
                 _feedbackEditorText = null;
                 SourceChanged();
             }
+            // Report a backend error once, so Close keeps the popup closed between polls.
+            if (_errors.RecoverSnapshot()) _lastSourceError = "";
+            if (result.SourceError != _lastSourceError && result.SourceError.Length > 0) SetError(result.SourceError, result.SourceError, "source.failure");
+            else if (result.SourceError.Length == 0) _diagnostics.Record("", "source.failure");
+            _lastSourceError = result.SourceError;
             if (ReferenceEquals(_snapshotApplied, snapshotApplied)) _snapshotApplied = null;
             snapshotApplied.TrySetResult(true);
             var restoreKey = result.SessionId + "|" + _sourceText;
@@ -444,11 +449,6 @@ public sealed partial class MainWindow : Window
             }
             await LoadNextAsync(cancellationToken);
             if (_lifetime.IsClosing) return;
-            // Report a backend error once, so Close keeps the popup closed between polls.
-            if (_errors.RecoverSnapshot()) _lastSourceError = "";
-            if (result.SourceError != _lastSourceError && result.SourceError.Length > 0) SetError(result.SourceError, result.SourceError, "source.failure");
-            else if (result.SourceError.Length == 0) _diagnostics.Record("", "source.failure");
-            _lastSourceError = result.SourceError;
             Render();
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
