@@ -528,5 +528,11 @@ complete:
   review comment. Pushing fixes triggers a follow-up review that updates the
   label automatically.
 
+Core CI includes deliberate Go mutation failures to verify that regression tests
+reject former behavior. A validated mutation result excludes only that negative
+control from public failure excerpts; unexpected or incomplete tests remain
+visible. A later infrastructure error still fails the job and retains its own
+diagnostics.
+
 ## References:
 * 1. [Connection Prefix Disguises](https://developers.google.com/outline/docs/guides/service-providers/prefixing)
