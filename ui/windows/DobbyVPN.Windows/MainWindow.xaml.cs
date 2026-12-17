@@ -1416,7 +1416,7 @@ public sealed partial class MainWindow : Window
         if (_lifetime.IsClosing) return;
         var source = request.Source;
         string? configureSession = null;
-        var recoveryNeeded = false;
+        Exception? loadFailure = null;
         _diagnostics.RecordInfo(
             "subscription.load-started",
             "Started a subscription load",
@@ -1502,7 +1502,7 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception error) when (!_lifetime.IsClosing)
         {
-            recoveryNeeded = !cancellationToken.IsCancellationRequested;
+            loadFailure = error;
             // Adopt any replacement session before deciding who owns this failure.
             // A Configure submitted to that very session remains current even if the
             // polling snapshot invalidated the old session's feedback while it ran.
@@ -1513,9 +1513,6 @@ public sealed partial class MainWindow : Window
                     await pendingSnapshot.Task.WaitAsync(cancellationToken);
                 if (configureSession is not null && configureSession != _snapshot?.SessionId)
                     await RefreshSnapshotAsync(cancellationToken);
-                while (_subscriptionLoad.FeedbackDelay(request, LoadNow) is var delay && delay > TimeSpan.Zero)
-                    await Task.Delay(delay, cancellationToken);
-                _subscriptionLoad.AdoptRequestFeedback(request, configureSession, _snapshot?.SessionId);
             }
             _diagnostics.RecordInfo(
                 "subscription.load-failed",
@@ -1527,19 +1524,6 @@ public sealed partial class MainWindow : Window
                     request_revision = request.Revision,
                     latest_revision = _subscriptionLoad.Revision
                 });
-            if (!cancellationToken.IsCancellationRequested &&
-                (configureSession is null || configureSession == _snapshot?.SessionId) &&
-                _subscriptionLoad.MarkRejected(request, request.FeedbackRevision))
-            {
-                var accepted = _snapshot?.SourceUrl ?? "";
-                bool sameSource = _snapshot?.Configured == true && accepted.Length > 0 && request.Source == accepted;
-                if (sameSource) _subscriptionLoad.MarkAccepted(request);
-                var owner = _snapshot?.Configured == true && !sameSource && accepted.Length > 0
-                    ? " Showing profiles from the previously accepted subscription." : "";
-                _loadError = $"Could not load the subscription link: {DiagnosticRedaction.Redact(error.Message)}.{owner}";
-                _loadErrorInline = request.FeedbackKind == SubscriptionInputKind.Typed;
-                RecordError(error.ToString());
-            }
         }
         finally
         {
@@ -1547,15 +1531,33 @@ public sealed partial class MainWindow : Window
             try
             {
                 if (!_lifetime.IsClosing) await RefreshSnapshotAsync(cancellationToken);
+                if (loadFailure is not null && !_lifetime.IsClosing)
+                    while (_subscriptionLoad.FeedbackDelay(request, LoadNow) is var delay && delay > TimeSpan.Zero)
+                        await Task.Delay(delay, cancellationToken);
             }
             finally
             {
-                if (recoveryNeeded && !_lifetime.IsClosing && !cancellationToken.IsCancellationRequested &&
-                    _subscriptionLoad.OwnsEditorFeedback(request) && _subscriptionLoad.SourceDirty &&
-                    _loadError.Length == 0)
+                if (loadFailure is not null && !_lifetime.IsClosing && !cancellationToken.IsCancellationRequested &&
+                    _subscriptionLoad.OwnsEditorFeedback(request))
                 {
-                    _loadError = "Could not confirm the subscription link in the current service session. Retry to load it again.";
-                    _loadErrorInline = true;
+                    _subscriptionLoad.AdoptRequestFeedback(request, configureSession, _snapshot?.SessionId);
+                    if ((configureSession is null || configureSession == _snapshot?.SessionId) &&
+                        _subscriptionLoad.MarkRejected(request, request.FeedbackRevision))
+                    {
+                        var accepted = _snapshot?.SourceUrl ?? "";
+                        bool sameSource = _snapshot?.Configured == true && accepted.Length > 0 && request.Source == accepted;
+                        if (sameSource) _subscriptionLoad.MarkAccepted(request);
+                        var owner = _snapshot?.Configured == true && !sameSource && accepted.Length > 0
+                            ? " Showing profiles from the previously accepted subscription." : "";
+                        _loadError = $"Could not load the subscription link: {DiagnosticRedaction.Redact(loadFailure.Message)}.{owner}";
+                        _loadErrorInline = request.FeedbackKind == SubscriptionInputKind.Typed;
+                        RecordError(loadFailure.ToString());
+                    }
+                    else if (_subscriptionLoad.SourceDirty && _loadError.Length == 0)
+                    {
+                        _loadError = "Could not confirm the subscription link in the current service session. Retry to load it again.";
+                        _loadErrorInline = true;
+                    }
                 }
                 next = _subscriptionLoad.Finish(request, LoadNow);
                 _diagnostics.RecordInfo(
