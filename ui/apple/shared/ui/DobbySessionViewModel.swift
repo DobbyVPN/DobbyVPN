@@ -34,6 +34,14 @@ private struct DobbySourceErrorIdentity: Equatable {
     let message: String
 }
 
+struct DobbySourceReceipt {
+    let revision: Int
+    let sessionID: String
+    let source: String
+    let sequence: Int64
+    let typed: Bool
+}
+
 public enum DobbyProfileStatus: String {
     case connecting, connected, reconnecting, stopping, failed
 }
@@ -103,7 +111,7 @@ public final class DobbySessionViewModel: ObservableObject {
     var restoredLoad = ""
     var feedbackRecovery: (any DobbySessionScheduledWork)?
     var acceptedSequence: Int64 = 0
-    var pendingSourceReceipt: (revision: Int, sessionID: String, source: String, sequence: Int64, typed: Bool)?
+    var pendingSourceReceipt: DobbySourceReceipt?
 
     public let client: DobbySessionClient
     let worker = DispatchQueue(label: "com.dobbyvpn.native-ui.session")
@@ -299,7 +307,8 @@ public final class DobbySessionViewModel: ObservableObject {
                     switch result {
                     case let .success(sequence?):
                         self.acceptedSequence = sequence
-                        self.pendingSourceReceipt = (revision, completedSessionID, source, sequence, typed)
+                        self.pendingSourceReceipt = DobbySourceReceipt(
+                            revision: revision, sessionID: completedSessionID, source: source, sequence: sequence, typed: typed)
                     case .success(nil):
                         self.sourceIsDirty = false
                     case let .failure(failure) where automaticOwner != nil && self.isOfflineSnapshotFailure(failure):
@@ -329,7 +338,8 @@ public final class DobbySessionViewModel: ObservableObject {
                         self.pendingLoad = (source, automaticOwner, typed)
                     case let .success(sequence?) where automaticOwner == nil &&
                         (self.snapshot.sessionID.isEmpty || self.snapshot.sessionID == ownerSessionID):
-                        self.pendingSourceReceipt = (revision, completedSessionID, source, sequence, typed)
+                        self.pendingSourceReceipt = DobbySourceReceipt(
+                            revision: revision, sessionID: completedSessionID, source: source, sequence: sequence, typed: typed)
                     case .success(nil):
                         self.sourceIsDirty = false
                     case .success where automaticOwner != nil:
