@@ -143,6 +143,11 @@ final class DobbyLogTextView: UITextView, UIGestureRecognizerDelegate {
         onShowMenu()
     }
 
+    override func draw(_ rect: CGRect) {
+        super.draw(rect)
+        drawLogHighlights(in: self, dirtyRect: rect)
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         let sizeChanged = lastLayoutSize.map {
@@ -829,6 +834,9 @@ enum DobbyPalette {
     static let ink = PlatformColor(red: 0x14 / 255, green: 0x14 / 255, blue: 0x14 / 255, alpha: 1)
     static let surface = PlatformColor(red: 0xF6 / 255, green: 0xF3 / 255, blue: 0xEE / 255, alpha: 1)
     static let muted = PlatformColor(red: 0x55 / 255, green: 0x50 / 255, blue: 0x4A / 255, alpha: 1)
+    static let connected = PlatformColor(red: 0x18 / 255, green: 0x4D / 255, blue: 0x33 / 255, alpha: 1)
+    static let warning = PlatformColor(red: 0x70 / 255, green: 0x45 / 255, blue: 0x09 / 255, alpha: 1)
+    static let error = PlatformColor(red: 0x87 / 255, green: 0x2F / 255, blue: 0x26 / 255, alpha: 1)
     static let rule = PlatformColor(red: 0xB9 / 255, green: 0xB1 / 255, blue: 0xA6 / 255, alpha: 1)
     static let tray = PlatformColor(red: 0xCC / 255, green: 0xC4 / 255, blue: 0xB9 / 255, alpha: 1)
 }
@@ -846,6 +854,7 @@ private let boldLogFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .bold)
 #endif
 
 let logRecordIDKey = NSAttributedString.Key("DobbyLogRecordID")
+let logHighlightKey = NSAttributedString.Key("DobbyLogHighlight")
 
 private let logTimeFormat: DateFormatter = {
     let format = DateFormatter()
@@ -874,7 +883,7 @@ func logDisplayEntries(_ entries: [DobbyLogEntry]) -> [DobbyLogEntry] {
     kept[kept.count - 1] = DobbyLogEntry(
         id: newest.id, timestamp: newest.timestamp, level: newest.level, source: newest.source,
         message: logDisplayPrefix(newest.message, scalars: budget) + logDisplayTruncationMarker,
-        raw: newest.raw, date: newest.date
+        raw: newest.raw, date: newest.date, highlight: newest.highlight
     )
     return kept
 }
@@ -901,8 +910,11 @@ func logText(_ entries: [DobbyLogEntry]) -> NSAttributedString {
     for entry in logDisplayEntries(entries) {
         let start = output.length
         let time = entry.date.map(logTimeFormat.string) ?? entry.timestamp
+        var prefixLength = 0
         if !time.isEmpty {
-            output.append(NSAttributedString(string: time + "  ", attributes: [
+            let prefix = time + "  "
+            prefixLength = (prefix as NSString).length
+            output.append(NSAttributedString(string: prefix, attributes: [
                 .font: logFont, .foregroundColor: DobbyPalette.muted, .paragraphStyle: paragraph,
             ]))
         }
@@ -916,8 +928,125 @@ func logText(_ entries: [DobbyLogEntry]) -> NSAttributedString {
         output.append(NSAttributedString(string: entry.message + "\n", attributes: [
             .font: font, .foregroundColor: color, .paragraphStyle: paragraph,
         ]))
+        let highlight = entry.highlight ?? DobbyLogHighlight.forLevel(entry.level)
+        if highlight != .neutral, output.length > start {
+            let highlightParagraph = paragraph.mutableCopy() as! NSMutableParagraphStyle
+            highlightParagraph.firstLineHeadIndent = logHighlightMetrics(highlight).totalWidth
+            let embeddedNewline = (entry.message as NSString).range(of: "\n").location
+            let paragraphEnd = embeddedNewline != NSNotFound ? start + prefixLength + embeddedNewline + 1 : output.length
+            output.addAttribute(.paragraphStyle, value: highlightParagraph,
+                                range: NSRange(location: start, length: paragraphEnd - start))
+            output.addAttribute(logHighlightKey, value: highlight, range: NSRange(location: start, length: 1))
+        }
         output.addAttribute(logRecordIDKey, value: entry.id,
                             range: NSRange(location: start, length: output.length - start))
     }
     return output
+}
+
+private struct LogHighlightMetrics {
+    let markerDiameter: CGFloat
+    let markerGap: CGFloat
+    let labelWidth: CGFloat
+    let totalWidth: CGFloat
+}
+
+func logHighlightLabel(_ highlight: DobbyLogHighlight) -> String {
+    switch highlight {
+    case .connected: return "Connected"
+    case .warning: return "Warning"
+    case .error: return "Error"
+    case .neutral: return ""
+    }
+}
+
+private func logHighlightColor(_ highlight: DobbyLogHighlight) -> PlatformColor {
+    switch highlight {
+    case .connected: return DobbyPalette.connected
+    case .warning: return DobbyPalette.warning
+    case .error: return DobbyPalette.error
+    case .neutral: return DobbyPalette.muted
+    }
+}
+
+private func logHighlightLabelSize(_ label: String) -> CGSize {
+    (label as NSString).size(withAttributes: [.font: logFont])
+}
+
+private func logHighlightMetrics(_ highlight: DobbyLogHighlight) -> LogHighlightMetrics {
+    let pointSize = logFont.pointSize
+    let markerDiameter = ceil(pointSize * 0.55)
+    let markerGap = max(2, ceil(pointSize * 0.35))
+    let trailingGap = max(4, ceil(pointSize * 0.45))
+    let labelWidth = ceil(logHighlightLabelSize(logHighlightLabel(highlight)).width)
+    return LogHighlightMetrics(markerDiameter: markerDiameter, markerGap: markerGap,
+                               labelWidth: labelWidth,
+                               totalWidth: markerDiameter + markerGap + labelWidth + trailingGap)
+}
+
+#if os(iOS)
+private func drawLogHighlightLabel(_ label: String, color: PlatformColor, at point: CGPoint) {
+    let text = NSAttributedString(string: label, attributes: [.font: logFont, .foregroundColor: color])
+    _ = text.draw(at: point)
+}
+
+func drawLogHighlights(in view: UITextView, dirtyRect: CGRect) {
+    guard let context = UIGraphicsGetCurrentContext(), let storage = view.textStorage,
+          let layout = view.layoutManager, let container = view.textContainer else { return }
+    drawLogHighlightMarks(layoutManager: layout, textStorage: storage, textContainer: container,
+                          containerOrigin: CGPoint(x: view.textContainerInset.left, y: view.textContainerInset.top),
+                          visibleRect: view.bounds, dirtyRect: dirtyRect, context: context)
+}
+#elseif os(macOS)
+private func drawLogHighlightLabel(_ label: String, color: PlatformColor, at point: CGPoint) {
+    let text = NSAttributedString(string: label, attributes: [.font: logFont, .foregroundColor: color])
+    text.draw(at: point)
+}
+
+func drawLogHighlights(in view: NSTextView, dirtyRect: CGRect) {
+    guard let storage = view.textStorage, let layout = view.layoutManager,
+          let container = view.textContainer, let context = NSGraphicsContext.current?.cgContext else { return }
+    drawLogHighlightMarks(layoutManager: layout, textStorage: storage, textContainer: container,
+                          containerOrigin: view.textContainerOrigin,
+                          visibleRect: view.visibleRect, dirtyRect: dirtyRect, context: context)
+}
+#endif
+
+private func drawLogHighlightMarks(layoutManager: NSLayoutManager, textStorage: NSTextStorage,
+                                   textContainer: NSTextContainer, containerOrigin: CGPoint,
+                                   visibleRect: CGRect, dirtyRect: CGRect, context: CGContext) {
+    let clip = visibleRect.intersection(dirtyRect)
+    guard !clip.isNull, !clip.isEmpty, textStorage.length > 0 else { return }
+    layoutManager.ensureLayout(for: textContainer)
+    var marks: [(Int, DobbyLogHighlight)] = []
+    textStorage.enumerateAttribute(logHighlightKey, in: NSRange(location: 0, length: textStorage.length),
+                                   options: []) { value, range, _ in
+        if let highlight = value as? DobbyLogHighlight, range.location < textStorage.length {
+            marks.append((range.location, highlight))
+        }
+    }
+    guard !marks.isEmpty else { return }
+    context.saveGState()
+    defer { context.restoreGState() }
+    context.clip(to: clip)
+    for (characterIndex, highlight) in marks {
+        let glyphRange = layoutManager.glyphRange(forCharacterRange: NSRange(location: characterIndex, length: 1),
+                                                  actualCharacterRange: nil)
+        guard glyphRange.length > 0 else { continue }
+        let lineRect = layoutManager.lineFragmentRect(forGlyphAt: glyphRange.location, effectiveRange: nil)
+        let lineInView = lineRect.offsetBy(dx: containerOrigin.x, dy: containerOrigin.y)
+        guard lineInView.intersects(clip) else { continue }
+        let firstGlyphRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+        let midY = (firstGlyphRect.height > 0 ? firstGlyphRect.midY : lineRect.midY) + containerOrigin.y
+        let metrics = logHighlightMetrics(highlight)
+        let color = logHighlightColor(highlight)
+        let markerRect = CGRect(x: containerOrigin.x, y: midY - metrics.markerDiameter / 2,
+                                width: metrics.markerDiameter, height: metrics.markerDiameter)
+        context.setFillColor(color.cgColor)
+        context.fillEllipse(in: markerRect)
+        let label = logHighlightLabel(highlight)
+        let labelPoint = CGPoint(x: markerRect.maxX + metrics.markerGap,
+                                 y: midY - logHighlightLabelSize(label).height / 2)
+        drawLogHighlightLabel(label, color: color, at: labelPoint)
+    }
 }

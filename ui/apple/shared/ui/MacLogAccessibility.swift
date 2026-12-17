@@ -78,6 +78,11 @@ final class DobbyLogTextView: NSTextView {
 
     override func menu(for event: NSEvent) -> NSMenu? { logsMenu }
 
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        drawLogHighlights(in: self, dirtyRect: dirtyRect)
+    }
+
     override func mouseDown(with event: NSEvent) {
         if event.clickCount == 2 {
             NSMenu.popUpContextMenu(logsMenu, with: event, for: self)

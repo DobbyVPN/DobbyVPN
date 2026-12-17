@@ -2,6 +2,7 @@ using System.Globalization;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Documents;
@@ -28,7 +29,7 @@ internal sealed class LogViewport(ScrollViewer scroll, StackPanel rows, MenuFlyo
     private bool _pendingLogUpwardIntent;
     private long? _pendingTailQueue;
     private readonly LogPresentationState _logPresentation = new();
-    private readonly Dictionary<LogRowKey, RichTextBlock> _rowCache = [];
+    private readonly Dictionary<LogRowKey, Grid> _rowCache = [];
     private LogRowKey[] _renderedKeys = [];
     private readonly record struct LogRowKey(string Id, string Raw);
 
@@ -370,8 +371,31 @@ internal sealed class LogViewport(ScrollViewer scroll, StackPanel rows, MenuFlyo
             _updatingLogs = false;
     }
 
-    private RichTextBlock CreateLogRow(NativeDiagnostics.Entry entry)
+    private Grid CreateLogRow(NativeDiagnostics.Entry entry)
     {
+        var row = new Grid();
+        var highlight = entry.Highlight ?? LogRowPresentation.ForLevel(entry.Level);
+        if (highlight != LogHighlight.Neutral)
+        {
+            var (label, brushKey) = highlight switch
+            {
+                LogHighlight.Connected => ("Connected", "LogConnected"),
+                LogHighlight.Warning => ("Warning", "LogWarning"),
+                LogHighlight.Error => ("Error", "LogError"),
+                _ => ("", "Muted"),
+            };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var badge = new TextBlock
+            {
+                Text = "● " + label, Foreground = (Brush)resources[brushKey], FontFamily = (FontFamily)resources["Mono"],
+                FontSize = 11, LineHeight = 16, TextWrapping = TextWrapping.NoWrap, IsTextSelectionEnabled = false,
+                IsHitTestVisible = false, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 0, 6, 0),
+            };
+            AutomationProperties.SetName(badge, label);
+            AutomationProperties.SetAutomationId(badge, "logs.highlight." + entry.Id);
+            row.Children.Add(badge);
+        }
         var text = new RichTextBlock
         {
             IsTextSelectionEnabled = true, TextWrapping = TextWrapping.Wrap,
@@ -392,7 +416,16 @@ internal sealed class LogViewport(ScrollViewer scroll, StackPanel rows, MenuFlyo
         if (entry.Level is "ERROR" or "FATAL" or "PANIC" or "WARN" or "WARNING") message.FontWeight = FontWeights.Bold;
         paragraph.Inlines.Add(message);
         text.Blocks.Add(paragraph);
-        return text;
+        if (row.Children.Count > 0)
+        {
+            Grid.SetColumn(text, 1);
+            row.Children.Add(text);
+        }
+        else
+        {
+            row.Children.Add(text);
+        }
+        return row;
     }
 
     private void QueueLogTailChangeView(long renderGeneration)

@@ -1,6 +1,52 @@
+import CoreFoundation
 import Darwin
 import Foundation
 import zlib
+
+public enum LogHighlight: Equatable, Sendable {
+    case neutral
+    case connected
+    case warning
+    case error
+
+    private static let recognizedStates: Set<String> = [
+        "IDLE", "CONFIGURED", "PROBING", "PREPARING", "CONNECTED", "STOPPING", "FAILED",
+    ]
+
+    public static func classify(
+        level: String, event: String?, category: String?, message: String,
+        state: String?, recovering: Bool?, failureCode: String?
+    ) -> LogHighlight {
+        let normalizedLevel = level.uppercased()
+        if normalizedLevel == "RAW" || normalizedLevel == "DEBUG" || normalizedLevel == "TRACE" ||
+            event == "stderr.capture" { return .neutral }
+        let sessionTransition = event == "log.message" && category == "SESSION" &&
+            message == "[SESSION] session state changed"
+        if sessionTransition {
+            if state == "FAILED" { return .error }
+            if recovering == true, let state, recognizedStates.contains(state) { return .warning }
+        }
+        if ["ERROR", "FATAL", "PANIC"].contains(normalizedLevel) { return .error }
+        if ["WARN", "WARNING"].contains(normalizedLevel) { return .warning }
+        if normalizedLevel == "INFO" && event == "log.message" && category == "SESSION" &&
+            (message == "[SESSION] automatic retry scheduled" || message == "[SESSION] automatic retry started") {
+            return .warning
+        }
+        if normalizedLevel == "INFO" && sessionTransition && state == "CONNECTED" &&
+            recovering == false && (failureCode == nil || failureCode == "") {
+            return .connected
+        }
+        return .neutral
+    }
+
+    public static func forLevel(_ level: String) -> LogHighlight {
+        switch level.uppercased() {
+        case "ERROR", "FATAL", "PANIC": return .error
+        case "WARN", "WARNING": return .warning
+        default: return .neutral
+        }
+    }
+}
 
 /// The attempt a Swift-side stage record belongs to: 32 lowercase hex
 /// characters, minted per user command and never persisted.
@@ -192,10 +238,11 @@ public enum DiagnosticFiles {
         public let message: String
         public let raw: String
         public let date: Date?
+        public let highlight: LogHighlight?
 
         public init(
             id: String, timestamp: String, level: String, source: String,
-            message: String, raw: String, date: Date?
+            message: String, raw: String, date: Date?, highlight: LogHighlight? = nil
         ) {
             self.id = id
             self.timestamp = timestamp
@@ -204,6 +251,7 @@ public enum DiagnosticFiles {
             self.message = message
             self.raw = raw
             self.date = date
+            self.highlight = highlight
         }
     }
 
@@ -312,22 +360,43 @@ public enum DiagnosticFiles {
         return "Backend"
     }
 
+    private static func strictBoolean(_ value: Any?) -> Bool? {
+        guard let value else { return nil }
+        if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+            return number.boolValue
+        }
+        return nil
+    }
+
     public static func parseEntry(_ raw: String, id: String, stream: String) -> Entry {
         guard let data = raw.data(using: .utf8),
               let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return Entry(id: id, timestamp: "", level: "RAW", source: stream, message: raw, raw: raw, date: nil)
+            return Entry(id: id, timestamp: "", level: "RAW", source: stream, message: raw, raw: raw, date: nil,
+                         highlight: .neutral)
         }
         let hasTimestamp = !(value["timestamp"] as? String ?? "").isEmpty
         let hasStructuredMessage = value["message"] is String || value["event"] is String
         guard hasTimestamp && hasStructuredMessage else {
-            return Entry(id: id, timestamp: "", level: "RAW", source: stream, message: raw, raw: raw, date: nil)
+            return Entry(id: id, timestamp: "", level: "RAW", source: stream, message: raw, raw: raw, date: nil,
+                         highlight: .neutral)
         }
         let timestamp = value["timestamp"] as? String ?? ""
         let date = LogTimestampParser.shared.date(from: timestamp)
-        let capture = value["event"] as? String == "stderr.capture"
-        return Entry(id: id, timestamp: timestamp, level: capture ? "INFO" : (value["level"] as? String ?? "INFO").uppercased(),
+        let eventName = value["event"] as? String
+        let capture = eventName == "stderr.capture"
+        let level = capture ? "INFO" : (value["level"] as? String ?? "INFO").uppercased()
+        let message = capture ? "Stderr capture initialized" : value["message"] as? String ?? raw
+        let failureCodeValue = value["failure_code"]
+        let failureCodeValid = failureCodeValue == nil || failureCodeValue is String
+        let highlight = failureCodeValid
+            ? LogHighlight.classify(level: level, event: eventName, category: value["category"] as? String,
+                                    message: message, state: value["state"] as? String,
+                                    recovering: strictBoolean(value["recovering"]),
+                                    failureCode: failureCodeValue as? String)
+            : LogHighlight.forLevel(level)
+        return Entry(id: id, timestamp: timestamp, level: level,
                      source: stream + ((value["source"] as? String).map { " · " + $0 } ?? ""),
-                     message: capture ? "Stderr capture initialized" : value["message"] as? String ?? raw, raw: raw, date: date)
+                     message: message, raw: raw, date: date, highlight: highlight)
     }
 
     public static func export(paths: [URL], to path: URL, header: String, checkCancellation: () throws -> Void = {}) throws -> String {
