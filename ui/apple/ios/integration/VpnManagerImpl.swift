@@ -170,6 +170,10 @@ public final class VpnManagerImpl: NSObject {
             return sendToRunningProvider(messageData, timeout: min(1, native.messageTimeout),
                                          inactiveMessage: "No running VPN provider to flush.")
         }
+        if commandMethod == IOSProviderCommand.cancelSubscriptionConfigure {
+            return sendToRunningProvider(messageData, timeout: min(1, native.messageTimeout),
+                                         inactiveMessage: "No running VPN provider to cancel the subscription request.")
+        }
         if runningProviderOnly {
             return sendToRunningProvider(messageData, timeout: native.messageTimeout,
                                          inactiveMessage: "The VPN service is unavailable. Try again.")

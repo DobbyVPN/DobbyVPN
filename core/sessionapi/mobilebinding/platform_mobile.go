@@ -154,6 +154,11 @@ func (p *platformAdapter) SaveAccepted(ctx context.Context, raw []byte) error {
 	if err != nil {
 		return err
 	}
+	// The native replacement is the commit boundary. Recheck after resolving
+	// the adapter in case an iOS revocation arrived while it was being acquired.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return store.SaveAcceptedRecord(string(raw))
 }
 

@@ -18,6 +18,7 @@ public enum IOSSessionExchange {
     public static func execute(
         method: String, requestID: String, params: Data,
         attemptID: String? = nil, trace: Bool,
+        subscriptionRequestID: String? = nil, observedResponse: ((IOSProviderResponse) -> Void)? = nil,
         send: (Data) throws -> Data,
         failure: (String, String) -> String,
         log: (String, String) -> Void
@@ -27,7 +28,8 @@ public enum IOSSessionExchange {
         let responseFailureCode = manualSubscription ? "RESPONSE_UNCONFIRMED" : "INTERNAL"
         var stage = "encode"
         do {
-            let command = try IOSProviderCommand(method: method, requestID: requestID, params: params, attemptID: attemptID)
+            let command = try IOSProviderCommand(method: method, requestID: requestID, params: params, attemptID: attemptID,
+                                                 subscriptionRequestID: subscriptionRequestID)
             if trace { log("INFO", "[session] command begin \(command.diagnosticIdentity)") }
             let encoded = try command.encoded()
             stage = "provider-message"
@@ -56,6 +58,7 @@ public enum IOSSessionExchange {
             } else if trace {
                 log("INFO", "[session] command end \(command.diagnosticIdentity) kind=\(providerResponse.kind) elapsed=\(ProcessInfo.processInfo.systemUptime - started)")
             }
+            observedResponse?(providerResponse)
             return (response, providerResponse.kind == .go)
         } catch {
             log("ERROR", "iOS session bridge failed request_id=\(requestID) method=\(method) stage=\(stage) elapsed=\(ProcessInfo.processInfo.systemUptime - started):\n\(diagnosticErrorDescription(error))")
@@ -71,6 +74,32 @@ public enum IOSSessionExchange {
     }
 }
 
+/// The existing preflight Snapshot may acknowledge this request only. An
+/// older provider omits the field, so the app sends one legacy Configure.
+public struct IOSSubscriptionConfigureNegotiation {
+    public let requestID = "ios-Configure-\(UUID().uuidString)"
+    public private(set) var reservedID: String?
+
+    public init() {}
+
+    public mutating func observe(_ response: IOSProviderResponse) {
+        reservedID = response.kind == .go && response.subscriptionRequestID == requestID ? requestID : nil
+    }
+}
+
+public struct IOSSubscriptionConfigureOperations {
+    let reserve: (String) -> Bool
+    let cancel: (String) -> Void
+    let configure: (String, String, Data, Data) -> Data
+
+    public init(reserve: @escaping (String) -> Bool, cancel: @escaping (String) -> Void,
+                configure: @escaping (String, String, Data, Data) -> Data) {
+        self.reserve = reserve
+        self.cancel = cancel
+        self.configure = configure
+    }
+}
+
 /// The provider's actual command decoder, mailbox fence, Go dispatch and
 /// response envelope. NetworkExtension supplies these operations in production.
 public enum IOSProviderCommandHandler {
@@ -80,6 +109,7 @@ public enum IOSProviderCommandHandler {
         recordStage: ((_ phase: String, _ result: String?, _ elapsedMs: Int?, _ attemptID: String, _ method: String) -> Void)? = nil,
         loadMailbox: () -> Data?,
         callGo: (String, String, Data, Data?) -> Data,
+        subscription: IOSSubscriptionConfigureOperations? = nil,
         failure: (String, String) -> Data,
         log: (String, String) -> Void
     ) -> Data {
@@ -106,12 +136,21 @@ public enum IOSProviderCommandHandler {
                 recordStage?("end", goSucceeded ? "ok" : "failed", elapsed, attempt, command.method)
             }
         }
-        func response(_ kind: IOSProviderResponseKind, _ payload: Data) -> Data {
-            do { return try IOSProviderResponse(requestID: command.requestID, kind: kind, payload: payload).encoded() }
-            catch {
+        func response(_ kind: IOSProviderResponseKind, _ payload: Data, reservedID: String? = nil) -> Data {
+            do {
+                return try IOSProviderResponse(requestID: command.requestID, kind: kind, payload: payload,
+                                               subscriptionRequestID: reservedID).encoded()
+            } catch {
                 log("ERROR", "[tunnel:\(tunnelID)] provider response encoding failed request_id=\(command.requestID): \(String(reflecting: error))")
                 return failure("PLATFORM_FAILED", String(reflecting: error))
             }
+        }
+        if command.method == IOSProviderCommand.cancelSubscriptionConfigure, let subscription {
+            guard let requestID = command.subscriptionRequestID else {
+                return response(.go, failure("INVALID_ARGUMENT", "Subscription request identity is missing."))
+            }
+            subscription.cancel(requestID)
+            return response(.go, Data(#"{"ok":true,"result":{}}"#.utf8))
         }
         let started = ProcessInfo.processInfo.systemUptime
         let identity = command.diagnosticIdentity
@@ -145,7 +184,13 @@ public enum IOSProviderCommandHandler {
         // sent; polling and flush commands keep their request ID so they cannot
         // replace the current operation.
         let operationID = (lifecycle ? attempt : nil) ?? command.requestID
-        let result = callGo(command.method, operationID, command.params, configuration)
+        let result = if let subscription, let configuration,
+                        command.method == "Configure", command.requiresSubscriptionPath,
+                        command.subscriptionRequestID == command.requestID {
+            subscription.configure(command.requestID, operationID, command.params, configuration)
+        } else {
+            callGo(command.method, operationID, command.params, configuration)
+        }
         let outcome = ((try? JSONSerialization.jsonObject(with: result)) as? [String: Any])?["ok"] as? Bool
         goSucceeded = outcome == true
         if outcome != true {
@@ -154,6 +199,14 @@ public enum IOSProviderCommandHandler {
             log("INFO", "[tunnel:\(tunnelID)] Go dispatch end \(identity) ok=true elapsed=\(ProcessInfo.processInfo.systemUptime - started)")
         }
         completed = true
-        return response(.go, result)
+        let reservedID = reserveSubscription(command, succeeded: goSucceeded, subscription: subscription)
+        return response(.go, result, reservedID: reservedID)
+    }
+
+    private static func reserveSubscription(_ command: IOSProviderCommand, succeeded: Bool,
+                                            subscription: IOSSubscriptionConfigureOperations?) -> String? {
+        guard command.method == "Snapshot", succeeded, let requestID = command.subscriptionRequestID,
+              subscription?.reserve(requestID) == true else { return nil }
+        return requestID
     }
 }

@@ -572,6 +572,17 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 GomobileProviderSessionClient.call(method: method, operationID: operationID, params: params,
                                                    rawConfiguration: configuration, pathRevision: pathRevision)
             },
+            subscription: IOSSubscriptionConfigureOperations(
+                reserve: { DobbyvpnReserveSubscriptionConfigure($0) },
+                cancel: { DobbyvpnCancelSubscriptionConfigure($0) },
+                configure: { requestID, operationID, params, configuration in
+                    guard let pathRevision else {
+                        return VpnManagerImpl.transportFailure("CONFLICT", message: "The network changed. Try again.")
+                    }
+                    return Data(DobbyvpnCallReservedSubscriptionConfigure(requestID, operationID, params,
+                                                                          configuration, pathRevision).utf8)
+                }
+            ),
             failure: { VpnManagerImpl.transportFailure($0, message: $1) },
             log: { level, message in _ = self.logs.writeLog(level: level, log: message) }
         )

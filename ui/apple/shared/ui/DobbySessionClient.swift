@@ -23,8 +23,28 @@ public extension DobbySessionClient {
     func flushDiagnostics() throws {}
 }
 
+public struct DobbyPreparedSubscriptionRefresh: Sendable {
+    public let snapshot: String
+    let configure: @Sendable ([String: Any]) -> String
+
+    public init(snapshot: String, configure: @escaping @Sendable ([String: Any]) -> String) {
+        self.snapshot = snapshot
+        self.configure = configure
+    }
+}
+
 public protocol DobbyEditedSubscriptionClient: DobbySessionClient {
+    func prepareEditedSubscription(cancellation: DobbySubscriptionCancellation) -> DobbyPreparedSubscriptionRefresh
     func configureEditedSubscription(parameters: [String: Any], cancellation: DobbySubscriptionCancellation) -> String
+}
+
+public extension DobbyEditedSubscriptionClient {
+    func prepareEditedSubscription(cancellation: DobbySubscriptionCancellation) -> DobbyPreparedSubscriptionRefresh {
+        let snapshot = callForSubscriptionRefresh("Snapshot", parameters: ["session_id": ""])
+        return DobbyPreparedSubscriptionRefresh(snapshot: snapshot) { parameters in
+            self.configureEditedSubscription(parameters: parameters, cancellation: cancellation)
+        }
+    }
 }
 
 /// One editor operation can interrupt its own transport from the UI thread.
@@ -34,6 +54,18 @@ public final class DobbySubscriptionCancellation: @unchecked Sendable {
     private var interrupt: (@Sendable () -> Void)?
 
     public init() {}
+
+    public var isCanceled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return canceled
+    }
+
+    var hasInterrupt: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return interrupt != nil
+    }
 
     public func installInterrupt(_ action: @escaping @Sendable () -> Void) -> Bool {
         lock.lock()

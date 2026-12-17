@@ -79,7 +79,9 @@ extension DobbySessionViewModel {
 
     func cancelEditedSubscriptionIfChangingSource(to value: String) {
         let source = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !subscriptionURL.utf8.elementsEqual(source.utf8) { editedSubscriptionCancellation?.cancel() }
+        guard !subscriptionURL.utf8.elementsEqual(source.utf8) else { return }
+        for cancellation in editedSubscriptionCancellations { cancellation.cancel() }
+        editedSubscriptionCancellations.removeAll()
     }
 
     /// The service owns the accepted URL. A typed but unaccepted URL still uses Configure.
@@ -91,7 +93,8 @@ extension DobbySessionViewModel {
         let refresh = owner.configured && owner.sourceURL.utf8.elementsEqual(source.utf8)
         let editedClient = refresh ? nil : client as? any DobbyEditedSubscriptionClient
         let cancellation = editedClient.map { _ in DobbySubscriptionCancellation() }
-        editedSubscriptionCancellation = cancellation
+        editedSubscriptionCancellations.removeAll { !$0.hasInterrupt }
+        if let cancellation { editedSubscriptionCancellations.append(cancellation) }
         debounce?.cancel()
         debounce = nil
         let previousRevision = loadRevision
@@ -110,7 +113,12 @@ extension DobbySessionViewModel {
         clearSubscriptionNotice()
         let client = client
         loadWorker.async { [weak self] in
-            let before = Self.subscriptionSnapshot(client)
+            let edited = cancellation.flatMap { editedClient?.prepareEditedSubscription(cancellation: $0) }
+            let before = if let edited {
+                Result { try DobbyResponse.result(from: edited.snapshot, as: DobbySessionSnapshot.self) }
+            } else {
+                Self.subscriptionSnapshot(client)
+            }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 guard presentation == self.refreshPresentationRevision, self.ownsRefresh(revision, source, owner),
@@ -136,8 +144,8 @@ extension DobbySessionViewModel {
                         params["source"] = source
                         params["manual_refresh"] = true
                     }
-                    let reply = if let editedClient, let cancellation {
-                        editedClient.configureEditedSubscription(parameters: params, cancellation: cancellation)
+                    let reply = if let edited {
+                        edited.configure(params)
                     } else {
                         client.callForSubscriptionRefresh(refresh ? "RefreshSubscription" : "Configure", parameters: params)
                     }
@@ -179,7 +187,9 @@ extension DobbySessionViewModel {
     }
 
     private func endSubscriptionRefresh() {
-        editedSubscriptionCancellation = nil
+        // An iOS transport failure can leave this operation running in the
+        // provider. Keep its interrupt available until the editor changes.
+        editedSubscriptionCancellations.removeAll { !$0.hasInterrupt }
         refreshingSubscription = false
         loading = false
         loadInFlight = false

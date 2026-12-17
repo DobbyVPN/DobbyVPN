@@ -112,7 +112,7 @@ public final class DobbySessionViewModel: ObservableObject {
     var snapshotInFlight = false
     var refreshCommitRevision = 0
     var refreshPresentationRevision = 0
-    var editedSubscriptionCancellation: DobbySubscriptionCancellation?
+    var editedSubscriptionCancellations: [DobbySubscriptionCancellation] = []
     var pendingSubscriptionConfirmation: PendingSubscriptionConfirmation?
     var sourceIsDirty = false
     var acceptedSource = ""

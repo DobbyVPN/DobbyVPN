@@ -20,7 +20,8 @@ public final class IOSSessionShell: NSObject {
     /// may create the VPN profile and so show the iOS permission prompt.
     public func call(
         method: String, parameters: [String: Any],
-        attemptID: String? = nil, setUpVPN: Bool = false, runningProviderOnly: Bool = false
+        attemptID: String? = nil, setUpVPN: Bool = false, runningProviderOnly: Bool = false,
+        subscriptionRequestID: String? = nil, observedResponse: ((IOSProviderResponse) -> Void)? = nil
     ) -> String {
         let usesMailbox = method == "Configure"
         if usesMailbox { configurationLock.lock() }
@@ -28,7 +29,7 @@ public final class IOSSessionShell: NSObject {
             if usesMailbox { configurationLock.unlock() }
         }
 
-        let requestID = requestID(for: method)
+        let requestID = (usesMailbox ? subscriptionRequestID : nil) ?? requestID(for: method)
         var forwardedParameters = parameters
         var hasConfigurationMailbox = false
 
@@ -67,7 +68,8 @@ public final class IOSSessionShell: NSObject {
 
         let result = executeResult(
             method: method, requestID: requestID, params: params,
-            attemptID: attemptID, setUpVPN: setUpVPN, runningProviderOnly: runningProviderOnly
+            attemptID: attemptID, setUpVPN: setUpVPN, runningProviderOnly: runningProviderOnly,
+            subscriptionRequestID: subscriptionRequestID, observedResponse: observedResponse
         )
         if hasConfigurationMailbox,
            result.isGoResult,
@@ -86,11 +88,14 @@ public final class IOSSessionShell: NSObject {
         params: Data,
         attemptID: String?,
         setUpVPN: Bool,
-        runningProviderOnly: Bool
+        runningProviderOnly: Bool,
+        subscriptionRequestID: String?,
+        observedResponse: ((IOSProviderResponse) -> Void)?
     ) -> (response: String, isGoResult: Bool) {
         IOSSessionExchange.execute(
             method: method, requestID: requestID, params: params, attemptID: attemptID,
             trace: diagnosticSampler.shouldTrace(method: method),
+            subscriptionRequestID: subscriptionRequestID, observedResponse: observedResponse,
             send: { manager.sendProviderMessage($0, setUpVPN: setUpVPN, runningProviderOnly: runningProviderOnly) },
             failure: { self.failure($0, message: $1) },
             log: { level, message in _ = self.logs.writeLog(level: level, log: message) }
