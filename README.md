@@ -401,11 +401,14 @@ stop a newer activation.
 
 On macOS, Start exits with code 6 and a `PENDING_APPROVAL` JSON failure when
 setup needs system-extension approval or initial content-filter authorization.
-The message names the permission to approve. The accepted connection remains
-pending: approve the requested permission in macOS, then use `dobby-cli snapshot`
-to check progress, or `dobby-cli stop` to cancel. See the
+The message identifies the authorization operation. If macOS shows a permission
+prompt, approve it. The accepted connection remains pending; use
+`dobby-cli snapshot` to check progress, including when no prompt appears, or
+`dobby-cli stop` to cancel. See the
+[public owner-approved contract](https://github.com/DobbyVPN/DobbyVPN/issues/700#issuecomment-7800336242)
+for approval reporting and cancellation requirements. The
 [macOS approval lifecycle](https://github.com/DobbyVPN/Specs/blob/main/subsystems/architecture.md#native-networking)
-for setup and cancellation ownership.
+describes setup ownership and requires private Specs repository access.
 
 `dobby-cli` exits with one of these codes, so scripts can tell the cases apart:
 
