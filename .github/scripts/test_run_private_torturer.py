@@ -929,6 +929,57 @@ class PublicFailureDetailsTests(LauncherFixture):
         self.assertNotIn("b1", published)
         self.assertNotIn("TestParB", published)
 
+    @staticmethod
+    def mutation_result(**changes):
+        return json.dumps({"kind": "dobbyvpn.go-mutation.v1", "outcome": "rejected",
+                           "package": "core/x", "test": "TestControl", **changes})
+
+    @staticmethod
+    def mutation_failure():
+        return ["=== RUN   TestControl", "    control_test.go:12: controlled failure",
+                "--- FAIL: TestControl (0.00s)", "FAIL", "FAIL core/x 0.01s"]
+
+    def test_verified_negative_control_does_not_mask_later_harness_error(self):
+        lines = [*self.mutation_failure(), self.mutation_result(),
+                 "E: Failed to fetch Ubuntu package indexes", "apt update exited with status 100"]
+        code, output, _ = self.publish(lines)
+        self.assertEqual(code, 1)
+        self.assertNotIn("FAIL core/x TestControl", output)
+        self.assertIn("no test failure recognised; harness tail", output)
+        self.assertIn("apt update exited with status 100", output)
+        self.assertIn("--- FAIL: TestControl", self.raw_log())
+
+    def test_unverified_or_incomplete_mutation_remains_visible(self):
+        for changes in (None, {"outcome": "survived"}, {"package": "core/y"}, {"test": "TestOther"}):
+            with self.subTest(changes=changes):
+                parser = launcher._Parser()
+                lines = self.mutation_failure()
+                if changes is not None:
+                    lines.append(self.mutation_result(**changes))
+                for line in lines:
+                    parser.feed((line + "\n").encode())
+                self.assertEqual([failure.name for failure in parser.finish()], ["TestControl"])
+        parser = launcher._Parser()
+        for line in [*self.mutation_failure()[:-1], self.mutation_result()]:
+            parser.feed((line + "\n").encode())
+        self.assertEqual([failure.name for failure in parser.finish()], ["TestControl"])
+
+    def test_marker_cannot_acknowledge_an_earlier_or_multi_test_invocation(self):
+        for extra in (["=== RUN   TestNext"],
+                      ["=== RUN   TestOther", "--- FAIL: TestOther (0.00s)", "FAIL core/x 0.01s"]):
+            with self.subTest(extra=extra):
+                parser = launcher._Parser()
+                for line in [*self.mutation_failure(), *extra, self.mutation_result()]:
+                    parser.feed((line + "\n").encode())
+                self.assertIn("TestControl", [failure.name for failure in parser.finish()])
+
+    def test_mutation_acknowledgement_preserves_real_failure_of_same_test(self):
+        parser = launcher._Parser()
+        for line in [*self.mutation_failure(), *self.mutation_failure(), self.mutation_result(),
+                     *self.mutation_failure()]:
+            parser.feed((line + "\n").encode())
+        self.assertEqual([failure.name for failure in parser.finish()], ["TestControl", "TestControl"])
+
     def test_failing_subtest_reports_leaf_and_hides_data_bearing_name(self):
         name = f"TestParse/vless://3f1c9a2e-5b7d-4e8f-9a0b-1c2d3e4f5a6b@95.216.10.20:443?pbk={REALITY_KEY}#n"
         events = [event("run", "TestParse"), event("output", "TestParse", "=== RUN   TestParse\n")]
