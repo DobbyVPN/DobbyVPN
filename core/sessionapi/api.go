@@ -364,18 +364,21 @@ const (
 )
 
 type session struct {
-	protectionSetup          *protectionPreparation
-	protectionCleanupPending bool
-	cancelRestoreFetch       context.CancelFunc
-	cancelRefresh            context.CancelFunc
-	configurationLoads       int
-	offlineAcceptedAt        string
-	offlineRefreshPending    bool
-	retainedProtection       bool
-	mu                       sync.Mutex
-	closing                  bool
-	changed                  chan struct{}
-	cleanupBudget            *cleanupBudget
+	protectionSetup              *protectionPreparation
+	protectionCleanupPending     bool
+	cancelRestoreFetch           context.CancelFunc
+	cancelRefresh                context.CancelFunc
+	activeSubscriptionOperation  int64
+	loadingSubscriptionOperation int64
+	subscriptionPathRevision     int64
+	configurationLoads           int
+	offlineAcceptedAt            string
+	offlineRefreshPending        bool
+	retainedProtection           bool
+	mu                           sync.Mutex
+	closing                      bool
+	changed                      chan struct{}
+	cleanupBudget                *cleanupBudget
 
 	networkGeneration     uint64
 	networkLedger         *ledger
@@ -621,7 +624,7 @@ func (m *Manager) configureSource(ctx context.Context, sessionID string, expecte
 		return ConfigureResult{}, ErrSavedSourceDeferred
 	}
 	if manual {
-		s.cancelRefresh = nil
+		s.finishSubscriptionFetchLocked()
 		if manualErr := s.validateManualSourceAfterLoad(requestCtx, ctx, loaded, loadErr); manualErr != nil {
 			return ConfigureResult{}, manualErr
 		}
@@ -656,10 +659,13 @@ func (s *session) validateSourceLoadLocked(ctx context.Context, sequence uint64,
 	if s.cancelRefresh != nil || s.configurationLoads != 0 {
 		return failure(FailureConflict, "a subscription load is already in progress")
 	}
-	return nil
+	return s.validateSubscriptionFenceLocked(ctx)
 }
 
 func (s *session) validateManualSourceAfterLoad(requestCtx, fetchCtx context.Context, loaded LoadedConfig, loadErr error) error {
+	if err := s.validateSubscriptionFenceLocked(requestCtx); err != nil {
+		return err
+	}
 	if fetchCtx.Err() != nil && requestCtx.Err() == nil {
 		return failure(FailureConflict, "network or session changed during refresh")
 	}
@@ -708,8 +714,7 @@ func (s *session) finishProtectedFetch(request uint64, cancel context.CancelFunc
 func (m *Manager) beginSourceLoadLocked(ctx context.Context, s *session, restoring, manual bool) (context.Context, context.CancelFunc, ConfigLoader) {
 	ctx, cancelFetch, loader := m.configurationLoaderLocked(ctx, s, restoring)
 	if manual {
-		ctx, cancelFetch = context.WithCancel(ctx)
-		s.cancelRefresh = cancelFetch
+		ctx, cancelFetch = s.beginSubscriptionFetchLocked(ctx)
 	}
 	if manual || restoring {
 		loader = freshSubscriptionLoader(loader)

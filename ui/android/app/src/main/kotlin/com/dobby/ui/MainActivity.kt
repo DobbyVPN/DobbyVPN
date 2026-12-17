@@ -908,7 +908,8 @@ internal class SessionController(
     }
 
     fun sourceChanged(value: String, trigger: LoadTrigger = LoadTrigger.TYPED) {
-        if (trigger == LoadTrigger.TYPED && sourceLoads.manualInFlight && value.trim() == state.source.trim()) return
+        val manualInFlight = sourceLoads.manualInFlight || retainedSubscription.delivery.inFlight()
+        if (trigger == LoadTrigger.TYPED && manualInFlight && value.trim() == state.source.trim()) return
         if (trigger == LoadTrigger.SAVED_SOURCE) {
             // A passive refresh does not edit the draft. A recreated Activity
             // can read it again from Go instead of saving it as an import.
@@ -917,7 +918,7 @@ internal class SessionController(
             return
         }
         selectionAdmission.invalidate()
-        retainedSubscription.delivery.invalidate()
+        retainedSubscription.invalidateSource()
         state = state.copy(
             subscriptionNotice = null,
             subscriptionReadBackPending = false,
@@ -1151,7 +1152,7 @@ internal class SessionController(
             putString(SOURCE_LOAD_ERROR, state.loadError)
             putBoolean(SOURCE_MANUAL_SNAPSHOT, manualSnapshotSource == state.source.trim())
             putBoolean(SOURCE_LOAD_PENDING,
-                state.loadError.isEmpty() && !sourceLoads.manualInFlight &&
+                state.loadError.isEmpty() && !sourceLoads.manualInFlight && !retainedSubscription.delivery.inFlight() &&
                     (restoredPendingSource != null || sourceLoads.hasWork))
         }
     }

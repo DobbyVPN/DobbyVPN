@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 
+	"core/sessionapi"
 	"core/sessionapi/mobilebinding"
 	"core/tunnel"
 
@@ -60,6 +61,14 @@ func CallSessionJSON(operationID, method string, params []byte, rawConfiguration
 		context.Background(), operationID, method, json.RawMessage(params), rawConfiguration, hasConfiguration,
 	)
 }
+
+// CallSessionJSONOnSubscriptionPath fences a manual request to the provider's observed network.
+func CallSessionJSONOnSubscriptionPath(operationID, method string, params []byte, rawConfiguration []byte, hasConfiguration bool, revision int64) string {
+	ctx := sessionapi.WithSubscriptionPath(context.Background(), revision)
+	return mobileSessions.CallJSONWithOperation(ctx, operationID, method, json.RawMessage(params), rawConfiguration, hasConfiguration)
+}
+
+func SubscriptionPathRevision() int64 { return mobileSessions.SubscriptionPathRevision() }
 
 // SubscriptionPathChanged cancels a late manual subscription response.
 func SubscriptionPathChanged() { mobileSessions.SubscriptionPathChanged() }

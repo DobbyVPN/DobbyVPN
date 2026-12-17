@@ -135,6 +135,14 @@ public struct IOSProviderCommand: Equatable {
         self.attemptID = attemptID?.lowercased()
     }
 
+    public var requiresSubscriptionPath: Bool {
+        if method == "RefreshSubscription" { return true }
+        guard method == "Configure",
+              let parameters = try? JSONSerialization.jsonObject(with: params) as? [String: Any],
+              let manual = parameters["manual_refresh"] as? NSNumber, isJSONBoolean(manual) else { return false }
+        return manual.boolValue
+    }
+
     /// Correlate the native envelope with Go's existing session and generation.
     public var diagnosticIdentity: String {
         let object = (try? JSONSerialization.jsonObject(with: params)) as? [String: Any]

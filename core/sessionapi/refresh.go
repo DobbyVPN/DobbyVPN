@@ -28,8 +28,7 @@ func (m *Manager) RefreshSubscription(ctx context.Context, sessionID string, seq
 		return ConfigureResult{}, failure(FailureConflict, "a subscription load is already in progress")
 	}
 	source := s.loaded.sourceURL
-	fetch, cancel := context.WithCancel(ctx)
-	s.cancelRefresh = cancel
+	fetch, cancel := s.beginSubscriptionFetchLocked(ctx)
 	s.mu.Unlock()
 	defer cancel()
 
@@ -37,7 +36,7 @@ func (m *Manager) RefreshSubscription(ctx context.Context, sessionID string, seq
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.cancelRefresh = nil
+	s.finishSubscriptionFetchLocked()
 	// A loader may return success after cancellation. Recheck under the same
 	// lock used to commit, including events that do not advance sequence.
 	if err := s.validateRefreshLocked(ctx, sequence, digest); err != nil {
@@ -75,7 +74,7 @@ func (s *session) validateRefreshLocked(ctx context.Context, sequence uint64, di
 	if s.loaded.digest != digest {
 		return failure(FailureConflict, "the subscription changed before refresh")
 	}
-	return nil
+	return s.validateSubscriptionFenceLocked(ctx)
 }
 
 func (s *session) disconnectedSubscriptionLocked() error {
@@ -90,6 +89,7 @@ func (m *Manager) SubscriptionPathChanged() {
 	s := m.session
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.subscriptionPathRevision++
 	s.cancelRefreshLocked()
 }
 

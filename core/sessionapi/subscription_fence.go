@@ -1,0 +1,88 @@
+package sessionapi
+
+import "context"
+
+type subscriptionFenceKey uint8
+
+const (
+	subscriptionOperationKey subscriptionFenceKey = iota
+	subscriptionPathKey
+)
+
+// WithSubscriptionOperation binds an Android manual request to the editor operation that admitted it.
+func WithSubscriptionOperation(ctx context.Context, operation int64) context.Context {
+	return context.WithValue(ctx, subscriptionOperationKey, operation)
+}
+
+// WithSubscriptionPath binds a provider command to the path observed before it was dispatched.
+func WithSubscriptionPath(ctx context.Context, revision int64) context.Context {
+	return context.WithValue(ctx, subscriptionPathKey, revision)
+}
+
+// BeginSubscriptionOperation registers the editor's identity before its worker can issue JNI.
+func (m *Manager) BeginSubscriptionOperation(sessionID string, operation int64) bool {
+	if sessionID == "" || operation <= 0 {
+		return false
+	}
+	s, err := m.get(sessionID)
+	if err != nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing || s.activeSubscriptionOperation != 0 {
+		return false
+	}
+	s.activeSubscriptionOperation = operation
+	return true
+}
+
+// EndSubscriptionOperation invalidates only the matching editor operation.
+func (m *Manager) EndSubscriptionOperation(sessionID string, operation int64) {
+	if sessionID == "" || operation <= 0 {
+		return
+	}
+	s, err := m.get(sessionID)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.activeSubscriptionOperation == operation {
+		s.activeSubscriptionOperation = 0
+		if s.loadingSubscriptionOperation == operation {
+			s.cancelRefreshLocked()
+		}
+	}
+}
+
+// SubscriptionPathRevision is a process-local fence for the provider's observed path.
+func (m *Manager) SubscriptionPathRevision() int64 {
+	s := m.session
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.subscriptionPathRevision
+}
+
+func (s *session) validateSubscriptionFenceLocked(ctx context.Context) error {
+	if operation, fenced := ctx.Value(subscriptionOperationKey).(int64); fenced &&
+		(operation <= 0 || operation != s.activeSubscriptionOperation) {
+		return failure(FailureConflict, "subscription refresh was superseded")
+	}
+	if revision, fenced := ctx.Value(subscriptionPathKey).(int64); fenced && revision != s.subscriptionPathRevision {
+		return failure(FailureConflict, "network or session changed during refresh")
+	}
+	return nil
+}
+
+func (s *session) beginSubscriptionFetchLocked(ctx context.Context) (context.Context, context.CancelFunc) {
+	fetch, cancel := context.WithCancel(ctx)
+	s.cancelRefresh = cancel
+	s.loadingSubscriptionOperation, _ = ctx.Value(subscriptionOperationKey).(int64)
+	return fetch, cancel
+}
+
+func (s *session) finishSubscriptionFetchLocked() {
+	s.cancelRefresh = nil
+	s.loadingSubscriptionOperation = 0
+}

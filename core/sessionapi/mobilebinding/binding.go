@@ -269,6 +269,34 @@ func (b *Binding) configureContext(ctx context.Context, sessionID string, expect
 	return success(wire.ConfigurationFrom(result))
 }
 
+func (b *Binding) BeginSubscriptionOperation(sessionID string, operation int64) bool {
+	owner, ok := b.manager.(interface{ BeginSubscriptionOperation(string, int64) bool })
+	return ok && owner.BeginSubscriptionOperation(sessionID, operation)
+}
+
+func (b *Binding) EndSubscriptionOperation(sessionID string, operation int64) {
+	if owner, ok := b.manager.(interface{ EndSubscriptionOperation(string, int64) }); ok {
+		owner.EndSubscriptionOperation(sessionID, operation)
+	}
+}
+
+func (b *Binding) ConfigureSubscriptionForOperation(sessionID string, sequence, operation int64, source []byte) string {
+	ctx := sessionapi.WithSubscriptionOperation(context.Background(), operation)
+	return b.configureContext(ctx, sessionID, sequence, source, true)
+}
+
+func (b *Binding) RefreshSubscriptionForOperation(sessionID string, sequence, operation int64, digest string) string {
+	ctx := sessionapi.WithSubscriptionOperation(context.Background(), operation)
+	return b.refreshSubscription(ctx, sessionID, sequence, digest)
+}
+
+func (b *Binding) SubscriptionPathRevision() int64 {
+	if owner, ok := b.manager.(interface{ SubscriptionPathRevision() int64 }); ok {
+		return owner.SubscriptionPathRevision()
+	}
+	return -1
+}
+
 func (b *Binding) SubscriptionPathChanged() {
 	if owner, ok := b.manager.(interface{ SubscriptionPathChanged() }); ok {
 		owner.SubscriptionPathChanged()

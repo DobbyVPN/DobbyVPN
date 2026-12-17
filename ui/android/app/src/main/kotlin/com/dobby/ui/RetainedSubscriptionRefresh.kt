@@ -5,19 +5,57 @@ import android.net.ConnectivityManager
 import android.os.Handler
 import android.os.Looper
 import androidx.lifecycle.ViewModel
+import com.dobby.nativebridge.NativeGoSession
 import com.dobby.nativebridge.NativeVpnBridge
 import com.dobby.presentation.SubscriptionRefresh
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 internal class RetainedSubscriptionRefresh : ViewModel() {
     val delivery = SubscriptionRefresh.Retained<SessionData>()
     private val worker = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
 
+    private class Operation(val session: String, val id: Long) {
+        fun end() = NativeGoSession.endSubscriptionOperation(session, id)
+    }
+
+    private companion object {
+        val nextOperation = AtomicLong()
+    }
+
+    private var currentOperation: Operation? = null
+
+    fun invalidateSource() {
+        delivery.invalidate()
+        val operation = currentOperation
+        currentOperation = null
+        operation?.end()
+    }
+
     fun start(context: Context, owner: SubscriptionRefresh.Owner, source: String): Boolean {
         val attempt = delivery.begin(owner, source) ?: return false
+        val operation = Operation(owner.session(), nextOperation.incrementAndGet())
+        val admitted = try {
+            NativeGoSession.beginSubscriptionOperation(operation.session, operation.id)
+        } catch (failure: LinkageError) {
+            NativeVpnBridge.recordNativeFailure(context, "go.subscription_refresh_linkage_failed", failure)
+            false
+        }
+        if (!admitted) {
+            delivery.invalidate()
+            return false
+        }
+        currentOperation = operation
         worker.execute {
-            val backend = SubscriptionRefreshBackend()
+            val backend = SubscriptionRefreshBackend(
+                renew = { session, sequence, digest ->
+                    NativeGoSession.refreshSubscriptionForOperation(session, sequence, operation.id, digest)
+                },
+                load = { session, sequence, config ->
+                    NativeGoSession.configureSubscriptionForOperation(session, sequence, operation.id, config)
+                },
+            )
             val outcome = try {
                 SubscriptionPathWatch(context.getSystemService(ConnectivityManager::class.java)).use {
                     SubscriptionRefresh.runAttempt(owner, source, backend, attempt::current)
@@ -27,8 +65,13 @@ internal class RetainedSubscriptionRefresh : ViewModel() {
                 SubscriptionRefresh.Outcome(SubscriptionRefresh.Notice("Could not check the subscription. Try again.", false), null, false)
             } catch (_: RuntimeException) {
                 SubscriptionRefresh.Outcome(SubscriptionRefresh.Notice("Could not check the subscription. Try again.", false), null, false)
+            } finally {
+                operation.end()
             }
-            main.post { delivery.finish(attempt, outcome, backend.observed) }
+            main.post {
+                if (currentOperation === operation) currentOperation = null
+                delivery.finish(attempt, outcome, backend.observed)
+            }
         }
         return true
     }
@@ -40,7 +83,7 @@ internal class RetainedSubscriptionRefresh : ViewModel() {
         }
 
     override fun onCleared() {
-        delivery.invalidate()
+        invalidateSource()
         worker.shutdownNow()
     }
 }
