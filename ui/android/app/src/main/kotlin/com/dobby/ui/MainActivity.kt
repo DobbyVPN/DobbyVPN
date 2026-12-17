@@ -62,6 +62,7 @@ private const val SOURCE_EDITOR_STATE = "com.dobby.ui.SOURCE_EDITOR_STATE"
 private const val SOURCE_TEXT = "source"
 private const val SOURCE_DIRTY = "dirty"
 private const val SOURCE_LOAD_ERROR = "load_error"
+private const val SOURCE_LOAD_ERROR_INLINE = "load_error_inline"
 private const val SOURCE_LOAD_PENDING = "load_pending"
 
 internal data class FrozenLogViewState(
@@ -741,10 +742,12 @@ internal data class ScreenState(
     val sourceDirty: Boolean = false,
     val loading: Boolean = false,
     val loadError: String = "",
+    val loadErrorInline: Boolean = false,
     val canPaste: Boolean = false,
     val busy: Boolean = false,
     val waitingForVpnPermission: Boolean = false,
     val error: String = "",
+    val sourceErrorSessionId: String? = null,
     val logs: List<LogEntry> = emptyList(),
     val clearRevision: Int = 0,
     val logsError: String = "",
@@ -755,6 +758,7 @@ internal data class ScreenState(
     // An import link waits here until the user confirms that it may replace the saved subscription.
     val pendingImport: String? = null,
 ) {
+    val sourceBlocksInventory get() = loading || (sourceDirty && loadError.isEmpty())
     val logUpload get() = LogUploadPresentation(session.logsUploadAvailable, uploadingLogs)
 }
 
@@ -781,20 +785,22 @@ internal class SessionController(
         source = restoredSourceEditorState?.getString(SOURCE_TEXT).orEmpty(),
         sourceDirty = restoredSourceEditorState?.getBoolean(SOURCE_DIRTY) == true,
         loadError = DiagnosticRedaction.redact(restoredSourceEditorState?.getString(SOURCE_LOAD_ERROR).orEmpty()),
+        loadErrorInline = restoredSourceEditorState?.getBoolean(SOURCE_LOAD_ERROR_INLINE) == true,
         busy = restoredConsent != null,
         waitingForVpnPermission = restoredConsent?.granted == false,
     ))
         private set
 
-    private fun errorsWith(sessionFailure: String) =
+    private fun errorsWith(sessionFailure: String, inline: Boolean = true) =
         // Upload errors show on the line above the logs, not in this dialog (decided 08.12).
-        listOf(state.loadError, state.error, sessionFailure, state.logsError).filter(String::isNotEmpty).distinct()
+        listOf(state.loadError.takeIf { inline || !state.loadErrorInline }.orEmpty(), state.error, sessionFailure, state.logsError).filter(String::isNotEmpty).distinct()
 
     val rawErrors: List<String> get() = errorsWith(state.session.failure)
 
     /** The session failure is hidden while a new attempt starts, including one restored after Activity recreation. */
     val errors: List<String> get() = errorsWith(
         state.session.failure.takeIf { sessionFailureVisible(state.session.state, state.busy || permissionTarget != null || consentRecovery.pending != null) }.orEmpty(),
+        inline = false,
     )
 
     /** Messages the user closed; they stay hidden until they clear from the snapshot or the user makes a new attempt. */
@@ -838,8 +844,13 @@ internal class SessionController(
             main.postDelayed(task, delayMillis)
             ({ main.removeCallbacks(task) })
         },
-        sessionReady = { latest.sessionId.isNotEmpty() },
+        sessionReady = { !backendAvailable || latest.sessionId.isNotEmpty() },
         start = ::startSourceLoad,
+        invalid = {
+            AppInUse.claim {
+                state = state.copy(loadError = "Paste an HTTPS subscription URL with a host", loadErrorInline = true)
+            }
+        },
     )
     private var restoredLoad = ""
     private var acceptedSequence = 0L
@@ -873,11 +884,16 @@ internal class SessionController(
             }, 0, 500, TimeUnit.MILLISECONDS)
         } else {
             post {
-                state = state.copy(error = backendUnavailableMessage.ifBlank { "Go backend is unavailable" })
+                state = state.copy(error = backendUnavailableMessage.ifBlank { "Go backend is unavailable" }, sourceErrorSessionId = null)
             }
         }
         NativeVpnBridge.recordDiagnostic(activity, "startup.diagnostic_store_ready", "Android diagnostic store resolved")
         logWorker.scheduleWithFixedDelay({ if (visible) readLogs() }, 0, 750, TimeUnit.MILLISECONDS)
+        // Validation-only work needs no backend session and must retain typing's
+        // debounce/inline ownership rather than becoming an explicit import.
+        restoredPendingSource?.takeUnless(::isHttpsSubscription)?.let {
+            sourceChanged(it, LoadTrigger.TYPED)
+        }
         consentRecovery.resumeInterrupted()
     }
 
@@ -890,15 +906,6 @@ internal class SessionController(
             return
         }
         selectionAdmission.invalidate()
-        if (!backendAvailable) {
-            cancelPreparation()
-            permissionTarget = null
-            AppInUse.claim {
-                state = state.copy(source = value, sourceDirty = true, loading = false, busy = false,
-                    loadError = backendUnavailableMessage.ifBlank { "Go backend is unavailable" })
-            }
-            return
-        }
         cancelPreparation()
         restoredPendingSource = null
         if (trigger != LoadTrigger.RESTORE && trigger != LoadTrigger.TYPED) {
@@ -917,18 +924,22 @@ internal class SessionController(
                 sourceDirty = false,
                 loading = false,
                 loadError = "",
-                error = "",
+                loadErrorInline = false,
             )
             return
         }
         permissionTarget = null
-        AppInUse.claim { state = state.copy(source = value, sourceDirty = true, error = "", loadError = "") }
+        AppInUse.claim { state = state.copy(source = value, sourceDirty = true, loadError = "", loadErrorInline = false) }
     }
 
     private fun startSourceLoad(request: SubscriptionRequest) {
         if (!backendAvailable) {
-            AppInUse.claim {
-                state = state.copy(loading = false, loadError = backendUnavailableMessage.ifBlank { "Go backend is unavailable" })
+            sourceLoads.complete(request) { current ->
+                if (current) AppInUse.claim {
+                    state = state.copy(loading = false,
+                        loadError = backendUnavailableMessage.ifBlank { "Go backend is unavailable" },
+                        loadErrorInline = request.trigger == LoadTrigger.TYPED)
+                }
             }
             return
         }
@@ -936,11 +947,13 @@ internal class SessionController(
             "Loading subscription revision=${request.revision} source=${request.source}")
         AppInUse.claim { state = state.copy(loading = true) }
         loadWorker.execute {
+            var targetSessionId: String? = null
             val outcome = runCatching {
                 val envelope = NativeGoSession.snapshot("")
                 val snapshotResponse = JSONObject(envelope)
                 requireOK(snapshotResponse)
                 val current = decodeSessionSnapshot(snapshotResponse, envelope)
+                targetSessionId = current.sessionId
                 val savedSource = request.trigger == LoadTrigger.SAVED_SOURCE
                 if (savedSource && (current.serviceRestorePending || current.configured)) return@runCatching null
                 val raw = request.source.toByteArray(Charsets.UTF_8)
@@ -963,30 +976,61 @@ internal class SessionController(
             NativeVpnBridge.recordDiagnostic(
                 activity.applicationContext, "subscription.load_completed", message, failure = failure)
             post {
-                sourceLoads.complete(request, succeeded = sequence != null) { current ->
-                    // One step for the tile: loading ends together with the error or unapplied URL it leaves.
-                    AppInUse.claim {
-                        state = state.copy(loading = false)
-                        if (current && deferred) restoredLoad = ""
-                        if (current && sequence != null) acceptedSequence = maxOf(acceptedSequence, sequence)
-                        if (current && !deferred) {
-                            state = if (sequence != null) state.copy(sourceDirty = false, loadError = "")
-                            else {
-                                val accepted = state.session.sourceUrl
-                                val sameSource = state.session.configured && accepted.isNotEmpty() && accepted == request.source
-                                state.copy(
-                                    sourceDirty = !sameSource && request.trigger != LoadTrigger.SAVED_SOURCE,
-                                    loadError = subscriptionLoadError(
-                                        failure?.message,
-                                        showingSavedProfiles = state.session.configured && !sameSource && accepted.isNotEmpty(),
-                                    ),
-                                )
-                            }
-                        }
+                completeSourceLoad(request, targetSessionId, sequence, deferred, failure)
+            }
+        }
+    }
+
+    private fun completeSourceLoad(
+        request: SubscriptionRequest,
+        targetSessionId: String?,
+        sequence: Long?,
+        deferred: Boolean,
+        failure: Throwable?,
+    ) {
+        if (sequence == null) {
+            applySourceLoadReceipt(request, targetSessionId, sequence, deferred, failure)
+            return
+        }
+        worker.execute {
+            refreshSnapshotFrom("", false)
+            post { applySourceLoadReceipt(request, targetSessionId, sequence, deferred, failure) }
+        }
+    }
+
+    private fun applySourceLoadReceipt(
+        request: SubscriptionRequest,
+        targetSessionId: String?,
+        sequence: Long?,
+        deferred: Boolean,
+        failure: Throwable?,
+    ) {
+        val targetCurrent = targetSessionId == null ||
+            (targetSessionId == latest.sessionId && targetSessionId == state.session.sessionId)
+        sourceLoads.complete(request, succeeded = targetCurrent && sequence != null) { current ->
+            AppInUse.claim {
+                state = state.copy(loading = false)
+                if (current && deferred && targetCurrent) restoredLoad = ""
+                if (current && targetCurrent && sequence != null) acceptedSequence = maxOf(acceptedSequence, sequence)
+                if (current && (!deferred || !targetCurrent)) {
+                    val accepted = state.session.sourceUrl
+                    val sameSource = targetCurrent && state.session.configured &&
+                        accepted.isNotEmpty() && accepted == request.source
+                    state = if (targetCurrent && sequence != null) {
+                        state.copy(sourceDirty = false, loadError = "", loadErrorInline = false)
+                    } else {
+                        state.copy(
+                            sourceDirty = !sameSource && request.trigger != LoadTrigger.SAVED_SOURCE,
+                            loadError = subscriptionLoadError(
+                                if (targetCurrent) failure?.message else "VPN session changed. Try again",
+                                showingSavedProfiles = state.session.configured && !sameSource && accepted.isNotEmpty(),
+                            ),
+                            loadErrorInline = request.trigger == LoadTrigger.TYPED,
+                        )
                     }
-                    worker.execute { refreshSnapshot() }
                 }
             }
+            worker.execute { refreshSnapshot() }
         }
     }
 
@@ -1028,6 +1072,7 @@ internal class SessionController(
             putString(SOURCE_TEXT, state.source)
             putBoolean(SOURCE_DIRTY, true)
             putString(SOURCE_LOAD_ERROR, state.loadError)
+            putBoolean(SOURCE_LOAD_ERROR_INLINE, state.loadErrorInline)
             putBoolean(SOURCE_LOAD_PENDING,
                 state.loadError.isEmpty() && (restoredPendingSource != null || sourceLoads.hasWork))
         }
@@ -1052,8 +1097,11 @@ internal class SessionController(
     }
 
     fun canAct(index: Int? = null): Boolean = !state.busy && permissionTarget == null &&
-        (isStopTarget(index) || (!state.sourceDirty && !state.loading && (state.loadError.isEmpty() || state.source.trim() == state.session.sourceUrl) && state.session.sequence >= acceptedSequence && state.session.configured &&
-            (state.session.primaryAction == "START" || state.session.canSwitch)))
+        (isStopTarget(index) || (!state.sourceBlocksInventory && state.session.sequence >= acceptedSequence && state.session.configured &&
+            PermissionTargetFence.mayStartAfterConsent(
+                PermissionTarget(state.session.sessionId, state.session.digest, state.session.generation, sourceLoads.revision),
+                latest.permissionSnapshot(sourceLoads.revision, state.sourceBlocksInventory),
+            )))
 
     val isProtectedFailure: Boolean get() = state.session.protectedFailure
     val retryActionEnabled: Boolean get() = isProtectedFailure && !state.busy && permissionTarget == null
@@ -1179,8 +1227,10 @@ internal class SessionController(
         if (!allowed) return
         if (isStopTarget(index)) { stop(); return }
         dismissedErrors = emptySet()
-        val current = latest
-        state = state.copy(busy = true, error = "")
+        // Submit the inventory the user saw, never an unseen backend replacement.
+        // Permission preparation rechecks this identity against the backend.
+        val current = state.session
+        state = state.copy(busy = true, error = "", sourceErrorSessionId = null)
         permissionTarget = PendingPermissionAction(
             current,
             SelectionData(
@@ -1205,7 +1255,7 @@ internal class SessionController(
             return
         }
         dismissedErrors = emptySet()
-        state = state.copy(busy = true, error = "")
+        state = state.copy(busy = true, error = "", sourceErrorSessionId = null)
         permissionTarget = PendingPermissionAction(
             session = current,
             selection = SelectionData(current.activeDigest, current.activeMode, current.activeIndex),
@@ -1230,7 +1280,7 @@ internal class SessionController(
                 !current.hasUnacknowledgedTerminalFailure)) return
         // Preserve closed errors and acknowledge only the displayed transport failure.
         if (!displayed.isNullOrEmpty() && displayed == state.session.failure) dismissError(displayed)
-        state = state.copy(busy = true, error = "")
+        state = state.copy(busy = true, error = "", sourceErrorSessionId = null)
         worker.execute {
             runCatching { NativeGoSession.stop(current.sessionId, current.generation, current.activationId?.takeIf { it > 0uL }?.toString()) }
                 .onSuccess { consumeSnapshotCommand(it, "Stop failed") }
@@ -1254,7 +1304,7 @@ internal class SessionController(
                 }
                 NativeVpnBridge.PreparationResult.PermissionRequired -> {
                     consentRecovery.handoffComplete()
-                    state = state.copy(busy = true, waitingForVpnPermission = true, error = "")
+                    state = state.copy(busy = true, waitingForVpnPermission = true, error = "", sourceErrorSessionId = null)
                 }
                 NativeVpnBridge.PreparationResult.Cancelled -> { consentRecovery.handoffComplete(); selectionAdmission.invalidate(target); preparation = null; permissionTarget = null; state = state.copy(busy = false, waitingForVpnPermission = false) }
                 NativeVpnBridge.PreparationResult.PermissionDenied -> {
@@ -1292,7 +1342,7 @@ internal class SessionController(
 
     fun consentLaunched() {
         consentRecovery.dialogLaunched()
-        state = state.copy(busy = true, waitingForVpnPermission = true, error = "")
+        state = state.copy(busy = true, waitingForVpnPermission = true, error = "", sourceErrorSessionId = null)
     }
 
     /**
@@ -1334,14 +1384,14 @@ internal class SessionController(
         val current = latest
         if (!target.retry && !PermissionTargetFence.stillCurrent(
                 target.fence,
-                current.permissionSnapshot(sourceLoads.revision, state.sourceDirty),
+                current.permissionSnapshot(sourceLoads.revision, state.sourceBlocksInventory),
             )) {
             consentRecovery.handoffComplete()
             selectionAdmission.invalidate(target)
             worker.execute { refreshSnapshot(clearBusy = true) }
             return
         }
-        state = state.copy(busy = true, error = "")
+        state = state.copy(busy = true, error = "", sourceErrorSessionId = null)
         worker.execute {
             var admitted = false
             val command = runCatching {
@@ -1487,7 +1537,7 @@ internal class SessionController(
         if (noOutstandingLoad && state.loadError.isEmpty() &&
             sourceLoads.isAlreadyAccepted(source, latest.configured, latest.sourceUrl)
         ) {
-            state = state.copy(source = source, sourceDirty = false, loadError = "", error = "")
+            state = state.copy(source = source, sourceDirty = false, loadError = "", loadErrorInline = false, error = "", sourceErrorSessionId = null)
             return
         }
         sourceChanged(value, trigger)
@@ -1690,50 +1740,41 @@ internal class SessionController(
         loadWorker.shutdownNow()
     }
 
-    private fun refreshSnapshot(clearBusy: Boolean = false) {
+    private fun refreshSnapshot(clearBusy: Boolean = false) = refreshSnapshotFrom(latest.sessionId, clearBusy)
+
+    private fun refreshSnapshotFrom(sessionId: String, clearBusy: Boolean) {
         if (closed) return
         if (!backendAvailable) {
             if (clearBusy) post { state = state.copy(busy = false) }
             return
         }
         try {
-            val sessionId = latest.sessionId
-            var reattached = false
             var envelope = NativeGoSession.snapshot(sessionId)
             var response = JSONObject(envelope)
             val failureCode = response.optJSONObject("error")?.optString("code").orEmpty()
             if (!response.optBoolean("ok") && sessionId.isNotEmpty() && failureCode == "NOT_FOUND") {
                 envelope = NativeGoSession.snapshot("")
                 response = JSONObject(envelope)
-                reattached = true
             }
             requireOK(response)
             val current = decodeSessionSnapshot(response, envelope)
-            // Command policy consumes only the backend snapshot. The UI projection
-            // below preserves inventory while a source edit is still pending.
             post {
                 if (current.sessionId == state.session.sessionId && current.sequence < maxOf(state.session.sequence, acceptedSequence)) return@post
                 latest = current
                 if (current.sessionId != state.session.sessionId) acceptedSequence = 0
                 sourceLoads.snapshotObserved()
-                val displayedSession = if (state.sourceDirty && current.sessionId == state.session.sessionId) {
-                    current.copy(
-                        configured = state.session.configured,
-                        sourceUrl = state.session.sourceUrl,
-                        offlineAcceptedAt = state.session.offlineAcceptedAt,
-                        digest = state.session.digest,
-                        profiles = state.session.profiles,
-                    )
-                } else {
-                    current
-                }
                 state = state.copy(
-                    session = displayedSession,
+                    session = current,
                     source = if (state.sourceDirty || current.sourceUrl.isEmpty()) state.source else current.sourceUrl,
                     error = when {
                         current.sourceError.isNotEmpty() -> current.sourceError
-                        reattached || (state.session.sessionId.isNotEmpty() && current.sessionId != state.session.sessionId) -> ""
+                        state.sourceErrorSessionId != null && state.sourceErrorSessionId != current.sessionId -> ""
                         else -> state.error
+                    },
+                    sourceErrorSessionId = when {
+                        current.sourceError.isNotEmpty() -> current.sessionId
+                        state.sourceErrorSessionId == current.sessionId -> state.sourceErrorSessionId
+                        else -> null
                     },
                     busy = if (clearBusy) false else state.busy,
                 )
@@ -1754,7 +1795,7 @@ internal class SessionController(
         } catch (failure: Exception) {
             val message = commandError(failure)
             NativeVpnBridge.recordDiagnostic(activity, "ui.snapshot_failed", message, failure)
-            post { latest = SessionData(); state = state.copy(session = SessionData(), busy = false, error = message) }
+            post { latest = SessionData(); state = state.copy(session = SessionData(), busy = false, error = message, sourceErrorSessionId = null) }
         }
     }
 
@@ -1766,7 +1807,7 @@ internal class SessionController(
             backendUnavailableMessage = message
             backendAvailable = false
             latest = SessionData()
-            state = state.copy(session = SessionData(), busy = false, error = message)
+            state = state.copy(session = SessionData(), busy = false, error = message, sourceErrorSessionId = null)
         }
     }
 
@@ -1796,7 +1837,7 @@ internal class SessionController(
         NativeVpnBridge.recordDiagnostic(activity, "ui.failure", message, failure)
         post {
             dismissedErrors = dismissedErrors - message
-            state = state.copy(busy = false, waitingForVpnPermission = false, error = message)
+            state = state.copy(busy = false, waitingForVpnPermission = false, error = message, sourceErrorSessionId = null)
         }
     }
 }
