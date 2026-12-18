@@ -175,6 +175,7 @@ public sealed partial class MainWindow : Window
         }
         args.Cancel = true;
         if (!_lifetime.BeginClosing()) return;
+        SetSourceEditorText(SubscriptionSourcePresentation.Mask(_sourceText));
         _failureLayoutTimer.Stop();
         ResetCopy(UploadCopy);
         ResetCopy(UploadErrorCopy);
@@ -1645,6 +1646,11 @@ public sealed partial class MainWindow : Window
         if (_lifetime.IsClosing) return;
         var value = _windowActive && SourceEditor.FocusState != FocusState.Unfocused
             ? _sourceText : SubscriptionSourcePresentation.Mask(_sourceText);
+        SetSourceEditorText(value);
+    }
+
+    private void SetSourceEditorText(string value)
+    {
         if (SourceEditor.Text == value) return;
         _updatingSource = true;
         _programmaticSourceText = value;
