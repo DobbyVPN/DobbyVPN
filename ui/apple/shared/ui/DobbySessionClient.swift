@@ -291,6 +291,7 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
     public let pendingTarget: DobbySelection?
     public let canSwitch: Bool
     public let logsUploadAvailable: Bool
+    let subscriptionAttemptStatus: Bool
     /// When the service retries a FAILED connection by itself; nil when no attempt is scheduled.
     public let nextRetryAt: Date?
     /// This attempt's before/after public-address observations; nil while no
@@ -333,6 +334,7 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
         case pendingTarget = "pending_target"
         case canSwitch = "can_switch"
         case logsUploadAvailable = "logs_upload_available"
+        case subscriptionAttemptStatus = "subscription_attempt_status"
         case nextRetryAtUnixMs = "next_retry_at_unix_ms"
         case publicIP = "public_ip"
     }
@@ -380,6 +382,7 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
         let nextRetryMs = try values.decodeIfPresent(Int64.self, forKey: .nextRetryAtUnixMs) ?? 0
         nextRetryAt = nextRetryMs > 0 ? Date(timeIntervalSince1970: TimeInterval(nextRetryMs) / 1000) : nil
         publicIP = try values.decodeIfPresent(DobbyPublicIP.self, forKey: .publicIP)
+        subscriptionAttemptStatus = try values.decodeIfPresent(Bool.self, forKey: .subscriptionAttemptStatus) ?? false
     }
 
     public init(
@@ -418,6 +421,7 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
         pendingTarget = nil
         canSwitch = false
         logsUploadAvailable = false
+        subscriptionAttemptStatus = false
         self.nextRetryAt = nextRetryAt
         self.publicIP = publicIP
     }
@@ -497,6 +501,7 @@ public struct DobbyProfile: Decodable, Sendable, Identifiable {
 public struct DobbyFailure: Decodable, Sendable {
     public let code: String
     public let message: String
+    let reason: String?
 }
 
 public enum DobbyResponse {

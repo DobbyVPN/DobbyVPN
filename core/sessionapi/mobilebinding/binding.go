@@ -225,15 +225,20 @@ func (b *Binding) AttachFileSourceStore(path string) error {
 
 func success(value interface{}) string { return encode(wire.Response[any]{OK: true, Result: value}) }
 func failed(err error) string {
+	return encode(wire.Response[any]{OK: false, Error: failureDTO(err)})
+}
+
+func failureDTO(err error) *wire.Failure {
 	message := err.Error()
 	var domain *sessionapi.Error
+	var reason string
 	if errors.As(err, &domain) {
-		message = domain.Message
+		message, reason = domain.Message, domain.Reason
 		if domain.Cause != nil {
 			message += ": " + domain.Cause.Error()
 		}
 	}
-	return encode(wire.Response[any]{OK: false, Error: &wire.Failure{Code: string(sessionapi.CodeOf(err)), Message: message}})
+	return &wire.Failure{Code: string(sessionapi.CodeOf(err)), Message: message, Reason: reason}
 }
 func encode(value interface{}) string {
 	data, err := json.Marshal(value)
@@ -272,7 +277,9 @@ func (b *Binding) configureContext(ctx context.Context, sessionID string, expect
 		}
 		configure = owner.ConfigureSubscription
 	}
-	result, err := configure(ctx, sessionID, sequence, append([]byte(nil), rawConfig...))
+	result, err := b.runSubscriptionAttempt(ctx, sessionID, func() (sessionapi.ConfigureResult, error) {
+		return configure(ctx, sessionID, sequence, append([]byte(nil), rawConfig...))
+	})
 	if err != nil {
 		return failed(err)
 	}
@@ -329,7 +336,9 @@ func (b *Binding) refreshSubscription(ctx context.Context, sessionID string, exp
 	if !ok {
 		return failed(&sessionapi.Error{Code: sessionapi.FailureUnsupported, Message: "subscription refresh is unavailable"})
 	}
-	result, err := owner.RefreshSubscription(ctx, sessionID, sequence, digest)
+	result, err := b.runSubscriptionAttempt(ctx, sessionID, func() (sessionapi.ConfigureResult, error) {
+		return owner.RefreshSubscription(ctx, sessionID, sequence, digest)
+	})
 	if err != nil {
 		return failed(err)
 	}
@@ -487,7 +496,11 @@ func (b *Binding) SnapshotContext(ctx context.Context, sessionID string) string 
 	if err != nil {
 		return failed(err)
 	}
-	return success(wire.SnapshotFrom(result))
+	_, tracked := b.manager.(subscriptionAttemptOwner)
+	return success(struct {
+		wire.Snapshot
+		SubscriptionAttemptStatus bool `json:"subscription_attempt_status,omitempty"`
+	}{Snapshot: wire.SnapshotFrom(result), SubscriptionAttemptStatus: tracked})
 }
 
 // CallJSON is the shared desktop/iOS command dispatcher. Android's gomobile
@@ -567,6 +580,9 @@ func (b *Binding) CallJSONWithConfiguration(
 	if decodeErr != nil {
 		return failed(&sessionapi.Error{Code: sessionapi.FailureInvalidArgument, Message: "command parameters are invalid", Cause: decodeErr})
 	}
+	if response, handled := b.subscriptionAttemptCommand(method, value); handled {
+		return response
+	}
 	switch method {
 	case "ParseImportLink":
 		return ParseImportLink(value.Link)
@@ -587,9 +603,9 @@ func (b *Binding) CallJSONWithConfiguration(
 		if hasConfiguration || value.Source != nil {
 			return failed(&sessionapi.Error{Code: sessionapi.FailureInvalidArgument, Message: "refresh uses the accepted subscription"})
 		}
-		return b.refreshSubscription(ctx, value.SessionID, value.ExpectedSequence, value.Digest)
+		return b.refreshSubscription(withSubscriptionAttempt(ctx, value.SubscriptionAttemptID), value.SessionID, value.ExpectedSequence, value.Digest)
 	case "Configure":
-		return b.configureContext(ctx, value.SessionID, value.ExpectedSequence,
+		return b.configureContext(withSubscriptionAttempt(ctx, value.SubscriptionAttemptID), value.SessionID, value.ExpectedSequence,
 			configurationBytes(value.Source, rawConfiguration, hasConfiguration), value.ManualRefresh)
 	case "Start":
 		if hasConfiguration || value.Source != nil {
@@ -620,20 +636,21 @@ func configurationBytes(source *string, raw []byte, hasConfiguration bool) []byt
 }
 
 type configurationCommandParams struct {
-	SessionID          string          `json:"session_id"`
-	Link               string          `json:"link"`
-	ExpectedSequence   int64           `json:"expected_sequence"`
-	ManualRefresh      bool            `json:"manual_refresh"`
-	Generation         int64           `json:"generation"`
-	ActivationID       json.RawMessage `json:"activation_id"`
-	AcknowledgeFailure *bool           `json:"acknowledge_failure"`
-	Source             *string         `json:"source"`
-	Mode               string          `json:"mode"`
-	Index              int32           `json:"index"`
-	ReplaceCurrent     bool            `json:"replace_current"`
-	Digest             string          `json:"digest"`
-	Reason             string          `json:"reason"`
-	ArchiveBytes       int64           `json:"archive_bytes"`
+	SubscriptionAttemptID string          `json:"subscription_attempt_id"`
+	SessionID             string          `json:"session_id"`
+	Link                  string          `json:"link"`
+	ExpectedSequence      int64           `json:"expected_sequence"`
+	ManualRefresh         bool            `json:"manual_refresh"`
+	Generation            int64           `json:"generation"`
+	ActivationID          json.RawMessage `json:"activation_id"`
+	AcknowledgeFailure    *bool           `json:"acknowledge_failure"`
+	Source                *string         `json:"source"`
+	Mode                  string          `json:"mode"`
+	Index                 int32           `json:"index"`
+	ReplaceCurrent        bool            `json:"replace_current"`
+	Digest                string          `json:"digest"`
+	Reason                string          `json:"reason"`
+	ArchiveBytes          int64           `json:"archive_bytes"`
 }
 
 func decodeConfigurationCommand(params json.RawMessage) (configurationCommandParams, error) {

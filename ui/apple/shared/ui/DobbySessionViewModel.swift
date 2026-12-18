@@ -148,6 +148,7 @@ public final class DobbySessionViewModel: ObservableObject {
     var editedSubscriptionCancellations: [DobbySubscriptionCancellation] = []
     var pendingSubscriptionConfirmation: PendingSubscriptionConfirmation?
     var liveSubscriptionInventory: DobbySessionSnapshot?
+    var pendingSubscriptionAttempt: PendingSubscriptionAttempt?
     var sourceIsDirty = false
     var acceptedSource = ""
     var logsVisible = false
@@ -240,10 +241,6 @@ public final class DobbySessionViewModel: ObservableObject {
         }
         if error == importError { error = "" }
         importError = ""
-    }
-
-    public func sourceChanged(_ value: String, immediate: Bool = false) {
-        scheduleSourceLoad(value, immediate: immediate, automaticOwner: nil)
     }
 
     public func paste(_ value: String) {

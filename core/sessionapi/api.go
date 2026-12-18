@@ -63,6 +63,7 @@ const (
 
 // Error carries a stable caller-facing classification and message.
 type Error struct {
+	Reason  string
 	Code    FailureCode
 	Message string
 	Cause   error
@@ -371,6 +372,7 @@ type session struct {
 	cancelRefresh                context.CancelFunc
 	activeSubscriptionOperation  int64
 	operationPathRevision        int64
+	subscriptionAttempts         []*subscriptionAttemptRecord
 	loadingSubscriptionOperation int64
 	subscriptionPathRevision     int64
 	configurationLoads           int
@@ -641,7 +643,11 @@ func (m *Manager) configureSource(ctx context.Context, sessionID string, expecte
 	if acceptErr := validateConfigureBeforeAccept(ctx, s, request); acceptErr != nil {
 		return ConfigureResult{}, acceptErr
 	}
-	return m.acceptConfigurationLocked(ctx, s, loaded, parsed, restoreEpoch != nil)
+	result, acceptErr := m.acceptConfigurationLocked(ctx, s, loaded, parsed, restoreEpoch != nil)
+	if manual && acceptErr != nil {
+		return ConfigureResult{}, withSubscriptionSaveReason(acceptErr)
+	}
+	return result, acceptErr
 }
 
 // validateSourceLoadLocked checks admission while the accepted source and

@@ -27,6 +27,7 @@ type Profile struct {
 	Description string `json:"description"`
 }
 type Failure struct {
+	Reason  string `json:"reason,omitempty"`
 	Code    string `json:"code"`
 	Message string `json:"message"`
 }

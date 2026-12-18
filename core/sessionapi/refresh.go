@@ -56,7 +56,8 @@ func (m *Manager) RefreshSubscription(ctx context.Context, sessionID string, seq
 	}
 	result, err := m.acceptConfigurationLocked(ctx, s, loaded, parsed, false)
 	if err != nil {
-		return ConfigureResult{}, failure(CodeOf(err), "Could not save the subscription. Saved profiles are still available.")
+		return ConfigureResult{}, &Error{Code: CodeOf(err), Reason: SubscriptionSaveFailureReason,
+			Message: "Could not save the subscription. Saved profiles are still available."}
 	}
 	return result, nil
 }
@@ -123,4 +124,18 @@ func refreshLoadError(err error) error {
 	default:
 		return failure(CodeOf(err), "Could not refresh the subscription. Try again.")
 	}
+}
+
+// SubscriptionSaveFailureReason is additive; callers which only know the old
+// PLATFORM_FAILED code can continue handling it the same way.
+const SubscriptionSaveFailureReason = "SUBSCRIPTION_SAVE_FAILED"
+
+func withSubscriptionSaveReason(err error) error {
+	var failure *Error
+	if !errors.As(err, &failure) {
+		return err
+	}
+	classified := *failure
+	classified.Reason = SubscriptionSaveFailureReason
+	return &classified
 }

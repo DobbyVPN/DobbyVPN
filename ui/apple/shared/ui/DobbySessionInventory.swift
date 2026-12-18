@@ -20,7 +20,7 @@ extension DobbySessionViewModel {
     var inventoryReadinessReason: String {
         if !snapshot.configured { return "not_configured" }
         if snapshot.sequence < acceptedSequence { return "before_accepted_sequence" }
-        if loading { return "loading" }
+        if loading || pendingSubscriptionAttempt != nil { return "loading" }
         if sourceIsDirty && !hasCurrentSourceRejection { return "dirty_source" }
         if !(loadError.isEmpty || snapshot.sourceURL == sourceText || hasCurrentSourceRejection) {
             return "load_error_source_mismatch"
@@ -346,6 +346,7 @@ extension DobbySessionViewModel {
         if reattached || recovering { self.clearSnapshotFailure() }
         self.observeSourceError(value.sourceError, sessionID: value.sessionID)
         if !subscriptionRefresh { self.resumeSavedSelection() }
+        self.checkPendingSubscriptionAttempt()
         return true
     }
 
@@ -395,10 +396,15 @@ extension DobbySessionViewModel {
 }
 
 extension DobbySessionViewModel {
+    public func sourceChanged(_ value: String, immediate: Bool = false) {
+        scheduleSourceLoad(value, immediate: immediate, automaticOwner: nil)
+    }
+
     func scheduleSourceLoad(_ value: String, immediate: Bool, automaticOwner: String?) {
         if !immediate && value == sourceText { return }
         if refreshingSubscription && value == sourceText { return }
         cancelEditedSubscriptionIfChangingSource(to: value)
+        pendingSubscriptionAttempt = nil
         clearSubscriptionNotice()
         if automaticOwner == nil { cancelSavedSelection() }
         sourceText = value
@@ -446,7 +452,9 @@ extension DobbySessionViewModel {
             rejection.inventoryDigest == (displayedInventory?.digest ?? "")
     }
 
-    var sourceBlocksInventory: Bool { loading || (sourceIsDirty && !hasCurrentSourceRejection) }
+    var sourceBlocksInventory: Bool {
+        loading || pendingSubscriptionAttempt != nil || (sourceIsDirty && !hasCurrentSourceRejection)
+    }
 
     func clearSourceFeedback(preservingExplicitFailure: Bool = false) {
         feedbackRecovery?.cancel()

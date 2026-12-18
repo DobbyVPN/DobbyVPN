@@ -1,5 +1,46 @@
 import Foundation
 
+struct PendingSubscriptionAttempt {
+    let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    let owner: DobbySessionSnapshot
+    let revision: Int
+    let presentation: Int
+    let source: String
+    var checking = false
+
+    var parameters: [String: String] { ["session_id": owner.sessionID, "subscription_attempt_id": id] }
+}
+
+private struct SubscriptionAttemptStatus: Decodable {
+    let state: String
+    let digest: String?
+    let sequence: Int64?
+    let failure: DobbyFailure?
+
+    var terminalReceipt: Result<SubscriptionReceipt, Error>? {
+        if state == "succeeded", let digest, !digest.isEmpty, let sequence {
+            return .success(SubscriptionReceipt(digest: digest, sequence: sequence))
+        }
+        if state == "failed", let failure {
+            return .failure(failure.subscriptionError)
+        }
+        return nil
+    }
+}
+
+private struct SubscriptionFailureEnvelope: Decodable {
+    let error: DobbyFailure?
+}
+
+private struct SubscriptionSaveFailure: Error {}
+
+private extension DobbyFailure {
+    var subscriptionError: Error {
+        if code == "PLATFORM_FAILED", reason == "SUBSCRIPTION_SAVE_FAILED" { return SubscriptionSaveFailure() }
+        return DobbyClientError.command(code: code, message: message)
+    }
+}
+
 private let unconfirmedSubscriptionNotice = "Could not confirm the update. Check your profiles before connecting."
 
 struct SubscriptionReceipt: Decodable {
@@ -16,6 +57,7 @@ struct PendingSubscriptionConfirmation {
     // snapshot before the intermediate warning could be displayed.
     var showConfirmedNotice = true
     var waitsForDisconnect = false
+    var unconfirmedAttemptID: String?
 }
 
 private extension DobbySessionSnapshot {
@@ -87,7 +129,7 @@ extension DobbySessionViewModel {
     }
 
     func invalidateSubscriptionRefresh() {
-        if refreshingSubscription { refreshPresentationRevision &+= 1 }
+        if refreshingSubscription || pendingSubscriptionAttempt != nil { refreshPresentationRevision &+= 1 }
     }
 
     func cancelEditedSubscriptionIfChangingSource(to value: String) {
@@ -100,6 +142,10 @@ extension DobbySessionViewModel {
     /// The service owns the accepted URL. A typed but unaccepted URL still uses Configure.
     func refreshSubscription() {
         guard canRefreshSubscription else { return }
+        if pendingSubscriptionAttempt != nil {
+            checkPendingSubscriptionAttempt()
+            return
+        }
         let source = subscriptionURL
         let owner = subscriptionInventory
         // A prior edited request can already be accepted while its receipt is still missing.
@@ -158,8 +204,27 @@ extension DobbySessionViewModel {
                     self.refreshSnapshot(retryingVPNSetup: false, subscriptionRefresh: true)
                     return
                 }
+                let tracked = current.subscriptionAttemptStatus ? PendingSubscriptionAttempt(
+                    owner: owner, revision: revision, presentation: presentation, source: source
+                ) : nil
                 self.loadWorker.async { [weak self] in
                     var params: [String: Any] = ["session_id": current.sessionID, "expected_sequence": current.sequence]
+                    if let tracked {
+                        let reservation = client.callForSubscriptionRefresh(
+                            "ReserveSubscriptionAttempt", parameters: tracked.parameters
+                        )
+                        guard (try? DobbyResponse.check(reservation)) != nil else {
+                            Task { @MainActor [weak self] in
+                                guard let self else { return }
+                                defer { self.endSubscriptionRefresh() }
+                                if self.ownsRefresh(revision, source, owner), presentation == self.refreshPresentationRevision {
+                                    self.showSubscriptionNotice("Could not check the subscription. Try again.", failed: true)
+                                }
+                            }
+                            return
+                        }
+                        params["subscription_attempt_id"] = tracked.id
+                    }
                     if refresh {
                         params["digest"] = current.digest
                     } else {
@@ -171,15 +236,15 @@ extension DobbySessionViewModel {
                     } else {
                         client.callForSubscriptionRefresh(refresh ? "RefreshSubscription" : "Configure", parameters: params)
                     }
-                    let receipt = Result {
-                        let result = try DobbyResponse.result(from: reply, as: SubscriptionReceipt.self)
-                        guard !result.digest.isEmpty else { throw DobbyClientError.invalidResponse }
-                        return result
-                    }
+                    let receipt = Self.subscriptionReceipt(reply)
                     let after = Self.subscriptionSnapshot(client)
                     Task { @MainActor [weak self] in
                         guard let self else { return }
                         defer { self.endSubscriptionRefresh() }
+                        if let tracked, case .failure(let failure) = receipt, !self.definitelyRejected(failure),
+                           self.stillOwnsSubscriptionAttempt(tracked) {
+                            self.pendingSubscriptionAttempt = tracked
+                        }
                         guard self.ownsRefresh(revision, source, owner) else {
                             self.retainSubscriptionReceiptAfterActivation(
                                 source, revision: revision, owner: owner, receipt: receipt, observed: self.subscriptionInventory
@@ -199,6 +264,78 @@ extension DobbySessionViewModel {
                 }
             }
         }
+    }
+
+    private nonisolated static func subscriptionReceipt(_ reply: String) -> Result<SubscriptionReceipt, Error> {
+        Result {
+            do {
+                let result = try DobbyResponse.result(from: reply, as: SubscriptionReceipt.self)
+                guard !result.digest.isEmpty else { throw DobbyClientError.invalidResponse }
+                return result
+            } catch let error {
+                if case DobbyClientError.command(code: "PLATFORM_FAILED", message: _) = error,
+                   let failure = try? JSONDecoder().decode(SubscriptionFailureEnvelope.self, from: Data(reply.utf8)).error {
+                    throw failure.subscriptionError
+                }
+                throw error
+            }
+        }
+    }
+
+    private func stillOwnsSubscriptionAttempt(_ attempt: PendingSubscriptionAttempt) -> Bool {
+        loadRevision == attempt.revision && snapshot.sessionID == attempt.owner.sessionID &&
+            subscriptionURL.utf8.elementsEqual(attempt.source.utf8)
+    }
+
+    // Ordinary polling and a repeated tap both resolve the outstanding ID.
+    // Neither resubmits the command just because the inventory is unchanged.
+    func checkPendingSubscriptionAttempt() {
+        guard let attempt = pendingSubscriptionAttempt, !attempt.checking, !snapshot.sessionID.isEmpty else { return }
+        guard stillOwnsSubscriptionAttempt(attempt) else {
+            pendingSubscriptionAttempt = nil
+            return
+        }
+        pendingSubscriptionAttempt?.checking = true
+        let client = client
+        loadWorker.async { [weak self] in
+            let reply = client.callForSubscriptionRefresh("SubscriptionAttemptStatus", parameters: attempt.parameters)
+            let status = try? DobbyResponse.result(from: reply, as: SubscriptionAttemptStatus.self)
+            let receipt = status?.terminalReceipt
+            let latest = receipt.map { _ in Self.subscriptionSnapshot(client) }
+            Task { @MainActor [weak self] in
+                guard let self, self.pendingSubscriptionAttempt?.id == attempt.id else { return }
+                self.pendingSubscriptionAttempt?.checking = false
+                guard self.stillOwnsSubscriptionAttempt(attempt) else {
+                    self.pendingSubscriptionAttempt = nil
+                    return
+                }
+                if status?.state == "unknown" {
+                    // Unknown is authoritative for this ID, never evidence of a commit.
+                    self.pendingSubscriptionAttempt = nil
+                } else if let receipt, let latest {
+                    self.pendingSubscriptionAttempt = nil
+                    self.finishTrackedSubscriptionAttempt(attempt, receipt: receipt, latest: latest)
+                }
+            }
+        }
+    }
+
+    private func finishTrackedSubscriptionAttempt(_ attempt: PendingSubscriptionAttempt,
+                                                  receipt: Result<SubscriptionReceipt, Error>,
+                                                  latest: Result<DobbySessionSnapshot, Error>) {
+        guard ownsRefresh(attempt.revision, attempt.source, attempt.owner) else {
+            retainSubscriptionReceiptAfterActivation(
+                attempt.source, revision: attempt.revision, owner: attempt.owner, receipt: receipt, observed: subscriptionInventory
+            )
+            return
+        }
+        let showsNotice = attempt.presentation == refreshPresentationRevision
+        if case .failure(let failure) = receipt, definitelyRejected(failure),
+           pendingSubscriptionConfirmation?.unconfirmedAttemptID == attempt.id {
+            // The status disproves the uncertainty recorded for this execution.
+            pendingSubscriptionConfirmation = nil
+        }
+        finishSubscriptionRefresh(attempt.source, owner: attempt.owner, receipt: receipt, after: latest, showsNotice: showsNotice)
     }
 
     private nonisolated static func subscriptionSnapshot(_ client: DobbySessionClient) -> Result<DobbySessionSnapshot, Error> {
@@ -343,7 +480,8 @@ extension DobbySessionViewModel {
         guard !definitelyRejected(failure), pendingSubscriptionConfirmation == nil,
               !owner.sourceURL.utf8.elementsEqual(source.utf8) else { return }
         pendingSubscriptionConfirmation = PendingSubscriptionConfirmation(
-            owner: owner, revision: loadRevision, source: source, receipt: nil
+            owner: owner, revision: loadRevision, source: source, receipt: nil,
+            unconfirmedAttemptID: pendingSubscriptionAttempt?.id
         )
     }
 
@@ -379,6 +517,7 @@ extension DobbySessionViewModel {
     }
 
     private func definitelyRejected(_ error: Error) -> Bool {
+        if error is SubscriptionSaveFailure { return true }
         guard case DobbyClientError.command(let code, _) = error else { return false }
         return code != "PLATFORM_FAILED" && code != "RESPONSE_UNCONFIRMED"
     }
@@ -399,6 +538,10 @@ extension DobbySessionViewModel {
 
     // Only fixed, address-free text reaches the notice and diagnostic record.
     private func subscriptionFailure(_ failure: Error, saved: Bool) -> String {
+        if failure is SubscriptionSaveFailure {
+            return saved ? "Could not save the subscription. Saved profiles are still available."
+                : "Could not save the subscription. Try again."
+        }
         guard definitelyRejected(failure), case let DobbyClientError.command(code, message) = failure else {
             return unconfirmedSubscriptionNotice
         }
