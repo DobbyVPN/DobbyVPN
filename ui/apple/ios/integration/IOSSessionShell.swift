@@ -4,12 +4,13 @@ import Foundation
 public final class IOSSessionShell: NSObject {
     private let secrets = SharedKeychainSecretStore.shared
     private let manager: VpnManagerImpl
-    private let logs = IOSAppCompositionRoot.logsRepository
+    private let logs: DobbyLogStore
     private let configurationLock = NSLock()
     private let diagnosticSampler = IOSCommandLogSampler()
 
     init(manager: VpnManagerImpl) {
         self.manager = manager
+        self.logs = manager.logs
         super.init()
     }
 

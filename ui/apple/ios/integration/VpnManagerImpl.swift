@@ -48,7 +48,7 @@ public final class VpnManagerImpl: NSObject {
     public static var dobbyName = "Dobby_VPN_4"
     static let defaultServerAddress = "Dobby VPN"
 
-    let logs = IOSAppCompositionRoot.logsRepository
+    let logs: DobbyLogStore
     let native: IOSNativeVPN
     let condition = NSCondition()
     var vpnManager: NETunnelProviderManager?
@@ -98,8 +98,9 @@ public final class VpnManagerImpl: NSObject {
         self.init(native: IOSNativeVPN())
     }
 
-    init(native: IOSNativeVPN) {
+    init(native: IOSNativeVPN, logs: DobbyLogStore = IOSAppCompositionRoot.logsRepository) {
         self.native = native
+        self.logs = logs
         super.init()
         observer = NotificationCenter.default.addObserver(
             forName: .NEVPNStatusDidChange,
@@ -202,10 +203,10 @@ public final class VpnManagerImpl: NSObject {
         stage = "readiness"
         traceMessage(trace, "[provider-message] readiness begin \(identity)")
         logCachedReadinessFailures()
-        // Readiness never repairs defaults for Stop; native restart cleanup is independent.
-        let access: VPNPreferenceAccess = userSetup ? .setUp : commandMethod == "Stop" ? .loadOnly : passiveAccess()
+        // Readiness never repairs defaults for Stop or passive Snapshot; native restart cleanup is independent.
+        let access: VPNPreferenceAccess = userSetup ? .setUp : commandMethod == "Snapshot" || commandMethod == "Stop" ? .loadOnly : passiveAccess()
         let trigger = userSetup ? "user_setup" : commandMethod ?? "unknown"
-        let readiness = ensureProviderReady(until: deadline, identity: identity, trace: trace,
+        let readiness = ensureProviderReady(until: deadline, identity: identity, commandMethod: commandMethod, trace: trace,
                                    trigger: trigger, access: access, passiveSnapshot: commandMethod == "Snapshot" && !userSetup,
                                    stage: &stage)
         if let rejection = providerReadinessRejection(
@@ -397,7 +398,8 @@ public final class VpnManagerImpl: NSObject {
                       "elapsed=\(monotonicNow() - started)")
     }
 
-    private func ensureProviderReady(until deadline: TimeInterval, identity: String, trace: Bool, trigger: String,
+    private func ensureProviderReady(until deadline: TimeInterval, identity: String, commandMethod: String?,
+                                     trace: Bool, trigger: String,
                                      access: VPNPreferenceAccess, passiveSnapshot: Bool,
                                      stage: inout String) -> ProviderReadiness {
         if Thread.isMainThread {
@@ -427,11 +429,14 @@ public final class VpnManagerImpl: NSObject {
         stage = "preferences"
         let loaded = DispatchSemaphore(value: 0)
         let resultLock = NSLock()
-        var loadedManager: NETunnelProviderManager?
+        var loadedManager: VPNPreparedManager?
         var loadError: Error?
         if trace { logs.writeLog(log: "[provider-message] preferences begin \(identity)") }
         let preferencesStarted = monotonicNow()
-        preferences.prepareManager(access: access == .passive ? self.passiveAccess() : access, trigger: trigger) { value, error in
+        preferences.prepareManager(
+            access: access == .passive && commandMethod != "Snapshot" && commandMethod != "Stop"
+                ? self.passiveAccess() : access,
+            trigger: trigger) { value, error in
             if let setup = error as? VPNSetupFailure {
                 // Record it before the next queued operation reads the access kind.
                 self.condition.lock()
@@ -463,7 +468,7 @@ public final class VpnManagerImpl: NSObject {
             }
         }
         resultLock.lock()
-        let current = loadedManager
+        let prepared = loadedManager
         let error = loadError
         resultLock.unlock()
         if trace && error == nil { logs.writeLog(log: "[provider-message] preferences end \(identity)") }
@@ -480,10 +485,11 @@ public final class VpnManagerImpl: NSObject {
             return .setupFailed(setup.localizedDescription)
         }
         if let error { return .failed(String(reflecting: error)) }
-        guard let current else {
+        guard let prepared else {
             logs.writeLog(level: "ERROR", log: "[provider] NetworkExtension manager is unavailable without an error")
             return .failed("NetworkExtension manager is unavailable without an error")
         }
+        let current = prepared.manager
         condition.lock()
         // Bind the loaded (or saved and reloaded) object. Never prefer an
         // older in-memory manager after a provider-process restart.
@@ -494,12 +500,13 @@ public final class VpnManagerImpl: NSObject {
         }
         let observedStatus = providerStatus
         condition.unlock()
-        return waitForProvider(current, status: observedStatus, until: deadline, identity: identity,
-                               started: readinessStarted, passiveSnapshot: passiveSnapshot, stage: &stage)
+        return waitForProvider(current, status: observedStatus, canStart: prepared.canStart, until: deadline,
+                               identity: identity, started: readinessStarted, passiveSnapshot: passiveSnapshot,
+                               stage: &stage)
     }
 
     private func waitForProvider(
-        _ current: NETunnelProviderManager, status initialStatus: NEVPNStatus, until deadline: TimeInterval,
+        _ current: NETunnelProviderManager, status initialStatus: NEVPNStatus, canStart: Bool, until deadline: TimeInterval,
         identity: String, started readinessStarted: TimeInterval, passiveSnapshot: Bool, stage: inout String
     ) -> ProviderReadiness {
         var observedStatus = initialStatus
@@ -526,6 +533,7 @@ public final class VpnManagerImpl: NSObject {
             case .connecting, .reasserting:
                 stage = "provider-ready-wait"
             default:
+                guard canStart else { return .notSetUp("existing provider stopped before becoming ready") }
                 do {
                     stage = "provider-start"
                     observeDisconnect(current.connection, status: observedStatus)
