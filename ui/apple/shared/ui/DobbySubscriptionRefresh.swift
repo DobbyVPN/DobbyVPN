@@ -283,8 +283,8 @@ extension DobbySessionViewModel {
     }
 
     private func stillOwnsSubscriptionAttempt(_ attempt: PendingSubscriptionAttempt) -> Bool {
-        loadRevision == attempt.revision && snapshot.sessionID == attempt.owner.sessionID &&
-            subscriptionURL.utf8.elementsEqual(attempt.source.utf8)
+        loadRevision == attempt.revision && subscriptionURL.utf8.elementsEqual(attempt.source.utf8) &&
+            (snapshot.sessionID.isEmpty || snapshot.sessionID == attempt.owner.sessionID)
     }
 
     // Ordinary polling and a repeated tap both resolve the outstanding ID.
