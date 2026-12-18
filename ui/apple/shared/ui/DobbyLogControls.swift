@@ -15,31 +15,51 @@ struct DobbyUploadNotices: View {
 #if os(iOS)
             if sizeCategory == .large {
                 ForEach(model.logEvents) { event in
-                    Group {
-                        switch event.content {
-                        case .storage:
-                            if model.showsDiagnosticStorageWarning {
-                                DobbyDiagnosticStorageNotice { model.closeLogEvent(event) }
-                            }
-                        case .success(let reference):
-                            successNotice(reference) { model.closeLogEvent(event) }
-                        case .failure(let message):
-                            failureNotice(message) { model.closeLogEvent(event) }
-                        }
-                    }
-                    .background(GeometryReader { row in
-                        Color.clear.preference(key: LogEventHeights.self, value: [event.id: row.size.height])
-                    })
+                    notice(event)
+                        .background(GeometryReader { row in
+                            Color.clear.preference(key: LogEventHeights.self, value: [event.id: row.size.height])
+                        })
                 }
                 .onPreferenceChange(LogEventHeights.self) { model.fitLogEvents($0) }
             } else {
                 currentUpload
+                if let event = model.subscriptionNotice { notice(event) }
             }
 #else
-            currentUpload
+            ForEach(model.logEvents) { event in
+                notice(event)
+            }
 #endif
         }
         .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private func notice(_ event: DobbyLogEvent) -> some View {
+        switch event.content {
+        case .storage:
+#if os(iOS)
+            if model.showsDiagnosticStorageWarning {
+                DobbyDiagnosticStorageNotice { model.closeLogEvent(event) }
+            }
+#else
+            EmptyView()
+#endif
+        case .success(let reference):
+            successNotice(reference) { model.closeLogEvent(event) }
+        case .failure(let message):
+            failureNotice(message) { model.closeLogEvent(event) }
+        case .subscription(let message, let failed):
+            DobbyLogNotice(style: failed ? .failure : .success) {
+                Text(message)
+                    .dobbyFont(14, .semibold)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("subscription.notice")
+            } actions: {
+                DobbyLogNoticeButton(symbol: "xmark", label: "Dismiss notification",
+                                     id: "subscription.notice.close") { model.closeLogEvent(event) }
+            }
+        }
     }
 
     @ViewBuilder
@@ -293,8 +313,9 @@ enum DobbyLogAreaHeight {
 
     @MainActor
     static func hasNotices(for model: DobbySessionViewModel, usesQueue: Bool) -> Bool {
-        usesQueue ? !model.logEvents.isEmpty
-            : model.showsDiagnosticStorageWarning || model.uploadResult != nil || !model.uploadError.isEmpty
+        if usesQueue { return !model.logEvents.isEmpty }
+        return model.showsDiagnosticStorageWarning || model.uploadResult != nil || !model.uploadError.isEmpty
+            || model.subscriptionNotice != nil
     }
 
     @MainActor

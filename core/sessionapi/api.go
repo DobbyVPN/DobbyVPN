@@ -15,7 +15,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -64,6 +63,7 @@ const (
 
 // Error carries a stable caller-facing classification and message.
 type Error struct {
+	Reason  string
 	Code    FailureCode
 	Message string
 	Cause   error
@@ -366,16 +366,23 @@ const (
 )
 
 type session struct {
-	protectionSetup          *protectionPreparation
-	protectionCleanupPending bool
-	cancelRestoreFetch       context.CancelFunc
-	offlineAcceptedAt        string
-	offlineRefreshPending    bool
-	retainedProtection       bool
-	mu                       sync.Mutex
-	closing                  bool
-	changed                  chan struct{}
-	cleanupBudget            *cleanupBudget
+	protectionSetup              *protectionPreparation
+	protectionCleanupPending     bool
+	cancelRestoreFetch           context.CancelFunc
+	cancelRefresh                context.CancelFunc
+	activeSubscriptionOperation  int64
+	operationPathRevision        int64
+	subscriptionAttempts         []*subscriptionAttemptRecord
+	loadingSubscriptionOperation int64
+	subscriptionPathRevision     int64
+	configurationLoads           int
+	offlineAcceptedAt            string
+	offlineRefreshPending        bool
+	retainedProtection           bool
+	mu                           sync.Mutex
+	closing                      bool
+	changed                      chan struct{}
+	cleanupBudget                *cleanupBudget
 
 	networkGeneration     uint64
 	networkLedger         *ledger
@@ -555,19 +562,35 @@ func (m *Manager) Configure(ctx context.Context, sessionID string, expectedSeque
 	return m.configure(ctx, sessionID, expectedSequence, rawConfig, nil)
 }
 
+type configureIntent uint8
+
+const (
+	configureStandard configureIntent = iota
+	configureManualSubscription
+	configurePassiveSavedSource
+)
+
+// ConfigureSubscription accepts a URL submitted by the manual refresh button.
+func (m *Manager) ConfigureSubscription(ctx context.Context, sessionID string, expectedSequence uint64, rawConfig []byte) (ConfigureResult, error) {
+	return m.configureSource(ctx, sessionID, expectedSequence, rawConfig, nil, configureManualSubscription)
+}
+
 // ErrSavedSourceDeferred tells Android to refresh its snapshot without displaying a load error.
 var ErrSavedSourceDeferred = errors.New("saved source load deferred for VPN restoration")
 
 // ConfigureSavedSource is a passive refresh from opening Android's Activity.
 func (m *Manager) ConfigureSavedSource(ctx context.Context, sessionID string, expectedSequence uint64, rawConfig []byte) (ConfigureResult, error) {
-	return m.configureSource(ctx, sessionID, expectedSequence, rawConfig, nil, true)
+	return m.configureSource(ctx, sessionID, expectedSequence, rawConfig, nil, configurePassiveSavedSource)
 }
 
 func (m *Manager) configure(ctx context.Context, sessionID string, expectedSequence uint64, rawConfig []byte, restoreEpoch *uint64) (ConfigureResult, error) {
-	return m.configureSource(ctx, sessionID, expectedSequence, rawConfig, restoreEpoch, false)
+	return m.configureSource(ctx, sessionID, expectedSequence, rawConfig, restoreEpoch, configureStandard)
 }
 
-func (m *Manager) configureSource(ctx context.Context, sessionID string, expectedSequence uint64, rawConfig []byte, restoreEpoch *uint64, savedSource bool) (ConfigureResult, error) {
+func (m *Manager) configureSource(ctx context.Context, sessionID string, expectedSequence uint64, rawConfig []byte, restoreEpoch *uint64, intent configureIntent) (ConfigureResult, error) {
+	requestCtx := ctx
+	manual := intent == configureManualSubscription
+	savedSource := intent == configurePassiveSavedSource
 	s, err := m.get(sessionID)
 	if err != nil {
 		return ConfigureResult{}, err
@@ -580,19 +603,11 @@ func (m *Manager) configureSource(ctx context.Context, sessionID string, expecte
 		return ConfigureResult{}, ErrSavedSourceDeferred
 	}
 	generation := s.generation
-	preloadErr := validateConfigureBeforeLoad(ctx, s, expectedSequence)
-	if preloadErr == nil && restoreEpoch != nil && s.restoreEpoch != *restoreEpoch {
-		preloadErr = failure(FailureConflict, "automatic startup was superseded")
-	}
+	preloadErr := s.validateSourceLoadLocked(ctx, expectedSequence, restoreEpoch, manual)
 	loader := m.loader
 	var cancelFetch context.CancelFunc
 	if preloadErr == nil {
-		ctx, cancelFetch, loader = m.configurationLoaderLocked(ctx, s, restoreEpoch != nil)
-		if restoreEpoch == nil {
-			s.offlineRefreshPending = false
-			s.restoreEpoch++
-		}
-		s.configureRequest++
+		ctx, cancelFetch, loader = m.beginSourceLoadLocked(ctx, s, restoreEpoch != nil, manual)
 	}
 	cache, _ := m.sourceStore.(AcceptedStore)
 	request := s.configureRequest
@@ -601,14 +616,23 @@ func (m *Manager) configureSource(ctx context.Context, sessionID string, expecte
 		return ConfigureResult{}, preloadErr
 	}
 
-	if cancelFetch != nil {
+	if manual {
+		defer cancelFetch()
+	} else if cancelFetch != nil {
 		defer s.finishProtectedFetch(request, cancelFetch)
 	}
 	loaded, parsed, loadErr := m.loadSourceConfiguration(ctx, loader, rawConfig, restoreEpoch != nil, cache)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.configurationLoads--
 	if savedSource && (s.osRestorePending() || s.generation != generation) {
 		return ConfigureResult{}, ErrSavedSourceDeferred
+	}
+	if manual {
+		s.finishSubscriptionFetchLocked()
+		if manualErr := s.validateManualSourceAfterLoad(requestCtx, ctx, loaded, loadErr); manualErr != nil {
+			return ConfigureResult{}, manualErr
+		}
 	}
 	if loadErr != nil {
 		return ConfigureResult{}, loadErr
@@ -619,7 +643,51 @@ func (m *Manager) configureSource(ctx context.Context, sessionID string, expecte
 	if acceptErr := validateConfigureBeforeAccept(ctx, s, request); acceptErr != nil {
 		return ConfigureResult{}, acceptErr
 	}
-	return m.acceptConfigurationLocked(ctx, s, loaded, parsed, restoreEpoch != nil)
+	result, acceptErr := m.acceptConfigurationLocked(ctx, s, loaded, parsed, restoreEpoch != nil)
+	if manual && acceptErr != nil {
+		return ConfigureResult{}, withSubscriptionSaveReason(acceptErr)
+	}
+	return result, acceptErr
+}
+
+// validateSourceLoadLocked checks admission while the accepted source and
+// configuration request counters still belong to this operation.
+func (s *session) validateSourceLoadLocked(ctx context.Context, sequence uint64, restoreEpoch *uint64, manual bool) error {
+	if err := validateConfigureBeforeLoad(ctx, s, sequence); err != nil {
+		return err
+	}
+	if restoreEpoch != nil && s.restoreEpoch != *restoreEpoch {
+		return failure(FailureConflict, "automatic startup was superseded")
+	}
+	if !manual {
+		return nil
+	}
+	if err := s.disconnectedSubscriptionLocked(); err != nil {
+		return err
+	}
+	if s.cancelRefresh != nil || s.configurationLoads != 0 {
+		return failure(FailureConflict, "a subscription load is already in progress")
+	}
+	return s.validateSubscriptionFenceLocked(ctx)
+}
+
+func (s *session) validateManualSourceAfterLoad(requestCtx, fetchCtx context.Context, loaded LoadedConfig, loadErr error) error {
+	if err := s.validateSubscriptionFenceLocked(requestCtx); err != nil {
+		return err
+	}
+	if fetchCtx.Err() != nil && requestCtx.Err() == nil {
+		return failure(FailureConflict, "network or session changed during refresh")
+	}
+	if err := s.disconnectedSubscriptionLocked(); err != nil {
+		return err
+	}
+	if loadErr != nil {
+		return refreshLoadError(loadErr)
+	}
+	if loaded.Kind != ConfigSourceURL {
+		return failure(FailureInvalidArgument, "refresh requires a subscription URL")
+	}
+	return nil
 }
 
 func (m *Manager) loadSourceConfiguration(ctx context.Context, loader ConfigLoader, rawConfig []byte, restoring bool, cache AcceptedStore) (LoadedConfig, parsedConfig, error) {
@@ -652,8 +720,25 @@ func (s *session) finishProtectedFetch(request uint64, cancel context.CancelFunc
 	}
 }
 
+func (m *Manager) beginSourceLoadLocked(ctx context.Context, s *session, restoring, manual bool) (context.Context, context.CancelFunc, ConfigLoader) {
+	ctx, cancelFetch, loader := m.configurationLoaderLocked(ctx, s, restoring)
+	if manual {
+		ctx, cancelFetch = s.beginSubscriptionFetchLocked(ctx)
+	}
+	if manual || restoring {
+		loader = freshSubscriptionLoader(loader)
+	}
+	if !restoring {
+		s.offlineRefreshPending = false
+		s.restoreEpoch++
+	}
+	s.configureRequest++
+	s.configurationLoads++
+	return ctx, cancelFetch, loader
+}
+
 func (m *Manager) configurationLoaderLocked(ctx context.Context, s *session, restoring bool) (context.Context, context.CancelFunc, ConfigLoader) {
-	s.cancelProtectedFetchLocked()
+	s.cancelConfigFetchLocked()
 	if restoring && s.retainedProtection && !s.vpnActive && m.restoreLoader != nil {
 		request, cancel := context.WithCancel(ctx)
 		s.cancelRestoreFetch = cancel
@@ -662,7 +747,8 @@ func (m *Manager) configurationLoaderLocked(ctx context.Context, s *session, res
 	return ctx, nil, m.loader
 }
 
-func (s *session) cancelProtectedFetchLocked() {
+func (s *session) cancelConfigFetchLocked() {
+	s.cancelRefreshLocked()
 	if s.cancelRestoreFetch != nil {
 		s.cancelRestoreFetch()
 		s.cancelRestoreFetch = nil
@@ -895,6 +981,7 @@ func (m *Manager) start(requestCtx context.Context, sessionID string, expectedSe
 
 // An accepted manual start supersedes any pending automatic restore.
 func (s *session) acceptStartLocked(restoreEpoch *uint64) {
+	s.cancelRefreshLocked()
 	s.pendingApproval = nil
 	s.restorePrepared = false
 	if restoreEpoch == nil {
@@ -1041,7 +1128,7 @@ func (m *Manager) beginStopLocked(ctx context.Context, s *session, acknowledgeFa
 	s.restoreEpoch++
 	s.cancelAndroidRestoreLocked()
 	m.resetAutoRetryLocked(s)
-	s.cancelProtectedFetchLocked()
+	s.cancelConfigFetchLocked()
 	s.offlineRefreshPending = false
 	s.configureRequest++
 	// A persistence failure is reported, but cannot prevent the requested
@@ -1258,6 +1345,16 @@ func (m *Manager) prepareHealthRecoveryLocked(s *session, generation uint64, cau
 // generation is monitored it triggers an immediate health check. An offline inventory can request
 // one fresh load through the current protected connection.
 func (m *Manager) NetworkEvent(_ context.Context, sessionID, reason string) error {
+	return m.networkEvent(sessionID, reason, true)
+}
+
+// DesktopNetworkEvent runs the debounced health work. The watcher already
+// fenced subscription work at the time it observed the system notification.
+func (m *Manager) DesktopNetworkEvent(reason string) error {
+	return m.networkEvent("", reason, false)
+}
+
+func (m *Manager) networkEvent(sessionID, reason string, cancelSubscription bool) error {
 	s, err := m.get(sessionID)
 	if err != nil {
 		return err
@@ -1271,6 +1368,9 @@ func (m *Manager) NetworkEvent(_ context.Context, sessionID, reason string) erro
 		network.NetworkChanged()
 	}
 	s.mu.Lock()
+	if cancelSubscription {
+		s.cancelRefreshLocked()
+	}
 	state, generation := s.state, s.generation
 	if s.offlineRefreshPending && s.attemptCtx != nil && s.vpnActive && state == StateConnected && !s.stopRequested && !s.closing {
 		s.offlineRefreshPending = false
@@ -1792,10 +1892,8 @@ func snapshotLocked(s *session) SnapshotResult {
 		LastFailureMessage: s.lastFailureMessage, CleanupComplete: s.cleanupDone,
 		FailureAcknowledged: acknowledged, FailureProfile: cloneSummaryPtr(s.failureProfile),
 		Recovering: s.recovering, PrimaryAction: primaryActionLocked(s),
-		ServiceRestorePending: s.serviceRestorePending || s.androidRestore != nil ||
-			runtime.GOOS == "android" && s.systemRestores != 0,
-		OfflineAcceptedAt: s.offlineAcceptedAt,
-		NextRetryAt:       s.autoRetryAt, PublicIP: snapshotPublicIP(s),
+		ServiceRestorePending: s.restorePendingLocked(), OfflineAcceptedAt: s.offlineAcceptedAt,
+		NextRetryAt: s.autoRetryAt, PublicIP: snapshotPublicIP(s),
 	}
 }
 

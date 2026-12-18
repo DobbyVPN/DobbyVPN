@@ -31,3 +31,14 @@ class UploadAnnouncements(
         }
     }
 }
+
+/** A short viewport can scroll the fixed rows and footer as one stack while a notice is shown. */
+fun scrollableLogStackHeight(
+    viewport: Float,
+    fixedRows: Float,
+    uploadNoticeMinimum: Float,
+    subscriptionNotice: Float,
+): Float? {
+    val minimum = fixedRows + subscriptionNotice
+    return minimum.takeIf { viewport < it && (uploadNoticeMinimum > 0 || subscriptionNotice > 0) }
+}

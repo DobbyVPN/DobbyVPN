@@ -77,3 +77,15 @@ final class DobbyCopyConfirmation: ObservableObject {
 }
 
 typealias DobbyErrorCopyConfirmation = DobbyCopyConfirmation
+
+enum DobbyNoticeDismissal {
+    case success, passiveWarning, manual
+
+    var delayNanoseconds: UInt64? {
+        switch self {
+        case .success: return 5_000_000_000
+        case .passiveWarning: return 10_000_000_000
+        case .manual: return nil
+        }
+    }
+}

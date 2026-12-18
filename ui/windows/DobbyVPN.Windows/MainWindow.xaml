@@ -6,6 +6,10 @@
     Title="doBBYVPN">
   <Grid x:Name="Root" RequestedTheme="Light" Background="#D9D2C9" Tapped="Root_Tapped">
     <Grid.Resources>
+      <SolidColorBrush x:Key="SubscriptionSuccess" Color="#184D33" />
+      <SolidColorBrush x:Key="SubscriptionFailure" Color="#872F26" />
+      <SolidColorBrush x:Key="SubscriptionSuccessBackground" Color="#E4EFE5" />
+      <SolidColorBrush x:Key="SubscriptionFailureBackground" Color="#FCE5DE" />
       <SolidColorBrush x:Key="Paper" Color="#D9D2C9" />
       <SolidColorBrush x:Key="Ink" Color="#141414" />
       <SolidColorBrush x:Key="Surface" Color="#F6F3EE" />
@@ -133,6 +137,16 @@
                 <Thickness x:Key="TextControlBorderThemeThicknessFocused">0</Thickness>
               </TextBox.Resources>
             </TextBox>
+            <Button x:Name="RefreshSubscriptionButton" Grid.Column="1" Style="{StaticResource PlainButton}"
+                    Width="32" MinHeight="30" Visibility="Collapsed" ToolTipService.ToolTip="Refresh subscription"
+                    AutomationProperties.Name="Refresh subscription" AutomationProperties.AutomationId="subscription.refresh">
+              <Grid Width="24" Height="24" RenderTransformOrigin="0.5,0.5" AutomationProperties.AccessibilityView="Raw">
+                <Grid.RenderTransform><RotateTransform x:Name="RefreshRotation" /></Grid.RenderTransform>
+                <Path Data="M20,10 A8.3,8.3 0 1 0 19.2,16 M20,4 V10 H14" Stroke="{StaticResource Ink}" StrokeThickness="2.1"
+                      StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                      AutomationProperties.AccessibilityView="Raw" />
+              </Grid>
+            </Button>
             <TextBlock x:Name="LoadingText" Grid.Column="1" Text="Loading…" FontSize="11.05" VerticalAlignment="Center"
                        Foreground="{StaticResource Muted}" Visibility="Collapsed" />
             <Button x:Name="PasteButton" Grid.Column="1" Content="Paste" Style="{StaticResource FilledButton}"
@@ -230,6 +244,15 @@
       </ScrollViewer>
       <!-- A confirmed upload and a subsequent cleanup failure can coexist. Only error text scrolls. -->
       <StackPanel Grid.Row="3">
+        <Grid x:Name="SubscriptionNotice" Visibility="Collapsed" ColumnDefinitions="*,Auto"
+              BorderThickness="0,0,0,1" BorderBrush="{StaticResource Rule}" Padding="9,2,3,2">
+          <TextBlock x:Name="SubscriptionMessage" FontSize="12.75" VerticalAlignment="Center"
+                     TextWrapping="Wrap" AutomationProperties.AutomationId="subscription.refresh.status" />
+          <Button x:Name="DismissSubscriptionButton" Grid.Column="1" Style="{StaticResource IconButton}"
+                  AutomationProperties.Name="Dismiss subscription message" AutomationProperties.AutomationId="subscription.refresh.dismiss">
+            <FontIcon Glyph="&#xE711;" FontSize="14" AutomationProperties.AccessibilityView="Raw" />
+          </Button>
+        </Grid>
         <Grid x:Name="UploadErrorPanel" Visibility="Collapsed" ColumnDefinitions="Auto,*,Auto,Auto"
               Background="#FCE5DE" BorderBrush="#E6BAB0" BorderThickness="0,0,0,1" Padding="9,2,3,2">
           <FontIcon Glyph="&#xEA39;" Foreground="#872F26" FontSize="17" Margin="0,0,6,0"

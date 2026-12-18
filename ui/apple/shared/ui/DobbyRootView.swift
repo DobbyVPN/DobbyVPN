@@ -192,7 +192,14 @@ public struct DobbyRootView: View {
         .onChange(of: sourceFocused) {
             model.recordDiagnostic("editor_focused=\($0)", event: "subscription.focus", level: "INFO", refresh: false)
         }
-        .onDisappear { sourceFocused = false; model.setLogsVisible(false) }
+        .onDisappear {
+            sourceFocused = false
+            model.invalidateSubscriptionRefresh()
+            model.setLogsVisible(false)
+        }
+        .onChange(of: model.subscriptionNotice?.id) { _ in
+            model.announceSubscription(audible: canAnnounce, post: announce)
+        }
         .onChange(of: model.status) { announceStatus($0) }
         .onChange(of: showingError) { if $0 { sourceFocused = false } else { announceUpload() } }
         // A number that finished behind a dialog is announced once the dialog closes.
@@ -251,7 +258,8 @@ public struct DobbyRootView: View {
     private func profileTrayLimit(_ height: CGFloat) -> CGFloat {
         let usualLimit = trayHeight(height)
 #if os(iOS)
-        let needsRoomForNotices = sizeCategory == .large && !usesCompactUploadNotices && !model.logEvents.isEmpty
+        let needsRoomForNotices = !usesCompactUploadNotices &&
+            ((sizeCategory == .large && !model.logEvents.isEmpty) || model.subscriptionNotice != nil)
             && logActionsHeight > 0 && uploadLayoutSpace.tray > 0 && uploadLayoutSpace.log > 0
         if adjustsForUploadNotices || needsRoomForNotices {
             return uploadLayoutSpace.profileLimit(usual: usualLimit, noticeHeight: logActionsHeight,
@@ -285,6 +293,7 @@ public struct DobbyRootView: View {
 
     private var subscriptionField: some View {
         let showPaste = model.sourceText.isEmpty && !model.loading
+        let showRefresh = model.showsSubscriptionRefresh
         return HStack(spacing: pt(8)) {
             ZStack(alignment: .leading) {
                 if model.sourceText.isEmpty {
@@ -298,14 +307,19 @@ public struct DobbyRootView: View {
                                        onChange: { model.sourceChanged($0) })
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if model.loading {
+            if showRefresh {
+                SubscriptionRefreshButton(running: model.refreshingSubscription) {
+                    sourceFocused = false
+                    model.refreshSubscription()
+                }
+            } else if model.loading && !model.refreshingSubscription {
                 Text("Loading…").dobbyFont(13).foregroundColor(.muted)
             } else if showPaste {
                 pasteButton
             }
         }
         .padding(.leading, pt(12))
-        .padding(.trailing, showPaste ? pt(5) : pt(12))
+        .padding(.trailing, showRefresh ? 0 : showPaste ? pt(5) : pt(12))
         .frame(minHeight: pt(44))
         .background(Color.surface, in: RoundedRectangle(cornerRadius: pt(8)))
         .overlay(RoundedRectangle(cornerRadius: pt(8)).strokeBorder(Color.ink, lineWidth: 1.5).allowsHitTesting(false))
@@ -716,6 +730,7 @@ extension DobbyRootView {
     /// The upload number is announced once, as soon as it can be heard.
     private func announceUpload() {
         model.announceUpload(audible: canAnnounce, post: announce)
+        model.announceSubscription(audible: canAnnounce, post: announce)
     }
 
     private var canAnnounce: Bool {
@@ -808,6 +823,41 @@ private extension DobbyRootView {
 }
 #endif
 
+private struct SubscriptionRefreshButton: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let running: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !running || reduceMotion)) { tick in
+                let turn = tick.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1)
+                Image(systemName: "arrow.clockwise")
+#if os(iOS)
+                    .font(.system(size: 21, weight: .semibold))
+                    .frame(width: 46, height: 44)
+#else
+                    .font(.system(size: 18, weight: .semibold))
+                    .frame(width: 38, height: 34)
+#endif
+                    .rotationEffect(.degrees(running && !reduceMotion ? turn * 360 : 0))
+                    .foregroundColor(.ink)
+                    .opacity(running && reduceMotion ? 0.5 : 1)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(running)
+        .accessibilityLabel("Refresh subscription")
+        .accessibilityValue(running ? "In progress" : "")
+        .accessibilityIdentifier("subscription.refresh")
+#if os(macOS)
+        .help("Refresh subscription")
+#endif
+    }
+}
+
+
 private struct PlainPasteButton: View {
     let action: () -> Void
 
@@ -827,88 +877,6 @@ private struct PlainPasteButton: View {
 private struct ErrorDetailHeight: PreferenceKey {
     static var defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
-}
-
-/// What the main button shows and does; the root view renders exactly this.
-@MainActor
-struct DobbyMainButtonState {
-    let title: String
-    let enabled: Bool
-    let filled: Bool
-    let outlined: Bool
-    private let action: () -> Void
-
-    init(model: DobbySessionViewModel, approval: DobbySystemApprovalMonitor) {
-        title = approval.title(replacing: model.mainActionTitle)
-        enabled = approval.pending || model.mainActionEnabled
-        // After a refused VPN setup, or while macOS waits for the extension approval,
-        // the main button is the filled way forward.
-        let idle = title == "Auto connect" || title == "Allow VPN" || approval.pending
-        filled = enabled && idle
-        outlined = enabled || !idle
-        action = approval.pending ? approval.openSettings : model.mainAction
-    }
-
-    func perform() { action() }
-}
-
-/// Command-Return on exactly one of the main row's buttons.
-private struct DobbyReturnShortcut: ViewModifier {
-    let enabled: Bool
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if enabled { content.keyboardShortcut(.return, modifiers: .command) } else { content }
-    }
-}
-
-/// A permission the user has to give: one sentence above the main button and, for
-/// the iOS VPN permission, the technical detail only behind Copy.
-private struct DobbyPermissionNotice: View {
-    let text: String
-    let identifier: String
-    var copy: (() -> Void)?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: pt(6)) {
-            Text(text)
-                .dobbyFont(15)
-                .foregroundColor(.ink)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier(identifier + ".message")
-            if let copy {
-                Button(action: copy) {
-                    Text("Copy").underline().dobbyFont(12, .semibold).foregroundColor(.ink)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Copy VPN setup details")
-                .accessibilityIdentifier(identifier + ".copy")
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier(identifier)
-    }
-}
-
-private struct DialogButton: View {
-    let title: String
-    let filled: Bool
-    let action: () -> Void
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: pt(8))
-        Button(action: action) {
-            Text(title)
-                .dobbyFont(15, .semibold)
-                .foregroundColor(filled ? .surface : .ink)
-                .frame(maxWidth: .infinity, minHeight: pt(44))
-                .background(filled ? Color.ink : .clear, in: shape)
-                .overlay(shape.stroke(Color.ink, lineWidth: filled ? 0 : 1.5))
-                .contentShape(shape)
-        }
-        .buttonStyle(.plain)
-    }
 }
 
 /// Limit presentation work without changing the original copied diagnostic.

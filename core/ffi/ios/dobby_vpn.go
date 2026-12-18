@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 
+	"core/sessionapi"
 	"core/sessionapi/mobilebinding"
 	"core/tunnel"
 
@@ -16,6 +17,7 @@ const utunControlName = "com.apple.net.utun_control"
 const logCategory = "ios_exports"
 
 var mobileSessions = mobilebinding.New(nil)
+var subscriptionRequests sessionapi.SubscriptionRequests
 
 // PlatformCallbacks is declared in the bound package so gobind emits the
 // Objective-C protocol instead of skipping an interface imported from another
@@ -60,6 +62,38 @@ func CallSessionJSON(operationID, method string, params []byte, rawConfiguration
 		context.Background(), operationID, method, json.RawMessage(params), rawConfiguration, hasConfiguration,
 	)
 }
+
+// CallSessionJSONOnSubscriptionPath fences a manual request to the provider's observed network.
+func CallSessionJSONOnSubscriptionPath(operationID, method string, params []byte, rawConfiguration []byte, hasConfiguration bool, revision int64) string {
+	ctx := sessionapi.WithSubscriptionPath(context.Background(), revision)
+	return mobileSessions.CallJSONWithOperation(ctx, operationID, method, json.RawMessage(params), rawConfiguration, hasConfiguration)
+}
+
+// ReserveSubscriptionConfigure is used by the provider's existing preflight Snapshot.
+func ReserveSubscriptionConfigure(requestID string) bool {
+	return subscriptionRequests.Reserve(requestID)
+}
+
+func CancelSubscriptionConfigure(requestID string) {
+	subscriptionRequests.Cancel(requestID)
+}
+
+// CallReservedSubscriptionConfigure admits only this request's reservation.
+// Request identity is independent from the lifecycle diagnostic operation ID.
+func CallReservedSubscriptionConfigure(requestID, operationID string, params, rawConfiguration []byte, revision int64) string {
+	ctx, finished, ok := subscriptionRequests.Admit(context.Background(), requestID)
+	if !ok {
+		return `{"ok":false,"error":{"code":"CANCELED","message":"Subscription refresh was canceled or expired."}}`
+	}
+	defer finished()
+	ctx = sessionapi.WithSubscriptionPath(ctx, revision)
+	return mobileSessions.CallJSONWithOperation(ctx, operationID, "Configure", json.RawMessage(params), rawConfiguration, true)
+}
+
+func SubscriptionPathRevision() int64 { return mobileSessions.SubscriptionPathRevision() }
+
+// SubscriptionPathChanged cancels a late manual subscription response.
+func SubscriptionPathChanged() { mobileSessions.SubscriptionPathChanged() }
 
 // ResourceDiagnostics reports process-local Go memory and tunnel flow counts.
 func ResourceDiagnostics() string { return tunnel.ResourceDiagnostics() }

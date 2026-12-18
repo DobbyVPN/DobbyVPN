@@ -9,6 +9,7 @@ internal enum SubscriptionInputKind
     Import,
     Retry,
     Restore,
+    Manual,
 }
 
 /// <summary>
@@ -38,6 +39,9 @@ internal sealed class SubscriptionLoadState
     private Request? _latestRequest;
     private string? _latestEditorSource;
     private string? _acceptedSource;
+    private (Request Request, SubscriptionRefresh.Confirmation Confirmation, bool NoticeHiddenForRetry)? _manualConfirmation;
+    internal sealed record ReconciledConfirmation(bool Verified, string? Message);
+
     private TimeSpan? _feedbackDeadline;
     private long _lastEditFeedbackRevision;
     internal long FeedbackRevision { get; private set; }
@@ -103,11 +107,33 @@ internal sealed class SubscriptionLoadState
     internal long Revision => _revision;
     internal bool SourceDirty { get; private set; }
     internal bool IsLoading => _inFlight is not null;
+    internal bool IsRefreshing => _inFlight?.Kind == SubscriptionInputKind.Manual;
+
+    // Claim the same slot used by debounced input before the first await. Replacing
+    // the queued edit here prevents a second Configure when its timer expires.
+    internal Request? BeginManual(string source, TimeSpan now, bool noticeVisible = false)
+    {
+        if (IsLoading) return null;
+        var saved = _manualConfirmation;
+        Edit(source, true, SubscriptionInputKind.Manual, now);
+        var request = BeginReady(now);
+        if (request is not null)
+        {
+            ReplacementRejected = false;
+            if (saved is { } pending && pending.Request.Source == source)
+                _manualConfirmation = (request, pending.Confirmation, pending.NoticeHiddenForRetry || noticeVisible);
+        }
+        return request;
+    }
+
     internal string? AcceptedSource => _acceptedSource;
 
     internal bool IsDuplicateTypedEdit(string source, bool valid, SubscriptionInputKind kind) =>
         valid && kind == SubscriptionInputKind.Typed &&
-        (string.Equals(_inFlight?.Source, source, StringComparison.Ordinal) ||
+        // An intervening edit cancels a manual attempt. Returning to that URL must
+        // schedule a fresh load, never re-adopt its already cancelled completion.
+        ((!IsRefreshing || _inFlight?.Revision == _revision) &&
+         string.Equals(_inFlight?.Source, source, StringComparison.Ordinal) ||
          string.Equals(_latestRequest?.Source, source, StringComparison.Ordinal));
 
     internal EditResult Edit(string source, bool valid, SubscriptionInputKind kind, TimeSpan now)
@@ -152,6 +178,7 @@ internal sealed class SubscriptionLoadState
 
         var superseded = _scheduled is not null || _pending is not null;
         _revision++;
+        _manualConfirmation = null;
         SourceDirty = true;
         _scheduled = null;
         _scheduledAt = null;
@@ -204,14 +231,62 @@ internal sealed class SubscriptionLoadState
         return request;
     }
 
+    internal void RememberManualConfirmation(Request request, SubscriptionRefresh.Confirmation confirmation)
+    {
+        if (_inFlight == request && IsCurrent(request) &&
+            (confirmation.Verified || _manualConfirmation?.Confirmation.Verified != true))
+            _manualConfirmation = (request, confirmation, false);
+    }
+
+    internal void DismissManualConfirmationNotice()
+    {
+        if (_manualConfirmation is { } pending)
+            _manualConfirmation = (pending.Request, pending.Confirmation, false);
+    }
+
+    internal ReconciledConfirmation? ReconcileManualConfirmation(Snapshot snapshot, string source, bool noticeVisible = false)
+    {
+        if (_manualConfirmation is not { } pending) return null;
+        if (!IsCurrent(pending.Request) || pending.Request.Source != source ||
+            !pending.Confirmation.HasOwner(snapshot))
+        {
+            _manualConfirmation = null;
+            return null;
+        }
+        if (!pending.Confirmation.HasReached(snapshot)) return null;
+        _manualConfirmation = null;
+        if (!pending.Confirmation.Matches(snapshot)) return null;
+        _acceptedSource = source;
+        SourceDirty = false;
+        var verified = pending.Confirmation.Verified;
+        var notify = verified && (noticeVisible || pending.NoticeHiddenForRetry) && SubscriptionRefresh.Disconnected(snapshot);
+        return new(verified, notify ? (pending.Confirmation.Unchanged ? "Subscription is up to date" : "Subscription updated") : null);
+    }
+
     /// <summary>Marks only the newest successful request accepted by the backend.</summary>
     internal bool MarkAccepted(Request request)
+    {
+        if (!AcceptEditor(request)) return false;
+        _manualConfirmation = null;
+        return true;
+    }
+
+    private bool AcceptEditor(Request request)
     {
         if (_inFlight != request || !IsCurrent(request)) return false;
         _acceptedSource = request.Source;
         SourceDirty = false;
         ReplacementRejected = false;
         return true;
+    }
+
+    internal Request? FinishManual(Request request, bool wasAccepted, TimeSpan now)
+    {
+        // The accepted URL did not become an edit. Its latest receipt still
+        // needs to be matched against the next snapshot.
+        if (SourceDirty && wasAccepted)
+            AcceptEditor(request);
+        return Finish(request, now);
     }
 
     /// <summary>

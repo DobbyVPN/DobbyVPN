@@ -73,7 +73,10 @@ func serveDesktopControl(listener net.Listener) (func() error, <-chan error) {
 	startRestore := prepareDesktopRestore(desktopProcessBinding(), releaseUnadoptedKillSwitch)
 	serveDone := make(chan error, 1)
 	go func() {
-		serveDone <- controljson.Serve(listener, controljson.Handler{Binding: desktopProcessBinding(), StreamLogs: captureServiceLogs}, nil)
+		serveDone <- controljson.Serve(listener, controljson.Handler{
+			Binding: desktopProcessBinding(), StreamLogs: captureServiceLogs,
+			SubscriptionPeerConnected: controlplane.DesktopControlPeerConnected,
+		}, nil)
 	}()
 	startRestore()
 	return listener.Close, serveDone

@@ -97,7 +97,7 @@ public final class DobbySessionViewModel: ObservableObject {
     @Published public private(set) var exportingLogs = false
     /// While true the Upload button reads "Uploading…" and is disabled.
     @Published private(set) var uploading = false
-    @Published private var logEventQueue: DobbyLogEventQueue?
+    @Published var logEventQueue: DobbyLogEventQueue?
     var logEvents: [DobbyLogEvent] { logEventQueue?.events ?? [] }
     @Published var uploadError = "" {
         didSet { logEventQueue?.showFailure(uploadError) }
@@ -106,6 +106,10 @@ public final class DobbySessionViewModel: ObservableObject {
         didSet { logEventQueue?.showSuccess(uploadResult?.reference) }
     }
     private let removeUploadDirectory: (DobbyUploadDirectory) throws -> Void
+    var announcedSubscriptionID: UUID?
+    let noticeScheduler: any DobbySessionDebounceScheduling
+    var subscriptionExpiry: (any DobbySessionScheduledWork)?
+    var subscriptionPreflightNoticeSnapshot: DobbySessionSnapshot?
     var announcedUploadReference = ""
     private var uploadTask: Task<Void, Never>?
     private static var cleanedUploadDirectories = false
@@ -116,13 +120,15 @@ public final class DobbySessionViewModel: ObservableObject {
         }
     }
 
-    @Published public private(set) var loading = false
+    @Published var refreshingSubscription = false
+    @Published public internal(set) var loading = false
     @Published public internal(set) var loadError = ""
     @Published var loadErrorInline = false
     @Published private var dismissedFailures = Set<String>()
-    private let loadWorker = DispatchQueue(label: "com.dobbyvpn.native-ui.configuration")
+    let loadWorker = DispatchQueue(label: "com.dobbyvpn.native-ui.configuration")
     var loadInFlight = false
     var loadRevision = 0
+    var manualSubscriptionEditorRevision: Int?
     var pendingLoad: (source: String, automaticOwner: String?, typed: Bool)?
     let debounceScheduler: any DobbySessionDebounceScheduling
     var debounce: (any DobbySessionScheduledWork)?
@@ -137,6 +143,12 @@ public final class DobbySessionViewModel: ObservableObject {
     let worker = DispatchQueue(label: "com.dobbyvpn.native-ui.session")
     private var timer: Timer?
     var snapshotInFlight = false
+    var refreshCommitRevision = 0
+    var refreshPresentationRevision = 0
+    var editedSubscriptionCancellations: [DobbySubscriptionCancellation] = []
+    var pendingSubscriptionConfirmation: PendingSubscriptionConfirmation?
+    var liveSubscriptionInventory: DobbySessionSnapshot?
+    var pendingSubscriptionAttempt: PendingSubscriptionAttempt?
     var sourceIsDirty = false
     var acceptedSource = ""
     var logsVisible = false
@@ -170,10 +182,12 @@ public final class DobbySessionViewModel: ObservableObject {
         debounceScheduler: any DobbySessionDebounceScheduling,
         automaticallyPoll: Bool = true,
         logEventQueue: DobbyLogEventQueue? = .platformDefault,
+        noticeScheduler: (any DobbySessionDebounceScheduling)? = nil,
         removeUploadDirectory: @escaping (DobbyUploadDirectory) throws -> Void = { try $0.remove() }
     ) {
         self.client = client
         self.debounceScheduler = debounceScheduler
+        self.noticeScheduler = noticeScheduler ?? SystemSessionDebounceScheduler()
         self.logEventQueue = logEventQueue
         self.removeUploadDirectory = removeUploadDirectory
         if !Self.cleanedUploadDirectories {
@@ -229,10 +243,6 @@ public final class DobbySessionViewModel: ObservableObject {
         importError = ""
     }
 
-    public func sourceChanged(_ value: String, immediate: Bool = false) {
-        scheduleSourceLoad(value, immediate: immediate, automaticOwner: nil)
-    }
-
     public func paste(_ value: String) {
         resetClosedFailures()
         let source = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -262,6 +272,7 @@ public final class DobbySessionViewModel: ObservableObject {
     private(set) var parsingImport = false
 
     public func importLink(_ url: URL) {
+        invalidateSubscriptionRefresh()
         importRevision &+= 1
         let revision = importRevision
         parsingImport = true
@@ -603,6 +614,11 @@ extension DobbySessionViewModel {
             dismissDiagnosticStorageWarning()
             return
         }
+        if event.isSubscription {
+            pendingSubscriptionConfirmation?.showConfirmedNotice = false
+            clearSubscriptionNotice()
+            return
+        }
         logEventQueue?.close(event, suppressFailure: !uploading)
         if event.id == logEventQueue?.currentErrorID { uploadError = "" }
         if event.id == logEventQueue?.currentResultID { uploadResult = nil }
@@ -632,26 +648,6 @@ extension DobbySessionViewModel {
     func reportUIDiagnosticFailure(_ failure: String) {
         diagnosticWriteError = failure
         logsError = failure
-    }
-}
-
-/// An upload preparation the backend refused with a message meant for the user.
-struct DobbyUploadRefusal: LocalizedError, Sendable {
-    let code: String
-    let message: String
-    var errorDescription: String? { "\(message) (\(code))" }
-
-    var appleMessage: String {
-        // The shared refusal has no reason field. Match these two complete
-        // messages so another CONFLICT keeps its own guidance.
-        switch (code, message) {
-        case ("NOT_CONFIGURED", "The VPN service hasn't loaded the configuration yet, so logs weren't uploaded. Try again later, or export logs to share them."):
-            return "The VPN service hasn't loaded the configuration yet, so logs weren't uploaded. Try again later, or use Send over… to share them."
-        case ("CONFLICT", "Log upload isn't available for this configuration. Export logs to share them."):
-            return "Log upload isn't available for this configuration. Use Send over… to share them."
-        default:
-            return message
-        }
     }
 }
 
@@ -940,6 +936,7 @@ extension DobbySessionViewModel {
 
     func observeSnapshotFailure(_ failure: Error) {
         rememberInventory(snapshot)
+        liveSubscriptionInventory = nil
         snapshot = .empty
         if isOfflineSnapshotFailure(failure) {
             providerOffline = true

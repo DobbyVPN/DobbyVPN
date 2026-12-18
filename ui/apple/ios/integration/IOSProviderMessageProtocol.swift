@@ -97,6 +97,15 @@ public struct IOSProviderCommand: Equatable {
     /// require it; other commands (Snapshot polls, diagnostics flush) carry
     /// none so they cannot replace the current operation identity.
     public let attemptID: String?
+    public let subscriptionRequestID: String?
+
+    public static let cancelSubscriptionConfigure = "CancelSubscriptionConfigure"
+
+    static func subscriptionIdentity(_ value: Any?) -> String? {
+        guard let id = value as? String, id.hasPrefix("ios-Configure-"),
+              UUID(uuidString: String(id.dropFirst("ios-Configure-".count))) != nil else { return nil }
+        return id
+    }
 
     /// Commands that represent one user operation and therefore carry an
     /// attempt identity.
@@ -114,7 +123,7 @@ public struct IOSProviderCommand: Equatable {
         method: String,
         requestID: String,
         params: Data,
-        attemptID: String? = nil
+        attemptID: String? = nil, subscriptionRequestID: String? = nil
     ) throws {
         guard !method.isEmpty, !requestID.isEmpty else {
             throw IOSProviderMessageError.malformed
@@ -133,6 +142,15 @@ public struct IOSProviderCommand: Equatable {
         self.requestID = requestID
         self.params = params
         self.attemptID = attemptID?.lowercased()
+        self.subscriptionRequestID = Self.subscriptionIdentity(subscriptionRequestID)
+    }
+
+    public var requiresSubscriptionPath: Bool {
+        if method == "RefreshSubscription" { return true }
+        guard method == "Configure",
+              let parameters = try? JSONSerialization.jsonObject(with: params) as? [String: Any],
+              let manual = parameters["manual_refresh"] as? NSNumber, isJSONBoolean(manual) else { return false }
+        return manual.boolValue
     }
 
     /// Correlate the native envelope with Go's existing session and generation.
@@ -173,6 +191,7 @@ public struct IOSProviderCommand: Equatable {
             "version": Self.version,
         ]
         if let attemptID { value["attempt_id"] = attemptID }
+        if let subscriptionRequestID { value["subscription_request_id"] = subscriptionRequestID }
         return try JSONSerialization.data(
             withJSONObject: value,
             options: [.sortedKeys, .withoutEscapingSlashes]
@@ -196,7 +215,8 @@ public struct IOSProviderCommand: Equatable {
             withJSONObject: parameters,
             options: [.sortedKeys, .withoutEscapingSlashes, .fragmentsAllowed]
         )
-        return try Self(method: method, requestID: requestID, params: params, attemptID: attemptID)
+        return try Self(method: method, requestID: requestID, params: params, attemptID: attemptID,
+                        subscriptionRequestID: subscriptionIdentity(object["subscription_request_id"]))
     }
 
     fileprivate static func int64(_ value: Any?) throws -> Int64? {
@@ -224,14 +244,17 @@ public struct IOSProviderResponse: Equatable {
     public let requestID: String
     public let kind: IOSProviderResponseKind
     public let payload: Data
+    public let subscriptionRequestID: String?
 
-    public init(requestID: String, kind: IOSProviderResponseKind = .go, payload: Data) throws {
+    public init(requestID: String, kind: IOSProviderResponseKind = .go, payload: Data,
+                subscriptionRequestID: String? = nil) throws {
         guard !requestID.isEmpty else {
             throw IOSProviderMessageError.malformed
         }
         self.requestID = requestID
         self.kind = kind
         self.payload = payload
+        self.subscriptionRequestID = IOSProviderCommand.subscriptionIdentity(subscriptionRequestID)
     }
 
     public func encoded() throws -> Data {
@@ -257,16 +280,18 @@ public struct IOSProviderResponse: Equatable {
               let payload = Data(base64Encoded: encodedPayload) else {
             throw IOSProviderMessageError.malformed
         }
-        return try Self(requestID: requestID, kind: kind, payload: payload)
+        return try Self(requestID: requestID, kind: kind, payload: payload,
+                        subscriptionRequestID: IOSProviderCommand.subscriptionIdentity(object["subscription_request_id"]))
     }
 
     private func jsonData() throws -> Data {
-        let value: [String: Any] = [
+        var value: [String: Any] = [
             "kind": kind.rawValue,
             "payload": payload.base64EncodedString(),
             "request_id": requestID,
             "version": Self.version,
         ]
+        if let subscriptionRequestID { value["subscription_request_id"] = subscriptionRequestID }
         return try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes])
     }
 }

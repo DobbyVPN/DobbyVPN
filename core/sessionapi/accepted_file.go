@@ -143,6 +143,9 @@ func (s FileSourceStore) SaveAccepted(ctx context.Context, raw []byte) (resultEr
 	if contextErr := ctx.Err(); contextErr != nil {
 		return contextErr
 	}
+	if !subscriptionPeerConnected(ctx) {
+		return context.Canceled
+	}
 	if err = root.Rename(tmp, acceptedFileName); err != nil {
 		return fmt.Errorf("replace accepted configuration: %w", err)
 	}

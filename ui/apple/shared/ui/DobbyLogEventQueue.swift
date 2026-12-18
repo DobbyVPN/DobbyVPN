@@ -5,9 +5,15 @@ import Foundation
 struct DobbyLogEvent: Identifiable {
     enum Content: Equatable {
         case storage, success(String), failure(String)
+        case subscription(String, failed: Bool)
     }
     let id = UUID()
     let content: Content
+
+    var isSubscription: Bool {
+        if case .subscription = content { return true }
+        return false
+    }
 }
 
 struct DobbyLogEventQueue {
@@ -16,11 +22,20 @@ struct DobbyLogEventQueue {
     private(set) var currentResultID: UUID?
     private var dismissedErrors = Set<String>()
 
-    static var platformDefault: Self? {
+    private let retainsHistory: Bool
+
+    init(retainsHistory: Bool = true) {
+        self.retainsHistory = retainsHistory
+    }
+
+    var subscriptionNotice: DobbyLogEvent? { events.first(where: \.isSubscription) }
+    private var diagnosticEvents: [DobbyLogEvent] { events.filter { !$0.isSubscription } }
+
+    static var platformDefault: Self {
 #if os(iOS)
         Self()
 #else
-        nil
+        Self(retainsHistory: false)
 #endif
     }
 
@@ -32,6 +47,7 @@ struct DobbyLogEventQueue {
     }
 
     mutating func showFailure(_ message: String) {
+        if !retainsHistory { removeCurrentError() }
         guard !message.isEmpty, !dismissedErrors.contains(message) else {
             currentErrorID = nil
             return
@@ -50,9 +66,17 @@ struct DobbyLogEventQueue {
     }
 
     mutating func showSuccess(_ reference: String?) {
+        if !retainsHistory { removeCurrentResult() }
         if reference != nil { awaitingResult = false }
         currentResultID = reference.map { enqueue(.success($0)) }
     }
+
+    mutating func showSubscription(_ message: String, failed: Bool) {
+        removeSubscription()
+        events.append(DobbyLogEvent(content: .subscription(message, failed: failed)))
+    }
+
+    mutating func removeSubscription() { events.removeAll(where: \.isSubscription) }
 
     mutating func showStorageWarning() { enqueue(.storage) }
     mutating func removeStorageWarning() { events.removeAll { $0.content == .storage } }
@@ -61,33 +85,36 @@ struct DobbyLogEventQueue {
 
     mutating func close(_ event: DobbyLogEvent, suppressFailure: Bool) {
         // During Upload, every visible failure is from before the active attempt.
-        if suppressFailure, case .failure(let message) = event.content { dismissedErrors.insert(message) }
+        if retainsHistory, suppressFailure, case .failure(let message) = event.content { dismissedErrors.insert(message) }
         events.removeAll { $0.id == event.id }
     }
 
     @discardableResult
     private mutating func enqueue(_ content: DobbyLogEvent.Content) -> UUID {
         let event = DobbyLogEvent(content: content)
-        let next = Array(events.suffix(2)) + [event]
+        let next = Array(diagnosticEvents.suffix(2)) + [event]
         // Three explicit lines already exceed the regular row at the default font.
         // SwiftUI also reports wrapping after layout at the actual width.
         let long = next.filter { row in
             guard case .failure(let message) = row.content else { return false }
             return message.split(maxSplits: 2, omittingEmptySubsequences: false, whereSeparator: { $0.isNewline }).count > 2
         }
-        events = long.count >= 2 ? Array(next.suffix(2)) : next
+        let retained = long.count >= 2 ? next.suffix(2) : next[...]
+        events.removeAll { row in !row.isSubscription && !retained.contains(where: { $0.id == row.id }) }
+        events.append(event)
         return event.id
     }
 
     // Only a complete measurement of the current stack may evict a row.
     // Once reduced to two, even two long messages fit.
     func fitted(to heights: [UUID: CGFloat]) -> Self? {
+        let events = diagnosticEvents
         guard events.count == 3,
               events.allSatisfy({ (heights[$0.id] ?? 0) > 0 }),
               // 44 pt action + two 2 pt insets + 1 pt separator, allowing rounding.
               events.filter({ (heights[$0.id] ?? 0) > 49 + 0.5 }).count >= 2 else { return nil }
         var fitted = self
-        fitted.events.removeFirst()
+        fitted.events.removeAll { $0.id == events[0].id }
         return fitted
     }
 }

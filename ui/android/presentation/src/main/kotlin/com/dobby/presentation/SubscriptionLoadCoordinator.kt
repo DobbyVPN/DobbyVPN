@@ -9,7 +9,16 @@ enum class LoadTrigger(val delayMillis: Long) {
     SAVED_SOURCE(0),
 }
 
-data class SubscriptionRequest(val source: String, val revision: Long, val trigger: LoadTrigger = LoadTrigger.TYPED)
+data class SubscriptionRequest(
+    val source: String,
+    val revision: Long,
+    val manual: Boolean = false,
+    val trigger: LoadTrigger = LoadTrigger.TYPED,
+    val confirmAcceptedFromSnapshot: Boolean = false,
+) {
+    fun confirmedSequence(configured: Boolean, acceptedSource: String, sequence: Long): Long? =
+        sequence.takeIf { confirmAcceptedFromSnapshot && configured && source == acceptedSource }
+}
 
 /**
  * Owns the UI's debounce and serial latest-request queue. The platform supplies
@@ -20,6 +29,7 @@ class SubscriptionLoadCoordinator(
     private val sessionReady: () -> Boolean,
     private val start: (SubscriptionRequest) -> Unit,
     private val invalid: (SubscriptionRequest) -> Unit,
+    private val acceptedSourceNeedsReadBack: () -> Boolean = { false },
 ) {
     private data class Timer(val request: SubscriptionRequest, val valid: Boolean, var cancel: () -> Unit = {})
 
@@ -47,7 +57,11 @@ class SubscriptionLoadCoordinator(
         timer = null
         queued = null
         if (!alreadyAccepted && (valid || (trigger == LoadTrigger.TYPED && source.isNotBlank()))) {
-            val request = SubscriptionRequest(source, revisionValue, trigger)
+            val request = SubscriptionRequest(
+                source, revisionValue, trigger = trigger,
+                confirmAcceptedFromSnapshot = valid && trigger != LoadTrigger.RETRY && trigger != LoadTrigger.SAVED_SOURCE &&
+                    acceptedSourceNeedsReadBack(),
+            )
             val nextTimer = Timer(request, valid)
             timer = nextTimer
             nextTimer.cancel = schedule(trigger.delayMillis) { timerElapsed(nextTimer) }
@@ -55,12 +69,28 @@ class SubscriptionLoadCoordinator(
         return revisionValue
     }
 
+    // A user action consumes the pending typed timer now. It cannot queue a
+    // second refresh or turn into an automatic load after recreation.
+    fun refresh(source: String): Long {
+        if (closed || inFlight || !sessionReady()) return revisionValue
+        revisionValue++
+        timer?.cancel?.invoke()
+        timer = null
+        queued = SubscriptionRequest(source, revisionValue, manual = true)
+        startQueued()
+        return revisionValue
+    }
+
+    val manualInFlight: Boolean
+        get() = active?.let { it.manual && it.revision == revisionValue } == true
+
     fun hasOutstanding(source: String): Boolean =
         timer?.request?.source == source || queued?.source == source || active?.source == source
 
     /** A current successful configure can be newer than the next backend snapshot. */
     fun isAlreadyAccepted(source: String, snapshotConfigured: Boolean, snapshotSource: String): Boolean =
-        acceptedSource == source || (!snapshotPending && snapshotConfigured && snapshotSource == source)
+        !acceptedSourceNeedsReadBack() &&
+            (acceptedSource == source || (!snapshotPending && snapshotConfigured && snapshotSource == source))
 
     /** Clear accepted-source and pending-configure state after a fresh backend snapshot. */
     fun snapshotObserved() {

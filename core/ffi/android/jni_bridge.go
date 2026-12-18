@@ -530,6 +530,60 @@ func Java_com_dobby_nativebridge_NativeGoSession_configure(
 	return jniResult(env, mobileSessions.Configure(jniString(env, session), int64(sequence), jniBytes(env, raw)))
 }
 
+//export Java_com_dobby_nativebridge_NativeGoSession_configureSubscription
+func Java_com_dobby_nativebridge_NativeGoSession_configureSubscription(
+	env *C.JNIEnv, _ C.jclass, session C.jstring, sequence C.jlong, raw C.jbyteArray,
+) C.jstring {
+	return jniResult(env, mobileSessions.ConfigureSubscription(jniString(env, session), int64(sequence), jniBytes(env, raw)))
+}
+
+//export Java_com_dobby_nativebridge_NativeGoSession_subscriptionPathChanged
+func Java_com_dobby_nativebridge_NativeGoSession_subscriptionPathChanged(env *C.JNIEnv, _ C.jclass) {
+	mobileSessions.SubscriptionPathChanged()
+}
+
+//export Java_com_dobby_nativebridge_NativeGoSession_refreshSubscription
+func Java_com_dobby_nativebridge_NativeGoSession_refreshSubscription(
+	env *C.JNIEnv, _ C.jclass, session C.jstring, sequence C.jlong, digest C.jstring,
+) C.jstring {
+	return jniResult(env, mobileSessions.RefreshSubscription(jniString(env, session), int64(sequence), jniString(env, digest)))
+}
+
+//export Java_com_dobby_nativebridge_NativeGoSession_beginSubscriptionOperation
+func Java_com_dobby_nativebridge_NativeGoSession_beginSubscriptionOperation(
+	env *C.JNIEnv, _ C.jclass, session C.jstring, operation C.jlong,
+) C.jboolean {
+	if mobileSessions.BeginSubscriptionOperation(jniString(env, session), int64(operation)) {
+		return C.JNI_TRUE
+	}
+	return C.JNI_FALSE
+}
+
+//export Java_com_dobby_nativebridge_NativeGoSession_endSubscriptionOperation
+func Java_com_dobby_nativebridge_NativeGoSession_endSubscriptionOperation(
+	env *C.JNIEnv, _ C.jclass, session C.jstring, operation C.jlong,
+) {
+	mobileSessions.EndSubscriptionOperation(jniString(env, session), int64(operation))
+}
+
+//export Java_com_dobby_nativebridge_NativeGoSession_configureSubscriptionForOperation
+func Java_com_dobby_nativebridge_NativeGoSession_configureSubscriptionForOperation(
+	env *C.JNIEnv, _ C.jclass, session C.jstring, sequence C.jlong, operation C.jlong, raw C.jbyteArray,
+) C.jstring {
+	return jniResult(env, mobileSessions.ConfigureSubscriptionForOperation(
+		jniString(env, session), int64(sequence), int64(operation), jniBytes(env, raw),
+	))
+}
+
+//export Java_com_dobby_nativebridge_NativeGoSession_refreshSubscriptionForOperation
+func Java_com_dobby_nativebridge_NativeGoSession_refreshSubscriptionForOperation(
+	env *C.JNIEnv, _ C.jclass, session C.jstring, sequence C.jlong, operation C.jlong, digest C.jstring,
+) C.jstring {
+	return jniResult(env, mobileSessions.RefreshSubscriptionForOperation(
+		jniString(env, session), int64(sequence), int64(operation), jniString(env, digest),
+	))
+}
+
 //export Java_com_dobby_nativebridge_NativeGoSession_configureSavedSource
 func Java_com_dobby_nativebridge_NativeGoSession_configureSavedSource(env *C.JNIEnv, _ C.jclass, session C.jstring, sequence C.jlong, raw C.jbyteArray) C.jstring {
 	return jniResult(env, mobileSessions.ConfigureSavedSource(jniString(env, session), int64(sequence), jniBytes(env, raw)))

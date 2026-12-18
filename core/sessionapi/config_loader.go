@@ -58,8 +58,14 @@ type ConfigLoader interface {
 // Files are read by the CLI and passed as inline bytes; GUI/mobile shells pass
 // the user-entered URL without fetching it themselves.
 type DefaultConfigLoader struct {
-	Version string
-	Client  *http.Client
+	Version         string
+	Client          *http.Client
+	freshConnection bool
+}
+
+func (l DefaultConfigLoader) forRefresh() ConfigLoader {
+	l.freshConnection = true
+	return l
 }
 
 func (l DefaultConfigLoader) Load(ctx context.Context, source []byte) (LoadedConfig, error) {
@@ -102,6 +108,16 @@ func (l DefaultConfigLoader) loadURL(ctx context.Context, source string) (Loaded
 	if transport == nil {
 		transport = http.DefaultTransport
 	}
+	if l.freshConnection {
+		// The old pool may still own a connection via another VPN. Leave it
+		// alone and use a private pool for this request and its redirects.
+		if pooled, ok := transport.(*http.Transport); ok {
+			fresh := pooled.Clone()
+			defer fresh.CloseIdleConnections()
+			transport = fresh
+		}
+		request.Header.Set("Cache-Control", "no-cache")
+	}
 	client.Transport = &configTraceTransport{base: transport, trace: trace}
 	sameOrigin := true
 	setConfigRedirectPolicy(client, request, trace, &sameOrigin)
@@ -119,20 +135,7 @@ func (l DefaultConfigLoader) loadURL(ctx context.Context, source string) (Loaded
 		return LoadedConfig{}, failureWithCause(FailureInvalidArgument, "configuration URL could not be fetched", err)
 	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		drainedBytes, drainErr := io.Copy(io.Discard, io.LimitReader(response.Body, maxConfigBytes+1))
-		if drainedBytes > maxConfigBytes {
-			drainErr = errors.Join(
-				drainErr,
-				fmt.Errorf("configuration error response exceeded the %d-byte drain limit", maxConfigBytes),
-			)
-		}
-		closeErr := response.Body.Close()
-		trace.record("body completed", map[string]any{"bytes_received": drainedBytes, "read_error": errorText(drainErr), "close_error": errorText(closeErr), configLogContextError: errorText(requestCtx.Err()), "error_response": true})
-		return LoadedConfig{}, failureWithCause(
-			FailureInvalidArgument,
-			"configuration URL returned a non-success response",
-			errors.Join(fmt.Errorf("configuration URL returned HTTP %d", response.StatusCode), drainErr, closeErr),
-		)
+		return LoadedConfig{}, rejectConfigHTTPResponse(requestCtx, response, trace)
 	}
 	body, readErr := io.ReadAll(io.LimitReader(response.Body, maxConfigBytes+1))
 	closeErr := response.Body.Close()
@@ -154,6 +157,23 @@ func (l DefaultConfigLoader) loadURL(ctx context.Context, source string) (Loaded
 		return LoadedConfig{}, failureWithCause(FailureInvalidArgument, "configuration URL response could not be closed", closeErr)
 	}
 	return LoadedConfig{Raw: body, Kind: ConfigSourceURL, SourceURL: source}, nil
+}
+
+func rejectConfigHTTPResponse(requestCtx context.Context, response *http.Response, trace *configFetchTrace) error {
+	drainedBytes, drainErr := io.Copy(io.Discard, io.LimitReader(response.Body, maxConfigBytes+1))
+	if drainedBytes > maxConfigBytes {
+		drainErr = errors.Join(
+			drainErr,
+			fmt.Errorf("configuration error response exceeded the %d-byte drain limit", maxConfigBytes),
+		)
+	}
+	closeErr := response.Body.Close()
+	trace.record("body completed", map[string]any{"bytes_received": drainedBytes, "read_error": errorText(drainErr), "close_error": errorText(closeErr), configLogContextError: errorText(requestCtx.Err()), "error_response": true})
+	return failureWithCause(
+		FailureInvalidArgument,
+		"configuration URL returned a non-success response",
+		errors.Join(fmt.Errorf("configuration URL returned HTTP %d", response.StatusCode), drainErr, closeErr),
+	)
 }
 
 func setConfigRedirectPolicy(client *http.Client, request *http.Request, trace *configFetchTrace, sameOrigin *bool) {

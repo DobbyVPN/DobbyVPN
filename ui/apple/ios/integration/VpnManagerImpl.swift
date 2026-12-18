@@ -159,7 +159,8 @@ public final class VpnManagerImpl: NSObject {
     /// waiting for preferences, then revalidates before disabling and acknowledging.
     /// `setUpVPN` marks a Snapshot the user started (Continue or Allow VPN):
     /// only it may create the VPN profile and show the iOS permission prompt.
-    public func sendProviderMessage(_ messageData: Data, setUpVPN: Bool = false) -> Data {
+    public func sendProviderMessage(_ messageData: Data, setUpVPN: Bool = false,
+                                    runningProviderOnly: Bool = false) -> Data {
         guard !messageData.isEmpty else {
             logs.writeLog(level: "ERROR", log: "[provider-message] rejected empty command")
             return Self.transportFailure("INTERNAL", message: "provider command is empty")
@@ -167,14 +168,23 @@ public final class VpnManagerImpl: NSObject {
         let command = try? IOSProviderCommand.decode(messageData)
         let commandMethod = command?.method
         if commandMethod == "FlushDiagnostics" {
-            return flushProviderDiagnostics(messageData)
+            return sendToRunningProvider(messageData, timeout: min(1, native.messageTimeout),
+                                         inactiveMessage: "No running VPN provider to flush.")
+        }
+        if commandMethod == IOSProviderCommand.cancelSubscriptionConfigure {
+            return sendToRunningProvider(messageData, timeout: min(1, native.messageTimeout),
+                                         inactiveMessage: "No running VPN provider to cancel the subscription request.")
+        }
+        if runningProviderOnly {
+            return sendToRunningProvider(messageData, timeout: native.messageTimeout,
+                                         inactiveMessage: "The VPN service is unavailable. Try again.")
         }
         let identity = command?.diagnosticIdentity ?? "request_id=unavailable method=unavailable"
         let started = monotonicNow()
         let trace = diagnosticSampler.shouldTrace(method: commandMethod ?? "")
         var stage = "begin"
-        if trace { logs.writeLog(log: "[provider-message] begin \(identity)") }
-        defer { if trace { logs.writeLog(log: "[provider-message] end \(identity) stage=\(stage) elapsed=\(monotonicNow() - started)") } }
+        traceMessage(trace, "[provider-message] begin \(identity)")
+        defer { traceMessage(trace, "[provider-message] end \(identity) stage=\(stage) elapsed=\(monotonicNow() - started)") }
         let userSetup = setUpVPN && commandMethod == "Snapshot"
         let useSnapshotReadinessCooldown = commandMethod == "Snapshot" && !Thread.isMainThread && !userSetup
         if useSnapshotReadinessCooldown, native.networkAvailable() != false,
@@ -191,61 +201,21 @@ public final class VpnManagerImpl: NSObject {
         var stopPreferencesHandled = false
         defer { if let revision = stopRevision, !stopPreferencesHandled { disableUnconfirmedStop(revision) } }
         stage = "readiness"
-        if trace { logs.writeLog(log: "[provider-message] readiness begin \(identity)") }
+        traceMessage(trace, "[provider-message] readiness begin \(identity)")
         logCachedReadinessFailures()
         // Readiness never repairs defaults for Stop or passive Snapshot; native restart cleanup is independent.
         let access: VPNPreferenceAccess = userSetup ? .setUp : commandMethod == "Snapshot" || commandMethod == "Stop" ? .loadOnly : passiveAccess()
         let trigger = userSetup ? "user_setup" : commandMethod ?? "unknown"
-        let readinessFailure: String
-        switch ensureProviderReady(until: deadline, identity: identity, commandMethod: commandMethod, trace: trace,
+        let readiness = ensureProviderReady(until: deadline, identity: identity, commandMethod: commandMethod, trace: trace,
                                    trigger: trigger, access: access, passiveSnapshot: commandMethod == "Snapshot" && !userSetup,
-                                   stage: &stage) {
-        case .ready:
-            condition.lock()
-            setupFailure = nil
-            reportedNotSetUp = false
-            condition.unlock()
-            readinessFailure = ""
-        case .offline:
-            return transportFailureResponse(for: messageData, code: "NO_NETWORK",
-                                            message: "No network — showing saved profiles")
-        case let .notSetUp(reason):
-            condition.lock()
-            let failure = setupFailure
-            let firstReport = !reportedNotSetUp
-            reportedNotSetUp = true
-            condition.unlock()
-            if firstReport {
-                logs.writeLog(log: "[provider-message] VPN not set up \(identity) access=\(access) reason=\(reason) " +
-                              "setup_failure_pending=\(failure != nil)")
-            }
-            if let failure {
-                return transportFailureResponse(for: messageData, code: IOSVPNSetupCode.setupFailed, message: failure)
-            }
-            return transportFailureResponse(for: messageData, code: IOSVPNSetupCode.notSetUp,
-                                            message: "DobbyVPN is not set up on this device yet.")
-        case let .setupFailed(detail):
-            condition.lock()
-            setupFailure = detail
-            condition.unlock()
-            return transportFailureResponse(for: messageData, code: IOSVPNSetupCode.setupFailed, message: detail)
-        case let .failed(message):
-            readinessFailure = message
+                                   stage: &stage)
+        if let rejection = providerReadinessRejection(
+            readiness, for: messageData, access: access, recordsCooldown: commandMethod != nil && !Thread.isMainThread,
+            diagnostic: (identity, stage, started)
+        ) {
+            return rejection
         }
-        if !readinessFailure.isEmpty {
-            logs.writeLog(level: "ERROR", log: "[provider-message] readiness failed \(identity) stage=\(stage) elapsed=\(monotonicNow() - started): \(readinessFailure)")
-            if commandMethod != nil && !Thread.isMainThread {
-                condition.lock()
-                snapshotReadinessFailureCooldown.recordFailure(readinessFailure, at: monotonicNow())
-                condition.unlock()
-            }
-            return transportFailureResponse(
-                for: messageData,
-                code: "PLATFORM_FAILED",
-                message: readinessFailure
-            )
-        }
-        if trace { logs.writeLog(log: "[provider-message] readiness end \(identity) elapsed=\(monotonicNow() - started)") }
+        traceMessage(trace, "[provider-message] readiness end \(identity) elapsed=\(monotonicNow() - started)")
         guard let timeout = remaining(until: deadline) else {
             logs.writeLog(level: "ERROR", log: "[provider-message] deadline expired \(identity) stage=\(stage) elapsed=\(monotonicNow() - started)")
             return transportFailureResponse(
@@ -257,7 +227,7 @@ public final class VpnManagerImpl: NSObject {
         do {
             return try performProviderMessage(commandData: messageData, send: {
                 stage = "send"
-                if trace { logs.writeLog(log: "[provider-message] send begin \(identity)") }
+                traceMessage(trace, "[provider-message] send begin \(identity)")
                 let response: Data
                 let onDemandFailure: String?
                 if let command, let cleanup = try cleanupCommand.get(), let stopRevision {
@@ -283,7 +253,7 @@ public final class VpnManagerImpl: NSObject {
                     response = try sendOnce(messageData, timeout: timeout)
                     onDemandFailure = nil
                 }
-                if trace { logs.writeLog(log: "[provider-message] send end \(identity) elapsed=\(monotonicNow() - started)") }
+                traceMessage(trace, "[provider-message] send end \(identity) elapsed=\(monotonicNow() - started)")
                 if let onDemandFailure {
                     return transportFailureResponse(for: messageData, code: "PLATFORM_FAILED", message: onDemandFailure)
                 }
@@ -297,14 +267,22 @@ public final class VpnManagerImpl: NSObject {
         }
     }
 
-    private func flushProviderDiagnostics(_ messageData: Data) -> Data {
-        guard let manager = boundManager(),
-              [.connected, .reasserting].contains(native.status(manager)) else {
+    public var subscriptionRefreshProviderReady: Bool {
+        runningProvider() != nil
+    }
+
+    private func runningProvider() -> NETunnelProviderManager? {
+        guard let manager = boundManager(), [.connected, .reasserting].contains(native.status(manager)) else { return nil }
+        return manager
+    }
+
+    private func sendToRunningProvider(_ messageData: Data, timeout: TimeInterval, inactiveMessage: String) -> Data {
+        guard let manager = runningProvider() else {
             return transportFailureResponse(for: messageData, code: "PROVIDER_INACTIVE",
-                                            message: "No running VPN provider to flush.")
+                                            message: inactiveMessage)
         }
         do {
-            return try sendOnce(messageData, timeout: min(1, native.messageTimeout), using: manager)
+            return try sendOnce(messageData, timeout: timeout, using: manager)
         } catch {
             return transportFailureResponse(for: messageData, code: "PLATFORM_FAILED",
                                             message: diagnosticErrorDescription(error))
@@ -629,6 +607,59 @@ private extension VpnManagerImpl {
         condition.unlock()
         if repeats > 0 {
             logs.writeLog(log: "[provider-message] cached readiness failure repeats=\(repeats)")
+        }
+    }
+}
+
+private extension VpnManagerImpl {
+    func traceMessage(_ enabled: Bool, _ message: @autoclosure () -> String) {
+        if enabled { logs.writeLog(log: message()) }
+    }
+
+    func providerReadinessRejection(
+        _ readiness: ProviderReadiness, for messageData: Data, access: VPNPreferenceAccess, recordsCooldown: Bool,
+        diagnostic: (identity: String, stage: String, started: TimeInterval)
+    ) -> Data? {
+        switch readiness {
+        case .ready:
+            condition.lock()
+            setupFailure = nil
+            reportedNotSetUp = false
+            condition.unlock()
+            return nil
+        case .offline:
+            return transportFailureResponse(for: messageData, code: "NO_NETWORK",
+                                            message: "No network — showing saved profiles")
+        case let .notSetUp(reason):
+            condition.lock()
+            let failure = setupFailure
+            let firstReport = !reportedNotSetUp
+            reportedNotSetUp = true
+            condition.unlock()
+            if firstReport {
+                logs.writeLog(log: "[provider-message] VPN not set up \(diagnostic.identity) access=\(access) " +
+                              "reason=\(reason) setup_failure_pending=\(failure != nil)")
+            }
+            if let failure {
+                return transportFailureResponse(for: messageData, code: IOSVPNSetupCode.setupFailed, message: failure)
+            }
+            return transportFailureResponse(for: messageData, code: IOSVPNSetupCode.notSetUp,
+                                            message: "DobbyVPN is not set up on this device yet.")
+        case let .setupFailed(detail):
+            condition.lock()
+            setupFailure = detail
+            condition.unlock()
+            return transportFailureResponse(for: messageData, code: IOSVPNSetupCode.setupFailed, message: detail)
+        case let .failed(message):
+            guard !message.isEmpty else { return nil }
+            logs.writeLog(level: "ERROR", log: "[provider-message] readiness failed \(diagnostic.identity) " +
+                          "stage=\(diagnostic.stage) elapsed=\(monotonicNow() - diagnostic.started): \(message)")
+            if recordsCooldown {
+                condition.lock()
+                snapshotReadinessFailureCooldown.recordFailure(message, at: monotonicNow())
+                condition.unlock()
+            }
+            return transportFailureResponse(for: messageData, code: "PLATFORM_FAILED", message: message)
         }
     }
 }

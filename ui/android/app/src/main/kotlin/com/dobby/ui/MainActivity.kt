@@ -47,6 +47,7 @@ import com.dobby.presentation.PermissionTargetFence
 import com.dobby.presentation.SubscriptionLoadCoordinator
 import com.dobby.presentation.CallbackLifetime
 import com.dobby.presentation.SelectionAdmission
+import com.dobby.presentation.SubscriptionRefresh
 import com.dobby.presentation.SubscriptionRequest
 import com.dobby.presentation.UiOperationDiagnostics
 import com.dobby.presentation.forgetClearedDismissals
@@ -66,6 +67,7 @@ private const val SOURCE_DIRTY = "dirty"
 private const val SOURCE_LOAD_ERROR = "load_error"
 private const val SOURCE_LOAD_ERROR_INLINE = "load_error_inline"
 private const val SOURCE_LOAD_PENDING = "load_pending"
+private const val SOURCE_MANUAL_SNAPSHOT = "manual_snapshot"
 
 internal data class FrozenLogViewState(
     val entries: List<LogEntry>,
@@ -301,6 +303,7 @@ class MainActivity : ComponentActivity() {
                     savedInstanceState?.getBundle(LOG_VIEW_STATE),
                     savedInstanceState?.getBundle(SOURCE_EDITOR_STATE),
                     retainedLogViewModel,
+                    ViewModelProvider(this)[RetainedSubscriptionRefresh::class.java],
                     savedInstanceState?.getStringArrayList(DISMISSED_ERRORS).orEmpty().toSet(),
                     restoredConsent = savedInstanceState?.getBundle(PENDING_CONSENT)?.toPendingConsent(),
                     backendAvailable = backendFailure == null,
@@ -743,6 +746,10 @@ internal data class ScreenState(
     val source: String = "",
     val sourceDirty: Boolean = false,
     val loading: Boolean = false,
+    val refreshingSubscription: Boolean = false,
+    val subscriptionReadBackPending: Boolean = false,
+    val subscriptionNotice: SubscriptionRefresh.Notice? = null,
+    val confirmedManualRejection: SubscriptionRefresh.Owner? = null,
     val loadError: String = "",
     val loadErrorInline: Boolean = false,
     val canPaste: Boolean = false,
@@ -760,7 +767,7 @@ internal data class ScreenState(
     // An import link waits here until the user confirms that it may replace the saved subscription.
     val pendingImport: String? = null,
 ) {
-    val sourceBlocksInventory get() = loading || (sourceDirty && loadError.isEmpty())
+    val sourceBlocksInventory get() = loading || (sourceDirty && loadError.isEmpty() && confirmedManualRejection == null)
     val logUpload get() = LogUploadPresentation(session.logsUploadAvailable, uploadingLogs)
 }
 
@@ -769,6 +776,7 @@ internal class SessionController(
     private var restoredLogViewState: Bundle? = null,
     restoredSourceEditorState: Bundle? = null,
     private val retainedLogViewModel: RetainedLogViewModel,
+    private val retainedSubscription: RetainedSubscriptionRefresh,
     restoredDismissedErrors: Set<String> = emptySet(),
     backendAvailable: Boolean = true,
     backendUnavailableMessage: String = "",
@@ -848,6 +856,7 @@ internal class SessionController(
         },
         sessionReady = { !backendAvailable || latest.sessionId.isNotEmpty() },
         start = ::startSourceLoad,
+        acceptedSourceNeedsReadBack = { retainedSubscription.acceptedSourceNeedsReadBack },
         invalid = {
             AppInUse.claim {
                 state = state.copy(loadError = "Paste an HTTPS subscription URL with a host", loadErrorInline = true)
@@ -856,6 +865,20 @@ internal class SessionController(
     )
     private var restoredLoad = ""
     private var acceptedSequence = 0L
+    private var localManualRequest: SubscriptionRequest? = null
+    private var renderedManual: SubscriptionRefresh.Retained.Attempt? = null
+    private var renderedManualNotice: SubscriptionRefresh.Notice? = null
+    private val manualObserver = Runnable {
+        if (renderedManual?.let(retainedSubscription.delivery::successNoticeExpired) == true &&
+            state.subscriptionNotice?.success() == true
+        ) {
+            state = state.copy(subscriptionNotice = null)
+        }
+        applyManualCompletion()
+    }
+    private var manualSnapshotSource = restoredSourceEditorState
+        ?.takeIf { it.getBoolean(SOURCE_MANUAL_SNAPSHOT) }
+        ?.getString(SOURCE_TEXT)?.trim()
     private var restoredPendingSource = restoredSourceEditorState
         ?.takeIf { it.getBoolean(SOURCE_LOAD_PENDING) && it.getString(SOURCE_LOAD_ERROR).isNullOrEmpty() }
         ?.getString(SOURCE_TEXT)
@@ -874,6 +897,11 @@ internal class SessionController(
 
 
     init {
+        if (retainedSubscription.delivery.inFlight()) {
+            state = state.copy(loading = true, refreshingSubscription = true)
+        }
+        state = state.copy(subscriptionReadBackPending = retainedSubscription.delivery.awaitingReadBack() != null)
+        retainedSubscription.delivery.attach(manualObserver)
         AppInUse.register(this, ::inUse)
         LogUploader.cleanupStartup(activity.applicationContext)
         clipboard.addPrimaryClipChangedListener(clipboardListener)
@@ -900,6 +928,8 @@ internal class SessionController(
     }
 
     fun sourceChanged(value: String, trigger: LoadTrigger = LoadTrigger.TYPED) {
+        val manualInFlight = sourceLoads.manualInFlight || retainedSubscription.delivery.inFlight()
+        if (trigger == LoadTrigger.TYPED && manualInFlight && value.trim() == state.source.trim()) return
         if (trigger == LoadTrigger.SAVED_SOURCE) {
             // A passive refresh does not edit the draft. A recreated Activity
             // can read it again from Go instead of saving it as an import.
@@ -908,6 +938,15 @@ internal class SessionController(
             return
         }
         selectionAdmission.invalidate()
+        retainedSubscription.invalidateSource()
+        state = state.copy(
+            subscriptionNotice = null,
+            confirmedManualRejection = null,
+            subscriptionReadBackPending = false,
+            refreshingSubscription = localManualRequest != null,
+            loading = state.loading && (!state.refreshingSubscription || localManualRequest != null),
+        )
+        manualSnapshotSource = null
         cancelPreparation()
         restoredPendingSource = null
         if (trigger != LoadTrigger.RESTORE && trigger != LoadTrigger.TYPED) {
@@ -934,7 +973,101 @@ internal class SessionController(
         AppInUse.claim { state = state.copy(source = value, sourceDirty = true, loadError = "", loadErrorInline = false) }
     }
 
+    val canRefreshSubscription: Boolean get() = backendAvailable && !state.loading && !state.busy &&
+        !state.waitingForVpnPermission && permissionTarget == null && consentRecovery.pending == null &&
+        state.pendingImport == null && !state.subscriptionReadBackPending &&
+        state.session.sequence >= acceptedSequence &&
+        state.session.refreshOwner().ready() && isHttpsSubscription(state.source.trim())
+
+    fun refreshSubscription() {
+        if (closed || !visible || !canRefreshSubscription || sourceLoads.inFlight) return
+        val source = state.source.trim()
+        // The displayed inventory can intentionally lag the backend while the editor is dirty.
+        val owner = latest.refreshOwner()
+        if (!owner.ready() || (!state.sourceDirty && state.session.refreshOwner() != owner)) return
+        restoredPendingSource = null
+        selectionAdmission.sourceChanged { sourceLoads.refresh(source) }
+    }
+
+    fun dismissSubscriptionNotice() {
+        retainedSubscription.delivery.dismissNotice()
+        state = state.copy(subscriptionNotice = null)
+    }
+
+    private fun startManualRefresh(request: SubscriptionRequest) {
+        val owner = latest.refreshOwner()
+        if (!retainedSubscription.start(activity.applicationContext, owner, request.source)) {
+            sourceLoads.complete(request, succeeded = false) {}
+            return
+        }
+        localManualRequest = request
+        manualSnapshotSource = request.source.takeIf { state.sourceDirty }
+        AppInUse.claim {
+            state = state.copy(
+                loading = true, refreshingSubscription = true, loadError = "", subscriptionNotice = null,
+                confirmedManualRejection = null,
+            )
+        }
+    }
+
+    private fun applyManualCompletion(
+        freshSnapshot: Boolean = false,
+        clearedNotice: SubscriptionRefresh.Notice? = null,
+    ) {
+        val result = retainedSubscription.delivery.completion() ?: return
+        if (closed) return
+        state = state.copy(subscriptionReadBackPending = retainedSubscription.delivery.awaitingReadBack() != null)
+        val request = localManualRequest
+        if (request == null && (latest.sessionId.isEmpty() || sourceLoads.inFlight)) return
+        val observed = result.snapshot()
+        val editor = state.source.trim()
+        val live = latest.refreshOwner()
+        val observedOwner = observed?.refreshOwner()
+        val rejected = result.confirmedRejectedOwner(editor, live, observedOwner, state.session.refreshOwner())
+        val notice = result.noticeFor(editor, live, observedOwner, freshSnapshot)?.takeIf { state.pendingImport == null }
+        val duplicate = notice == renderedManualNotice && notice != clearedNotice
+        if (renderedManual === result.attempt() &&
+            (notice == null || duplicate || renderedManualNotice?.success() == true)) return
+        renderedManual = result.attempt()
+        renderedManualNotice = notice
+        localManualRequest = null
+        val confirmed = observed ?: latest.takeIf { notice?.success() == true }
+        val accepted = confirmed?.takeIf { notice != null && it.configured && it.sourceUrl == result.attempt().source }
+        val render: (Boolean) -> Unit = { current ->
+            AppInUse.claim {
+                val finished = state.copy(
+                    loading = false, refreshingSubscription = false,
+                    confirmedManualRejection = rejected?.takeIf { current },
+                )
+                val displayedNotice = notice?.takeIf {
+                    current && (!it.success() || retainedSubscription.presentSuccess(result.attempt()))
+                }
+                state = when {
+                    !current || notice == null -> finished
+                    accepted != null -> {
+                        manualSnapshotSource = null
+                        retainedSubscription.acceptedSourceObserved()
+                        latest = accepted
+                        acceptedSequence = maxOf(acceptedSequence, accepted.sequence)
+                        finished.copy(
+                            session = accepted, source = accepted.sourceUrl, sourceDirty = false,
+                            subscriptionNotice = displayedNotice,
+                        )
+                    }
+                    else -> finished.copy(subscriptionNotice = displayedNotice)
+                }
+            }
+        }
+        if (request != null) {
+            sourceLoads.complete(request, succeeded = accepted != null && notice?.success() == true, completed = render)
+            if (observed == null || notice == null) worker.execute { refreshSnapshot() }
+        } else {
+            render(true)
+        }
+    }
+
     private fun startSourceLoad(request: SubscriptionRequest) {
+        if (request.manual) return startManualRefresh(request)
         if (!backendAvailable) {
             sourceLoads.complete(request) { current ->
                 if (current) AppInUse.claim {
@@ -958,6 +1091,9 @@ internal class SessionController(
                 targetSessionId = current.sessionId
                 val savedSource = request.trigger == LoadTrigger.SAVED_SOURCE
                 if (savedSource && (current.serviceRestorePending || current.configured)) return@runCatching null
+                request.confirmedSequence(current.configured, current.sourceUrl, current.sequence)?.let {
+                    return@runCatching it
+                }
                 val raw = request.source.toByteArray(Charsets.UTF_8)
                 val response = if (savedSource) {
                     NativeGoSession.configureSavedSource(current.sessionId, current.sequence, raw)
@@ -1013,7 +1149,10 @@ internal class SessionController(
             AppInUse.claim {
                 state = state.copy(loading = false)
                 if (current && deferred && targetCurrent) restoredLoad = ""
-                if (current && targetCurrent && sequence != null) acceptedSequence = maxOf(acceptedSequence, sequence)
+                if (current && targetCurrent && sequence != null) {
+                    acceptedSequence = maxOf(acceptedSequence, sequence)
+                    retainedSubscription.acceptedSourceObserved()
+                }
                 if (current && (!deferred || !targetCurrent)) {
                     val accepted = state.session.sourceUrl
                     val sameSource = targetCurrent && state.session.configured &&
@@ -1074,9 +1213,11 @@ internal class SessionController(
             putString(SOURCE_TEXT, state.source)
             putBoolean(SOURCE_DIRTY, true)
             putString(SOURCE_LOAD_ERROR, state.loadError)
+            putBoolean(SOURCE_MANUAL_SNAPSHOT, manualSnapshotSource == state.source.trim())
             putBoolean(SOURCE_LOAD_ERROR_INLINE, state.loadErrorInline)
             putBoolean(SOURCE_LOAD_PENDING,
-                state.loadError.isEmpty() && (restoredPendingSource != null || sourceLoads.hasWork))
+                state.loadError.isEmpty() && !sourceLoads.manualInFlight && !retainedSubscription.delivery.inFlight() &&
+                    (restoredPendingSource != null || sourceLoads.hasWork))
         }
     }
 
@@ -1546,7 +1687,7 @@ internal class SessionController(
     }
 
     private fun isHttpsSubscription(value: String) =
-        runCatching { java.net.URI(value) }.getOrNull().let { it?.scheme?.lowercase() == "https" && !it.host.isNullOrEmpty() }
+        SubscriptionRefresh.validSource(value)
 
     fun importLink(value: String) {
         try {
@@ -1727,6 +1868,7 @@ internal class SessionController(
     }
 
     fun close() {
+        retainedSubscription.delivery.detach(manualObserver)
         AppInUse.unregister(this)
         selectionAdmission.close {
             lifetime.close()
@@ -1751,47 +1893,21 @@ internal class SessionController(
             return
         }
         try {
+            val manualRead = retainedSubscription.delivery.awaitingReadBack()
+            var reattached = false
             var envelope = NativeGoSession.snapshot(sessionId)
             var response = JSONObject(envelope)
             val failureCode = response.optJSONObject("error")?.optString("code").orEmpty()
             if (!response.optBoolean("ok") && sessionId.isNotEmpty() && failureCode == "NOT_FOUND") {
+                reattached = true
                 envelope = NativeGoSession.snapshot("")
                 response = JSONObject(envelope)
             }
             requireOK(response)
             val current = decodeSessionSnapshot(response, envelope)
-            post {
-                if (current.sessionId == state.session.sessionId && current.sequence < maxOf(state.session.sequence, acceptedSequence)) return@post
-                latest = current
-                if (current.sessionId != state.session.sessionId) acceptedSequence = 0
-                sourceLoads.snapshotObserved()
-                state = state.copy(
-                    session = current,
-                    source = if (state.sourceDirty || current.sourceUrl.isEmpty()) state.source else current.sourceUrl,
-                    error = when {
-                        current.sourceError.isNotEmpty() -> current.sourceError
-                        state.sourceErrorSessionId != null && state.sourceErrorSessionId != current.sessionId -> ""
-                        else -> state.error
-                    },
-                    sourceErrorSessionId = when {
-                        current.sourceError.isNotEmpty() -> current.sessionId
-                        state.sourceErrorSessionId == current.sessionId -> state.sourceErrorSessionId
-                        else -> null
-                    },
-                    busy = if (clearBusy) false else state.busy,
-                )
-                restoredPendingSource?.takeIf { current.sessionId.isNotEmpty() }?.let { source ->
-                    restoredPendingSource = null
-                    importSubscription(source, LoadTrigger.RESTORE)
-                }
-                val restoreKey = current.sessionId + "|" + state.source
-                if (!current.serviceRestorePending && !current.configured && !state.sourceDirty &&
-                    state.source.isNotEmpty() && restoredLoad != restoreKey) {
-                    restoredLoad = restoreKey
-                    sourceChanged(state.source, LoadTrigger.SAVED_SOURCE)
-                }
-                sourceLoads.sessionBecameReady()
-            }
+            // Command policy consumes only the backend snapshot. The UI projection
+            // below preserves inventory while a source edit is still pending.
+            post { applyObservedSnapshot(current, reattached, clearBusy, manualRead) }
         } catch (failure: LinkageError) {
             handleNativeLinkageFailure(failure)
         } catch (failure: Exception) {
@@ -1799,6 +1915,83 @@ internal class SessionController(
             NativeVpnBridge.recordDiagnostic(activity, "ui.snapshot_failed", message, failure)
             post { latest = SessionData(); state = state.copy(session = SessionData(), busy = false, error = message, sourceErrorSessionId = null) }
         }
+    }
+
+    internal fun applyObservedSnapshot(
+        current: SessionData,
+        reattached: Boolean = false,
+        clearBusy: Boolean = false,
+        manualRead: SubscriptionRefresh.Retained.Attempt? = retainedSubscription.delivery.awaitingReadBack(),
+    ) {
+        if (current.sessionId == state.session.sessionId && current.sequence < maxOf(state.session.sequence, acceptedSequence)) return
+        latest = current
+        if (current.sessionId != state.session.sessionId) acceptedSequence = 0
+        sourceLoads.snapshotObserved()
+        val reconciledManual = !sourceLoads.inFlight && SubscriptionRefresh.confirmsEditorSource(
+            manualSnapshotSource, state.source.trim(), current.refreshOwner(),
+        )
+        if (reconciledManual) {
+            manualSnapshotSource = null
+            retainedSubscription.acceptedSourceObserved()
+            acceptedSequence = current.sequence
+        }
+        val sourceDirty = state.sourceDirty && !reconciledManual
+        val displayedSession = if (sourceDirty && current.sessionId == state.session.sessionId) {
+            current.copy(
+                configured = state.session.configured,
+                sourceUrl = state.session.sourceUrl,
+                offlineAcceptedAt = state.session.offlineAcceptedAt,
+                digest = state.session.digest,
+                profiles = state.session.profiles,
+            )
+        } else {
+            current
+        }
+        val pendingRead = retainedSubscription.delivery.awaitingReadBack()
+        retainedSubscription.delivery.readBack(manualRead, current.refreshOwner())
+        val previousNotice = state.subscriptionNotice
+        state = state.copy(
+            session = displayedSession,
+            confirmedManualRejection = state.confirmedManualRejection?.takeIf {
+                it.stillAcceptedBy(current.refreshOwner())
+            },
+            subscriptionReadBackPending = retainedSubscription.delivery.awaitingReadBack() != null,
+            subscriptionNotice = state.subscriptionNotice?.takeIf {
+                current.sessionId == state.session.sessionId && current.digest == state.session.digest &&
+                    current.sourceUrl == state.session.sourceUrl && current.refreshOwner().ready()
+            },
+            source = if (sourceDirty || current.sourceUrl.isEmpty()) state.source else current.sourceUrl,
+            sourceDirty = sourceDirty,
+            error = when {
+                current.sourceError.isNotEmpty() -> current.sourceError
+                reattached || (state.session.sessionId.isNotEmpty() && current.sessionId != state.session.sessionId) ||
+                    (state.sourceErrorSessionId != null && state.sourceErrorSessionId != current.sessionId) -> ""
+                else -> state.error
+            },
+            sourceErrorSessionId = when {
+                current.sourceError.isNotEmpty() -> current.sessionId
+                !reattached && state.sourceErrorSessionId == current.sessionId -> state.sourceErrorSessionId
+                else -> null
+            },
+            busy = if (clearBusy) false else state.busy,
+        )
+        applyManualCompletion(
+            freshSnapshot = pendingRead == null || manualRead === pendingRead,
+            // A matching retained warning may still apply to the inventory
+            // that just replaced the one on which it was first shown.
+            clearedNotice = previousNotice?.takeIf { state.subscriptionNotice == null },
+        )
+        restoredPendingSource?.takeIf { current.sessionId.isNotEmpty() }?.let { source ->
+            restoredPendingSource = null
+            importSubscription(source, LoadTrigger.RESTORE)
+        }
+        val restoreKey = current.sessionId + "|" + state.source
+        if (!current.serviceRestorePending && !current.configured && !state.sourceDirty &&
+            state.source.isNotEmpty() && restoredLoad != restoreKey) {
+            restoredLoad = restoreKey
+            sourceChanged(state.source, LoadTrigger.SAVED_SOURCE)
+        }
+        sourceLoads.sessionBecameReady()
     }
 
     internal fun handleNativeLinkageFailure(failure: LinkageError, operation: String = "snapshot") {

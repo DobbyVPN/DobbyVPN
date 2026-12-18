@@ -5,7 +5,8 @@ import DobbyVPNRuntime
 import DobbyDiagnosticFiles
 #endif
 
-final class IOSSessionClient: DobbyDisconnectObserving, DobbySavedInventoryProviding, @unchecked Sendable {
+final class IOSSessionClient: DobbyDisconnectObserving, DobbySavedInventoryProviding,
+    DobbyEditedSubscriptionClient, @unchecked Sendable {
     private let shell = IOSAppCompositionRoot.sessionShell
     private let networkLock = NSLock()
     private var networkHandler: (@Sendable () -> Void)?
@@ -83,6 +84,48 @@ final class IOSSessionClient: DobbyDisconnectObserving, DobbySavedInventoryProvi
     }
 
     func call(_ method: String, parameters: [String: Any]) -> String {
+        call(method, parameters: parameters, runningProviderOnly: false)
+    }
+
+    var subscriptionRefreshProviderReady: Bool {
+        IOSAppCompositionRoot.vpnManager.subscriptionRefreshProviderReady
+    }
+
+    func callForSubscriptionRefresh(_ method: String, parameters: [String: Any]) -> String {
+        call(method, parameters: parameters, runningProviderOnly: true)
+    }
+
+    func prepareEditedSubscription(cancellation: DobbySubscriptionCancellation) -> DobbyPreparedSubscriptionRefresh {
+        var negotiation = IOSSubscriptionConfigureNegotiation()
+        let snapshot = shell.call(method: "Snapshot", parameters: ["session_id": ""], runningProviderOnly: true,
+                                  subscriptionRequestID: negotiation.requestID, observedResponse: { negotiation.observe($0) })
+        let negotiatedID = negotiation.reservedID
+        if let negotiatedID {
+            let revoke: @Sendable () -> Void = { [self] in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    _ = self.shell.call(method: IOSProviderCommand.cancelSubscriptionConfigure, parameters: [:],
+                                        runningProviderOnly: true, subscriptionRequestID: negotiatedID)
+                }
+            }
+            if !cancellation.installInterrupt(revoke) { revoke() }
+        }
+        return DobbyPreparedSubscriptionRefresh(snapshot: snapshot) { [self] parameters in
+            if cancellation.isCanceled {
+                return #"{"ok":false,"error":{"code":"CANCELED","message":"Subscription refresh was superseded."}}"#
+            }
+            return call("Configure", parameters: parameters, runningProviderOnly: true,
+                        subscriptionRequestID: negotiatedID, observedResponse: {
+                if $0.kind == .go { cancellation.removeInterrupt() }
+            })
+        }
+    }
+
+    func configureEditedSubscription(parameters: [String: Any], cancellation: DobbySubscriptionCancellation) -> String {
+        callForSubscriptionRefresh("Configure", parameters: parameters)
+    }
+
+    private func call(_ method: String, parameters: [String: Any], runningProviderOnly: Bool,
+                      subscriptionRequestID: String? = nil, observedResponse: ((IOSProviderResponse) -> Void)? = nil) -> String {
         if method == "ParseImportLink" {
             return DobbyvpnParseImportLink(parameters["link"] as? String ?? "")
         }
@@ -91,7 +134,7 @@ final class IOSSessionClient: DobbyDisconnectObserving, DobbySavedInventoryProvi
         // flush must neither mint nor record an operation identity, otherwise it
         // would replace the provider's current teardown identity.
         guard IOSProviderCommand.isLifecycleCommand(method) else {
-            let response = shell.call(method: method, parameters: parameters)
+            let response = shell.call(method: method, parameters: parameters, runningProviderOnly: runningProviderOnly)
             return response
         }
         // One user command is one attempt. The same identity crosses the
@@ -103,7 +146,9 @@ final class IOSSessionClient: DobbyDisconnectObserving, DobbySavedInventoryProvi
         let started = DiagnosticFiles.monotonicNow()
         store.writeStage(operation: operation, stage: "command", role: "ios-app", phase: "begin",
                          attemptID: attempt, fields: ["command": method])
-        let response = shell.call(method: method, parameters: parameters, attemptID: attempt)
+        let response = shell.call(method: method, parameters: parameters, attemptID: attempt,
+                                  runningProviderOnly: runningProviderOnly, subscriptionRequestID: subscriptionRequestID,
+                                  observedResponse: observedResponse)
         if method == "Start", (try? DobbyResponse.check(response)) != nil { history.acceptedStart(ticket) }
         let succeeded = (try? DobbyResponse.check(response)) != nil
         var fields: [String: Any] = ["command": method]

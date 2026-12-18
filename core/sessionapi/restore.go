@@ -143,6 +143,7 @@ func (m *Manager) restoreSystem(ctx context.Context, onlyPreviouslyEnabled, rese
 		ctx, request.cancel = context.WithCancel(ctx)
 	}
 	s.systemRestores++
+	s.cancelRefreshLocked()
 	if reservedHere {
 		m.appendLocked(s)
 	}
@@ -156,6 +157,10 @@ func (m *Manager) restoreSystem(ctx context.Context, onlyPreviouslyEnabled, rese
 		return m.runReservedAndroidRestore(ctx, request, onlyPreviouslyEnabled, true, packageUpdate)
 	}
 	return m.restoreAttempt(ctx, onlyPreviouslyEnabled, nil)
+}
+
+func (s *session) restorePendingLocked() bool {
+	return s.serviceRestorePending || s.osRestorePending()
 }
 
 func (m *Manager) configureRestoreSource(ctx context.Context, s *session, sequence, epoch uint64, saved *savedActivation) (ConfigureResult, error) {

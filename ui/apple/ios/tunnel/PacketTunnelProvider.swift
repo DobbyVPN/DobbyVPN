@@ -8,15 +8,14 @@ import SystemConfiguration
 import Network
 
 private enum GomobileProviderSessionClient {
-    static func call(method: String, operationID: String, params: Data, rawConfiguration: Data?) -> Data {
-        let response = DobbyvpnCallSessionJSON(
-            operationID,
-            method,
-            params,
-            rawConfiguration ?? Data(),
-            rawConfiguration != nil
-        )
-        return Data(response.utf8)
+    static func call(method: String, operationID: String, params: Data, rawConfiguration: Data?, pathRevision: Int64?) -> Data {
+        let bytes = rawConfiguration ?? Data()
+        let hasConfiguration = rawConfiguration != nil
+        if let pathRevision {
+            let response = DobbyvpnCallSessionJSONOnSubscriptionPath(operationID, method, params, bytes, hasConfiguration, pathRevision)
+            return Data(response.utf8)
+        }
+        return Data(DobbyvpnCallSessionJSON(operationID, method, params, bytes, hasConfiguration).utf8)
     }
 }
 
@@ -190,6 +189,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     var lastFlowPath: String?
     let physicalPathLock = NSLock()
     var physicalPath: Network.NWPath?
+    let subscriptionPath = IOSSubscriptionPathGate<ObjectIdentifier, Network.NWPath>()
+    private static let subscriptionPathTimeout: TimeInterval = 2
     var physicalRevision: UInt64 = 0
     var networkSession: String?
     var networkGeneration: Int64 = -1
@@ -542,12 +543,20 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                     return
                 }
                 if trace && command?.method == "Snapshot" { self.logResources("snapshot") }
-                completionHandler?(self.dispatchProviderCommand(messageData, trace: trace))
+                completionHandler?(self.dispatchAfterSubscriptionPath(messageData, command: command, trace: trace))
             }
         }
     }
 
-    private func dispatchProviderCommand(_ messageData: Data, trace: Bool) -> Data {
+    private func dispatchAfterSubscriptionPath(_ messageData: Data, command: IOSProviderCommand?, trace: Bool) -> Data {
+        subscriptionPath.dispatch(command, timeout: Self.subscriptionPathTimeout, send: { revision in
+            dispatchProviderCommand(messageData, trace: trace, pathRevision: revision)
+        }, pathUnavailable: {
+            VpnManagerImpl.transportFailure("PROVIDER_INACTIVE", message: "The VPN service is unavailable. Try again.")
+        })
+    }
+
+    private func dispatchProviderCommand(_ messageData: Data, trace: Bool, pathRevision: Int64?) -> Data {
         IOSProviderCommandHandler.dispatch(
             messageData, trace: trace, tunnelID: tunnelId,
             adoptAttempt: { DiagnosticsAttempt.adopt($0) },
@@ -560,8 +569,20 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             },
             loadMailbox: { self.secrets.data(for: SharedKeychainSecretStore.sessionConfigurationMailboxKey) },
             callGo: { method, operationID, params, configuration in
-                GomobileProviderSessionClient.call(method: method, operationID: operationID, params: params, rawConfiguration: configuration)
+                GomobileProviderSessionClient.call(method: method, operationID: operationID, params: params,
+                                                   rawConfiguration: configuration, pathRevision: pathRevision)
             },
+            subscription: IOSSubscriptionConfigureOperations(
+                reserve: { DobbyvpnReserveSubscriptionConfigure($0) },
+                cancel: { DobbyvpnCancelSubscriptionConfigure($0) },
+                configure: { requestID, operationID, params, configuration in
+                    guard let pathRevision else {
+                        return VpnManagerImpl.transportFailure("CONFLICT", message: "The network changed. Try again.")
+                    }
+                    return Data(DobbyvpnCallReservedSubscriptionConfigure(requestID, operationID, params,
+                                                                          configuration, pathRevision).utf8)
+                }
+            ),
             failure: { VpnManagerImpl.transportFailure($0, message: $1) },
             log: { level, message in _ = self.logs.writeLog(level: level, log: message) }
         )

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"core/log"
+	"core/sessionapi"
 	"core/sessionapi/mobilebinding"
 	"core/sessionapi/wire"
 )
@@ -109,8 +110,10 @@ func controlFailure(fields map[string]any, phase string, err error) {
 }
 
 type Handler struct {
-	Binding    *mobilebinding.Binding
-	StreamLogs StreamLogsFunc
+	Binding                      *mobilebinding.Binding
+	StreamLogs                   StreamLogsFunc
+	SubscriptionPeerConnected    func(net.Conn) bool
+	SubscriptionPeerCanHalfClose bool
 }
 
 func (h Handler) ServeConn(conn net.Conn) (resultErr error) {
@@ -165,8 +168,31 @@ func (h Handler) ServeConn(conn net.Conn) (resultErr error) {
 	if sampled {
 		log.Info(controlCategory, "desktop command accepted", fields)
 	}
+	ctx = h.fenceEditedSubscription(ctx, cancel, conn, request)
 	response := json.RawMessage(h.Binding.CallJSON(ctx, request.Method, request.Params))
 	return writeCommandResponse(conn, response, fields, sampled, started)
+}
+
+// Desktop clients use one connection per command. Watch its peer during the
+// fetch and check again at the storage boundary before replacing the record.
+func (h Handler) fenceEditedSubscription(ctx context.Context, cancel context.CancelFunc, conn net.Conn, request Request) context.Context {
+	if h.SubscriptionPeerConnected == nil || request.Method != "Configure" {
+		return ctx
+	}
+	var input struct {
+		ManualRefresh bool `json:"manual_refresh"`
+	}
+	if json.Unmarshal(request.Params, &input) != nil || !input.ManualRefresh {
+		return ctx
+	}
+	go func() {
+		var extra [1]byte
+		if _, err := conn.Read(extra[:]); err != nil &&
+			(!h.SubscriptionPeerCanHalfClose || !h.SubscriptionPeerConnected(conn)) {
+			cancel()
+		}
+	}()
+	return sessionapi.WithSubscriptionPeer(ctx, func() bool { return h.SubscriptionPeerConnected(conn) })
 }
 
 // writeCommandResponse decodes the binding's reply, records its outcome and

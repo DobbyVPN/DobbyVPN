@@ -328,3 +328,23 @@ extension DobbySessionViewModel {
                          event: "ui.logs_share", level: "INFO")
     }
 }
+
+/// An upload preparation the backend refused with a message meant for the user.
+struct DobbyUploadRefusal: LocalizedError, Sendable {
+    let code: String
+    let message: String
+    var errorDescription: String? { "\(message) (\(code))" }
+
+    var appleMessage: String {
+        // The shared refusal has no reason field. Match these two complete
+        // messages so another CONFLICT keeps its own guidance.
+        switch (code, message) {
+        case ("NOT_CONFIGURED", "The VPN service hasn't loaded the configuration yet, so logs weren't uploaded. Try again later, or export logs to share them."):
+            return "The VPN service hasn't loaded the configuration yet, so logs weren't uploaded. Try again later, or use Send over… to share them."
+        case ("CONFLICT", "Log upload isn't available for this configuration. Export logs to share them."):
+            return "Log upload isn't available for this configuration. Use Send over… to share them."
+        default:
+            return message
+        }
+    }
+}

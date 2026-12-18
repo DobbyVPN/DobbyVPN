@@ -4,6 +4,8 @@ import Foundation
 /// The Go session manager owns all connection state and configuration rules.
 public protocol DobbySessionClient: AnyObject, Sendable {
     func call(_ method: String, parameters: [String: Any]) -> String
+    var subscriptionRefreshProviderReady: Bool { get }
+    func callForSubscriptionRefresh(_ method: String, parameters: [String: Any]) -> String
     func flushDiagnostics() throws
     var diagnosticPaths: [URL] { get }
     var uiDiagnosticPath: URL { get }
@@ -12,7 +14,80 @@ public protocol DobbySessionClient: AnyObject, Sendable {
 }
 
 public extension DobbySessionClient {
+    var subscriptionRefreshProviderReady: Bool { true }
+
+    func callForSubscriptionRefresh(_ method: String, parameters: [String: Any]) -> String {
+        call(method, parameters: parameters)
+    }
+
     func flushDiagnostics() throws {}
+}
+
+public struct DobbyPreparedSubscriptionRefresh: Sendable {
+    public let snapshot: String
+    let configure: @Sendable ([String: Any]) -> String
+
+    public init(snapshot: String, configure: @escaping @Sendable ([String: Any]) -> String) {
+        self.snapshot = snapshot
+        self.configure = configure
+    }
+}
+
+public protocol DobbyEditedSubscriptionClient: DobbySessionClient {
+    func prepareEditedSubscription(cancellation: DobbySubscriptionCancellation) -> DobbyPreparedSubscriptionRefresh
+    func configureEditedSubscription(parameters: [String: Any], cancellation: DobbySubscriptionCancellation) -> String
+}
+
+public extension DobbyEditedSubscriptionClient {
+    func prepareEditedSubscription(cancellation: DobbySubscriptionCancellation) -> DobbyPreparedSubscriptionRefresh {
+        let snapshot = callForSubscriptionRefresh("Snapshot", parameters: ["session_id": ""])
+        return DobbyPreparedSubscriptionRefresh(snapshot: snapshot) { parameters in
+            self.configureEditedSubscription(parameters: parameters, cancellation: cancellation)
+        }
+    }
+}
+
+/// One editor operation can interrupt its own transport from the UI thread.
+public final class DobbySubscriptionCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var canceled = false
+    private var interrupt: (@Sendable () -> Void)?
+
+    public init() {}
+
+    public var isCanceled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return canceled
+    }
+
+    var hasInterrupt: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return interrupt != nil
+    }
+
+    public func installInterrupt(_ action: @escaping @Sendable () -> Void) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !canceled else { return false }
+        interrupt = action
+        return true
+    }
+
+    public func removeInterrupt() {
+        lock.lock()
+        defer { lock.unlock() }
+        interrupt = nil
+    }
+
+    func cancel() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !canceled else { return }
+        canceled = true
+        interrupt?()
+    }
 }
 
 /// A platform whose VPN profile is created by the app after the user's consent (iOS).
@@ -116,18 +191,24 @@ struct DobbyVPNSetupFlow: Equatable {
 func readSnapshot(
     client: DobbySessionClient,
     sessionID: String,
-    retryingVPNSetup: Bool = false
+    retryingVPNSetup: Bool = false,
+    subscriptionRefresh: Bool = false
 ) -> Result<(DobbySessionSnapshot, reattached: Bool), Error> {
+    func callSnapshot(_ id: String) -> String {
+        let parameters = ["session_id": id]
+        return subscriptionRefresh ? client.callForSubscriptionRefresh("Snapshot", parameters: parameters)
+            : client.call("Snapshot", parameters: parameters)
+    }
     let response: String
     if retryingVPNSetup, let setup = client as? DobbyVPNSetupProviding {
         response = setup.setUpVPNSnapshot()
     } else {
-        response = client.call("Snapshot", parameters: ["session_id": sessionID])
+        response = callSnapshot(sessionID)
     }
     do {
         return .success((try DobbyResponse.result(from: response, as: DobbySessionSnapshot.self), false))
     } catch DobbyClientError.command(let code, _) where code == "NOT_FOUND" && !sessionID.isEmpty {
-        let replacement = client.call("Snapshot", parameters: ["session_id": ""])
+        let replacement = callSnapshot("")
         return Result {
             (try DobbyResponse.result(from: replacement, as: DobbySessionSnapshot.self), true)
         }
@@ -210,6 +291,7 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
     public let pendingTarget: DobbySelection?
     public let canSwitch: Bool
     public let logsUploadAvailable: Bool
+    let subscriptionAttemptStatus: Bool
     /// When the service retries a FAILED connection by itself; nil when no attempt is scheduled.
     public let nextRetryAt: Date?
     /// This attempt's before/after public-address observations; nil while no
@@ -252,6 +334,7 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
         case pendingTarget = "pending_target"
         case canSwitch = "can_switch"
         case logsUploadAvailable = "logs_upload_available"
+        case subscriptionAttemptStatus = "subscription_attempt_status"
         case nextRetryAtUnixMs = "next_retry_at_unix_ms"
         case publicIP = "public_ip"
     }
@@ -299,6 +382,7 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
         let nextRetryMs = try values.decodeIfPresent(Int64.self, forKey: .nextRetryAtUnixMs) ?? 0
         nextRetryAt = nextRetryMs > 0 ? Date(timeIntervalSince1970: TimeInterval(nextRetryMs) / 1000) : nil
         publicIP = try values.decodeIfPresent(DobbyPublicIP.self, forKey: .publicIP)
+        subscriptionAttemptStatus = try values.decodeIfPresent(Bool.self, forKey: .subscriptionAttemptStatus) ?? false
     }
 
     public init(
@@ -337,6 +421,7 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
         pendingTarget = nil
         canSwitch = false
         logsUploadAvailable = false
+        subscriptionAttemptStatus = false
         self.nextRetryAt = nextRetryAt
         self.publicIP = publicIP
     }
@@ -416,6 +501,7 @@ public struct DobbyProfile: Decodable, Sendable, Identifiable {
 public struct DobbyFailure: Decodable, Sendable {
     public let code: String
     public let message: String
+    let reason: String?
 }
 
 public enum DobbyResponse {

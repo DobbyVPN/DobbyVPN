@@ -18,9 +18,32 @@ import (
 	"time"
 
 	"core/log"
+
+	"golang.org/x/sys/unix"
 )
 
 var errWrongLocalConnection = errors.New("control plane accepted a non-Unix connection")
+
+// UnixControlPeerConnected tests whether the Unix peer still accepts a reply.
+// A zero-length send keeps the existing framing intact and distinguishes
+// a full close from a client that has only finished writing its request.
+func UnixControlPeerConnected(conn net.Conn) bool {
+	socket, ok := conn.(*net.UnixConn)
+	if !ok {
+		return false
+	}
+	raw, err := socket.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var probeErr error
+	if err := raw.Control(func(fd uintptr) {
+		probeErr = unix.Sendto(int(fd), nil, unix.MSG_DONTWAIT|unix.MSG_NOSIGNAL, nil)
+	}); err != nil {
+		return false
+	}
+	return probeErr == nil || errors.Is(probeErr, unix.EAGAIN) || errors.Is(probeErr, unix.EINTR)
+}
 
 type peerUIDMismatchError struct {
 	peerUID, expectedUID int

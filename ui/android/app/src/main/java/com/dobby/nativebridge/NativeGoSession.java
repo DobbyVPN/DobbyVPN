@@ -88,6 +88,16 @@ public final class NativeGoSession {
 
     public static native String configure(String sessionId, long expectedSequence, byte[] rawConfig);
 
+    public static native String refreshSubscription(String session, long sequence, String digest);
+
+    public static native String configureSubscription(String session, long sequence, byte[] rawConfig);
+    public static native boolean beginSubscriptionOperation(String session, long operation);
+    public static native void endSubscriptionOperation(String session, long operation);
+    public static native String configureSubscriptionForOperation(String session, long sequence, long operation, byte[] rawConfig);
+    public static native String refreshSubscriptionForOperation(String session, long sequence, long operation, String digest);
+
+    public static native void subscriptionPathChanged();
+
     public static native String configureSavedSource(String sessionId, long expectedSequence, byte[] rawConfig);
 
     public static native String startSelection(String sessionId, long expectedSequence, String mode, int index, String digest, boolean replaceCurrent);

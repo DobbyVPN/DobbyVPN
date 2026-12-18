@@ -10,7 +10,7 @@ import java.io.StringReader
 private inline fun <reified T> JSONObject.field(name: String): T =
     get(name) as? T ?: throw JSONException("Invalid snapshot field: $name")
 
-private fun JSONObject.integer(name: String): Long = when (val value = get(name)) {
+internal fun JSONObject.integer(name: String): Long = when (val value = get(name)) {
     is Int -> value.toLong()
     is Long -> value
     else -> throw JSONException("Invalid snapshot integer: $name")
