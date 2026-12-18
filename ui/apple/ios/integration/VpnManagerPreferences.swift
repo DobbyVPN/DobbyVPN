@@ -41,6 +41,7 @@ extension VpnManagerImpl {
 
     struct StopOwnerProbeUnavailable: LocalizedError {
         let detail: String
+        let isTransportFailure: Bool
         var errorDescription: String? { detail }
     }
 
@@ -125,7 +126,7 @@ extension VpnManagerImpl {
         guard envelope.kind == .go, snapshot.ok, let live = snapshot.result else {
             let detail = snapshot.error?.message ?? "The provider did not confirm the Stop owner."
             if envelope.kind == .transport || snapshot.error?.code == "PLATFORM_FAILED" {
-                throw StopOwnerProbeUnavailable(detail: detail)
+                throw StopOwnerProbeUnavailable(detail: detail, isTransportFailure: envelope.kind == .transport)
             }
             throw NSError(domain: "DobbyVPN.Stop", code: 1, userInfo: [NSLocalizedDescriptionKey: detail])
         }
@@ -140,7 +141,7 @@ extension VpnManagerImpl {
         } catch let error where error is StopBindingChanged || error is StopSuperseded {
             throw error
         } catch {
-            throw StopOwnerProbeUnavailable(detail: error.localizedDescription)
+            throw StopOwnerProbeUnavailable(detail: error.localizedDescription, isTransportFailure: true)
         }
     }
 }

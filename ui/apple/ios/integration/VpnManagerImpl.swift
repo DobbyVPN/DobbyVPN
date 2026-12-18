@@ -473,6 +473,28 @@ public final class VpnManagerImpl: NSObject {
 }
 
 extension VpnManagerImpl {
+    func validateStopIntent(_ intent: UInt64?) throws {
+        guard let intent else { return }
+        guard startIntentLock.withLock({ pendingStopIntents.contains(intent) }) else { throw StopSuperseded() }
+    }
+
+    func sendStopOnce(_ data: Data, until deadline: TimeInterval, using provider: NETunnelProviderManager,
+                      intent: UInt64? = nil) throws -> Data {
+        let status = native.status(provider)
+        guard boundManager() === provider else { throw StopBindingChanged() }
+        guard [.connected, .reasserting].contains(status) else {
+            throw NSError(domain: "DobbyVPN.Stop", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Could not confirm Stop cleanup: the VPN provider changed or is not running."
+            ])
+        }
+        guard let timeout = remaining(until: deadline) else {
+            throw NSError(domain: "DobbyVPN.Stop", code: 3,
+                          userInfo: [NSLocalizedDescriptionKey: "Could not confirm Stop cleanup before the command deadline."])
+        }
+        try validateStopIntent(intent)
+        return try sendOnce(data, timeout: timeout, using: provider)
+    }
+
     private struct ReadinessRequest {
         let deadline: TimeInterval
         let identity: String
@@ -701,11 +723,6 @@ private extension VpnManagerImpl {
         }
     }
 
-    internal func validateStopIntent(_ intent: UInt64?) throws {
-        guard let intent else { return }
-        guard startIntentLock.withLock({ pendingStopIntents.contains(intent) }) else { throw StopSuperseded() }
-    }
-
     func finishStopIntent(_ intent: UInt64, suppressPassiveStart: Bool) {
         startIntentLock.withLock {
             // A newer Start owns admission. Its removal of older pending
@@ -789,6 +806,7 @@ private extension VpnManagerImpl {
                             on readyProvider: NETunnelProviderManager, until deadline: TimeInterval,
                             intent: (preferences: UInt64, start: UInt64)) throws -> (Data, String?) {
         var validatedProvider: NETunnelProviderManager?
+        var reboundAfterCleanup = false
         func reject(_ error: Error) -> (Data, Bool) {
             finishStopIntent(intent.start, suppressPassiveStart: false)
             return (stopOwnerFailure(error, for: data.original), false)
@@ -796,14 +814,15 @@ private extension VpnManagerImpl {
         return try preferences.performStop(until: deadline, preferenceRevision: intent.preferences, authorizeStop: {
             let firstIntent = validatedProvider == nil ? intent.start : nil
             var retryBinding = firstIntent != nil
-            // A binding change before the first send can be retried once. After a
-            // cleanup was accepted, ownership revalidation keeps its existing policy.
+            // Before the first delivery, recheck a changed binding once. After an
+            // accepted cleanup, only a transient owner probe on the replacement may retry.
             while true {
                 let provider: NETunnelProviderManager
                 do {
                     try self.validateStopIntent(firstIntent)
                     provider = try self.revalidatedStopProvider(validatedProvider, fallback: readyProvider,
-                                                                command: cleanup, until: deadline, intent: firstIntent)
+                                                                command: cleanup, until: deadline, intent: intent.start,
+                                                                retryTransientProbe: validatedProvider != nil)
                 } catch is StopBindingChanged where retryBinding {
                     retryBinding = false
                     continue
@@ -811,9 +830,12 @@ private extension VpnManagerImpl {
                     return reject(error)
                 }
                 do {
+                    let isDifferentProvider = validatedProvider !== provider
                     let result = try self.authorizeCleanupStop(data.cleanup, requestID: cleanup.requestID,
-                                                               until: deadline, using: provider, intent: firstIntent)
+                                                               until: deadline, using: provider,
+                                                               intent: isDifferentProvider ? intent.start : nil)
                     if result.1 {
+                        reboundAfterCleanup = validatedProvider != nil && isDifferentProvider
                         validatedProvider = provider
                     } else {
                         self.finishStopIntent(intent.start, suppressPassiveStart: false)
@@ -827,47 +849,37 @@ private extension VpnManagerImpl {
                 }
             }
         }, acknowledgeStop: {
+            let ackIntent = reboundAfterCleanup ? intent.start : nil
             let provider: NETunnelProviderManager
             do {
+                try self.validateStopIntent(ackIntent)
                 provider = try self.revalidatedStopProvider(validatedProvider, fallback: readyProvider,
-                                                            command: cleanup, until: deadline)
+                                                            command: cleanup, until: deadline, intent: ackIntent)
             } catch {
-                self.finishStopIntent(intent.start, suppressPassiveStart: false)
-                return self.stopOwnerFailure(error, for: data.original)
+                return reject(error).0
             }
             do {
-                return try self.sendStopOnce(data.original, until: deadline, using: provider)
-            } catch let error as StopBindingChanged {
-                self.finishStopIntent(intent.start, suppressPassiveStart: false)
-                return self.stopOwnerFailure(error, for: data.original)
+                return try self.sendStopOnce(data.original, until: deadline, using: provider, intent: ackIntent)
+            } catch let error where error is StopBindingChanged || error is StopSuperseded {
+                return reject(error).0
             }
         })
     }
 
     func revalidatedStopProvider(_ previous: NETunnelProviderManager?, fallback: NETunnelProviderManager,
-                                 command: IOSProviderCommand, until deadline: TimeInterval,
-                                 intent: UInt64? = nil) throws -> NETunnelProviderManager {
+                                 command: IOSProviderCommand, until deadline: TimeInterval, intent: UInt64?,
+                                 retryTransientProbe: Bool = false) throws -> NETunnelProviderManager {
         let confirmed = previous ?? fallback
         let current = boundManager() ?? confirmed
-        if current !== confirmed { try confirmStopOwner(command, until: deadline, using: current, intent: intent) }
+        if current !== confirmed {
+            do {
+                try confirmStopOwner(command, until: deadline, using: current, intent: intent)
+            } catch let unavailable as StopOwnerProbeUnavailable where retryTransientProbe && unavailable.isTransportFailure {
+                // Keep the original deadline and object. This retries only the read-only owner probe.
+                try confirmStopOwner(command, until: deadline, using: current, intent: intent)
+            }
+        }
         return current
-    }
-
-    internal func sendStopOnce(_ data: Data, until deadline: TimeInterval, using provider: NETunnelProviderManager,
-                               intent: UInt64? = nil) throws -> Data {
-        let status = native.status(provider)
-        guard boundManager() === provider else { throw StopBindingChanged() }
-        guard [.connected, .reasserting].contains(status) else {
-            throw NSError(domain: "DobbyVPN.Stop", code: 2, userInfo: [
-                NSLocalizedDescriptionKey: "Could not confirm Stop cleanup: the VPN provider changed or is not running."
-            ])
-        }
-        guard let timeout = remaining(until: deadline) else {
-            throw NSError(domain: "DobbyVPN.Stop", code: 3,
-                          userInfo: [NSLocalizedDescriptionKey: "Could not confirm Stop cleanup before the command deadline."])
-        }
-        try validateStopIntent(intent)
-        return try sendOnce(data, timeout: timeout, using: provider)
     }
 
     func authorizeCleanupStop(_ data: Data, requestID: String, until deadline: TimeInterval,
