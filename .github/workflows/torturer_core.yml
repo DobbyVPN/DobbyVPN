@@ -242,8 +242,8 @@ jobs:
           "$python" -I - <<'PYTHON'
           import os, runpy
           from pathlib import Path
-          launcher = runpy.run_path("${{ runner.temp }}/trusted-ci/.github/scripts/run_private_torturer.py")
           temporary = Path(os.environ["RUNNER_TEMP"])
+          launcher = runpy.run_path(str(temporary / "trusted-ci/.github/scripts/run_private_torturer.py"))
           launcher["collect_diagnostics"](temporary, temporary / "core-diagnostics", os.environ)
           PYTHON
       - name: Upload core diagnostics
