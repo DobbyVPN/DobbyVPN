@@ -37,7 +37,9 @@ import com.dobby.presentation.DiagnosticRedaction
 import com.dobby.presentation.LoadTrigger
 import com.dobby.presentation.PendingConsent
 import com.dobby.presentation.LogFollowState
+import com.dobby.presentation.LogHighlight
 import com.dobby.presentation.LogUploadPresentation
+import com.dobby.presentation.logHighlightForLevel
 import com.dobby.presentation.UploadAnnouncements
 import com.dobby.presentation.PermissionSnapshot
 import com.dobby.presentation.PermissionTarget
@@ -2040,6 +2042,66 @@ internal fun android.graphics.Canvas.drawScrollThumb(
     drawRoundRect(center - radius, top, center + radius, top + length, radius, radius, scrollThumbPaint)
 }
 
+internal class LogHighlightSpan(
+    val highlight: LogHighlight,
+    val label: String,
+    val color: Int,
+    content: android.widget.TextView,
+) : android.text.style.LeadingMarginSpan {
+    private val dotGap = content.paint.textSize * 0.35f
+    private val trailingGap = content.paint.textSize * 0.45f
+    private val dotRadius = content.paint.textSize * 0.22f
+    private val labelWidth: Float
+
+    init {
+        val measure = android.graphics.Paint(content.paint).apply {
+            typeface = content.typeface
+            textSize = content.textSize
+        }
+        labelWidth = measure.measureText(label)
+    }
+
+    private val marginWidth = kotlin.math.ceil(dotRadius * 2f + dotGap + labelWidth + trailingGap).toInt().coerceAtLeast(1)
+
+    override fun getLeadingMargin(first: Boolean): Int = if (first) marginWidth else 0
+
+    override fun drawLeadingMargin(
+        canvas: android.graphics.Canvas,
+        paint: android.graphics.Paint,
+        x: Int,
+        dir: Int,
+        top: Int,
+        baseline: Int,
+        bottom: Int,
+        text: CharSequence,
+        start: Int,
+        end: Int,
+        first: Boolean,
+        layout: android.text.Layout,
+    ) {
+        if (!first) return
+        val left = if (dir == android.text.Layout.DIR_RIGHT_TO_LEFT) x - marginWidth else x
+        val savedColor = paint.color
+        val savedStyle = paint.style
+        val savedTextAlign = paint.textAlign
+        val savedTypeface = paint.typeface
+        try {
+            paint.color = color
+            paint.style = android.graphics.Paint.Style.FILL
+            paint.textAlign = android.graphics.Paint.Align.LEFT
+            paint.typeface = android.graphics.Typeface.MONOSPACE
+            val centerY = baseline + (paint.fontMetrics.ascent + paint.fontMetrics.descent) / 2f
+            canvas.drawCircle(left + dotRadius, centerY, dotRadius, paint)
+            canvas.drawText(label, left + dotRadius * 2f + dotGap, baseline.toFloat(), paint)
+        } finally {
+            paint.color = savedColor
+            paint.style = savedStyle
+            paint.textAlign = savedTextAlign
+            paint.typeface = savedTypeface
+        }
+    }
+}
+
 internal class LiveLogView(context: android.content.Context) : android.widget.ScrollView(context) {
     private val content = android.widget.TextView(context).apply {
         id = R.id.logs_content
@@ -2225,9 +2287,11 @@ internal class LiveLogView(context: android.content.Context) : android.widget.Sc
         rendered = entries
         val text = android.text.SpannableStringBuilder()
         val muted = Muted.toArgb()
+        val highlightRanges = IntArray(entries.size * 2) { -1 }
         entries.forEachIndexed { index, entry ->
             // Separate records without allocating an empty line after the last.
             if (index > 0) text.append("\n")
+            val recordStart = text.length
             val time = entry.time?.atZone(java.time.ZoneId.systemDefault())?.format(timeFormat) ?: entry.timestamp
             if (time.isNotEmpty()) {
                 text.append(time, android.text.style.ForegroundColorSpan(muted), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE).append("  ")
@@ -2239,6 +2303,39 @@ internal class LiveLogView(context: android.content.Context) : android.widget.Sc
                 "DEBUG", "TRACE" -> android.text.style.ForegroundColorSpan(muted)
                 else -> null
             }?.let { text.setSpan(it, start, text.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE) }
+            val highlight = entry.highlight ?: logHighlightForLevel(entry.level)
+            if (highlight != LogHighlight.NEUTRAL && entry.message.isNotEmpty()) {
+                val firstNewline = entry.message.indexOf('\n')
+                highlightRanges[index * 2] = recordStart
+                highlightRanges[index * 2 + 1] = when {
+                    firstNewline >= 0 -> start + firstNewline + 1
+                    index < entries.lastIndex -> text.length + 1
+                    else -> text.length
+                }
+            }
+        }
+        // Paragraph spans ending at a growing builder's end expand over later
+        // appends, so apply them only after every record's text is complete.
+        entries.forEachIndexed { index, entry ->
+            val recordStart = highlightRanges[index * 2]
+            if (recordStart < 0) return@forEachIndexed
+            val highlight = entry.highlight ?: logHighlightForLevel(entry.level)
+            val label = when (highlight) {
+                LogHighlight.CONNECTED -> "Connected"
+                LogHighlight.WARNING -> "Warning"
+                LogHighlight.ERROR -> "Error"
+                LogHighlight.NEUTRAL -> ""
+            }
+            val color = when (highlight) {
+                LogHighlight.CONNECTED -> LogConnected.toArgb()
+                LogHighlight.WARNING -> LogWarning.toArgb()
+                LogHighlight.ERROR -> LogError.toArgb()
+                LogHighlight.NEUTRAL -> Muted.toArgb()
+            }
+            text.setSpan(
+                LogHighlightSpan(highlight, label, color, content),
+                recordStart, highlightRanges[index * 2 + 1], android.text.Spanned.SPAN_PARAGRAPH,
+            )
         }
         val offset = restoredScrollY ?: scrollY
         restoredScrollY = null

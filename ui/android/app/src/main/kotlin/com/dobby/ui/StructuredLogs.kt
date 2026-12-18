@@ -1,5 +1,8 @@
 package com.dobby.ui
 
+import com.dobby.presentation.LogHighlight
+import com.dobby.presentation.logHighlight
+import com.dobby.presentation.logHighlightForLevel
 import com.dobby.presentation.orderLogStreams
 import android.system.Os
 import android.util.AtomicFile
@@ -7,7 +10,16 @@ import org.json.JSONObject
 import java.io.File
 import java.time.Instant
 
-data class LogEntry(val id: String, val timestamp: String, val level: String, val source: String, val message: String, val raw: String, val time: Instant?)
+data class LogEntry(
+    val id: String,
+    val timestamp: String,
+    val level: String,
+    val source: String,
+    val message: String,
+    val raw: String,
+    val time: Instant?,
+    val highlight: LogHighlight? = null,
+)
 
 internal data class LogReadResult(
     val entries: List<LogEntry>,
@@ -112,13 +124,27 @@ internal class StructuredLogs(private val paths: List<String>, private val bound
         }
         fun parse(raw: String, id: String, stream: String): LogEntry {
             val value = runCatching { JSONObject(raw) }.getOrNull()
-                ?: return LogEntry(id, "", "RAW", stream, raw, raw, null)
+                ?: return LogEntry(id, "", "RAW", stream, raw, raw, null, LogHighlight.NEUTRAL)
             val timestamp = value.optString("timestamp")
-            val capture = value.optString("event") == "stderr.capture"
-            return LogEntry(id, timestamp, if (capture) "INFO" else value.optString("level", "INFO").uppercase(),
+            val eventName = value.opt("event") as? String
+            val capture = eventName == "stderr.capture"
+            val level = if (capture) "INFO" else value.optString("level", "INFO").uppercase()
+            val message = if (capture) "Stderr capture initialized" else value.optString("message", raw)
+            val hasFailureCode = value.has("failure_code")
+            val failureCodeValue = if (hasFailureCode) value.opt("failure_code") else null
+            val failureCodeValid = !hasFailureCode || failureCodeValue is String
+            val recovering = if (value.has("recovering")) value.opt("recovering") as? Boolean else null
+            val highlight = if (failureCodeValid) {
+                logHighlight(
+                    level, eventName, value.opt("category") as? String, message,
+                    value.opt("state") as? String, recovering, failureCodeValue as? String,
+                )
+            } else {
+                logHighlightForLevel(level)
+            }
+            return LogEntry(id, timestamp, level,
                 listOf(stream, value.optString("source")).filter(String::isNotEmpty).joinToString(" · "),
-                if (capture) "Stderr capture initialized" else value.optString("message", raw), raw,
-                runCatching { Instant.parse(timestamp) }.getOrNull())
+                message, raw, runCatching { Instant.parse(timestamp) }.getOrNull(), highlight)
         }
     }
 }

@@ -175,7 +175,10 @@ internal sealed class NativeDiagnostics(string backendPath, string uiPath)
         }
     }
 
-    internal sealed record Entry(string Id, string Timestamp, string Level, string Source, string Message, string Raw, DateTimeOffset? Time);
+    internal sealed record Entry(string Id, string Timestamp, string Level, string Source, string Message, string Raw, DateTimeOffset? Time)
+    {
+        internal LogHighlight? Highlight { get; init; }
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct FileInformation
@@ -296,12 +299,26 @@ internal sealed class NativeDiagnostics(string backendPath, string uiPath)
             using var document = JsonDocument.Parse(raw);
             var value = document.RootElement;
             string Field(string key, string fallback = "") => value.TryGetProperty(key, out var field) && field.ValueKind == JsonValueKind.String ? field.GetString()! : fallback;
+            string? StringField(string key) => value.TryGetProperty(key, out var field) && field.ValueKind == JsonValueKind.String ? field.GetString() : null;
+            bool? BooleanField(string key) => value.TryGetProperty(key, out var field) && field.ValueKind is JsonValueKind.True or JsonValueKind.False ? field.GetBoolean() : null;
             var timestamp = Field("timestamp");
-            var capture = Field("event") == "stderr.capture";
-            return new Entry(id, timestamp, capture ? "INFO" : Field("level", "INFO").ToUpperInvariant(),
+            var eventName = StringField("event");
+            var capture = eventName == "stderr.capture";
+            var displayLevel = capture ? "INFO" : Field("level", "INFO").ToUpperInvariant();
+            var displayMessage = capture ? "Stderr capture initialized" : Field("message", raw);
+            var failureCodeValid = !value.TryGetProperty("failure_code", out var failureCodeField) ||
+                failureCodeField.ValueKind == JsonValueKind.String;
+            var highlight = failureCodeValid
+                ? LogRowPresentation.Classify(displayLevel, eventName, StringField("category"), displayMessage,
+                    StringField("state"), BooleanField("recovering"), StringField("failure_code"))
+                : LogRowPresentation.ForLevel(displayLevel);
+            return new Entry(id, timestamp, displayLevel,
                 string.Join(" · ", new[] { stream, Field("source") }.Where(text => text.Length > 0)),
-                capture ? "Stderr capture initialized" : Field("message", raw), raw,
-                DateTimeOffset.TryParse(timestamp, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind, out var time) ? time : null);
+                displayMessage, raw,
+                DateTimeOffset.TryParse(timestamp, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind, out var time) ? time : null)
+            {
+                Highlight = highlight,
+            };
         }
         catch (Exception error) when (error is JsonException or InvalidOperationException)
         { return new Entry(id, "", "RAW", stream, raw, raw, null); }

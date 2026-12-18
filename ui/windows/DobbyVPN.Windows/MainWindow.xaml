@@ -14,6 +14,9 @@
       <SolidColorBrush x:Key="Ink" Color="#141414" />
       <SolidColorBrush x:Key="Surface" Color="#F6F3EE" />
       <SolidColorBrush x:Key="Muted" Color="#55504A" />
+      <SolidColorBrush x:Key="LogConnected" Color="#184D33" />
+      <SolidColorBrush x:Key="LogWarning" Color="#704509" />
+      <SolidColorBrush x:Key="LogError" Color="#872F26" />
       <SolidColorBrush x:Key="Rule" Color="#B9B1A6" />
       <SolidColorBrush x:Key="Tray" Color="#CCC4B9" />
       <SolidColorBrush x:Key="Scrim" Color="#52000000" />

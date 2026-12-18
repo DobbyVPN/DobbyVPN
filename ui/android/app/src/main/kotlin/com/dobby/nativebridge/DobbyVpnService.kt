@@ -667,7 +667,8 @@ class DobbyVpnService : VpnService() {
             "STOPPING" -> getString(R.string.vpn_notification_disconnecting)
             else -> getString(R.string.vpn_notification_connecting)
         }
-        val builder = Notification.Builder(this, VPN_NOTIFICATION_CHANNEL)
+        val channel = if (state == "FAILED") VPN_NOTIFICATION_CHANNEL else VPN_STATUS_NOTIFICATION_CHANNEL
+        val builder = Notification.Builder(this, channel)
             .setSmallIcon(R.drawable.ic_notification_sock)
             .setContentTitle(title)
             .setOngoing(true)

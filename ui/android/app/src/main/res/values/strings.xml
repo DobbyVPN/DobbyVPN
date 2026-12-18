@@ -3,6 +3,8 @@
     <string name="connection_error_no_network_title">No network connection</string>
     <string name="connection_error_no_network_message">Restore your network and try again.</string>
     <!-- VPN service notification -->
+    <string name="vpn_notification_status_channel">VPN status</string>
+    <string name="vpn_notification_alert_channel">VPN alerts</string>
     <string name="vpn_notification_connected">Connected</string>
     <string name="vpn_notification_connecting">Connecting…</string>
     <string name="vpn_notification_disconnecting">Disconnecting…</string>

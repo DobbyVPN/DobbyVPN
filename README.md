@@ -182,8 +182,10 @@ when provider delivery cannot be confirmed, without assuming failure acknowledge
 Pending advisory Start preferences do not delay connection cleanup. A failed
 On Demand update leaves a failed session's Stop available for retry.
 
-Logs show timestamps and messages, with emphasis for warnings and errors.
-Complete exports retain severity and source fields.
+Logs show timestamps and messages, with emphasis for warnings and errors and a
+small leading marker and label for confirmed connections, warnings or active
+recovery/retry, and errors or final connection failures. Routine progress and
+normal disconnects stay neutral. Complete exports retain severity and source fields.
 Scroll up to hold your reading position; return to the bottom to follow updates.
 **Clear** hides earlier entries
 across app restarts without deleting diagnostics. Share logs (Save logs on
