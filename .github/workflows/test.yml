@@ -62,10 +62,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BUILD_RUN_ID: ${{ inputs.build_run_id }}
         run: python3 .github/scripts/release/package_readiness.py
-      - name: Require exact-commit release checks
+      - name: Require Complete CI for the selected commit
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/release/require_ci.py --repository "$GITHUB_REPOSITORY" --source-sha "$GITHUB_SHA" --release
+        run: python3 .github/scripts/release/require_ci.py --repository "$GITHUB_REPOSITORY" --source-sha "$GITHUB_SHA"
       - name: Claim the exact reserved release verification
         id: claim
         env:
