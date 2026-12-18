@@ -661,7 +661,8 @@ class DobbyVpnService : VpnService() {
         synchronized(this) {
             if (!foregroundReady || retiring) return
             val terminal = session.cleanupComplete && !session.vpnActive && !session.recovering &&
-                session.pendingTarget == null && (session.state == "IDLE" || session.state == "FAILED")
+                session.pendingTarget == null &&
+                (session.state == "IDLE" || session.state == "CONFIGURED" || session.state == "FAILED")
             val ownsDescriptor = vpnInterface != null && activeSession == session.sessionId &&
                 activeGeneration >= 0L && activeGeneration.toULong() == session.networkGeneration &&
                 !session.recovering && session.pendingTarget == null

@@ -1902,8 +1902,9 @@ func snapshotLocked(s *session) SnapshotResult {
 }
 
 func (s *session) foregroundTerminal() bool {
+	// Accepting an inventory after cleanup can replace an undelivered IDLE.
 	return s.cleanupDone && !s.vpnActive && !s.recovering && s.pending == nil &&
-		(s.state == StateIdle || s.state == StateFailed)
+		(s.state == StateIdle || s.state == StateConfigured || s.state == StateFailed)
 }
 
 func (s *session) osRestorePending() bool {
