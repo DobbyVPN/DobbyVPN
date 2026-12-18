@@ -23,7 +23,7 @@ jobs:
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: 248df90f929eb8a980cf5ff7b5f935f3b84b571f8772bdea8a7d1730b02651b2
+          launcher-sha256: e79f70da79514709c84f7b788e8422989a1abdc1b1b212a7560ab45244ca16a8
       - name: Reap expired fixtures
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
@@ -53,7 +53,7 @@ jobs:
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: 248df90f929eb8a980cf5ff7b5f935f3b84b571f8772bdea8a7d1730b02651b2
+          launcher-sha256: e79f70da79514709c84f7b788e8422989a1abdc1b1b212a7560ab45244ca16a8
       - name: Start the shared fixture
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
@@ -97,7 +97,7 @@ jobs:
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: 248df90f929eb8a980cf5ff7b5f935f3b84b571f8772bdea8a7d1730b02651b2
+          launcher-sha256: e79f70da79514709c84f7b788e8422989a1abdc1b1b212a7560ab45244ca16a8
       - name: Set shared candidate and test deadline
         run: |
           python=python3
@@ -237,6 +237,7 @@ jobs:
           "$python" -I - <<'PY'
           import os
           from pathlib import Path
+          import runpy
           import tempfile
 
           try:
@@ -258,8 +259,10 @@ jobs:
                       if outcome not in allowed:
                           outcome = "unavailable"
                       summary.write(f"[torturer] {phase}: {outcome}\n")
+              launcher = runpy.run_path(".github/scripts/run_private_torturer.py")
+              launcher["collect_cli_diagnostics"](Path(os.environ["RUNNER_TEMP"]), directory, os.environ)
               with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-                  output.write(f"path={path.resolve()}\n")
+                  output.write(f"path={directory.resolve()}\n")
           except Exception:
               print("[torturer] cli: public diagnostics unavailable")
           PY
@@ -314,7 +317,7 @@ jobs:
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: 248df90f929eb8a980cf5ff7b5f935f3b84b571f8772bdea8a7d1730b02651b2
+          launcher-sha256: e79f70da79514709c84f7b788e8422989a1abdc1b1b212a7560ab45244ca16a8
       - name: Delete the shared fixture and verify no resources remain
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}

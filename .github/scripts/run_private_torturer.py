@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unicodedata
 import urllib.parse
 
@@ -1519,6 +1520,92 @@ def report_redactor(product, torturer, work_dir, runner_temp, environment):
     return Redactor(expanded, hosts)
 
 
+# CLI artifacts retain diagnostic text in full. The Core console redactor above
+# deliberately hides addresses and ordinary identifiers, so it is unsuitable here.
+_CLI_CREDENTIAL = re.compile(
+    r"(?:[a-z0-9_-]*(?:password|passwd|secret|token|credential|credentials|"
+    r"privatekey|publickey|private_key|public_key|api_key|apikey|accesskey|presharedkey|psk|_key)|"
+    r"key|pwd|authorization|cookie|username)", re.IGNORECASE)
+_CLI_VALUE = r'''"(?:\\.|[^"\\])*"|'[^']*'|[^\s,;}\]"']+'''
+_CLI_ASSIGNMENT = re.compile(
+    r'''(?i)(?<![\w-])(["']?(''' + _CLI_CREDENTIAL.pattern
+    + r'''|connection[_-]?(?:url|profile))["']?\s*[:=]\s*)(''' + _CLI_VALUE + r''')''')
+_CLI_VPN_URL = re.compile(
+    r"(?i)\b(?:ss|ssconf|ssr|vmess|vless|trojan|hysteria2?|hy2|tuic|mieru|wireguard|"
+    r"outline|trusttunnel|dobbyvpn|dobby|vpn)(?:://|:\\/\\/|%3a%2f%2f)[^\s\"'<>]+")
+
+
+def cli_artifact_text(text, values):
+    """Remove credentials and connection material without clipping diagnostics."""
+    # Exact known values also cover credentials printed without a field name.
+    forms = set()
+    for value in values:
+        if not value:
+            continue
+        data = value.encode("utf-8")
+        forms.update((value, json.dumps(value, ensure_ascii=False)[1:-1],
+                      urllib.parse.quote(value, safe=""), base64.b64encode(data).decode()))
+    if forms:
+        text = re.sub("|".join(re.escape(value) for value in sorted(forms, key=len, reverse=True)),
+                      "[credential]", text)
+    text = re.sub(r"-----BEGIN ([A-Z0-9 ]*KEY)-----.*?(?:-----END \1-----|\Z)",
+                  "[key]", text, flags=re.DOTALL)
+    text = _SSH_KEY.sub("[key]", text)
+    for pattern in _TOKENS:
+        text = pattern.sub("[token]", text)
+    text = _CLI_VPN_URL.sub("[connection-url]", text)
+    text = _USERINFO.sub("[credential]@", text)
+    text = re.sub(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9+/_.=-]+", r"\1 [credential]", text)
+
+    return _CLI_ASSIGNMENT.sub(lambda match: match[1] + '"[credential]"', text)
+
+
+def collect_cli_diagnostics(runner_temp: Path, destination: Path, environment) -> None:
+    """Copy the hosted job's plain logs after service/emulator teardown."""
+    values = [value for key, value in environment.items()
+              if _CLI_CREDENTIAL.fullmatch(key) and key.lower() != "username"]
+
+    def profile_values(record):
+        if isinstance(record, dict):
+            for key, value in record.items():
+                if isinstance(value, str) and ((_CLI_CREDENTIAL.fullmatch(key) and key.lower() != "username")
+                                              or key.lower() == "id" or "://" in value):
+                    values.append(value)
+                else:
+                    profile_values(value)
+        elif isinstance(record, list):
+            for value in record:
+                profile_values(value)
+
+    for profile in (runner_temp / "torturer-profile.toml", runner_temp / "torturer-cli/profile"):
+        if profile.is_file() and not profile.is_symlink():
+            text = profile.read_text(encoding="utf-8")
+            values.append(text)
+            try:
+                profile_values(tomllib.loads(text))
+            except tomllib.TOMLDecodeError:
+                # Invalid profile preparation must still leave failure output.
+                for match in _CLI_ASSIGNMENT.finditer(text):
+                    if _CLI_CREDENTIAL.fullmatch(match[2]) and match[2].lower() != "username":
+                        values.append(match[3].strip("\"'"))
+
+    paths = [path for label in ("candidate", "cli")
+             for path in runner_temp.glob(f"torturer-logs-{label}-*/raw.log")]
+    logs = runner_temp / "torturer-cli/logs"
+    paths.extend(path for path in logs.rglob("*")
+                 if re.search(r"\.(?:log|jsonl)(?:\.[\w-]+)*$|\.(?:txt|logcat)$", path.name))
+    paths.append(runner_temp / "torturer-cli/emulator-boot.log")
+    for path in paths:
+        relative = path.relative_to(runner_temp)
+        if (not path.is_file() or any(parent.is_symlink() for parent in (path, *path.parents))
+                or path.name in {"profile", "profile.toml", "connection-url.txt", "accepted-configuration.json"}):
+            continue
+        target = destination / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        text = path.read_bytes().decode("utf-8", errors="surrogateescape")
+        target.write_bytes(cli_artifact_text(text, values).encode("utf-8", errors="surrogateescape"))
+
+
 def verify_checkout(product: Path, torturer: Path, environment: dict[str, str]) -> None:
     pin = (product / ".github/torturer-revision").read_text().strip()
     if not re.fullmatch(r"[0-9a-f]{40}", pin) or not torturer.is_dir() or not (torturer / ".git").exists():
@@ -1760,7 +1847,7 @@ def main(argv: list[str] | None = None) -> int:
         runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
         if any(runner_temp.is_relative_to(root) for root in (product, torturer)):
             raise ValueError("runner diagnostics must be outside the checkouts")
-        log_dir = Path(tempfile.mkdtemp(prefix="torturer-logs-", dir=runner_temp))
+        log_dir = Path(tempfile.mkdtemp(prefix=f"torturer-logs-{args.label}-", dir=runner_temp))
         restrict(log_dir)
         # Ownership fixtures run peer-user helpers beneath the child temp root.
         # Keep their parents traversable, independently of private diagnostics.

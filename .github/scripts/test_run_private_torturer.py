@@ -75,6 +75,99 @@ class LauncherFixture(unittest.TestCase):
 
 class PrivateLauncherTests(LauncherFixture):
 
+    def test_cli_artifacts_retain_complete_child_and_platform_logs_with_only_secrets_removed(self):
+        diagnostic = ("95.216.10.20 torturer-fixture.hetzner.cloud 2a01:4f9:1234::1\n"
+                      "default via 95.216.10.1 dev eth0 table 51820\n"
+                      "token refresh failed; no private key available; profile-switch failed\n"
+                      "https://api.ipify.org TLS peer handshake failed\n"
+                      "build=0123456789abcdef0123456789abcdef identifier=FunctionalRoutingObservationFailed\n")
+        profile = ('[[Outline]]\nServer = "95.216.10.20"\nPassword = "fixture-password-73"\n'
+                   '[[Xray]]\nid = "1812de70-cdec-4aeb-9abd-6ef64bac8147"\n'
+                   'connection_url = "https://vpn.example.net/subscription/opaque-profile-73"\n')
+        secrets = ("fixture-password-73", "1812de70-cdec-4aeb-9abd-6ef64bac8147",
+                   "https://vpn.example.net/subscription/opaque-profile-73", "unlisted-password-73",
+                   "vpn-user:uri-password@", "private-key-body-73", "ssh-rsa AAAAB3NzaRealKeyMaterial73",
+                   "ghp_abcdefghijklmnopqrstuvwxyz0123456789", "bearer-token-73",
+                   "ss://encoded-vpn-profile@95.216.10.20:443", "nested-message-password-73",
+                   "environment-key-73")
+        sensitive = ('password="unlisted-password-73"\n'
+                     '{"message":"password=nested-message-password-73", "token_count":3}\n'
+                     'environment-key-73\n'
+                     'https://vpn-user:uri-password@vpn.example.net/fetch\n'
+                     '-----BEGIN PRIVATE KEY-----\nprivate-key-body-73\n-----END PRIVATE KEY-----\n'
+                     'ssh-rsa AAAAB3NzaRealKeyMaterial73\n'
+                     'ghp_abcdefghijklmnopqrstuvwxyz0123456789\nAuthorization: Bearer bearer-token-73\n'
+                     'ss://encoded-vpn-profile@95.216.10.20:443\n' + profile)
+        for platform, relatives in (
+            ("linux", ("service.log", ".service-123-456.log", "command.stderr.log")),
+            ("windows", ("installed-backend/backend.jsonl", "installed-backend/backend.jsonl.stderr.previous",
+                         "installed-backend/backend.jsonl.stdout", "installed-ui/ui_diagnostics.jsonl.previous")),
+            ("android", ("android-go-app-logs.jsonl", "android-final/android-logcat.txt",
+                         "hosted-qualification/android-failure/ui_diagnostics.jsonl")),
+        ):
+            with self.subTest(platform=platform):
+                runner = self.runner / platform
+                runner.mkdir()
+                environment = {**self.environment, "RUNNER_TEMP": str(runner),
+                               "TORTURER_READ_KEY": "environment-key-73"}
+                self.assertEqual(self.invoke("print('prepare evidence')", label="candidate", environment=environment)[0], 0)
+                script = f'''import os
+from pathlib import Path
+root = Path(os.environ['RUNNER_TEMP']) / 'torturer-cli'
+root.mkdir(exist_ok=True)
+(root / 'profile').write_text({profile!r})
+payload = {(diagnostic + sensitive).encode()!r} + b'x' * (256 * 1024) + b'\\nFULL-LOG-END\\n\\x00\\xff\\n'
+for relative in {relatives!r}:
+    path = root / 'logs' / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(payload)
+os.write(1, payload)
+os.write(2, b'child stderr failure detail\\n')
+raise RuntimeError('primary failure with complete traceback')
+'''
+                self.assertEqual(self.invoke(script, label="cli", environment=environment)[0], 1)
+                self.assertEqual(self.invoke("print('cleanup evidence'); raise SystemExit(9)",
+                                             label="candidate", environment=environment)[0], 9)
+                # Private material and unrelated checkout files never enter the artifact.
+                for relative in ("profile", "connection-url.txt", "client.key", "private.pem", "github.env"):
+                    path = runner / "torturer-cli/logs" / relative
+                    path.write_text("DO-NOT-UPLOAD")
+                if os.name != "nt":
+                    (runner / "torturer-cli/logs/linked.log").symlink_to(runner / "torturer-cli/profile")
+                destination = runner / "public"
+                destination.mkdir()
+                launcher.collect_cli_diagnostics(runner, destination, environment)
+                files = [path for path in destination.rglob("*") if path.is_file()]
+                self.assertEqual(len(files), len(relatives) + 3)
+                child_logs = list(destination.glob("torturer-logs-*/raw.log"))
+                self.assertEqual(len(child_logs), 3)
+                child, = [path.read_bytes() for path in child_logs if b"FULL-LOG-END" in path.read_bytes()]
+                self.assertIn(b"child stderr failure detail", child)
+                self.assertIn(b"RuntimeError: primary failure with complete traceback", child)
+                for relative in relatives:
+                    data = (destination / "torturer-cli/logs" / relative).read_bytes()
+                    self.assertIn(diagnostic.encode(), data)
+                    self.assertTrue(data.endswith(b"x" * (256 * 1024) + b"\nFULL-LOG-END\n\x00\xff\n"))
+                for path in files:
+                    data = path.read_bytes()
+                    self.assertNotIn(b"DO-NOT-UPLOAD", data)
+                    for secret in secrets:
+                        self.assertNotIn(secret.encode(), data)
+                self.assertEqual((runner / "torturer-cli/profile").read_text(), profile)
+
+    def test_invalid_cli_profile_still_preserves_timeout_output(self):
+        run = self.runner / "torturer-cli"
+        run.mkdir()
+        (run / "profile").write_text('Password = "timeout-secret-73"\ninvalid = [')
+        code, _ = self.invoke("import time; print('timeout-secret-73 before timeout'); time.sleep(30)",
+                              label="cli", timeout=1)
+        self.assertEqual(code, 124)
+        destination = self.runner / "public"
+        destination.mkdir()
+        launcher.collect_cli_diagnostics(self.runner, destination, self.environment)
+        log, = destination.glob("torturer-logs-cli-*/raw.log")
+        self.assertEqual(log.read_text(), "[credential] before timeout\n")
+
     def test_bundle_retains_complete_output_and_each_candidate_invocation(self):
         # Larger than the status parser's tail, with non-UTF8 bytes, both
         # streams, and an exception chain/notes that must remain private.
