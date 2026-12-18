@@ -14,6 +14,18 @@ public final class IOSSessionShell: NSObject {
         super.init()
     }
 
+    public var savedConnectRevision: UInt64 { manager.savedConnectRevision }
+
+    public func savedConnectSnapshot(revision: UInt64, isCurrent: @escaping @Sendable () -> Bool) -> String {
+        IOSSessionExchange.execute(
+            method: "Snapshot", requestID: requestID(for: "Snapshot"),
+            params: Data(#"{"session_id":""}"#.utf8), trace: diagnosticSampler.shouldTrace(method: "Snapshot"),
+            send: { manager.sendSavedConnectSnapshot($0, revision: revision, isCurrent: isCurrent) },
+            failure: { self.failure($0, message: $1) },
+            log: { level, message in _ = self.logs.writeLog(level: level, log: message) }
+        ).response
+    }
+
     /// Sends the frontend's method and parameters through the provider as JSON.
     /// Source bytes stay in a request-scoped Keychain mailbox because the
     /// NetworkExtension message is a control transport, not a secret channel.

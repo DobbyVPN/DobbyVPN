@@ -125,6 +125,14 @@ public protocol DobbySavedInventoryProviding: DobbyVPNSetupProviding {
     func setNetworkAvailabilityHandler(_ handler: (@Sendable () -> Void)?)
 }
 
+/// One preparation request made on the user's saved-profile Connect. It reads
+/// an authoritative Snapshot without granting permission to background polls.
+public typealias DobbySavedConnectSnapshot = @Sendable (@escaping @Sendable () -> Bool) -> String
+
+public protocol DobbySavedConnectPreparing: DobbySessionClient {
+    func savedConnectSnapshotRequest() -> DobbySavedConnectSnapshot
+}
+
 /// iOS VPN setup as the window sees it. Only a `DobbyVPNSetupProviding`
 /// client reports it, through Snapshot codes; other platforms never do.
 struct DobbyVPNSetupFlow: Equatable {

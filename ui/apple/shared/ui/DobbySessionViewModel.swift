@@ -81,7 +81,33 @@ public final class DobbySessionViewModel: ObservableObject {
         let digest: String
         let index: Int?
         let revision: UInt64
+        let preparation: SavedConnectPreparation?
     }
+
+    final class SavedConnectPreparation: @unchecked Sendable {
+        private enum State { case queued, running, prepared, canceled }
+        private let lock = NSLock()
+        private var state = State.queued
+        let request: DobbySavedConnectSnapshot
+
+        init(request: @escaping DobbySavedConnectSnapshot) { self.request = request }
+
+        var isCurrent: Bool { lock.withLock { state != .canceled } }
+        var isPrepared: Bool { lock.withLock { state == .prepared } }
+
+        func begin() -> Bool {
+            lock.withLock {
+                guard state == .queued else { return false }
+                state = .running
+                return true
+            }
+        }
+
+        func prepared() { lock.withLock { if state != .canceled { state = .prepared } } }
+        func waitForNetwork() { lock.withLock { if state == .running { state = .queued } } }
+        func cancel() { lock.withLock { state = .canceled } }
+    }
+
     @Published var pendingSavedSelection: PendingSavedSelection?
     var selectionRevision: UInt64 = 0
     var reconnect = ReconnectStatus() // read by reconnectText(now:) in DobbySessionClient.swift
@@ -423,11 +449,18 @@ public final class DobbySessionViewModel: ObservableObject {
                 pendingLoad = nil
                 markSourceAccepted(inventory.sourceURL)
             }
-            selectionRevision &+= 1
+            cancelSavedSelection()
+            let preparation = (client as? DobbySavedConnectPreparing).map {
+                SavedConnectPreparation(request: $0.savedConnectSnapshotRequest())
+            }
             pendingSavedSelection = PendingSavedSelection(source: inventory.sourceURL, digest: inventory.digest,
-                                                          index: index, revision: selectionRevision)
+                                                          index: index, revision: selectionRevision,
+                                                          preparation: preparation)
             requestVPNSetup()
-            if !inventoryIsOffline { refreshSnapshot() }
+            if !inventoryIsOffline {
+                if preparation != nil && snapshotInFlight { snapshotRefreshPending = true }
+                else { refreshSnapshot() }
+            }
             return
         }
         if protectedRetryState, index == nil { retryActiveSelection(); return }

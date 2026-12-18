@@ -219,11 +219,13 @@ extension DobbySessionViewModel {
 
     func cancelSavedSelection() {
         selectionRevision &+= 1
+        pendingSavedSelection?.preparation?.cancel()
         pendingSavedSelection = nil
     }
 
     private func resumeSavedSelection() {
         guard let pending = pendingSavedSelection, pending.revision == selectionRevision,
+              pending.preparation?.isPrepared != false,
               !inventoryIsOffline, !busy, !loading, !sourceIsDirty,
               snapshot.configured, !snapshot.serviceRestorePending, !snapshot.sessionID.isEmpty else { return }
         guard snapshot.sourceURL == pending.source else {
@@ -236,7 +238,7 @@ extension DobbySessionViewModel {
             setError("Saved profiles changed. Choose a profile again.", origin: .other)
             return
         }
-        pendingSavedSelection = nil
+        cancelSavedSelection()
         if snapshot.state != "STOPPING" && networkCanBeStopped && isStopTarget(pending.index) { return }
         performCommand(index: pending.index, stopping: false)
     }
@@ -251,6 +253,13 @@ extension DobbySessionViewModel {
            networkAvailable == nil || networkAvailable == false && providerOffline { return }
         guard !snapshotInFlight else { return }
         snapshotInFlight = true
+        let selection = subscriptionRefresh ? nil : pendingSavedSelection
+        let preparation: SavedConnectPreparation?
+        if !retryingVPNSetup, !inventoryIsOffline, let candidate = selection?.preparation, candidate.begin() {
+            preparation = candidate
+        } else {
+            preparation = nil
+        }
         if retryingVPNSetup { updateVPNSetup { $0.retryRunning = true } }
         let currentID = snapshot.sessionID
         let observedCommit = refreshCommitRevision
@@ -259,8 +268,16 @@ extension DobbySessionViewModel {
         worker.async { [weak self, client] in
             let observer = client as? DobbyDisconnectObserving
             let ticket = observer?.beginSnapshotObservation()
-            let decoded = readSnapshot(client: client, sessionID: currentID, retryingVPNSetup: retryingVPNSetup,
+            let decoded: Result<(DobbySessionSnapshot, reattached: Bool), Error>
+            if let preparation {
+                decoded = Result {
+                    let response = preparation.request { preparation.isCurrent }
+                    return (try DobbyResponse.result(from: response, as: DobbySessionSnapshot.self), false)
+                }
+            } else {
+                decoded = readSnapshot(client: client, sessionID: currentID, retryingVPNSetup: retryingVPNSetup,
                                        subscriptionRefresh: subscriptionRefresh)
+            }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.snapshotInFlight = false
@@ -271,8 +288,16 @@ extension DobbySessionViewModel {
                         self.refreshSnapshot()
                     }
                 }
-                guard observedCommit == self.refreshCommitRevision else { return }
+                guard observedCommit == self.refreshCommitRevision else {
+                    if preparation?.isCurrent == true { self.cancelSavedSelection() }
+                    return
+                }
                 if subscriptionRefresh, case .failure = decoded { return }
+                if let preparation, !preparation.isCurrent { return }
+                if case .success = decoded, (preparation != nil || retryingVPNSetup),
+                   self.pendingSavedSelection?.revision == selection?.revision {
+                    selection?.preparation?.prepared()
+                }
                 let retryPending = self.updateVPNSetup { $0.finishSnapshot(retrying: retryingVPNSetup) }
                 self.disconnectFailure = observer?.disconnectFailure ?? ""
                 switch decoded {
@@ -282,6 +307,15 @@ extension DobbySessionViewModel {
                                                     subscriptionRefresh: subscriptionRefresh,
                                                     observer: observer, ticket: ticket) else { return }
                 case let .failure(failure):
+                    if let preparation {
+                        if case DobbyClientError.command(code: "NO_NETWORK", message: _) = failure {
+                            preparation.waitForNetwork()
+                        } else if DobbyVPNSetupFlow.report(failure, client: client) == nil {
+                            // A failed explicit preparation may be retried by a
+                            // new tap, never by granting permission to a poll.
+                            self.cancelSavedSelection()
+                        }
+                    }
                     self.observeSnapshotFailure(failure)
                     self.reconcileSourceReceipt(nil)
                 }

@@ -6,7 +6,7 @@ import DobbyDiagnosticFiles
 #endif
 
 final class IOSSessionClient: DobbyDisconnectObserving, DobbySavedInventoryProviding,
-    DobbyEditedSubscriptionClient, @unchecked Sendable {
+    DobbyEditedSubscriptionClient, DobbySavedConnectPreparing, @unchecked Sendable {
     private let shell = IOSAppCompositionRoot.sessionShell
     private let networkLock = NSLock()
     private var networkHandler: (@Sendable () -> Void)?
@@ -61,6 +61,11 @@ final class IOSSessionClient: DobbyDisconnectObserving, DobbySavedInventoryProvi
         }
     }
     func acknowledgeDisconnect(_ message: String) { history.acknowledge(message) }
+
+    func savedConnectSnapshotRequest() -> DobbySavedConnectSnapshot {
+        let revision = shell.savedConnectRevision
+        return { [self] isCurrent in shell.savedConnectSnapshot(revision: revision, isCurrent: isCurrent) }
+    }
 
     func setUpVPNSnapshot() -> String {
         shell.call(method: "Snapshot", parameters: ["session_id": ""], setUpVPN: true)
