@@ -64,7 +64,9 @@ final class IOSSessionClient: DobbyDisconnectObserving, DobbySavedInventoryProvi
 
     func savedConnectSnapshotRequest() -> DobbySavedConnectSnapshot {
         let revision = shell.savedConnectRevision
-        return { [self] isCurrent in shell.savedConnectSnapshot(revision: revision, isCurrent: isCurrent) }
+        return { [self] isCurrent, commitNativeLaunch in
+            shell.savedConnectSnapshot(revision: revision, isCurrent: isCurrent, commitNativeLaunch: commitNativeLaunch)
+        }
     }
 
     func setUpVPNSnapshot() -> String {

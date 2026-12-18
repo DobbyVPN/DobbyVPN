@@ -228,7 +228,7 @@ extension DobbySessionViewModel {
     }
 
     final class SavedConnectPreparation: @unchecked Sendable {
-        private enum State { case queued, running, prepared, canceled }
+        private enum State { case queued, running, launchCommitted, prepared, canceled }
         private let lock = NSLock()
         private var state = State.queued
         let request: DobbySavedConnectSnapshot
@@ -246,8 +246,23 @@ extension DobbySessionViewModel {
             }
         }
 
+        func commitNativeLaunch() -> Bool {
+            lock.withLock {
+                // Commit and Cancel are ordered by the same token lock.
+                guard state == .running else { return false }
+                state = .launchCommitted
+                return true
+            }
+        }
+
         func prepared() { lock.withLock { if state != .canceled { state = .prepared } } }
-        func waitForNetwork() { lock.withLock { if state == .running { state = .queued } } }
+
+        func waitForNetwork() {
+            lock.withLock {
+                if state == .running || state == .launchCommitted { state = .queued }
+            }
+        }
+
         func cancel() { lock.withLock { state = .canceled } }
     }
 
@@ -306,7 +321,7 @@ extension DobbySessionViewModel {
             let decoded: Result<(DobbySessionSnapshot, reattached: Bool), Error>
             if let preparation {
                 decoded = Result {
-                    let response = preparation.request { preparation.isCurrent }
+                    let response = preparation.request({ preparation.isCurrent }, { preparation.commitNativeLaunch() })
                     return (try DobbyResponse.result(from: response, as: DobbySessionSnapshot.self), false)
                 }
             } else {

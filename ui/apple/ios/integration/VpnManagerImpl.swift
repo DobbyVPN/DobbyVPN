@@ -176,9 +176,11 @@ public final class VpnManagerImpl: NSObject {
     var savedConnectRevision: UInt64 { startIntentLock.withLock { startIntentRevision } }
 
     func sendSavedConnectSnapshot(_ messageData: Data, revision: UInt64,
-                                  isCurrent: @escaping @Sendable () -> Bool) -> Data {
+                                  isCurrent: @escaping @Sendable () -> Bool,
+                                  commitNativeLaunch: @escaping @Sendable () -> Bool) -> Data {
+        let preparation = SavedConnect(revision: revision, isCurrent: isCurrent, commitNativeLaunch: commitNativeLaunch)
         let response = sendProviderMessage(messageData, setUpVPN: false, runningProviderOnly: false,
-                                           savedConnect: (revision, isCurrent))
+                                           savedConnect: preparation)
         guard isCurrent(), savedConnectRevision == revision else {
             return staleSavedConnectResponse(for: messageData)
         }
@@ -190,7 +192,11 @@ public final class VpnManagerImpl: NSObject {
                                  message: "Saved Connect preparation is no longer current.")
     }
 
-    private typealias SavedConnect = (revision: UInt64, isCurrent: @Sendable () -> Bool)
+    private struct SavedConnect {
+        let revision: UInt64
+        let isCurrent: @Sendable () -> Bool
+        let commitNativeLaunch: @Sendable () -> Bool
+    }
 
     private func sendProviderMessage(_ messageData: Data, setUpVPN: Bool,
                                      runningProviderOnly: Bool, savedConnect: SavedConnect?) -> Data {
@@ -720,8 +726,8 @@ private extension VpnManagerImpl {
         // No app lock is held across the native call or its callbacks.
         defer { if passiveRevision != nil { passiveStarts.leave() } }
         let options = ["dobby_control_only": NSNumber(value: true)]
-        // The last currentness sample is the handoff to the native operation.
-        if let savedConnect, !savedConnect.isCurrent() { return .passiveStartDenied }
+        // After the token commits, the native call owns launch. A later Cancel still discards its reply.
+        if let savedConnect, !savedConnect.commitNativeLaunch() { return .passiveStartDenied }
         try native.start(provider, options)
         return nil
     }
@@ -747,6 +753,7 @@ private extension VpnManagerImpl {
     }
 
     struct StopOwnerMismatch: Error {}
+    struct StopBindingChanged: Error {}
 
     struct StopOwner: Decodable {
         let sessionID: String
@@ -794,6 +801,7 @@ private extension VpnManagerImpl {
                                            params: JSONSerialization.data(withJSONObject: ["session_id": owner.sessionID]))
         // Use the running candidate directly. Readiness must not launch a provider for this probe.
         let response = try sendStopOnce(probe.encoded(), until: deadline, using: provider)
+        guard boundManager() === provider else { throw StopBindingChanged() }
         let envelope = try IOSProviderResponse.decode(response, expectedRequestID: probeID)
         let snapshot = try JSONDecoder().decode(StopOwnerSnapshot.self, from: envelope.payload)
         if envelope.kind == .go, !snapshot.ok, snapshot.error?.code == "NOT_FOUND" { throw StopOwnerMismatch() }
@@ -806,10 +814,20 @@ private extension VpnManagerImpl {
     }
 
     func stopOwnerFailure(_ error: Error, for data: Data) -> Data {
-        let changed = error is StopOwnerMismatch
-        let detail = changed ? "the VPN owner changed." : error.localizedDescription
-        return transportFailureResponse(for: data, code: changed ? "CONFLICT" : "PLATFORM_FAILED",
-                                        message: "Could not confirm Stop cleanup: \(detail)")
+        let detail: String
+        let code: String
+        switch error {
+        case is StopOwnerMismatch:
+            detail = "the VPN owner changed."
+            code = "CONFLICT"
+        case is StopBindingChanged:
+            detail = "the VPN provider binding changed."
+            code = "CONFLICT"
+        default:
+            detail = error.localizedDescription
+            code = "PLATFORM_FAILED"
+        }
+        return transportFailureResponse(for: data, code: code, message: "Could not confirm Stop cleanup: \(detail)")
     }
 
     func performGuardedStop(_ cleanup: IOSProviderCommand, data: (original: Data, cleanup: Data),
@@ -825,14 +843,19 @@ private extension VpnManagerImpl {
                 self.finishStopIntent(intent.start, suppressPassiveStart: false)
                 return (self.stopOwnerFailure(error, for: data.original), false)
             }
-            let result = try self.authorizeCleanupStop(data.cleanup, requestID: cleanup.requestID,
-                                                       until: deadline, using: provider)
-            if result.1 {
-                validatedProvider = provider
-            } else {
+            do {
+                let result = try self.authorizeCleanupStop(data.cleanup, requestID: cleanup.requestID,
+                                                           until: deadline, using: provider)
+                if result.1 {
+                    validatedProvider = provider
+                } else {
+                    self.finishStopIntent(intent.start, suppressPassiveStart: false)
+                }
+                return result
+            } catch let error as StopBindingChanged {
                 self.finishStopIntent(intent.start, suppressPassiveStart: false)
+                return (self.stopOwnerFailure(error, for: data.original), false)
             }
-            return result
         }, acknowledgeStop: {
             let provider: NETunnelProviderManager
             do {
@@ -842,7 +865,12 @@ private extension VpnManagerImpl {
                 self.finishStopIntent(intent.start, suppressPassiveStart: false)
                 return self.stopOwnerFailure(error, for: data.original)
             }
-            return try self.sendStopOnce(data.original, until: deadline, using: provider)
+            do {
+                return try self.sendStopOnce(data.original, until: deadline, using: provider)
+            } catch let error as StopBindingChanged {
+                self.finishStopIntent(intent.start, suppressPassiveStart: false)
+                return self.stopOwnerFailure(error, for: data.original)
+            }
         })
     }
 
@@ -856,7 +884,9 @@ private extension VpnManagerImpl {
     }
 
     func sendStopOnce(_ data: Data, until deadline: TimeInterval, using provider: NETunnelProviderManager) throws -> Data {
-        guard boundManager() === provider, [.connected, .reasserting].contains(native.status(provider)) else {
+        let status = native.status(provider)
+        guard boundManager() === provider else { throw StopBindingChanged() }
+        guard [.connected, .reasserting].contains(status) else {
             throw NSError(domain: "DobbyVPN.Stop", code: 2, userInfo: [
                 NSLocalizedDescriptionKey: "Could not confirm Stop cleanup: the VPN provider changed or is not running."
             ])
