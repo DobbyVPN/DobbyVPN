@@ -545,7 +545,8 @@ class DobbyVpnService : VpnService() {
                 generation == packageRestorePreviousNetworkGeneration) return
             // Explicit Stop leaves this service reusable for the next Start.
             // A native release alone does not confirm the rest of Go's cleanup.
-            if ((!released || ownsReleasedForeground) && (!hasLifecycleEvidence || terminalCleanup)) {
+            // Reconciliation above may already have consumed this release.
+            if ((!released || !lastClosedForegroundConsumed) && (!hasLifecycleEvidence || terminalCleanup)) {
                 foregroundOwnership.tunnelReleased()
             }
             removeForegroundIfUnusedLocked()
