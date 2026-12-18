@@ -120,6 +120,20 @@ final class DobbyLogTextView: UITextView, UIGestureRecognizerDelegate {
         super.init(coder: coder)
     }
 
+    override var bounds: CGRect {
+        didSet {
+            if oldValue != bounds {
+                setNeedsDisplay()
+            }
+        }
+    }
+
+    override var attributedText: NSAttributedString! {
+        didSet {
+            setNeedsDisplay()
+        }
+    }
+
     func installLogsMenu() {
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(showLogsMenu(_:)))
         doubleTap.numberOfTapsRequired = 2
