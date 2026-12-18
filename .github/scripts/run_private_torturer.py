@@ -363,7 +363,7 @@ def redact_text(text, values):
 
 
 def collect_diagnostics(runner_temp: Path, destination: Path, environment) -> None:
-    """Preserve complete command, platform and cleanup evidence before scratch removal."""
+    """Collect evidence roots, pruning private checkouts before scratch removal."""
     destination.mkdir(parents=True, exist_ok=True)
     values = ci_secret_values(environment)
     (destination / "run.json").write_text(json.dumps({
@@ -375,12 +375,43 @@ def collect_diagnostics(runner_temp: Path, destination: Path, environment) -> No
         values = diagnostic_values(runner_temp, environment)
     except Exception:
         errors.append(traceback.format_exc())
-    paths = list(runner_temp.glob("torturer-logs-*/*.log"))
+    paths = [runner_temp / "emulator-boot.log"]
     diagnostic = re.compile(r"\.(?:log|jsonl|txt|logcat|json|xml|png|trace|etl|pcap|pcapng)(?:\.[\w-]+)*$|(?:stdout|stderr)$")
-    for root in (runner_temp / "torturer-cli", *runner_temp.glob("torturer-work-*")):
+
+    def evidence_directory(path):
+        name = path.name.casefold()
+        return (not path.is_symlink() and name not in {"tests", "source", "torturer"}
+                and not name.startswith("torturer-product-source-"))
+
+    def walk_error(error):
+        raise error
+
+    # Command capture and dedicated log/output roots contain evidence of any
+    # file type. Other CLI/scratch directories contribute diagnostic files only.
+    roots = [(root, True) for root in runner_temp.glob("torturer-logs-*")]
+    roots.extend((runner_temp / name, True) for name in
+                 ("dobbyvpn-go-coverage", "dobbyvpn-swift-coverage"))
+    roots.extend((root, False) for root in runner_temp.glob("torturer-work-*"))
+    cli = runner_temp / "torturer-cli"
+    try:
+        if cli.is_dir() and not cli.is_symlink():
+            for path in cli.iterdir():
+                if path.is_dir():
+                    roots.append((path, path.name in {"logs", "output"}))
+                elif diagnostic.search(path.name):
+                    paths.append(path)
+    except Exception:
+        errors.append(traceback.format_exc())
+    for root, all_files in roots:
         try:
-            if root.is_dir() and not root.is_symlink():
-                paths.extend(path for path in root.rglob("*") if diagnostic.search(path.name))
+            if not root.is_dir() or not evidence_directory(root):
+                continue
+            for directory, subdirs, files in os.walk(root, topdown=True, onerror=walk_error):
+                # Prune before descent: an interrupted check may leave a full
+                # staged product tree at any depth inside a scratch directory.
+                subdirs[:] = [name for name in subdirs if evidence_directory(Path(directory) / name)]
+                paths.extend(Path(directory) / name for name in files
+                             if all_files or diagnostic.search(name))
         except Exception:
             errors.append(traceback.format_exc())
     for path in sorted(set(paths)):

@@ -377,6 +377,59 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
         self.assertFalse((destination/'torturer-cli/connection-url.txt').exists())
         self.assertFalse((destination/'torturer-cli/logs/link.log').exists())
 
+    def test_collector_keeps_evidence_without_traversing_checkouts_or_staged_sources(self):
+        evidence = (
+            'torturer-logs-candidate-build-1/raw.log',
+            'torturer-logs-candidate-prepare-2/nested/compiler.stderr',
+            'torturer-logs-cli-3/receipt.json',
+            'torturer-cli/platform.json', 'torturer-cli/functional.json',
+            'torturer-cli/prepare.log', 'torturer-cli/logs/backend.jsonl.stderr.previous',
+            'torturer-cli/logs/nested/stdout', 'torturer-cli/logs/coverage.out',
+            'torturer-cli/output/screenshot.png', 'torturer-cli/output/trace.trace',
+            'torturer-cli/output/nested/receipt', 'torturer-cli/crashes/native.log',
+            'torturer-cli/traces/network.pcapng', 'torturer-cli/work/check/logs/raw.log',
+            'torturer-work-core-1/command.log',
+            'torturer-work-core-1/check/logs/raw.log',
+            'torturer-work-core-1/check/trace.trace', 'emulator-boot.log',
+            'dobbyvpn-go-coverage/coverage.out',
+            'dobbyvpn-swift-coverage/coverage.json',
+        )
+        excluded = (
+            'torturer-cli/tests/torturer_runner/hosted_service_scripts.json',
+            'torturer-cli/tests/source_tests/android-verification-pins.xml',
+            'torturer-cli/source/core/build/intermediates/receipt.json',
+            'torturer-cli/source/core/build/compiler.log',
+            'torturer-cli/torturer/private.txt',
+            'torturer-cli/work/check/torturer-product-source-leftover/product/private.json',
+            'torturer-work-core-1/torturer-product-source-killed/product/private.json',
+            'torturer-work-core-1/check/torturer-product-source-killed/product/build.xml',
+            'torturer-work-core-1/tests/private.json',
+            'torturer-work-core-1/source/build.log',
+            'torturer-work-core-1/torturer/private.txt',
+            'torturer/private.json', 'torturer-product-source-orphan/product/private.json',
+            'unrelated/logs/raw.log',
+        )
+        for name in (*evidence, *excluded):
+            path = self.runner / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'complete evidence\x00\xff' if name in evidence else b'private checkout copy')
+        destination = self.runner / 'bundle'
+        visited = []
+        original_scandir = os.scandir
+        def scandir(path):
+            visited.append(Path(path))
+            return original_scandir(path)
+        with patch.object(os, 'scandir', scandir):
+            launcher.collect_diagnostics(self.runner, destination, self.environment)
+        collected = {path.relative_to(destination).as_posix() for path in destination.rglob('*') if path.is_file()}
+        self.assertEqual(collected, {'run.json', *evidence})
+        for name in evidence:
+            self.assertEqual((destination / name).read_bytes(), (self.runner / name).read_bytes())
+        for path in visited:
+            parts = path.relative_to(self.runner).parts
+            self.assertFalse(any(part in {'tests', 'source', 'torturer'} or
+                                 part.startswith('torturer-product-source-') for part in parts), path)
+
     def test_collector_preserves_tracebacks_and_other_files_after_copy_error(self):
         root=self.runner/'torturer-cli'; root.mkdir()
         (root/'functional.json').write_text('full functional receipt')
