@@ -342,6 +342,13 @@ extension DobbySessionViewModel {
                                                     subscriptionRefresh: subscriptionRefresh,
                                                     observer: observer, ticket: ticket) else { return }
                 case let .failure(failure):
+                    if preparation == nil, !retryingVPNSetup,
+                       case DobbyClientError.command(code: "PASSIVE_START_SUPPRESSED", message: _) = failure {
+                        self.clearLiveSnapshot()
+                        self.clearSnapshotFailure()
+                        self.reconcileSourceReceipt(nil)
+                        break
+                    }
                     if case DobbyClientError.command(code: "NO_NETWORK", message: _) = failure {
                         preparation?.waitForNetwork()
                         if self.networkAvailable == true && observedOnlinePath != self.onlinePathRevision {

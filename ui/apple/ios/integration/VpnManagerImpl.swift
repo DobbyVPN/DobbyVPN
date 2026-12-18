@@ -32,6 +32,8 @@ public enum IOSVPNSetupCode {
 private enum ProviderReadiness {
     case ready(NETunnelProviderManager)
     case passiveStartDenied
+    case passiveStartSuppressed
+    case stopOwnerUnconfirmed(Error)
     case offline
     case notSetUp(String)
     case setupFailed(String)
@@ -259,10 +261,14 @@ public final class VpnManagerImpl: NSObject {
         let access: VPNPreferenceAccess = userSetup ? .setUp : commandMethod == "Snapshot" || commandMethod == "Stop" ? .loadOnly : passiveAccess()
         let trigger = userSetup ? "user_setup" : commandMethod ?? "unknown"
         let readinessRequest = ReadinessRequest(
-            deadline: deadline, identity: identity, commandMethod: commandMethod, trace: trace,
+            deadline: deadline, identity: identity, command: command, trace: trace,
             trigger: trigger, access: access, passiveRevision: passiveRevision, savedConnect: savedConnect
         )
         let readiness = ensureProviderReady(readinessRequest, stage: &stage)
+        if case .stopOwnerUnconfirmed = readiness {
+            stopPreferencesHandled = true
+            if let stopIntent { finishStopIntent(stopIntent, suppressPassiveStart: false) }
+        }
         if let rejection = providerReadinessRejection(
             readiness, for: messageData, access: access, recordsCooldown: commandMethod != nil && !Thread.isMainThread,
             diagnostic: (identity, stage, started)
@@ -288,20 +294,13 @@ public final class VpnManagerImpl: NSObject {
                 traceMessage(trace, "[provider-message] send begin \(identity)")
                 let response: Data
                 let onDemandFailure: String?
-                if let command, let cleanup = try cleanupCommand.get(), let stopRevision {
+                if let cleanup = try cleanupCommand.get(), let stopRevision, let stopIntent {
                     let cleanupData = try cleanup.encoded()
                     stopPreferencesHandled = true
-                    (response, onDemandFailure) = try preferences.performStop(
-                        until: deadline, preferenceRevision: stopRevision, authorizeStop: {
-                            let result = try self.authorizeCleanupStop(cleanupData, requestID: command.requestID,
-                                                                      until: deadline, using: readyProvider)
-                            if !result.1, let stopIntent {
-                                self.finishStopIntent(stopIntent, suppressPassiveStart: false)
-                            }
-                            return result
-                    }, acknowledgeStop: {
-                        try self.sendStopOnce(messageData, until: deadline, using: readyProvider)
-                    })
+                    (response, onDemandFailure) = try performGuardedStop(
+                        cleanup, data: (original: messageData, cleanup: cleanupData), on: readyProvider,
+                        until: deadline, intent: (preferences: stopRevision, start: stopIntent)
+                    )
                 } else if commandMethod == "Stop" {
                     response = try sendStopOnce(messageData, until: deadline, using: readyProvider)
                     onDemandFailure = nil
@@ -470,12 +469,14 @@ extension VpnManagerImpl {
     private struct ReadinessRequest {
         let deadline: TimeInterval
         let identity: String
-        let commandMethod: String?
+        let command: IOSProviderCommand?
         let trace: Bool
         let trigger: String
         let access: VPNPreferenceAccess
         let passiveRevision: UInt64?
         let savedConnect: SavedConnect?
+
+        var commandMethod: String? { command?.method }
     }
 
     private func ensureProviderReady(_ request: ReadinessRequest, stage: inout String) -> ProviderReadiness {
@@ -615,6 +616,15 @@ extension VpnManagerImpl {
                 condition.unlock()
                 return .ready(current)
             }
+            if let command = request.command, command.method == "Stop", observedStatus == .reasserting {
+                // A reloaded object is only a candidate, even after it was bound.
+                do {
+                    try confirmStopOwner(command, until: deadline, using: current)
+                    return .ready(current)
+                } catch {
+                    return .stopOwnerUnconfirmed(error)
+                }
+            }
             if passiveSnapshot && path == false { return .offline }
             switch observedStatus {
             case .disconnecting:
@@ -632,8 +642,8 @@ extension VpnManagerImpl {
                     do {
                         stage = "provider-start"
                         observeDisconnect(current.connection, status: observedStatus)
-                        guard try startProvider(current, passiveRevision: passiveRevision, savedConnect: savedConnect) else {
-                            return .passiveStartDenied
+                        if let denial = try startProvider(current, passiveRevision: passiveRevision, savedConnect: savedConnect) {
+                            return denial
                         }
                         savedConnectStartAttempted = true
                     } catch {
@@ -692,25 +702,28 @@ private extension VpnManagerImpl {
     }
 
     private func startProvider(_ provider: NETunnelProviderManager, passiveRevision: UInt64?,
-                       savedConnect: SavedConnect?) throws -> Bool {
+                               savedConnect: SavedConnect?) throws -> ProviderReadiness? {
         if let passiveRevision {
-            let admitted = startIntentLock.withLock {
+            let denial = startIntentLock.withLock { () -> ProviderReadiness? in
                 // Capture before readiness: an old poll cannot reuse a newer Connect's admission.
-                guard passiveRevision == startIntentRevision, pendingStopIntents.isEmpty else { return false }
+                guard passiveRevision == startIntentRevision, pendingStopIntents.isEmpty else { return .passiveStartDenied }
                 if let savedConnect {
-                    guard savedConnect.isCurrent() else { return false }
-                } else {
-                    guard !stoppedWithoutNewStart else { return false }
+                    guard savedConnect.isCurrent() else { return .passiveStartDenied }
+                } else if stoppedWithoutNewStart {
+                    return .passiveStartSuppressed
                 }
                 passiveStarts.enter()
-                return true
+                return nil
             }
-            guard admitted else { return false }
+            if let denial { return denial }
         }
         // No app lock is held across the native call or its callbacks.
         defer { if passiveRevision != nil { passiveStarts.leave() } }
-        try native.start(provider, ["dobby_control_only": NSNumber(value: true)])
-        return true
+        let options = ["dobby_control_only": NSNumber(value: true)]
+        // The last currentness sample is the handoff to the native operation.
+        if let savedConnect, !savedConnect.isCurrent() { return .passiveStartDenied }
+        try native.start(provider, options)
+        return nil
     }
 
     func stopCleanupCommand(for command: IOSProviderCommand?) -> Result<IOSProviderCommand?, Error> {
@@ -731,6 +744,115 @@ private extension VpnManagerImpl {
                 self?.logs.writeLog(level: "ERROR", log: "[provider] Undelivered Stop could not disable On Demand:\n\(diagnosticErrorDescription(error))")
             }
         }
+    }
+
+    struct StopOwnerMismatch: Error {}
+
+    struct StopOwner: Decodable {
+        let sessionID: String
+        let generation: UInt64
+        let activationID: UInt64
+
+        private enum CodingKeys: String, CodingKey {
+            case sessionID = "session_id"
+            case generation
+            case activationID = "activation_id"
+        }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            sessionID = try values.decode(String.self, forKey: .sessionID)
+            generation = try values.decode(UInt64.self, forKey: .generation)
+            if let text = try? values.decode(String.self, forKey: .activationID), let value = UInt64(text) {
+                activationID = value
+            } else {
+                activationID = try values.decodeIfPresent(UInt64.self, forKey: .activationID) ?? 0
+            }
+        }
+
+        func matches(_ live: Self) -> Bool {
+            guard !sessionID.isEmpty, sessionID == live.sessionID, activationID == live.activationID else { return false }
+            return activationID != 0 || (generation != 0 && generation == live.generation)
+        }
+    }
+
+    struct StopOwnerSnapshot: Decodable {
+        struct Failure: Decodable {
+            let code: String
+            let message: String?
+        }
+        let ok: Bool
+        let result: StopOwner?
+        let error: Failure?
+    }
+
+    func confirmStopOwner(_ command: IOSProviderCommand, until deadline: TimeInterval,
+                          using provider: NETunnelProviderManager) throws {
+        let owner = try JSONDecoder().decode(StopOwner.self, from: command.params)
+        let probeID = "ios-Snapshot-\(UUID().uuidString)"
+        let probe = try IOSProviderCommand(method: "Snapshot", requestID: probeID,
+                                           params: JSONSerialization.data(withJSONObject: ["session_id": owner.sessionID]))
+        // Use the running candidate directly. Readiness must not launch a provider for this probe.
+        let response = try sendStopOnce(probe.encoded(), until: deadline, using: provider)
+        let envelope = try IOSProviderResponse.decode(response, expectedRequestID: probeID)
+        let snapshot = try JSONDecoder().decode(StopOwnerSnapshot.self, from: envelope.payload)
+        if envelope.kind == .go, !snapshot.ok, snapshot.error?.code == "NOT_FOUND" { throw StopOwnerMismatch() }
+        guard envelope.kind == .go, snapshot.ok, let live = snapshot.result else {
+            throw NSError(domain: "DobbyVPN.Stop", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: snapshot.error?.message ?? "The provider did not confirm the Stop owner."
+            ])
+        }
+        guard owner.matches(live) else { throw StopOwnerMismatch() }
+    }
+
+    func stopOwnerFailure(_ error: Error, for data: Data) -> Data {
+        let changed = error is StopOwnerMismatch
+        let detail = changed ? "the VPN owner changed." : error.localizedDescription
+        return transportFailureResponse(for: data, code: changed ? "CONFLICT" : "PLATFORM_FAILED",
+                                        message: "Could not confirm Stop cleanup: \(detail)")
+    }
+
+    func performGuardedStop(_ cleanup: IOSProviderCommand, data: (original: Data, cleanup: Data),
+                            on readyProvider: NETunnelProviderManager, until deadline: TimeInterval,
+                            intent: (preferences: UInt64, start: UInt64)) throws -> (Data, String?) {
+        var validatedProvider: NETunnelProviderManager?
+        return try preferences.performStop(until: deadline, preferenceRevision: intent.preferences, authorizeStop: {
+            let provider: NETunnelProviderManager
+            do {
+                provider = try self.revalidatedStopProvider(validatedProvider, fallback: readyProvider,
+                                                            command: cleanup, until: deadline)
+            } catch {
+                self.finishStopIntent(intent.start, suppressPassiveStart: false)
+                return (self.stopOwnerFailure(error, for: data.original), false)
+            }
+            let result = try self.authorizeCleanupStop(data.cleanup, requestID: cleanup.requestID,
+                                                       until: deadline, using: provider)
+            if result.1 {
+                validatedProvider = provider
+            } else {
+                self.finishStopIntent(intent.start, suppressPassiveStart: false)
+            }
+            return result
+        }, acknowledgeStop: {
+            let provider: NETunnelProviderManager
+            do {
+                provider = try self.revalidatedStopProvider(validatedProvider, fallback: readyProvider,
+                                                            command: cleanup, until: deadline)
+            } catch {
+                self.finishStopIntent(intent.start, suppressPassiveStart: false)
+                return self.stopOwnerFailure(error, for: data.original)
+            }
+            return try self.sendStopOnce(data.original, until: deadline, using: provider)
+        })
+    }
+
+    func revalidatedStopProvider(_ previous: NETunnelProviderManager?, fallback: NETunnelProviderManager,
+                                command: IOSProviderCommand, until deadline: TimeInterval) throws -> NETunnelProviderManager {
+        // The first delivery remains fenced to the original ready provider.
+        guard let previous else { return fallback }
+        let current = boundManager() ?? previous
+        if current !== previous { try confirmStopOwner(command, until: deadline, using: current) }
+        return current
     }
 
     func sendStopOnce(_ data: Data, until deadline: TimeInterval, using provider: NETunnelProviderManager) throws -> Data {
@@ -791,6 +913,11 @@ private extension VpnManagerImpl {
             // explicit Connect or its following polls into failure cooldown.
             return transportFailureResponse(for: messageData, code: "PLATFORM_FAILED",
                                             message: "Passive Snapshot could not start the VPN provider.")
+        case .passiveStartSuppressed:
+            return transportFailureResponse(for: messageData, code: "PASSIVE_START_SUPPRESSED",
+                                            message: "Passive Snapshot deferred while the VPN provider is stopped.")
+        case let .stopOwnerUnconfirmed(error):
+            return stopOwnerFailure(error, for: messageData)
         case .offline:
             return transportFailureResponse(for: messageData, code: "NO_NETWORK",
                                             message: "No network — showing saved profiles")

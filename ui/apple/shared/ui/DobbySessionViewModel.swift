@@ -937,10 +937,14 @@ extension DobbySessionViewModel {
         return true
     }
 
-    func observeSnapshotFailure(_ failure: Error) {
+    func clearLiveSnapshot() {
         rememberInventory(snapshot)
         liveSubscriptionInventory = nil
         snapshot = .empty
+    }
+
+    func observeSnapshotFailure(_ failure: Error) {
+        clearLiveSnapshot()
         if isOfflineSnapshotFailure(failure) {
             providerOffline = true
             clearSnapshotFailure()
