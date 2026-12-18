@@ -497,6 +497,9 @@ class DobbyVpnService : VpnService() {
     fun cancelUnderlying(queryID: Long) { synchronized(this) { underlyingNetwork }?.cancel(queryID) }
     fun finishUnderlying(queryID: Long) { synchronized(this) { underlyingNetwork }?.finish(queryID) }
 
+    private fun matchesReleasedTunnel(sessionID: String, generation: Long): Boolean =
+        generation >= 0 && sessionID == lastClosedSession && generation == lastClosedGeneration && lastCloseSucceeded == true
+
     @Synchronized
     fun publishState(
         sessionID: String,
@@ -508,18 +511,19 @@ class DobbyVpnService : VpnService() {
         terminalCleanup: Boolean = false,
         restorePending: Boolean = false,
     ) {
+        val released = matchesReleasedTunnel(sessionID, generation)
         val hasLifecycleEvidence = logicalGeneration >= 0 && sequence >= 0
         if (hasLifecycleEvidence) {
             foregroundOwnership.observeSnapshot(
                 ForegroundOwnership.Accepted(sessionID, logicalGeneration, sequence),
                 terminalCleanup, restorePending, ownsDescriptor = false,
+                ownsReleasedDescriptor = foregroundReady && state == "CONFIGURED" && activeSession == null && released,
             )
             removeForegroundIfUnusedLocked()
         }
         val terminal = state == "IDLE" || state == "FAILED"
         if (terminal && foregroundOwnership.hasAcceptedStart) redrawNotification()
         val active = sessionID == activeSession && generation == activeGeneration
-        val released = sessionID == lastClosedSession && generation == lastClosedGeneration && lastCloseSucceeded == true
         if ((!active && !released) || (vpnInterface != null && !active)) return
         if (!retiring && !shuttingDown && (active || (released && activeSession == null)) &&
             (state == "CONNECTED" || state == "IDLE")) {
@@ -669,6 +673,8 @@ class DobbyVpnService : VpnService() {
             foregroundOwnership.observeSnapshot(
                 ForegroundOwnership.Accepted(session.sessionId, session.generation, session.sequence),
                 terminal, session.serviceRestorePending, ownsDescriptor,
+                ownsReleasedDescriptor = session.state == "CONFIGURED" && activeSession == null &&
+                    matchesReleasedTunnel(session.sessionId, session.networkGeneration.toLong()),
             )
             removeForegroundIfUnusedLocked()
             if (!foregroundReady) return

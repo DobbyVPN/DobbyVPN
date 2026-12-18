@@ -68,14 +68,18 @@ class ForegroundOwnership {
         terminal: Boolean,
         restorePending: Boolean = false,
         ownsDescriptor: Boolean = !terminal,
+        ownsReleasedDescriptor: Boolean = false,
     ) {
         val latest = observation?.owner
-        if (latest?.sessionId == state.sessionId && latest.sequence > state.sequence) return
+        if (latest?.sessionId == state.sessionId && !state.covers(latest)) return
         if (accepted.isNotEmpty() && accepted.values.none { it.sessionId == state.sessionId }) return
         observation = Observation(state, terminal, restorePending)
         if (!terminal && !ownsDescriptor) return
         val removed = accepted.values.removeAll { state.covers(it) }
-        if (removed && terminal) tunnelReleased()
+        // The connected Snapshot may have handed ownership to the descriptor
+        // earlier, leaving no accepted Start to retire when cleanup finishes.
+        val released = ownsReleasedDescriptor && latest?.sessionId == state.sessionId && !restorePending
+        if (terminal && (removed || released)) tunnelReleased()
     }
 
     fun tunnelReleased() {
