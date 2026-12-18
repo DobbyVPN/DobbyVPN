@@ -136,6 +136,17 @@ public protocol DobbySavedConnectPreparing: DobbySessionClient {
     func savedConnectSnapshotRequest() -> DobbySavedConnectSnapshot
 }
 
+/// Admission for one manual URL edit, checked at both native handoffs.
+public protocol DobbySourceConfigureAdmission: Sendable {
+    var isCurrent: Bool { get }
+    func commitNativeLaunch() -> Bool
+    func commitConfigure() -> Bool
+}
+
+public protocol DobbySourceConfigureClient: DobbySessionClient {
+    func configureSource(_ parameters: [String: Any], admission: any DobbySourceConfigureAdmission) -> String
+}
+
 /// iOS VPN setup as the window sees it. Only a `DobbyVPNSetupProviding`
 /// client reports it, through Snapshot codes; other platforms never do.
 struct DobbyVPNSetupFlow: Equatable {

@@ -1,25 +1,6 @@
 import NetworkExtension
 import Foundation
 
-/// The NetworkExtension calls VpnManagerImpl makes. Production uses the
-/// system; tests replace only these calls, keeping the readiness logic real.
-struct IOSNativeVPN {
-    var load: VPNPreferenceCoordinator.Inventory = { NETunnelProviderManager.loadAllFromPreferences(completionHandler: $0) }
-    var save: VPNPreferenceCoordinator.Operation = { $0.saveToPreferences(completionHandler: $1) }
-    var reload: VPNPreferenceCoordinator.Operation = { $0.loadFromPreferences(completionHandler: $1) }
-    var status: (NETunnelProviderManager) -> NEVPNStatus = { $0.connection.status }
-    var start: (NETunnelProviderManager, [String: NSObject]) throws -> Void = { try $0.connection.startVPNTunnel(options: $1) }
-    var send: (NETunnelProviderManager, Data, @escaping (Data?) -> Void) throws -> Void = { manager, data, response in
-        guard let session = manager.connection as? NETunnelProviderSession else {
-            throw NSError(domain: "VpnManagerImpl.sessionapi", code: -1,
-                          userInfo: [NSLocalizedDescriptionKey: "provider session is unavailable"])
-        }
-        try session.sendProviderMessage(data, responseHandler: response)
-    }
-    var messageTimeout = IOSProviderTiming.appMessageTimeout
-    var networkAvailable: () -> Bool? = { IOSNetworkAvailability.shared.available }
-}
-
 /// Response codes for a containing app whose VPN profile is missing or was refused.
 public enum IOSVPNSetupCode {
     /// No DobbyVPN profile exists yet; the window shows its ordinary first screen.
@@ -33,6 +14,7 @@ private enum ProviderReadiness {
     case ready(NETunnelProviderManager)
     case passiveStartDenied
     case passiveStartSuppressed
+    case sourceConfigureCanceled
     case stopOwnerUnconfirmed(Error)
     case offline
     case notSetUp(String)
@@ -173,6 +155,11 @@ public final class VpnManagerImpl: NSObject {
                             runningProviderOnly: runningProviderOnly, savedConnect: nil)
     }
 
+    func sendSourceConfigure(_ data: Data, admission: IOSSessionShell.ConfigureAdmission) -> Data {
+        sendProviderMessage(data, setUpVPN: false, runningProviderOnly: false, savedConnect: nil,
+                            configureAdmission: admission)
+    }
+
     var savedConnectRevision: UInt64 { startIntentLock.withLock { startIntentRevision } }
 
     func sendSavedConnectSnapshot(_ messageData: Data, revision: UInt64,
@@ -202,13 +189,17 @@ public final class VpnManagerImpl: NSObject {
     }
 
     private func sendProviderMessage(_ messageData: Data, setUpVPN: Bool,
-                                     runningProviderOnly: Bool, savedConnect: SavedConnect?) -> Data {
+                                     runningProviderOnly: Bool, savedConnect: SavedConnect?,
+                                     configureAdmission: IOSSessionShell.ConfigureAdmission? = nil) -> Data {
         guard !messageData.isEmpty else {
             logs.writeLog(level: "ERROR", log: "[provider-message] rejected empty command")
             return Self.transportFailure("INTERNAL", message: "provider command is empty")
         }
         let command = try? IOSProviderCommand.decode(messageData)
         let commandMethod = command?.method
+        if let configureAdmission, commandMethod != "Configure" || !configureAdmission.isCurrent() {
+            return canceledSourceConfigureResponse(for: messageData)
+        }
         if commandMethod == "FlushDiagnostics" {
             return sendToRunningProvider(messageData, timeout: min(1, native.messageTimeout),
                                          inactiveMessage: "No running VPN provider to flush.")
@@ -271,7 +262,8 @@ public final class VpnManagerImpl: NSObject {
         let trigger = userSetup ? "user_setup" : commandMethod ?? "unknown"
         let readinessRequest = ReadinessRequest(
             deadline: deadline, identity: identity, command: command, trace: trace,
-            trigger: trigger, access: access, passiveRevision: passiveRevision, savedConnect: savedConnect
+            trigger: trigger, access: access, passiveRevision: passiveRevision, savedConnect: savedConnect,
+            configureAdmission: configureAdmission
         )
         let readiness = ensureProviderReady(readinessRequest, stage: &stage)
         if case .stopOwnerUnconfirmed = readiness {
@@ -324,7 +316,7 @@ public final class VpnManagerImpl: NSObject {
                     response = try sendOnce(messageData, timeout: timeout)
                     onDemandFailure = nil
                 } else {
-                    response = try sendOnce(messageData, timeout: timeout)
+                    response = try sendOnce(messageData, timeout: timeout, configureAdmission: configureAdmission)
                     onDemandFailure = nil
                 }
                 traceMessage(trace, "[provider-message] send end \(identity) elapsed=\(monotonicNow() - started)")
@@ -401,7 +393,8 @@ public final class VpnManagerImpl: NSObject {
         return vpnManager
     }
 
-    private func sendOnce(_ messageData: Data, timeout: TimeInterval, using manager: NETunnelProviderManager? = nil) throws -> Data {
+    private func sendOnce(_ messageData: Data, timeout: TimeInterval, using manager: NETunnelProviderManager? = nil,
+                          configureAdmission: IOSSessionShell.ConfigureAdmission? = nil) throws -> Data {
         guard let manager = manager ?? boundManager() else {
             throw NSError(
                 domain: "VpnManagerImpl.sessionapi",
@@ -412,6 +405,7 @@ public final class VpnManagerImpl: NSObject {
         let semaphore = DispatchSemaphore(value: 0)
         let responseLock = NSLock()
         var response: Data?
+        guard configureAdmission?.commitConfigure() != false else { return canceledSourceConfigureResponse(for: messageData) }
         try native.send(manager, messageData) { value in
             responseLock.lock()
             response = value
@@ -435,6 +429,10 @@ public final class VpnManagerImpl: NSObject {
             )
         }
         return response
+    }
+
+    private func canceledSourceConfigureResponse(for data: Data) -> Data {
+        transportFailureResponse(for: data, code: "CANCELED", message: "Subscription edit was superseded.")
     }
 
     private func monotonicNow() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
@@ -484,6 +482,7 @@ extension VpnManagerImpl {
         let access: VPNPreferenceAccess
         let passiveRevision: UInt64?
         let savedConnect: SavedConnect?
+        let configureAdmission: IOSSessionShell.ConfigureAdmission?
 
         var commandMethod: String? { command?.method }
     }
@@ -610,6 +609,7 @@ extension VpnManagerImpl {
         var previousPath: Bool?
         var savedConnectStartAttempted = savedConnect?.hasCommittedNativeLaunch() == true
         while remaining(until: deadline) != nil {
+            if request.configureAdmission?.isCurrent() == false { return .sourceConfigureCanceled }
             if let savedConnect, !savedConnect.isCurrent() || savedConnectRevision != savedConnect.revision {
                 return .passiveStartDenied
             }
@@ -651,7 +651,7 @@ extension VpnManagerImpl {
                     do {
                         stage = "provider-start"
                         observeDisconnect(current.connection, status: observedStatus)
-                        if let denial = try startProvider(current, passiveRevision: passiveRevision, savedConnect: savedConnect) {
+                        if let denial = try startProvider(current, request: request) {
                             return denial
                         }
                         savedConnectStartAttempted = true
@@ -710,9 +710,10 @@ private extension VpnManagerImpl {
         }
     }
 
-    private func startProvider(_ provider: NETunnelProviderManager, passiveRevision: UInt64?,
-                               savedConnect: SavedConnect?) throws -> ProviderReadiness? {
-        if let passiveRevision {
+    private func startProvider(_ provider: NETunnelProviderManager, request: ReadinessRequest) throws -> ProviderReadiness? {
+        let savedConnect = request.savedConnect
+        let configureAdmission = request.configureAdmission
+        if let passiveRevision = request.passiveRevision {
             let denial = startIntentLock.withLock { () -> ProviderReadiness? in
                 // Capture before readiness: an old poll cannot reuse a newer Connect's admission.
                 guard passiveRevision == startIntentRevision, pendingStopIntents.isEmpty else { return .passiveStartDenied }
@@ -725,12 +726,15 @@ private extension VpnManagerImpl {
                 return nil
             }
             if let denial { return denial }
+        } else if configureAdmission != nil {
+            passiveStarts.enter()
         }
-        // No app lock is held across the native call or its callbacks.
-        defer { if passiveRevision != nil { passiveStarts.leave() } }
+        // Stop drains starts already handed off. Cancel competes with the handoff under the edit's lock.
+        defer { if request.passiveRevision != nil || configureAdmission != nil { passiveStarts.leave() } }
         let options = ["dobby_control_only": NSNumber(value: true)]
         // After the token commits, the native call owns launch. A later Cancel still discards its reply.
         if let savedConnect, !savedConnect.commitNativeLaunch() { return .passiveStartDenied }
+        if configureAdmission?.commitNativeLaunch() == false { return .sourceConfigureCanceled }
         try native.start(provider, options)
         return nil
     }
@@ -946,6 +950,8 @@ private extension VpnManagerImpl {
             // explicit Connect or its following polls into failure cooldown.
             return transportFailureResponse(for: messageData, code: "PLATFORM_FAILED",
                                             message: "Passive Snapshot could not start the VPN provider.")
+        case .sourceConfigureCanceled:
+            return canceledSourceConfigureResponse(for: messageData)
         case .passiveStartSuppressed:
             return transportFailureResponse(for: messageData, code: "PASSIVE_START_SUPPRESSED",
                                             message: "Passive Snapshot deferred while the VPN provider is stopped.")

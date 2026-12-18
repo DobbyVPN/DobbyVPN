@@ -6,7 +6,7 @@ import DobbyDiagnosticFiles
 #endif
 
 final class IOSSessionClient: DobbyDisconnectObserving, DobbySavedInventoryProviding,
-    DobbyEditedSubscriptionClient, DobbySavedConnectPreparing, @unchecked Sendable {
+    DobbyEditedSubscriptionClient, DobbySavedConnectPreparing, DobbySourceConfigureClient, @unchecked Sendable {
     private let shell = IOSAppCompositionRoot.sessionShell
     private let networkLock = NSLock()
     private var networkHandler: (@Sendable () -> Void)?
@@ -95,6 +95,13 @@ final class IOSSessionClient: DobbyDisconnectObserving, DobbySavedInventoryProvi
         call(method, parameters: parameters, runningProviderOnly: false)
     }
 
+    func configureSource(_ parameters: [String: Any], admission: any DobbySourceConfigureAdmission) -> String {
+        call("Configure", parameters: parameters, runningProviderOnly: false,
+             configureAdmission: IOSSessionShell.ConfigureAdmission(
+                isCurrent: { admission.isCurrent }, commitNativeLaunch: { admission.commitNativeLaunch() },
+                commitConfigure: { admission.commitConfigure() }))
+    }
+
     var subscriptionRefreshProviderReady: Bool {
         IOSAppCompositionRoot.vpnManager.subscriptionRefreshProviderReady
     }
@@ -133,7 +140,8 @@ final class IOSSessionClient: DobbyDisconnectObserving, DobbySavedInventoryProvi
     }
 
     private func call(_ method: String, parameters: [String: Any], runningProviderOnly: Bool,
-                      subscriptionRequestID: String? = nil, observedResponse: ((IOSProviderResponse) -> Void)? = nil) -> String {
+                      subscriptionRequestID: String? = nil, observedResponse: ((IOSProviderResponse) -> Void)? = nil,
+                      configureAdmission: IOSSessionShell.ConfigureAdmission? = nil) -> String {
         if method == "ParseImportLink" {
             return DobbyvpnParseImportLink(parameters["link"] as? String ?? "")
         }
@@ -156,7 +164,7 @@ final class IOSSessionClient: DobbyDisconnectObserving, DobbySavedInventoryProvi
                          attemptID: attempt, fields: ["command": method])
         let response = shell.call(method: method, parameters: parameters, attemptID: attempt,
                                   runningProviderOnly: runningProviderOnly, subscriptionRequestID: subscriptionRequestID,
-                                  observedResponse: observedResponse)
+                                  observedResponse: observedResponse, configureAdmission: configureAdmission)
         if method == "Start", (try? DobbyResponse.check(response)) != nil { history.acceptedStart(ticket) }
         let succeeded = (try? DobbyResponse.check(response)) != nil
         var fields: [String: Any] = ["command": method]

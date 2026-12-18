@@ -166,6 +166,11 @@ extension DobbySessionViewModel {
         }
     }
 
+    private func hasNewerOnlinePath(than revision: UInt64) -> Bool {
+        networkAvailable == true && onlinePathRevision != revision &&
+            (client as? DobbySavedInventoryProviding)?.networkAvailable == true
+    }
+
     func rememberInventory(_ value: DobbySessionSnapshot) {
         guard client is DobbyVPNSetupProviding, value.configured else { return }
         savedInventory = DobbySavedInventory(sourceURL: value.sourceURL, digest: value.digest,
@@ -379,20 +384,24 @@ extension DobbySessionViewModel {
                         self.loadNext()
                         break
                     }
+                    var showSetup = false
                     if case DobbyClientError.command(code: "NO_NETWORK", message: _) = failure {
                         preparation?.waitForNetwork()
-                        if self.networkAvailable == true && observedOnlinePath != self.onlinePathRevision {
+                        if self.hasNewerOnlinePath(than: observedOnlinePath) {
                             // The newer callback already queued a refresh. Preserve its online state.
                             break
                         }
                     } else if let preparation {
                         switch DobbyVPNSetupFlow.report(failure, client: client) {
                         case .failed: preparation.waitForSetup()
-                        case .notSetUp: break
+                        case .notSetUp:
+                            self.cancelSavedSelection()
+                            showSetup = true
                         case nil: self.cancelSavedSelection()
                         }
                     }
                     self.observeSnapshotFailure(failure)
+                    if showSetup { self.requestVPNSetup() }
                     self.reconcileSourceReceipt(nil)
                 }
                 self.pruneClosedFailures()
@@ -599,6 +608,7 @@ extension DobbySessionViewModel {
         loading = true
         let revision = loadRevision
         let ownerSessionID = snapshot.sessionID
+        let observedOnlinePath = onlinePathRevision
         let client = client
         loadWorker.async { [weak self, client] in
             var configuredSessionID = ownerSessionID
@@ -626,15 +636,21 @@ extension DobbySessionViewModel {
                 let parameters: [String: Any] = [
                     "session_id": current.sessionID, "expected_sequence": current.sequence, "source": source,
                 ]
-                let response = scoped ? client.callForSubscriptionRefresh("Configure", parameters: parameters)
-                    : client.call("Configure", parameters: parameters)
+                let response: String
+                if scoped {
+                    response = client.callForSubscriptionRefresh("Configure", parameters: parameters)
+                } else if let preparation, let client = client as? DobbySourceConfigureClient {
+                    response = client.configureSource(parameters, admission: preparation)
+                } else {
+                    response = client.call("Configure", parameters: parameters)
+                }
                 return try DobbyResponse.result(from: response, as: ConfigurationReceipt.self).sequence
             }
             let owner = (ownerSessionID, configuredSessionID, dispatchedFailureOwner)
             let preparedSource = usedPreparation
             Task { @MainActor [weak self] in
                 self?.finishSourceLoad(result, load: (source, automaticOwner, typed), revision: revision,
-                                       owner: owner, preparedSource: preparedSource)
+                                       owner: owner, preflight: (preparedSource, observedOnlinePath))
             }
         }
     }
@@ -642,17 +658,19 @@ extension DobbySessionViewModel {
     private func finishSourceLoad(
         _ result: Result<Int64?, Error>, load: (source: String, automaticOwner: String?, typed: Bool),
         revision: Int, owner: (original: String, completed: String, failure: DobbySourceLoadFailure?),
-        preparedSource: Bool
+        preflight: (prepared: Bool, onlineRevision: UInt64)
     ) {
         let (source, automaticOwner, typed) = load
         let (ownerSessionID, completedSessionID, completedFailureOwner) = owner
         self.loadInFlight = false
         self.loading = false
         // Preflight identifies the only session allowed to accept this receipt.
-        if revision == self.loadRevision, preparedSource, completedFailureOwner == nil, case let .failure(failure) = result,
+        if revision == self.loadRevision, preflight.prepared, completedFailureOwner == nil, case let .failure(failure) = result,
            self.isOfflineSnapshotFailure(failure) || DobbyVPNSetupFlow.report(failure, client: client) != nil {
             self.pendingLoad = (source, automaticOwner, typed)
-            self.observeSnapshotFailure(failure)
+            if !self.isOfflineSnapshotFailure(failure) || !self.hasNewerOnlinePath(than: preflight.onlineRevision) {
+                self.observeSnapshotFailure(failure)
+            }
         } else if revision == self.loadRevision && completedSessionID == self.snapshot.sessionID {
             switch result {
             case let .success(sequence?):
@@ -849,7 +867,7 @@ extension DobbySessionViewModel {
 
 private struct ConfigurationReceipt: Decodable { let sequence: Int64 }
 
-final class SourceLoadPreparation: @unchecked Sendable {
+final class SourceLoadPreparation: DobbySourceConfigureAdmission, @unchecked Sendable {
     let requiresRunningProvider: Bool
     private let request: DobbySavedConnectSnapshot
     private let lock = NSLock()
@@ -872,7 +890,7 @@ final class SourceLoadPreparation: @unchecked Sendable {
         return try DobbyResponse.result(from: response, as: DobbySessionSnapshot.self)
     }
 
-    private func commitNativeLaunch() -> Bool {
+    func commitNativeLaunch() -> Bool {
         lock.withLock {
             guard !canceled, !launchCommitted else { return false }
             launchCommitted = true
