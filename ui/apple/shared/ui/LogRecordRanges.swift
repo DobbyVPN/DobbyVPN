@@ -81,6 +81,52 @@ func drawLogHighlights(in view: NSTextView, dirtyRect: CGRect) {
 }
 #endif
 
+#if os(iOS)
+func logText(_ entries: [DobbyLogEntry], traits: UITraitCollection) -> NSAttributedString {
+    var result: NSAttributedString?
+    traits.performAsCurrent {
+        result = logText(entries)
+    }
+    return result ?? logText(entries)
+}
+
+func logTextAttributesMatch(_ attributed: NSAttributedString, _ storage: NSTextStorage) -> Bool {
+    guard attributed.string == storage.string,
+          attributed.length == storage.length else { return false }
+    let full = NSRange(location: 0, length: attributed.length)
+    let originalFontKey = NSAttributedString.Key("NSOriginalFont")
+    var index = 0
+    while index < full.length {
+        var attributedRange = NSRange()
+        var storageRange = NSRange()
+        let left = attributed.attributes(
+            at: index, longestEffectiveRange: &attributedRange, in: full
+        )
+        let right = storage.attributes(
+            at: index, longestEffectiveRange: &storageRange, in: full
+        )
+        guard let leftFont = (left[originalFontKey] as? UIFont) ?? (left[.font] as? UIFont),
+              let rightFont = (right[originalFontKey] as? UIFont) ?? (right[.font] as? UIFont),
+              let leftColor = left[.foregroundColor] as? UIColor,
+              let rightColor = right[.foregroundColor] as? UIColor,
+              let leftStyle = left[.paragraphStyle] as? NSParagraphStyle,
+              let rightStyle = right[.paragraphStyle] as? NSParagraphStyle,
+              leftColor.isEqual(rightColor),
+              leftFont.pointSize == rightFont.pointSize,
+              leftFont.fontName == rightFont.fontName,
+              leftFont.fontDescriptor.symbolicTraits == rightFont.fontDescriptor.symbolicTraits,
+              leftStyle.lineSpacing == rightStyle.lineSpacing,
+              leftStyle.firstLineHeadIndent == rightStyle.firstLineHeadIndent,
+              (left[logHighlightKey] as? DobbyLogHighlight) ==
+                  (right[logHighlightKey] as? DobbyLogHighlight),
+              (left[logRecordIDKey] as? String) == (right[logRecordIDKey] as? String)
+        else { return false }
+        index = min(NSMaxRange(attributedRange), NSMaxRange(storageRange))
+    }
+    return true
+}
+#endif
+
 private func drawLogHighlightMarks(layoutManager: NSLayoutManager, textStorage: NSTextStorage,
                                    textContainer: NSTextContainer, containerOrigin: CGPoint,
                                    visibleRect: CGRect, dirtyRect: CGRect, context: CGContext) {
