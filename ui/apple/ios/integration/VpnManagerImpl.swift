@@ -258,10 +258,11 @@ public final class VpnManagerImpl: NSObject {
         // Readiness never repairs defaults for Stop or passive Snapshot; native restart cleanup is independent.
         let access: VPNPreferenceAccess = userSetup ? .setUp : commandMethod == "Snapshot" || commandMethod == "Stop" ? .loadOnly : passiveAccess()
         let trigger = userSetup ? "user_setup" : commandMethod ?? "unknown"
-        let readiness = ensureProviderReady(until: deadline, identity: identity, commandMethod: commandMethod, trace: trace,
-                                   trigger: trigger, access: access, passiveRevision: passiveRevision,
-                                   savedConnect: savedConnect,
-                                   stage: &stage)
+        let readinessRequest = ReadinessRequest(
+            deadline: deadline, identity: identity, commandMethod: commandMethod, trace: trace,
+            trigger: trigger, access: access, passiveRevision: passiveRevision, savedConnect: savedConnect
+        )
+        let readiness = ensureProviderReady(readinessRequest, stage: &stage)
         if let rejection = providerReadinessRejection(
             readiness, for: messageData, access: access, recordsCooldown: commandMethod != nil && !Thread.isMainThread,
             diagnostic: (identity, stage, started)
@@ -463,11 +464,21 @@ public final class VpnManagerImpl: NSObject {
                       "raw=\(status.rawValue) path=\(native.networkAvailable().map(String.init) ?? "unknown") " +
                       "elapsed=\(monotonicNow() - started)")
     }
+}
 
-    private func ensureProviderReady(until deadline: TimeInterval, identity: String, commandMethod: String?,
-                                     trace: Bool, trigger: String,
-                                     access: VPNPreferenceAccess, passiveRevision: UInt64?,
-                                     savedConnect: SavedConnect?, stage: inout String) -> ProviderReadiness {
+extension VpnManagerImpl {
+    private struct ReadinessRequest {
+        let deadline: TimeInterval
+        let identity: String
+        let commandMethod: String?
+        let trace: Bool
+        let trigger: String
+        let access: VPNPreferenceAccess
+        let passiveRevision: UInt64?
+        let savedConnect: SavedConnect?
+    }
+
+    private func ensureProviderReady(_ request: ReadinessRequest, stage: inout String) -> ProviderReadiness {
         if Thread.isMainThread {
             // Provider readiness waits must never freeze the UI thread. Refuse
             // a main-thread call if a caller violates that boundary.
@@ -475,16 +486,16 @@ public final class VpnManagerImpl: NSObject {
             return .failed("readiness check rejected on the main thread")
         }
         let readinessStarted = monotonicNow()
-        let passiveSnapshot = passiveRevision != nil
-        if trace {
+        let passiveSnapshot = request.passiveRevision != nil
+        if request.trace {
             logReadiness("begin", status: boundManager().map { native.status($0) } ?? .invalid,
-                         identity: identity, started: readinessStarted)
+                         identity: request.identity, started: readinessStarted)
         }
         // An existing provider can report its authoritative Snapshot during
         // connection/reassertion too. Reuse its exact bound object rather than
         // re-reading preferences or starting another control-only provider.
         condition.lock()
-        let boundStopProvider = commandMethod == "Stop" ? vpnManager : nil
+        let boundStopProvider = request.commandMethod == "Stop" ? vpnManager : nil
         if let current = vpnManager {
             providerStatus = native.status(current)
             if canSendWithoutStarting(status: providerStatus, passiveSnapshot: passiveSnapshot,
@@ -500,12 +511,12 @@ public final class VpnManagerImpl: NSObject {
         let resultLock = NSLock()
         var loadedManager: VPNPreparedManager?
         var loadError: Error?
-        if trace { logs.writeLog(log: "[provider-message] preferences begin \(identity)") }
+        if request.trace { logs.writeLog(log: "[provider-message] preferences begin \(request.identity)") }
         let preferencesStarted = monotonicNow()
         preferences.prepareManager(
-            access: access == .passive && commandMethod != "Snapshot" && commandMethod != "Stop"
-                ? self.passiveAccess() : access,
-            trigger: trigger) { value, error in
+            access: request.access == .passive && request.commandMethod != "Snapshot" && request.commandMethod != "Stop"
+                ? self.passiveAccess() : request.access,
+            trigger: request.trigger) { value, error in
             if let setup = error as? VPNSetupFailure {
                 // Record it before the next queued operation reads the access kind.
                 self.condition.lock()
@@ -518,15 +529,15 @@ public final class VpnManagerImpl: NSObject {
             resultLock.unlock()
             loaded.signal()
         }
-        guard let loadRemaining = remaining(until: deadline),
+        guard let loadRemaining = remaining(until: request.deadline),
               loaded.wait(timeout: .now() + loadRemaining) == .success else {
             let elapsed = monotonicNow() - preferencesStarted
-            switch access == .setUp ? .setUp : passiveAccess() {
+            switch request.access == .setUp ? .setUp : passiveAccess() {
             case .setUp:
                 // Usually the iOS permission prompt is still open. This is the same
                 // setup failure as a refusal: the user can tap Allow VPN again.
                 logs.writeLog(level: "ERROR",
-                              log: "[provider] VPN setup trigger=\(trigger) operation=save timed_out=true elapsed=\(elapsed)")
+                              log: "[provider] VPN setup trigger=\(request.trigger) operation=save timed_out=true elapsed=\(elapsed)")
                 return .setupFailed("Timed out after \(Int(elapsed.rounded())) s waiting for the VPN configuration to be saved.")
             case .loadOnly:
                 // An earlier setup save still holds the preference queue.
@@ -540,7 +551,7 @@ public final class VpnManagerImpl: NSObject {
         let prepared = loadedManager
         let error = loadError
         resultLock.unlock()
-        if trace && error == nil { logs.writeLog(log: "[provider-message] preferences end \(identity)") }
+        if request.trace && error == nil { logs.writeLog(log: "[provider-message] preferences end \(request.identity)") }
         if let notSetUp = error as? VPNNotSetUp {
             condition.lock()
             // The profile may have been removed in Settings; never keep using it.
@@ -570,19 +581,20 @@ public final class VpnManagerImpl: NSObject {
         }
         let observedStatus = providerStatus
         condition.unlock()
-        return waitForProvider(current, status: observedStatus, canStart: prepared.canStart, until: deadline,
-                               identity: identity, started: readinessStarted, stopping: commandMethod == "Stop",
-                               boundStop: boundStop, passiveRevision: passiveRevision,
-                               savedConnect: savedConnect, stage: &stage)
+        return waitForProvider(prepared, observed: (status: observedStatus, boundStop: boundStop),
+                               request: request, started: readinessStarted, stage: &stage)
     }
 
     private func waitForProvider(
-        _ current: NETunnelProviderManager, status initialStatus: NEVPNStatus, canStart: Bool, until deadline: TimeInterval,
-        identity: String, started readinessStarted: TimeInterval, stopping: Bool, boundStop: Bool,
-        passiveRevision: UInt64?, savedConnect: SavedConnect?, stage: inout String
+        _ prepared: VPNPreparedManager, observed: (status: NEVPNStatus, boundStop: Bool),
+        request: ReadinessRequest, started readinessStarted: TimeInterval, stage: inout String
     ) -> ProviderReadiness {
+        let current = prepared.manager
+        let deadline = request.deadline
+        let passiveRevision = request.passiveRevision
+        let savedConnect = request.savedConnect
         let passiveSnapshot = passiveRevision != nil
-        var observedStatus = initialStatus
+        var observedStatus = observed.status
         observeDisconnect(current.connection, status: observedStatus)
         var previousStatus: NEVPNStatus?
         var previousPath: Bool?
@@ -593,11 +605,11 @@ public final class VpnManagerImpl: NSObject {
             }
             let path = native.networkAvailable()
             if previousStatus != observedStatus || previousPath != path {
-                logReadiness("status", status: observedStatus, identity: identity, started: readinessStarted)
+                logReadiness("status", status: observedStatus, identity: request.identity, started: readinessStarted)
                 previousStatus = observedStatus
                 previousPath = path
             }
-            if canSendWithoutStarting(status: observedStatus, passiveSnapshot: passiveSnapshot, boundStop: boundStop) {
+            if canSendWithoutStarting(status: observedStatus, passiveSnapshot: passiveSnapshot, boundStop: observed.boundStop) {
                 condition.lock()
                 snapshotReadinessFailureCooldown.clear()
                 condition.unlock()
@@ -610,8 +622,8 @@ public final class VpnManagerImpl: NSObject {
             case .connecting, .reasserting:
                 stage = "provider-ready-wait"
             default:
-                guard canStart else { return .notSetUp("existing provider stopped before becoming ready") }
-                if stopping {
+                guard prepared.canStart else { return .notSetUp("existing provider stopped before becoming ready") }
+                if request.commandMethod == "Stop" {
                     return .failed("Could not confirm Stop cleanup: the VPN provider is not running.")
                 }
                 if savedConnect != nil && savedConnectStartAttempted {
@@ -632,14 +644,14 @@ public final class VpnManagerImpl: NSObject {
             }
             condition.lock()
             providerStatus = native.status(current)
-            if !canSendWithoutStarting(status: providerStatus, passiveSnapshot: passiveSnapshot, boundStop: boundStop) {
+            if !canSendWithoutStarting(status: providerStatus, passiveSnapshot: passiveSnapshot, boundStop: observed.boundStop) {
                 condition.wait(until: Date().addingTimeInterval(min(0.1, remaining(until: deadline) ?? 0)))
                 providerStatus = native.status(current)
             }
             observedStatus = providerStatus
             condition.unlock()
         }
-        logReadiness("deadline", status: observedStatus, identity: identity, started: readinessStarted)
+        logReadiness("deadline", status: observedStatus, identity: request.identity, started: readinessStarted)
         if observedStatus == .disconnecting {
             logs.writeLog(level: "ERROR", log: "[provider] disconnect did not settle before the readiness deadline")
             return .failed("disconnect did not settle before the readiness deadline")

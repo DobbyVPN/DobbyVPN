@@ -219,6 +219,38 @@ extension DobbySessionViewModel {
         return true
     }
 
+    struct PendingSavedSelection {
+        let source: String
+        let digest: String
+        let index: Int?
+        let revision: UInt64
+        let preparation: SavedConnectPreparation?
+    }
+
+    final class SavedConnectPreparation: @unchecked Sendable {
+        private enum State { case queued, running, prepared, canceled }
+        private let lock = NSLock()
+        private var state = State.queued
+        let request: DobbySavedConnectSnapshot
+
+        init(request: @escaping DobbySavedConnectSnapshot) { self.request = request }
+
+        var isCurrent: Bool { lock.withLock { state != .canceled } }
+        var isPrepared: Bool { lock.withLock { state == .prepared } }
+
+        func begin() -> Bool {
+            lock.withLock {
+                guard state == .queued else { return false }
+                state = .running
+                return true
+            }
+        }
+
+        func prepared() { lock.withLock { if state != .canceled { state = .prepared } } }
+        func waitForNetwork() { lock.withLock { if state == .running { state = .queued } } }
+        func cancel() { lock.withLock { state = .canceled } }
+    }
+
     func cancelSavedSelection() {
         selectionRevision &+= 1
         pendingSavedSelection?.preparation?.cancel()
