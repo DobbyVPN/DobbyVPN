@@ -192,6 +192,8 @@ final class VPNPreferenceCoordinator {
     /// Only `.setUp`, which follows an explicit user action and a short
     /// explanation, may create a profile; that save shows the iOS
     /// "Add VPN Configurations" prompt. Passive readiness never creates one.
+    /// Load-only access binds an already-running saved provider before
+    /// defaults migration, preserving passive observation without a start.
     /// `access` is read when the queued operation runs, so a request queued
     /// before a failed setup cannot save after it.
     func prepareManager(access: @escaping @autoclosure () -> VPNPreferenceAccess, trigger: String,
@@ -221,6 +223,16 @@ final class VPNPreferenceCoordinator {
             do { selected = try self.selectManager(matching) }
             catch { completion(nil, error); return }
             if let existing = selected {
+                if access == .loadOnly {
+                    switch self.status(existing) {
+                    case .connected, .connecting, .reasserting:
+                        self.bind(existing)
+                        completion(existing, nil)
+                        return
+                    default:
+                        break
+                    }
+                }
                 let before = self.controlDefaults(existing)
                 self.applyDefaults(existing)
                 guard self.controlDefaults(existing) != before else {
