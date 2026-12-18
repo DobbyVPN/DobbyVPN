@@ -373,7 +373,7 @@ def main(argv: list[str] | None = None) -> int:
             token = os.environ.get("GH_TOKEN")
             if not token:
                 raise BuildManifestError("GH_TOKEN is required to verify full CI")
-            ci_id, reason = find_reusable_ci_run(args.repository, args.source_sha, token)
+            ci_id, reason = find_reusable_ci_run(args.repository, args.source_sha, token, allow_merged_pr=True)
             if ci_id is None:
                 raise BuildManifestError(f"full CI unavailable for {args.source_sha}: {reason}")
             print(f"Complete CI run {ci_id} passed for {args.source_sha}")
