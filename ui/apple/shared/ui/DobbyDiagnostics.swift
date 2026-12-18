@@ -43,6 +43,7 @@ func exportLocalDiagnostics(client: DobbySessionClient, to url: URL, writeError:
 }
 
 typealias DobbyLogEntry = DiagnosticFiles.Entry
+typealias DobbyLogHighlight = LogHighlight
 
 func isShownOnScreen(_ entry: DobbyLogEntry) -> Bool { entry.level != "DEBUG" && entry.level != "TRACE" }
 

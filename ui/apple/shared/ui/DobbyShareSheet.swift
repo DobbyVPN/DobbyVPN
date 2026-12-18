@@ -120,6 +120,20 @@ final class DobbyLogTextView: UITextView, UIGestureRecognizerDelegate {
         super.init(coder: coder)
     }
 
+    override var bounds: CGRect {
+        didSet {
+            if oldValue != bounds {
+                setNeedsDisplay()
+            }
+        }
+    }
+
+    override var attributedText: NSAttributedString! {
+        didSet {
+            setNeedsDisplay()
+        }
+    }
+
     func installLogsMenu() {
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(showLogsMenu(_:)))
         doubleTap.numberOfTapsRequired = 2
@@ -141,6 +155,11 @@ final class DobbyLogTextView: UITextView, UIGestureRecognizerDelegate {
 
     @objc private func showLogsMenu(_ gesture: UITapGestureRecognizer) {
         onShowMenu()
+    }
+
+    override func draw(_ rect: CGRect) {
+        super.draw(rect)
+        drawLogHighlights(in: self, dirtyRect: rect)
     }
 
     override func layoutSubviews() {
@@ -324,6 +343,28 @@ final class DobbyLogTextView: UITextView, UIGestureRecognizerDelegate {
         isRestoringReadingPosition = false
         readingPositionRestoreCount += 1
     }
+
+    func refreshLogTextAttributes(_ attributed: NSAttributedString) {
+        guard attributed.string == textStorage.string,
+              !logTextAttributesMatch(attributed, textStorage) else { return }
+        let selection = selectedRange
+        let restoresBefore = readingPositionRestoreCount
+        if preservesReadingPosition && anchorRecordID == nil {
+            captureReadingPosition()
+        }
+        textStorage.setAttributedString(attributed)
+        setNeedsDisplay()
+        setNeedsLayout()
+        if NSMaxRange(selection) <= textStorage.length {
+            selectedRange = selection
+        }
+        guard preservesReadingPosition else { return }
+        layoutManager.ensureLayout(for: textContainer)
+        layoutIfNeeded()
+        if readingPositionRestoreCount == restoresBefore {
+            restoreReadingPosition()
+        }
+    }
 }
 
 struct DobbyLogView: UIViewRepresentable {
@@ -353,7 +394,10 @@ struct DobbyLogView: UIViewRepresentable {
     }
 
     func updateUIView(_ view: UITextView, context: Context) {
-        let coordinator = context.coordinator
+        updateLogContent(view, coordinator: context.coordinator)
+    }
+
+    func updateLogContent(_ view: UITextView, coordinator: Coordinator) {
         if let logView = view as? DobbyLogTextView {
             logView.onShowMenu = onShowMenu
             logView.onClear = onClear
@@ -373,7 +417,7 @@ struct DobbyLogView: UIViewRepresentable {
             logView.updateFollowingAccessibilityHint(isFollowing: coordinator.followingState.isFollowing)
         }
         let restoreCountBeforeLayout = (view as? DobbyLogTextView)?.readingPositionRestoreCount
-        let attributed = logText(coordinator.displayedEntries)
+        let attributed = logText(coordinator.displayedEntries, traits: view.traitCollection)
         let text = attributed.string
         coordinator.updating = true
         let offset = view.contentOffset
@@ -382,6 +426,8 @@ struct DobbyLogView: UIViewRepresentable {
             view.attributedText = attributed
             view.selectedRange = NSRange(location: min(selection.location, view.textStorage.length), length: 0)
             if NSMaxRange(selection) <= view.textStorage.length { view.selectedRange = selection }
+        } else if let logView = view as? DobbyLogTextView {
+            logView.refreshLogTextAttributes(attributed)
         }
         view.layoutIfNeeded()
         if let logView = view as? DobbyLogTextView {
@@ -454,7 +500,7 @@ struct DobbyLogView: UIViewRepresentable {
 
         private func displayLatestEntries(in logView: DobbyLogTextView) {
             displayedEntries = latestEntries
-            let attributed = logText(displayedEntries)
+            let attributed = logText(displayedEntries, traits: logView.traitCollection)
             let selection = logView.selectedRange
             updating = true
             if logView.text != attributed.string {
@@ -465,6 +511,8 @@ struct DobbyLogView: UIViewRepresentable {
                 if NSMaxRange(selection) <= logView.textStorage.length {
                     logView.selectedRange = selection
                 }
+            } else {
+                logView.refreshLogTextAttributes(attributed)
             }
             logView.layoutIfNeeded()
             _ = effectiveContentHeight(for: logView)
@@ -829,23 +877,33 @@ enum DobbyPalette {
     static let ink = PlatformColor(red: 0x14 / 255, green: 0x14 / 255, blue: 0x14 / 255, alpha: 1)
     static let surface = PlatformColor(red: 0xF6 / 255, green: 0xF3 / 255, blue: 0xEE / 255, alpha: 1)
     static let muted = PlatformColor(red: 0x55 / 255, green: 0x50 / 255, blue: 0x4A / 255, alpha: 1)
+    static let connected = PlatformColor(red: 0x18 / 255, green: 0x4D / 255, blue: 0x33 / 255, alpha: 1)
+    static let warning = PlatformColor(red: 0x70 / 255, green: 0x45 / 255, blue: 0x09 / 255, alpha: 1)
+    static let error = PlatformColor(red: 0x87 / 255, green: 0x2F / 255, blue: 0x26 / 255, alpha: 1)
     static let rule = PlatformColor(red: 0xB9 / 255, green: 0xB1 / 255, blue: 0xA6 / 255, alpha: 1)
     static let tray = PlatformColor(red: 0xCC / 255, green: 0xC4 / 255, blue: 0xB9 / 255, alpha: 1)
 }
 
 #if os(iOS)
-private var logFont: UIFont {
-    UIFontMetrics(forTextStyle: .caption1).scaledFont(for: .monospacedSystemFont(ofSize: 11.5, weight: .regular))
+var logFont: UIFont {
+    UIFontMetrics(forTextStyle: .caption1).scaledFont(
+        for: .monospacedSystemFont(ofSize: 11.5, weight: .regular),
+        compatibleWith: UITraitCollection.current
+    )
 }
 private var boldLogFont: UIFont {
-    UIFontMetrics(forTextStyle: .caption1).scaledFont(for: .monospacedSystemFont(ofSize: 11.5, weight: .bold))
+    UIFontMetrics(forTextStyle: .caption1).scaledFont(
+        for: .monospacedSystemFont(ofSize: 11.5, weight: .bold),
+        compatibleWith: UITraitCollection.current
+    )
 }
 #elseif os(macOS)
-private let logFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+let logFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
 private let boldLogFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .bold)
 #endif
 
 let logRecordIDKey = NSAttributedString.Key("DobbyLogRecordID")
+let logHighlightKey = NSAttributedString.Key("DobbyLogHighlight")
 
 private let logTimeFormat: DateFormatter = {
     let format = DateFormatter()
@@ -874,7 +932,7 @@ func logDisplayEntries(_ entries: [DobbyLogEntry]) -> [DobbyLogEntry] {
     kept[kept.count - 1] = DobbyLogEntry(
         id: newest.id, timestamp: newest.timestamp, level: newest.level, source: newest.source,
         message: logDisplayPrefix(newest.message, scalars: budget) + logDisplayTruncationMarker,
-        raw: newest.raw, date: newest.date
+        raw: newest.raw, date: newest.date, highlight: newest.highlight
     )
     return kept
 }
@@ -901,8 +959,11 @@ func logText(_ entries: [DobbyLogEntry]) -> NSAttributedString {
     for entry in logDisplayEntries(entries) {
         let start = output.length
         let time = entry.date.map(logTimeFormat.string) ?? entry.timestamp
+        var prefixLength = 0
         if !time.isEmpty {
-            output.append(NSAttributedString(string: time + "  ", attributes: [
+            let prefix = time + "  "
+            prefixLength = (prefix as NSString).length
+            output.append(NSAttributedString(string: prefix, attributes: [
                 .font: logFont, .foregroundColor: DobbyPalette.muted, .paragraphStyle: paragraph,
             ]))
         }
@@ -916,6 +977,17 @@ func logText(_ entries: [DobbyLogEntry]) -> NSAttributedString {
         output.append(NSAttributedString(string: entry.message + "\n", attributes: [
             .font: font, .foregroundColor: color, .paragraphStyle: paragraph,
         ]))
+        let highlight = entry.highlight ?? DobbyLogHighlight.forLevel(entry.level)
+        if highlight != .neutral, output.length > start {
+            let highlightParagraph = NSMutableParagraphStyle()
+            highlightParagraph.lineSpacing = paragraph.lineSpacing
+            highlightParagraph.firstLineHeadIndent = logHighlightMetrics(highlight).totalWidth
+            let embeddedNewline = (entry.message as NSString).range(of: "\n").location
+            let paragraphEnd = embeddedNewline != NSNotFound ? start + prefixLength + embeddedNewline + 1 : output.length
+            output.addAttribute(.paragraphStyle, value: highlightParagraph,
+                                range: NSRange(location: start, length: paragraphEnd - start))
+            output.addAttribute(logHighlightKey, value: highlight, range: NSRange(location: start, length: 1))
+        }
         output.addAttribute(logRecordIDKey, value: entry.id,
                             range: NSRange(location: start, length: output.length - start))
     }

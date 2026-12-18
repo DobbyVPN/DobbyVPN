@@ -4,6 +4,54 @@ using System.Linq;
 
 namespace DobbyVPN.Windows;
 
+internal enum LogHighlight
+{
+    Neutral,
+    Connected,
+    Warning,
+    Error,
+}
+
+// Presentation-only classification of already parsed records. No message
+// substring or UI state participates in deciding the highlight.
+internal static class LogRowPresentation
+{
+    private static readonly HashSet<string> RecognizedStates = new(StringComparer.Ordinal)
+    {
+        "IDLE", "CONFIGURED", "PROBING", "PREPARING", "CONNECTED", "STOPPING", "FAILED",
+    };
+
+    internal static LogHighlight Classify(string level, string? eventName, string? category,
+        string message, string? state, bool? recovering, string? failureCode)
+    {
+        var normalizedLevel = level.ToUpperInvariant();
+        if (normalizedLevel is "RAW" or "DEBUG" or "TRACE" || eventName == "stderr.capture") return LogHighlight.Neutral;
+        var sessionTransition = eventName == "log.message" && category == "SESSION" &&
+            message == "[SESSION] session state changed";
+        if (sessionTransition)
+        {
+            if (state == "FAILED") return LogHighlight.Error;
+            if (recovering == true && state is not null && RecognizedStates.Contains(state)) return LogHighlight.Warning;
+        }
+        if (normalizedLevel is "ERROR" or "FATAL" or "PANIC") return LogHighlight.Error;
+        if (normalizedLevel is "WARN" or "WARNING") return LogHighlight.Warning;
+        if (normalizedLevel == "INFO" && eventName == "log.message" && category == "SESSION" &&
+            message is "[SESSION] automatic retry scheduled" or "[SESSION] automatic retry started")
+            return LogHighlight.Warning;
+        if (normalizedLevel == "INFO" && sessionTransition && state == "CONNECTED" &&
+            recovering == false && string.IsNullOrEmpty(failureCode))
+            return LogHighlight.Connected;
+        return LogHighlight.Neutral;
+    }
+
+    internal static LogHighlight ForLevel(string level) => level.ToUpperInvariant() switch
+    {
+        "ERROR" or "FATAL" or "PANIC" => LogHighlight.Error,
+        "WARN" or "WARNING" => LogHighlight.Warning,
+        _ => LogHighlight.Neutral,
+    };
+}
+
 // UI-independent state shared by the log viewport and its presentation tests.
 internal sealed class LogPresentationState
 {
