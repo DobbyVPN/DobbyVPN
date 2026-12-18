@@ -39,6 +39,17 @@ func (p *platformAdapter) publishStateChanges() {
 		if err != nil {
 			continue
 		}
+		if foreground, ok := callbacks.(interface {
+			PublishForegroundState(string, int64, string, string, int64, int64, bool, bool)
+		}); ok {
+			logical, logicalErr := generationAsInt64(event.Generation)
+			sequence, sequenceErr := generationAsInt64(event.Sequence)
+			if logicalErr == nil && sequenceErr == nil {
+				foreground.PublishForegroundState(event.SessionID, generation, string(event.State), string(event.Failure),
+					logical, sequence, event.TerminalCleanup, event.RestorePending)
+				continue
+			}
+		}
 		callbacks.PublishState(event.SessionID, generation, string(event.State), string(event.Failure))
 	}
 }

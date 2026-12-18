@@ -172,14 +172,17 @@ type StopResult struct {
 	Sequence   uint64
 }
 
-// StateChange is a content-free native wake hint. Clients read Snapshot for
-// the authoritative current state and revision.
+// StateChange is a native wake hint. Snapshot remains the source of UI state.
 type StateChange struct {
 	SessionID         string
 	Generation        uint64
 	NetworkGeneration uint64
 	State             State
 	Failure           FailureCode
+	// Android reconciles foreground ownership even if its display Snapshot fails.
+	Sequence        uint64
+	TerminalCleanup bool
+	RestorePending  bool
 }
 
 type SnapshotResult struct {
@@ -1860,6 +1863,7 @@ func (m *Manager) appendLocked(s *session) {
 	}
 	m.platform.PublishState(context.Background(), StateChange{
 		SessionID: s.id, Generation: s.generation, NetworkGeneration: s.networkGeneration, State: s.state, Failure: s.lastFailure,
+		Sequence: s.sequence, TerminalCleanup: s.foregroundTerminal(), RestorePending: s.restorePendingLocked(),
 	})
 }
 
@@ -1895,6 +1899,11 @@ func snapshotLocked(s *session) SnapshotResult {
 		ServiceRestorePending: s.restorePendingLocked(), OfflineAcceptedAt: s.offlineAcceptedAt,
 		NextRetryAt: s.autoRetryAt, PublicIP: snapshotPublicIP(s),
 	}
+}
+
+func (s *session) foregroundTerminal() bool {
+	return s.cleanupDone && !s.vpnActive && !s.recovering && s.pending == nil &&
+		(s.state == StateIdle || s.state == StateFailed)
 }
 
 func (s *session) osRestorePending() bool {

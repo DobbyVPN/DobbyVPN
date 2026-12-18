@@ -151,6 +151,11 @@ func (m *Manager) restoreSystem(ctx context.Context, onlyPreviouslyEnabled, rese
 	defer func() {
 		s.mu.Lock()
 		s.systemRestores--
+		if reserveAndroid && !s.restorePendingLocked() && s.foregroundTerminal() {
+			// A terminal result can have been published while Restore still
+			// owned the foreground. Wake Android again after relinquishing it.
+			m.appendLocked(s)
+		}
 		s.mu.Unlock()
 	}()
 	if request != nil {
