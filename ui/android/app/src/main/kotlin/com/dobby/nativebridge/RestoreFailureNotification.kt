@@ -8,12 +8,24 @@ import android.content.Context
 import com.dobby.vpn.R
 
 internal const val VPN_NOTIFICATION_CHANNEL = "dobby_vpn"
+internal const val VPN_STATUS_NOTIFICATION_CHANNEL = "dobby_vpn_status"
 internal const val RESTORE_FAILURE_NOTIFICATION_ID = 102
 
 internal fun Context.vpnNotificationManager(): NotificationManager =
     getSystemService(NotificationManager::class.java).also {
         it.createNotificationChannel(
-            NotificationChannel(VPN_NOTIFICATION_CHANNEL, "Dobby VPN", NotificationManager.IMPORTANCE_LOW),
+            NotificationChannel(
+                VPN_NOTIFICATION_CHANNEL,
+                getString(R.string.vpn_notification_alert_channel),
+                NotificationManager.IMPORTANCE_LOW,
+            ),
+        )
+        it.createNotificationChannel(
+            NotificationChannel(
+                VPN_STATUS_NOTIFICATION_CHANNEL,
+                getString(R.string.vpn_notification_status_channel),
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply { setShowBadge(false) },
         )
     }
 
