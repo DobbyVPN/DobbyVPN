@@ -263,7 +263,7 @@ public final class VpnManagerImpl: NSObject {
         let readinessRequest = ReadinessRequest(
             deadline: deadline, identity: identity, command: command, trace: trace,
             trigger: trigger, access: access, passiveRevision: passiveRevision, savedConnect: savedConnect,
-            configureAdmission: configureAdmission
+            configureAdmission: configureAdmission, stopIntent: stopIntent
         )
         let readiness = ensureProviderReady(readinessRequest, stage: &stage)
         if case .stopOwnerUnconfirmed = readiness {
@@ -387,7 +387,7 @@ public final class VpnManagerImpl: NSObject {
         }
     }
 
-    private func boundManager() -> NETunnelProviderManager? {
+    func boundManager() -> NETunnelProviderManager? {
         condition.lock()
         defer { condition.unlock() }
         return vpnManager
@@ -483,6 +483,7 @@ extension VpnManagerImpl {
         let passiveRevision: UInt64?
         let savedConnect: SavedConnect?
         let configureAdmission: IOSSessionShell.ConfigureAdmission?
+        let stopIntent: UInt64?
 
         var commandMethod: String? { command?.method }
     }
@@ -628,7 +629,7 @@ extension VpnManagerImpl {
             if let command = request.command, command.method == "Stop", observedStatus == .reasserting {
                 // A reloaded object is only a candidate, even after it was bound.
                 do {
-                    try confirmStopOwner(command, until: deadline, using: current)
+                    try confirmReassertingStopOwner(command, until: deadline, using: current, intent: request.stopIntent)
                     return .ready(current)
                 } catch {
                     return .stopOwnerUnconfirmed(error)
@@ -679,7 +680,7 @@ extension VpnManagerImpl {
         return .failed("control-mode provider did not reach connected state before the readiness deadline")
     }
 
-    private func remaining(until deadline: TimeInterval) -> TimeInterval? {
+    func remaining(until deadline: TimeInterval) -> TimeInterval? {
         let value = deadline - monotonicNow()
         return value > 0 ? value : nil
     }
@@ -698,6 +699,11 @@ private extension VpnManagerImpl {
             stoppedWithoutNewStart = false
             return nil
         }
+    }
+
+    internal func validateStopIntent(_ intent: UInt64?) throws {
+        guard let intent else { return }
+        guard startIntentLock.withLock({ pendingStopIntents.contains(intent) }) else { throw StopSuperseded() }
     }
 
     func finishStopIntent(_ intent: UInt64, suppressPassiveStart: Bool) {
@@ -759,73 +765,15 @@ private extension VpnManagerImpl {
         }
     }
 
-    struct StopOwnerMismatch: Error {}
-    struct StopBindingChanged: Error {}
-
-    struct StopOwner: Decodable {
-        let sessionID: String
-        let generation: UInt64
-        let activationID: UInt64
-
-        private enum CodingKeys: String, CodingKey {
-            case sessionID = "session_id"
-            case generation
-            case activationID = "activation_id"
-        }
-
-        init(from decoder: Decoder) throws {
-            let values = try decoder.container(keyedBy: CodingKeys.self)
-            sessionID = try values.decode(String.self, forKey: .sessionID)
-            generation = try values.decode(UInt64.self, forKey: .generation)
-            if let text = try? values.decode(String.self, forKey: .activationID), let value = UInt64(text) {
-                activationID = value
-            } else {
-                activationID = try values.decodeIfPresent(UInt64.self, forKey: .activationID) ?? 0
-            }
-        }
-
-        func matches(_ live: Self) -> Bool {
-            guard !sessionID.isEmpty, sessionID == live.sessionID, activationID == live.activationID else { return false }
-            return activationID != 0 || (generation != 0 && generation == live.generation)
-        }
-    }
-
-    struct StopOwnerSnapshot: Decodable {
-        struct Failure: Decodable {
-            let code: String
-            let message: String?
-        }
-        let ok: Bool
-        let result: StopOwner?
-        let error: Failure?
-    }
-
-    func confirmStopOwner(_ command: IOSProviderCommand, until deadline: TimeInterval,
-                          using provider: NETunnelProviderManager) throws {
-        let owner = try JSONDecoder().decode(StopOwner.self, from: command.params)
-        let probeID = "ios-Snapshot-\(UUID().uuidString)"
-        let probe = try IOSProviderCommand(method: "Snapshot", requestID: probeID,
-                                           params: JSONSerialization.data(withJSONObject: ["session_id": owner.sessionID]))
-        // Use the running candidate directly. Readiness must not launch a provider for this probe.
-        let response = try sendStopOnce(probe.encoded(), until: deadline, using: provider)
-        guard boundManager() === provider else { throw StopBindingChanged() }
-        let envelope = try IOSProviderResponse.decode(response, expectedRequestID: probeID)
-        let snapshot = try JSONDecoder().decode(StopOwnerSnapshot.self, from: envelope.payload)
-        if envelope.kind == .go, !snapshot.ok, snapshot.error?.code == "NOT_FOUND" { throw StopOwnerMismatch() }
-        guard envelope.kind == .go, snapshot.ok, let live = snapshot.result else {
-            throw NSError(domain: "DobbyVPN.Stop", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: snapshot.error?.message ?? "The provider did not confirm the Stop owner."
-            ])
-        }
-        guard owner.matches(live) else { throw StopOwnerMismatch() }
-    }
-
     func stopOwnerFailure(_ error: Error, for data: Data) -> Data {
         let detail: String
         let code: String
         switch error {
         case is StopOwnerMismatch:
             detail = "the VPN owner changed."
+            code = "CONFLICT"
+        case is StopSuperseded:
+            detail = "a newer Start superseded Stop."
             code = "CONFLICT"
         case is StopBindingChanged:
             detail = "the VPN provider binding changed."
@@ -841,27 +789,42 @@ private extension VpnManagerImpl {
                             on readyProvider: NETunnelProviderManager, until deadline: TimeInterval,
                             intent: (preferences: UInt64, start: UInt64)) throws -> (Data, String?) {
         var validatedProvider: NETunnelProviderManager?
+        func reject(_ error: Error) -> (Data, Bool) {
+            finishStopIntent(intent.start, suppressPassiveStart: false)
+            return (stopOwnerFailure(error, for: data.original), false)
+        }
         return try preferences.performStop(until: deadline, preferenceRevision: intent.preferences, authorizeStop: {
-            let provider: NETunnelProviderManager
-            do {
-                provider = try self.revalidatedStopProvider(validatedProvider, fallback: readyProvider,
-                                                            command: cleanup, until: deadline)
-            } catch {
-                self.finishStopIntent(intent.start, suppressPassiveStart: false)
-                return (self.stopOwnerFailure(error, for: data.original), false)
-            }
-            do {
-                let result = try self.authorizeCleanupStop(data.cleanup, requestID: cleanup.requestID,
-                                                           until: deadline, using: provider)
-                if result.1 {
-                    validatedProvider = provider
-                } else {
-                    self.finishStopIntent(intent.start, suppressPassiveStart: false)
+            let firstIntent = validatedProvider == nil ? intent.start : nil
+            var retryBinding = firstIntent != nil
+            // A binding change before the first send can be retried once. After a
+            // cleanup was accepted, ownership revalidation keeps its existing policy.
+            while true {
+                let provider: NETunnelProviderManager
+                do {
+                    try self.validateStopIntent(firstIntent)
+                    provider = try self.revalidatedStopProvider(validatedProvider, fallback: readyProvider,
+                                                                command: cleanup, until: deadline, intent: firstIntent)
+                } catch is StopBindingChanged where retryBinding {
+                    retryBinding = false
+                    continue
+                } catch {
+                    return reject(error)
                 }
-                return result
-            } catch let error as StopBindingChanged {
-                self.finishStopIntent(intent.start, suppressPassiveStart: false)
-                return (self.stopOwnerFailure(error, for: data.original), false)
+                do {
+                    let result = try self.authorizeCleanupStop(data.cleanup, requestID: cleanup.requestID,
+                                                               until: deadline, using: provider, intent: firstIntent)
+                    if result.1 {
+                        validatedProvider = provider
+                    } else {
+                        self.finishStopIntent(intent.start, suppressPassiveStart: false)
+                    }
+                    return result
+                } catch is StopBindingChanged where retryBinding {
+                    retryBinding = false
+                    continue
+                } catch let error where error is StopBindingChanged || error is StopSuperseded {
+                    return reject(error)
+                }
             }
         }, acknowledgeStop: {
             let provider: NETunnelProviderManager
@@ -882,15 +845,16 @@ private extension VpnManagerImpl {
     }
 
     func revalidatedStopProvider(_ previous: NETunnelProviderManager?, fallback: NETunnelProviderManager,
-                                command: IOSProviderCommand, until deadline: TimeInterval) throws -> NETunnelProviderManager {
-        // The first delivery remains fenced to the original ready provider.
-        guard let previous else { return fallback }
-        let current = boundManager() ?? previous
-        if current !== previous { try confirmStopOwner(command, until: deadline, using: current) }
+                                 command: IOSProviderCommand, until deadline: TimeInterval,
+                                 intent: UInt64? = nil) throws -> NETunnelProviderManager {
+        let confirmed = previous ?? fallback
+        let current = boundManager() ?? confirmed
+        if current !== confirmed { try confirmStopOwner(command, until: deadline, using: current, intent: intent) }
         return current
     }
 
-    func sendStopOnce(_ data: Data, until deadline: TimeInterval, using provider: NETunnelProviderManager) throws -> Data {
+    internal func sendStopOnce(_ data: Data, until deadline: TimeInterval, using provider: NETunnelProviderManager,
+                               intent: UInt64? = nil) throws -> Data {
         let status = native.status(provider)
         guard boundManager() === provider else { throw StopBindingChanged() }
         guard [.connected, .reasserting].contains(status) else {
@@ -902,12 +866,13 @@ private extension VpnManagerImpl {
             throw NSError(domain: "DobbyVPN.Stop", code: 3,
                           userInfo: [NSLocalizedDescriptionKey: "Could not confirm Stop cleanup before the command deadline."])
         }
+        try validateStopIntent(intent)
         return try sendOnce(data, timeout: timeout, using: provider)
     }
 
     func authorizeCleanupStop(_ data: Data, requestID: String, until deadline: TimeInterval,
-                              using provider: NETunnelProviderManager) throws -> (Data, Bool) {
-        let response = try sendStopOnce(data, until: deadline, using: provider)
+                              using provider: NETunnelProviderManager, intent: UInt64? = nil) throws -> (Data, Bool) {
+        let response = try sendStopOnce(data, until: deadline, using: provider, intent: intent)
         let envelope = try IOSProviderResponse.decode(response, expectedRequestID: requestID)
         let payload = try JSONSerialization.jsonObject(with: envelope.payload) as? [String: Any]
         guard envelope.kind == .go, let accepted = payload?["ok"] as? Bool else {
