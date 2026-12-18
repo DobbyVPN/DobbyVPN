@@ -1,4 +1,4 @@
-"""Product content identity, excluding only the private test revision pin."""
+"""Product content identity for build and candidate comparisons."""
 from __future__ import annotations
 
 import hashlib
@@ -6,7 +6,6 @@ from pathlib import Path
 import re
 import subprocess
 
-PIN = '.github/torturer-revision'
 SHA = re.compile(r'[0-9a-f]{40}\Z')
 
 
@@ -17,7 +16,7 @@ def _digest(entries):
         if path in seen or not SHA.fullmatch(sha):
             raise ValueError('invalid or duplicate product tree entry')
         seen.add(path)
-        if kind != 'tree' and path != PIN:
+        if kind != 'tree':
             records.append(f'{mode} {kind} {sha}\t{path}'.encode())
     if not records:
         raise ValueError('empty product tree')

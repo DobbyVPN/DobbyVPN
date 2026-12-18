@@ -51,13 +51,14 @@ jobs:
           trusted = Path(os.environ['TRUSTED_CI']) / '.github/scripts'
           candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
           approved = {
-              'ci_scope.py': '23bc3a385293686c324f26a293b4cad0959560cefdb68b820ddf8e08f4b8bd95',
-              'run_private_torturer.py': '248df90f929eb8a980cf5ff7b5f935f3b84b571f8772bdea8a7d1730b02651b2',
+              'ci_scope.py': '493be6ad4e3968bcb2c7e43f6f4aad618fb835b78c397711fea96465222383b4',
+              'run_private_torturer.py': 'beb1be010369100c1642629bdee7a48aefa2ac895b2760c6a62169ac68c7af6f',
           }
           for name, digest in approved.items():
               target = trusted / name
               # Main always wins when it contains the compatible helper.
-              compatible = target.is_file() and (name != 'ci_scope.py' or 'TORTURER_CORE_SCOPE_VERSION = 1' in target.read_text())
+              marker = 'TORTURER_CORE_SCOPE_VERSION = 2' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 2'
+              compatible = target.is_file() and marker in target.read_text()
               if compatible:
                   continue
               source = candidate / name
@@ -130,13 +131,14 @@ jobs:
           trusted = Path(os.environ['TRUSTED_CI']) / '.github/scripts'
           candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
           approved = {
-              'ci_scope.py': '23bc3a385293686c324f26a293b4cad0959560cefdb68b820ddf8e08f4b8bd95',
-              'run_private_torturer.py': '248df90f929eb8a980cf5ff7b5f935f3b84b571f8772bdea8a7d1730b02651b2',
+              'ci_scope.py': '493be6ad4e3968bcb2c7e43f6f4aad618fb835b78c397711fea96465222383b4',
+              'run_private_torturer.py': 'beb1be010369100c1642629bdee7a48aefa2ac895b2760c6a62169ac68c7af6f',
           }
           for name, digest in approved.items():
               target = trusted / name
               # Main always wins when it contains the compatible helper.
-              compatible = target.is_file() and (name != 'ci_scope.py' or 'TORTURER_CORE_SCOPE_VERSION = 1' in target.read_text())
+              marker = 'TORTURER_CORE_SCOPE_VERSION = 2' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 2'
+              compatible = target.is_file() and marker in target.read_text()
               if compatible:
                   continue
               source = candidate / name
@@ -145,22 +147,26 @@ jobs:
               trusted.mkdir(parents=True, exist_ok=True)
               shutil.copyfile(source, target)
           PY
-      - name: Validate private test revision
-        id: pin
-        run: |
-          revision="$(cat candidate/.github/torturer-revision)"
-          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
-          echo "revision=$revision" >> "$GITHUB_OUTPUT"
-      - name: Check out pinned private checks
+      - name: Check out private checks
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: DobbyVPN/Torturer
-          ref: ${{ steps.pin.outputs.revision }}
+          ref: refs/heads/main
           path: torturer
-          # Fetch origin/main while checkout still holds the private deploy key.
-          fetch-depth: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && '0' || '1' }}
+          fetch-depth: 0
           ssh-key: ${{ secrets.TORTURER_READ_KEY }}
           persist-credentials: false
+      - name: Resolve Torturer branch
+        working-directory: torturer
+        run: |
+          set -euo pipefail
+          ref=refs/heads/main
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ -n "$GITHUB_HEAD_REF" ] && git show-ref --verify --quiet "refs/remotes/origin/$GITHUB_HEAD_REF"; then
+            ref="refs/heads/$GITHUB_HEAD_REF"
+          fi
+          git checkout --detach "refs/remotes/origin/${ref#refs/heads/}"
+          echo "Torturer resolved ref: $ref"
+          echo "Torturer exact commit SHA: $(git rev-parse HEAD)"
       - name: Set shared source-check deadline
         run: |
           python=python3
@@ -224,13 +230,38 @@ jobs:
             "$python" -I "$RUNNER_TEMP/trusted-ci/.github/scripts/run_private_torturer.py" --product-root "$GITHUB_WORKSPACE/candidate" --torturer-root "$GITHUB_WORKSPACE/torturer" --label "$check" --timeout-seconds 1800 -- "$python" source_checks.py "$check" --product-root "$GITHUB_WORKSPACE/candidate" || status=1
           done
           exit "$status"
+      - name: Collect core diagnostics
+        if: always()
+        env:
+          HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
+          HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
+          TORTURER_READ_KEY: ${{ secrets.TORTURER_READ_KEY }}
+        run: |
+          python=python3
+          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
+          "$python" -I - <<'PYTHON'
+          import os, runpy
+          from pathlib import Path
+          temporary = Path(os.environ["RUNNER_TEMP"])
+          launcher = runpy.run_path(str(temporary / "trusted-ci/.github/scripts/run_private_torturer.py"))
+          launcher["collect_diagnostics"](temporary, temporary / "core-diagnostics", os.environ)
+          PYTHON
+      - name: Upload core diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: core-diagnostics-${{ matrix.platform }}-${{ github.run_attempt }}
+          retention-days: ${{ job.status == 'success' && 1 || 7 }}
+          if-no-files-found: warn
+          include-hidden-files: true
+          path: ${{ runner.temp }}/core-diagnostics
       - name: Remove private checkout and scratch
         if: always()
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            sudo -n rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-* "$RUNNER_TEMP/trusted-ci" > /dev/null 2>&1
+            sudo -n rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-* "$RUNNER_TEMP/trusted-ci"
           else
-            rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-* "$RUNNER_TEMP/trusted-ci" > /dev/null 2>&1
+            rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-* "$RUNNER_TEMP/trusted-ci"
           fi
   required:
     name: Fast behavioral tests

@@ -19,11 +19,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: refs/heads/main
           persist-credentials: false
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: 248df90f929eb8a980cf5ff7b5f935f3b84b571f8772bdea8a7d1730b02651b2
+          launcher-sha256: beb1be010369100c1642629bdee7a48aefa2ac895b2760c6a62169ac68c7af6f
       - name: Reap expired fixtures
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
@@ -37,9 +38,9 @@ jobs:
         if: always()
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            sudo -n rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-* > /dev/null 2>&1
+            sudo -n rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
           else
-            rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-* > /dev/null 2>&1
+            rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
           fi
   start_vpn:
     if: github.event_name != 'schedule' && github.ref == 'refs/heads/main'
@@ -49,11 +50,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: refs/heads/main
           persist-credentials: false
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: 248df90f929eb8a980cf5ff7b5f935f3b84b571f8772bdea8a7d1730b02651b2
+          launcher-sha256: beb1be010369100c1642629bdee7a48aefa2ac895b2760c6a62169ac68c7af6f
       - name: Start the shared fixture
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
@@ -67,9 +69,9 @@ jobs:
         if: always()
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            sudo -n rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-* > /dev/null 2>&1
+            sudo -n rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
           else
-            rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-* > /dev/null 2>&1
+            rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
           fi
   cli:
     needs: start_vpn
@@ -93,11 +95,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: refs/heads/main
           persist-credentials: false
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: 248df90f929eb8a980cf5ff7b5f935f3b84b571f8772bdea8a7d1730b02651b2
+          launcher-sha256: beb1be010369100c1642629bdee7a48aefa2ac895b2760c6a62169ac68c7af6f
       - name: Set shared candidate and test deadline
         run: |
           python=python3
@@ -219,88 +222,39 @@ jobs:
               sleep 1
             done
           fi
-      - name: Build public CLI failure summary
-        id: public_cli_diagnostics
-        if: failure()
-        continue-on-error: true
+      - name: Collect cli diagnostics
+        if: always()
         env:
-          DEVICE_ACCESS_OUTCOME: ${{ steps.device_access.outcome }}
-          EMULATOR_START_OUTCOME: ${{ steps.emulator_start.outcome }}
-          CANDIDATE_PREPARE_OUTCOME: ${{ steps.candidate_prepare.outcome }}
-          CLI_RUN_OUTCOME: ${{ steps.cli_run.outcome }}
-          CANDIDATE_CLEANUP_OUTCOME: ${{ steps.candidate_cleanup.outcome }}
-          EMULATOR_STOP_OUTCOME: ${{ steps.emulator_stop.outcome }}
+          HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
+          HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
+          TORTURER_READ_KEY: ${{ secrets.TORTURER_READ_KEY }}
         run: |
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
-          umask 077
-          "$python" -I - <<'PY'
-          import os
+          "$python" -I - <<'PYTHON'
+          import os, runpy
           from pathlib import Path
-          import tempfile
-
-          try:
-              directory = Path(tempfile.mkdtemp(prefix="torturer-cli-public-", dir=os.environ["RUNNER_TEMP"]))
-              allowed = {"success", "failure", "cancelled", "skipped"}
-              phases = (
-                  ("device-access", "DEVICE_ACCESS_OUTCOME"),
-                  ("emulator-start", "EMULATOR_START_OUTCOME"),
-                  ("candidate-prepare", "CANDIDATE_PREPARE_OUTCOME"),
-                  ("cli-run", "CLI_RUN_OUTCOME"),
-                  ("candidate-cleanup", "CANDIDATE_CLEANUP_OUTCOME"),
-                  ("emulator-stop", "EMULATOR_STOP_OUTCOME"),
-              )
-              path = directory / "status.txt"
-              with path.open("x", encoding="ascii", newline="\n") as summary:
-                  summary.write("[torturer] cli: failure\n")
-                  for phase, key in phases:
-                      outcome = os.environ.get(key, "")
-                      if outcome not in allowed:
-                          outcome = "unavailable"
-                      summary.write(f"[torturer] {phase}: {outcome}\n")
-              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-                  output.write(f"path={path.resolve()}\n")
-          except Exception:
-              print("[torturer] cli: public diagnostics unavailable")
-          PY
-      - name: Upload cli failure diagnostics
-        if: failure() && steps.public_cli_diagnostics.outputs.path != ''
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+          launcher = runpy.run_path(".github/scripts/run_private_torturer.py")
+          temporary = Path(os.environ["RUNNER_TEMP"])
+          launcher["collect_diagnostics"](temporary, temporary / "cli-diagnostics", os.environ)
+          PYTHON
+      - name: Upload cli diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: cli-diagnostics-${{ matrix.platform }}-${{ github.run_attempt }}
-          retention-days: 7
+          retention-days: ${{ job.status == 'success' && 1 || 7 }}
           if-no-files-found: warn
           include-hidden-files: true
-          path: ${{ steps.public_cli_diagnostics.outputs.path }}
+          path: ${{ runner.temp }}/cli-diagnostics
       - name: Remove private checkout and scratch
         if: always()
         run: |
-          remove=(rm -rf)
           if [ "$RUNNER_OS" = Linux ]; then
-            remove=(sudo -n "${remove[@]}")
-          fi
-          if err=$(mktemp "$RUNNER_TEMP/cli-cleanup.XXXXXX" 2>/dev/null); then
-            trap 'rm -f -- "$err"' EXIT
+            sudo -n rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
           else
-            echo "::warning::Could not create cli cleanup diagnostics file; removal will still be attempted"
-            err=/dev/null
+            rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
           fi
-          for attempt in 1 2 3; do
-            if LC_ALL=C "${remove[@]}" torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-* > /dev/null 2> "$err"; then
-              exit 0
-            else
-              status=$?
-            fi
-            echo "::warning::CLI cleanup attempt $attempt/3 failed with exit status $status"
-            if [ "$err" != /dev/null ]; then
-              # Publish only known reasons, never arbitrary stderr (including multiline filenames).
-              reasons=$(sed -En 's/^.*: (Permission denied|Operation not permitted|Device or resource busy|Directory not empty|Read-only file system|Input\/output error|No such file or directory|Invalid argument|File name too long|Text file busy|Not a directory)$/\1/p' "$err" | sort | uniq -c | sed -n '1,5p')
-              printf '%s\n' "${reasons:-No recognized error reason; raw stderr withheld.}"
-            fi
-            if [ "$attempt" -lt 3 ]; then sleep 2; fi
-          done
-          exit "$status"
   stop_vpn:
     needs: [start_vpn, cli]
     if: always() && github.event_name != 'schedule' && github.ref == 'refs/heads/main'
@@ -310,11 +264,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: refs/heads/main
           persist-credentials: false
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: 248df90f929eb8a980cf5ff7b5f935f3b84b571f8772bdea8a7d1730b02651b2
+          launcher-sha256: beb1be010369100c1642629bdee7a48aefa2ac895b2760c6a62169ac68c7af6f
       - name: Delete the shared fixture and verify no resources remain
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
@@ -328,7 +283,7 @@ jobs:
         if: always()
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            sudo -n rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-* > /dev/null 2>&1
+            sudo -n rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
           else
-            rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-* > /dev/null 2>&1
+            rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
           fi

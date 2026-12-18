@@ -536,5 +536,9 @@ control from public failure excerpts; unexpected or incomplete tests remain
 visible. A later infrastructure error still fails the job and retains its own
 diagnostics.
 
+Hosted Core and CLI diagnostic artifacts retain command logs, receipts,
+screenshots, traces and coverage evidence. Collection prunes private test
+checkouts, product source copies and staged build trees before traversal.
+
 ## References:
 * 1. [Connection Prefix Disguises](https://developers.google.com/outline/docs/guides/service-providers/prefixing)

@@ -35,15 +35,6 @@ select_identity() {
   printf '%s\n' "$matches"
 }
 
-mask_identity() {
-  local name="$1" team
-  echo "::add-mask::$name"
-  team="${name##*(}"
-  team="${team%)}"
-  [[ -n "$team" && "$team" != "$name" ]] && echo "::add-mask::$team"
-  return 0
-}
-
 prepare() {
   local present=0 missing=() name password original
   for name in "${REQUIRED[@]}"; do
@@ -101,8 +92,6 @@ prepare() {
   local app installer
   app="$(select_identity "Developer ID Application")"
   installer="$(select_identity "Developer ID Installer")"
-  mask_identity "${app#*$'\t'}"
-  mask_identity "${installer#*$'\t'}"
   {
     echo "MACOS_SIGNING_SCRIPT=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
     echo "MACOS_SIGNING_KEYCHAIN=$KEYCHAIN"
@@ -131,8 +120,8 @@ notarize() {
   xcrun notarytool submit "$package" --key "$key" --key-id "$APP_STORE_KEY_ID" \
     --issuer "$APP_STORE_ISSUER_ID" --wait --timeout 30m --output-format json > "$result" || status=$?
   cat "$result"
-  id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id", ""))' "$result" 2>/dev/null || true)"
-  state="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status", ""))' "$result" 2>/dev/null || true)"
+  id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id", ""))' "$result" || true)"
+  state="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status", ""))' "$result" || true)"
   echo "== notarytool submission ${id:-unknown}: status ${state:-unknown} (exit $status)"
   if [[ "$state" != Accepted || "$status" != 0 ]]; then
     [[ -z "$id" ]] || xcrun notarytool log "$id" --key "$key" --key-id "$APP_STORE_KEY_ID" --issuer "$APP_STORE_ISSUER_ID" || true

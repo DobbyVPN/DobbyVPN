@@ -1,5 +1,5 @@
-name: Check out pinned private checks
-description: Fetch an immutable test revision with a nonpersistent read-only deploy key.
+name: Check out private checks
+description: Resolve the matching PR branch or main with a nonpersistent read-only deploy key.
 inputs:
   read-key:
     description: Read-only test repository deploy key
@@ -10,12 +10,12 @@ inputs:
 runs:
   using: composite
   steps:
-    - id: pin
+    - name: Verify the approved launcher
       shell: bash
       env:
         READ_KEY: ${{ inputs.read-key }}
         LAUNCHER_SHA256: ${{ inputs.launcher-sha256 }}
-        TORTURER_BOOTSTRAP_SHA256: 248df90f929eb8a980cf5ff7b5f935f3b84b571f8772bdea8a7d1730b02651b2
+        TORTURER_BOOTSTRAP_SHA256: beb1be010369100c1642629bdee7a48aefa2ac895b2760c6a62169ac68c7af6f
       run: |
         set -euo pipefail
         python=python3
@@ -29,14 +29,23 @@ runs:
             raise SystemExit('untrusted CI helper bootstrap rejected')
         PY
         test -n "$READ_KEY"
-        revision="$(cat .github/torturer-revision)"
-        [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
-        echo "revision=$revision" >> "$GITHUB_OUTPUT"
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: DobbyVPN/Torturer
-        ref: ${{ steps.pin.outputs.revision }}
+        ref: refs/heads/main
         path: torturer
         fetch-depth: 0
         ssh-key: ${{ inputs.read-key }}
         persist-credentials: false
+    - name: Resolve Torturer branch
+      shell: bash
+      working-directory: torturer
+      run: |
+        set -euo pipefail
+        ref=refs/heads/main
+        if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ -n "$GITHUB_HEAD_REF" ] && git show-ref --verify --quiet "refs/remotes/origin/$GITHUB_HEAD_REF"; then
+          ref="refs/heads/$GITHUB_HEAD_REF"
+        fi
+        git checkout --detach "refs/remotes/origin/${ref#refs/heads/}"
+        echo "Torturer resolved ref: $ref"
+        echo "Torturer exact commit SHA: $(git rev-parse HEAD)"
