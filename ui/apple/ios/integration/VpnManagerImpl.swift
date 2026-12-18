@@ -528,9 +528,8 @@ public final class VpnManagerImpl: NSObject {
     }
 
     private func waitForProvider(
-        _ current: NETunnelProviderManager, status initialStatus: NEVPNStatus, canStart: Bool,
-        until deadline: TimeInterval, identity: String, started readinessStarted: TimeInterval,
-        passiveSnapshot: Bool, stage: inout String
+        _ current: NETunnelProviderManager, status initialStatus: NEVPNStatus, canStart: Bool, until deadline: TimeInterval,
+        identity: String, started readinessStarted: TimeInterval, passiveSnapshot: Bool, stage: inout String
     ) -> ProviderReadiness {
         var observedStatus = initialStatus
         observeDisconnect(current.connection, status: observedStatus)
@@ -556,9 +555,7 @@ public final class VpnManagerImpl: NSObject {
             case .connecting, .reasserting:
                 stage = "provider-ready-wait"
             default:
-                guard canStart else {
-                    return .notSetUp("existing provider stopped before becoming ready")
-                }
+                guard canStart else { return .notSetUp("existing provider stopped before becoming ready") }
                 do {
                     stage = "provider-start"
                     observeDisconnect(current.connection, status: observedStatus)
