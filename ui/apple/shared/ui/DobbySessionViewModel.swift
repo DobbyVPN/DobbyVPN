@@ -74,6 +74,7 @@ public final class DobbySessionViewModel: ObservableObject {
     var savedInventoryRead = false
     var hasLiveSnapshot = false
     var providerOffline = false
+    var onlinePathRevision: UInt64 = 0
     var snapshotRefreshPending = false
     var inventoryLogIdentity = ""
     struct PendingSavedSelection {

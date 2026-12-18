@@ -148,6 +148,8 @@ extension DobbySessionViewModel {
         let previous = networkAvailable
         networkAvailable = saved.networkAvailable
         if networkAvailable == true {
+            // Path callbacks read the latest value and may coalesce a brief loss.
+            onlinePathRevision &+= 1
             providerOffline = false
             if previous != true { restoredLoad = "" }
         }
@@ -263,6 +265,7 @@ extension DobbySessionViewModel {
         if retryingVPNSetup { updateVPNSetup { $0.retryRunning = true } }
         let currentID = snapshot.sessionID
         let observedCommit = refreshCommitRevision
+        let observedOnlinePath = onlinePathRevision
         let recoveringFromSnapshotFailure = currentID.isEmpty && snapshotFailureMessage != nil
         let client = client
         worker.async { [weak self, client] in
@@ -310,6 +313,10 @@ extension DobbySessionViewModel {
                     if let preparation {
                         if case DobbyClientError.command(code: "NO_NETWORK", message: _) = failure {
                             preparation.waitForNetwork()
+                            if self.networkAvailable == true && observedOnlinePath != self.onlinePathRevision {
+                                // The newer callback already queued a refresh. Preserve its online state.
+                                return
+                            }
                         } else if DobbyVPNSetupFlow.report(failure, client: client) == nil {
                             // A failed explicit preparation may be retried by a
                             // new tap, never by granting permission to a poll.
