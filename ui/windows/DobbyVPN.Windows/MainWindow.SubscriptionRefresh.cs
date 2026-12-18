@@ -43,6 +43,7 @@ public sealed partial class MainWindow
         if (!CanRefreshSubscription || _snapshot is not { } before) return;
         var source = _sourceText.Trim();
         if (!HasCurrentRefreshSource(source)) return;
+        var restoreAcceptedAccess = _subscriptionLoad.ReplacementRejected;
         var request = _subscriptionLoad.BeginManual(source, LoadNow, SubscriptionNotice.Visibility == Visibility.Visible);
         if (request is null) return;
         using var attempt = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
@@ -83,6 +84,8 @@ public sealed partial class MainWindow
                 }
             }
 
+            if (restoreAcceptedAccess && result.ConfirmedReplacementRejection)
+                _subscriptionLoad.MarkRejected(request, request.FeedbackRevision);
             if (result.Confirmation is { } receipt) _subscriptionLoad.RememberManualConfirmation(request, receipt);
             ShowSubscriptionNotice(result.Message, result.Success);
         }

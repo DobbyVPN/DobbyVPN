@@ -22,7 +22,8 @@ internal static class SubscriptionRefresh
             (!Verified || snapshot.Digest == Digest);
     }
 
-    internal sealed record Outcome(Snapshot? Observed, string Message, bool Success, Confirmation? Confirmation = null);
+    internal sealed record Outcome(Snapshot? Observed, string Message, bool Success,
+        Confirmation? Confirmation = null, bool ConfirmedReplacementRejection = false);
 
     internal static bool Disconnected(Snapshot? s) => s is
     {
@@ -105,7 +106,8 @@ internal static class SubscriptionRefresh
             return new(after, "Could not confirm the update. Check the current profiles.", false);
         }
         var reason = failure ?? "Could not confirm the subscription update. Try again.";
-        return new(after, before.Configured ? reason + " Saved profiles are still available." : reason, false);
+        return new(after, before.Configured ? reason + " Saved profiles are still available." : reason, false,
+            ConfirmedReplacementRejection: failure is not null && !refresh && before.Configured);
     }
 
     private static string Explain(string code, string message) => code switch

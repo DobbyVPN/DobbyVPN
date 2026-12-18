@@ -117,8 +117,12 @@ internal sealed class SubscriptionLoadState
         var saved = _manualConfirmation;
         Edit(source, true, SubscriptionInputKind.Manual, now);
         var request = BeginReady(now);
-        if (request is not null && saved is { } pending && pending.Request.Source == source)
-            _manualConfirmation = (request, pending.Confirmation, pending.NoticeHiddenForRetry || noticeVisible);
+        if (request is not null)
+        {
+            ReplacementRejected = false;
+            if (saved is { } pending && pending.Request.Source == source)
+                _manualConfirmation = (request, pending.Confirmation, pending.NoticeHiddenForRetry || noticeVisible);
+        }
         return request;
     }
 
