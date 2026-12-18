@@ -29,6 +29,12 @@ struct VPNNotSetUp: Error {
     let reason: String
 }
 
+/// A prepared manager paired with whether this request may start it.
+struct VPNPreparedManager {
+    let manager: NETunnelProviderManager
+    let canStart: Bool
+}
+
 /// Serial production preference workflow. Tests replace native API boundaries,
 /// retaining real manager/protocol objects without invoking OS preference storage.
 final class VPNPreferenceCoordinator {
@@ -192,20 +198,22 @@ final class VPNPreferenceCoordinator {
     /// Only `.setUp`, which follows an explicit user action and a short
     /// explanation, may create a profile; that save shows the iOS
     /// "Add VPN Configurations" prompt. Passive readiness never creates one.
+    /// Load-only access binds an already-running saved provider before
+    /// defaults migration, preserving passive observation without a start.
     /// `access` is read when the queued operation runs, so a request queued
     /// before a failed setup cannot save after it.
     func prepareManager(access: @escaping @autoclosure () -> VPNPreferenceAccess, trigger: String,
-                        completion: @escaping (NETunnelProviderManager?, Error?) -> Void) {
+                        completion: @escaping (VPNPreparedManager?, Error?) -> Void) {
         withPreferences { finished in
-            self.loadOrCreateManager(access: access, trigger: trigger) { manager, error in
-                completion(manager, error)
+            self.loadOrCreateManager(access: access, trigger: trigger) { prepared, error in
+                completion(prepared, error)
                 finished()
             }
         }
     }
 
     private func loadOrCreateManager(access currentAccess: @escaping () -> VPNPreferenceAccess, trigger: String,
-                                     completion: @escaping (NETunnelProviderManager?, Error?) -> Void) {
+                                     completion: @escaping (VPNPreparedManager?, Error?) -> Void) {
         let started = ProcessInfo.processInfo.systemUptime
         self.loadInventory { [weak self] managers, error in
             guard let self else { completion(nil, error); return }
@@ -221,11 +229,21 @@ final class VPNPreferenceCoordinator {
             do { selected = try self.selectManager(matching) }
             catch { completion(nil, error); return }
             if let existing = selected {
+                if access == .loadOnly {
+                    switch self.status(existing) {
+                    case .connected, .connecting, .reasserting:
+                        self.bind(existing)
+                        completion(VPNPreparedManager(manager: existing, canStart: false), nil)
+                        return
+                    default:
+                        break
+                    }
+                }
                 let before = self.controlDefaults(existing)
                 self.applyDefaults(existing)
                 guard self.controlDefaults(existing) != before else {
                     self.bind(existing)
-                    completion(existing, nil)
+                    completion(VPNPreparedManager(manager: existing, canStart: true), nil)
                     return
                 }
                 guard access != .loadOnly else {
@@ -237,7 +255,9 @@ final class VPNPreferenceCoordinator {
                 // in-memory fix is not sufficient because NetworkExtension
                 // may reload the saved manager for the provider process. Save
                 // only when they differ, so polling does not rewrite the profile.
-                self.saveAndReload(existing, setup: (trigger, "existing", started), completion: completion)
+                self.saveAndReload(existing, setup: (trigger, "existing", started)) { saved, error in
+                    completion(saved.map { VPNPreparedManager(manager: $0, canStart: true) }, error)
+                }
                 return
             }
             guard access == .setUp else {
@@ -245,7 +265,9 @@ final class VPNPreferenceCoordinator {
                 return
             }
             let created = self.createManager()
-            self.saveAndReload(created, setup: (trigger, "new", started), completion: completion)
+            self.saveAndReload(created, setup: (trigger, "new", started)) { saved, error in
+                completion(saved.map { VPNPreparedManager(manager: $0, canStart: true) }, error)
+            }
         }
     }
 
