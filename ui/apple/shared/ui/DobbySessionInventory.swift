@@ -310,18 +310,16 @@ extension DobbySessionViewModel {
                                                     subscriptionRefresh: subscriptionRefresh,
                                                     observer: observer, ticket: ticket) else { return }
                 case let .failure(failure):
-                    if let preparation {
-                        if case DobbyClientError.command(code: "NO_NETWORK", message: _) = failure {
-                            preparation.waitForNetwork()
-                            if self.networkAvailable == true && observedOnlinePath != self.onlinePathRevision {
-                                // The newer callback already queued a refresh. Preserve its online state.
-                                return
-                            }
-                        } else if DobbyVPNSetupFlow.report(failure, client: client) == nil {
-                            // A failed explicit preparation may be retried by a
-                            // new tap, never by granting permission to a poll.
-                            self.cancelSavedSelection()
+                    if case DobbyClientError.command(code: "NO_NETWORK", message: _) = failure {
+                        preparation?.waitForNetwork()
+                        if self.networkAvailable == true && observedOnlinePath != self.onlinePathRevision {
+                            // The newer callback already queued a refresh. Preserve its online state.
+                            break
                         }
+                    } else if preparation != nil, DobbyVPNSetupFlow.report(failure, client: client) == nil {
+                        // A failed explicit preparation may be retried by a
+                        // new tap, never by granting permission to a poll.
+                        self.cancelSavedSelection()
                     }
                     self.observeSnapshotFailure(failure)
                     self.reconcileSourceReceipt(nil)
