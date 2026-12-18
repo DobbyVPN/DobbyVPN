@@ -15,7 +15,8 @@ internal static class SubscriptionRefresh
 
         internal bool HasReached(Snapshot snapshot) => Sequence is { } sequence
             ? snapshot.Sequence >= sequence
-            : snapshot.Sequence > Owner.Sequence && snapshot.SourceUrl != Owner.SourceUrl;
+            : snapshot.Sequence > Owner.Sequence &&
+                (snapshot.SourceUrl != Owner.SourceUrl || (!Owner.Configured && snapshot.Configured));
 
         internal bool Matches(Snapshot snapshot) =>
             snapshot.Configured && snapshot.SourceUrl == Source && snapshot.Digest.Length > 0 &&

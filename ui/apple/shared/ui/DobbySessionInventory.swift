@@ -318,7 +318,10 @@ extension DobbySessionViewModel {
                 event: "subscription.restore-pending", level: "INFO"
             )
         }
-        if !sameSession || (inventoryChanged && !preserveManualInventory) {
+        // A new backend inventory invalidates the rejection even while
+        // manual read-back keeps the previous profiles on screen.
+        let preserveSourceFeedback = preserveManualInventory && !(manualSubscriptionOwnsEditor && hasCurrentSourceRejection)
+        if !sameSession || (inventoryChanged && !preserveSourceFeedback) {
             clearSourceFeedback(preservingExplicitFailure: true)
         }
         if !sameSession {
@@ -354,11 +357,14 @@ extension DobbySessionViewModel {
         }
         var displayedValue = value
         if sameSession && sourceIsDirty && preserveManualInventory {
+            liveSubscriptionInventory = value
             displayedValue.configured = self.snapshot.configured
             displayedValue.sourceURL = self.snapshot.sourceURL
             displayedValue.offlineAcceptedAt = self.snapshot.offlineAcceptedAt
             displayedValue.digest = self.snapshot.digest
             displayedValue.profiles = self.snapshot.profiles
+        } else {
+            liveSubscriptionInventory = nil
         }
         self.snapshot = displayedValue
         self.rememberInventory(displayedValue)
@@ -517,10 +523,14 @@ extension DobbySessionViewModel {
         }
     }
 
+    func recordSourceRejection() {
+        sourceRejection = (loadRevision, snapshot.sessionID, displayedInventory?.digest ?? "")
+    }
+
     func rejectSource(_ message: String, inline: Bool, owner: DobbySourceLoadFailure? = nil) {
         loadErrorInline = inline
         loadError = message
-        sourceRejection = (loadRevision, snapshot.sessionID, displayedInventory?.digest ?? "")
+        recordSourceRejection()
         sourceLoadFailure = owner
         recordError(message)
     }

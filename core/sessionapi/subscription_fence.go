@@ -47,6 +47,7 @@ func (m *Manager) BeginSubscriptionOperation(sessionID string, operation int64) 
 		return false
 	}
 	s.activeSubscriptionOperation = operation
+	s.operationPathRevision = s.subscriptionPathRevision
 	return true
 }
 
@@ -63,6 +64,7 @@ func (m *Manager) EndSubscriptionOperation(sessionID string, operation int64) {
 	defer s.mu.Unlock()
 	if s.activeSubscriptionOperation == operation {
 		s.activeSubscriptionOperation = 0
+		s.operationPathRevision = 0
 		if s.loadingSubscriptionOperation == operation {
 			s.cancelRefreshLocked()
 		}
@@ -81,9 +83,13 @@ func (s *session) validateSubscriptionFenceLocked(ctx context.Context) error {
 	if !subscriptionPeerConnected(ctx) {
 		return failure(FailureConflict, "subscription refresh was superseded")
 	}
-	if operation, fenced := ctx.Value(subscriptionOperationKey).(int64); fenced &&
-		(operation <= 0 || operation != s.activeSubscriptionOperation) {
-		return failure(FailureConflict, "subscription refresh was superseded")
+	if operation, fenced := ctx.Value(subscriptionOperationKey).(int64); fenced {
+		if operation <= 0 || operation != s.activeSubscriptionOperation {
+			return failure(FailureConflict, "subscription refresh was superseded")
+		}
+		if s.operationPathRevision != s.subscriptionPathRevision {
+			return failure(FailureConflict, "network or session changed during refresh")
+		}
 	}
 	if revision, fenced := ctx.Value(subscriptionPathKey).(int64); fenced && revision != s.subscriptionPathRevision {
 		return failure(FailureConflict, "network or session changed during refresh")

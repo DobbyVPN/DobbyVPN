@@ -147,6 +147,7 @@ public final class DobbySessionViewModel: ObservableObject {
     var refreshPresentationRevision = 0
     var editedSubscriptionCancellations: [DobbySubscriptionCancellation] = []
     var pendingSubscriptionConfirmation: PendingSubscriptionConfirmation?
+    var liveSubscriptionInventory: DobbySessionSnapshot?
     var sourceIsDirty = false
     var acceptedSource = ""
     var logsVisible = false
@@ -938,6 +939,7 @@ extension DobbySessionViewModel {
 
     func observeSnapshotFailure(_ failure: Error) {
         rememberInventory(snapshot)
+        liveSubscriptionInventory = nil
         snapshot = .empty
         if isOfflineSnapshotFailure(failure) {
             providerOffline = true

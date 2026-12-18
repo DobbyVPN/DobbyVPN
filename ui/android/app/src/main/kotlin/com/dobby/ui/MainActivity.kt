@@ -749,6 +749,7 @@ internal data class ScreenState(
     val refreshingSubscription: Boolean = false,
     val subscriptionReadBackPending: Boolean = false,
     val subscriptionNotice: SubscriptionRefresh.Notice? = null,
+    val confirmedManualRejection: SubscriptionRefresh.Owner? = null,
     val loadError: String = "",
     val loadErrorInline: Boolean = false,
     val canPaste: Boolean = false,
@@ -766,7 +767,7 @@ internal data class ScreenState(
     // An import link waits here until the user confirms that it may replace the saved subscription.
     val pendingImport: String? = null,
 ) {
-    val sourceBlocksInventory get() = loading || (sourceDirty && loadError.isEmpty())
+    val sourceBlocksInventory get() = loading || (sourceDirty && loadError.isEmpty() && confirmedManualRejection == null)
     val logUpload get() = LogUploadPresentation(session.logsUploadAvailable, uploadingLogs)
 }
 
@@ -940,6 +941,7 @@ internal class SessionController(
         retainedSubscription.invalidateSource()
         state = state.copy(
             subscriptionNotice = null,
+            confirmedManualRejection = null,
             subscriptionReadBackPending = false,
             refreshingSubscription = localManualRequest != null,
             loading = state.loading && (!state.refreshingSubscription || localManualRequest != null),
@@ -1003,6 +1005,7 @@ internal class SessionController(
         AppInUse.claim {
             state = state.copy(
                 loading = true, refreshingSubscription = true, loadError = "", subscriptionNotice = null,
+                confirmedManualRejection = null,
             )
         }
     }
@@ -1017,8 +1020,11 @@ internal class SessionController(
         val request = localManualRequest
         if (request == null && (latest.sessionId.isEmpty() || sourceLoads.inFlight)) return
         val observed = result.snapshot()
-        val notice = result.noticeFor(state.source.trim(), latest.refreshOwner(), observed?.refreshOwner(), freshSnapshot)
-            ?.takeIf { state.pendingImport == null }
+        val editor = state.source.trim()
+        val live = latest.refreshOwner()
+        val observedOwner = observed?.refreshOwner()
+        val rejected = result.confirmedRejectedOwner(editor, live, observedOwner, state.session.refreshOwner())
+        val notice = result.noticeFor(editor, live, observedOwner, freshSnapshot)?.takeIf { state.pendingImport == null }
         val duplicate = notice == renderedManualNotice && notice != clearedNotice
         if (renderedManual === result.attempt() &&
             (notice == null || duplicate || renderedManualNotice?.success() == true)) return
@@ -1029,7 +1035,10 @@ internal class SessionController(
         val accepted = confirmed?.takeIf { notice != null && it.configured && it.sourceUrl == result.attempt().source }
         val render: (Boolean) -> Unit = { current ->
             AppInUse.claim {
-                val finished = state.copy(loading = false, refreshingSubscription = false)
+                val finished = state.copy(
+                    loading = false, refreshingSubscription = false,
+                    confirmedManualRejection = rejected?.takeIf { current },
+                )
                 val displayedNotice = notice?.takeIf {
                     current && (!it.success() || retainedSubscription.presentSuccess(result.attempt()))
                 }
@@ -1943,6 +1952,9 @@ internal class SessionController(
         val previousNotice = state.subscriptionNotice
         state = state.copy(
             session = displayedSession,
+            confirmedManualRejection = state.confirmedManualRejection?.takeIf {
+                it.stillAcceptedBy(current.refreshOwner())
+            },
             subscriptionReadBackPending = retainedSubscription.delivery.awaitingReadBack() != null,
             subscriptionNotice = state.subscriptionNotice?.takeIf {
                 current.sessionId == state.session.sessionId && current.digest == state.session.digest &&

@@ -370,6 +370,7 @@ type session struct {
 	cancelRestoreFetch           context.CancelFunc
 	cancelRefresh                context.CancelFunc
 	activeSubscriptionOperation  int64
+	operationPathRevision        int64
 	loadingSubscriptionOperation int64
 	subscriptionPathRevision     int64
 	configurationLoads           int

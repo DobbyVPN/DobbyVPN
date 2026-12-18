@@ -15,6 +15,7 @@ struct PendingSubscriptionConfirmation {
     // A verified result can be shown even if a concurrent poll advanced the
     // snapshot before the intermediate warning could be displayed.
     var showConfirmedNotice = true
+    var waitsForDisconnect = false
 }
 
 private extension DobbySessionSnapshot {
@@ -68,6 +69,8 @@ extension DobbySessionViewModel {
 
     var manualSubscriptionOwnsEditor: Bool { manualSubscriptionEditorRevision == loadRevision }
 
+    private var subscriptionInventory: DobbySessionSnapshot { liveSubscriptionInventory ?? snapshot }
+
     private var subscriptionURL: String { sourceText.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var showsSubscriptionRefresh: Bool {
@@ -98,10 +101,13 @@ extension DobbySessionViewModel {
     func refreshSubscription() {
         guard canRefreshSubscription else { return }
         let source = subscriptionURL
-        let owner = snapshot
+        let owner = subscriptionInventory
+        // A prior edited request can already be accepted while its receipt is still missing.
+        let acceptedURL = owner.configured && owner.sourceURL.utf8.elementsEqual(source.utf8)
+        let awaitingEditedReadBack = sourceIsDirty && acceptedURL && !snapshot.sameInventory(as: owner)
         let presentation = refreshPresentationRevision
-        let refresh = owner.configured && owner.sourceURL.utf8.elementsEqual(source.utf8)
-        let editedClient = refresh ? nil : client as? any DobbyEditedSubscriptionClient
+        let refresh = acceptedURL && !awaitingEditedReadBack
+        let editedClient = refresh || awaitingEditedReadBack ? nil : client as? any DobbyEditedSubscriptionClient
         let cancellation = editedClient.map { _ in DobbySubscriptionCancellation() }
         editedSubscriptionCancellations.removeAll { !$0.hasInterrupt }
         if let cancellation { editedSubscriptionCancellations.append(cancellation) }
@@ -133,7 +139,7 @@ extension DobbySessionViewModel {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 guard presentation == self.refreshPresentationRevision, self.ownsRefresh(revision, source, owner),
-                      self.snapshot.sameInventory(as: owner) else {
+                      self.subscriptionInventory.sameInventory(as: owner) else {
                     self.endSubscriptionRefresh()
                     return
                 }
@@ -143,7 +149,7 @@ extension DobbySessionViewModel {
                     return
                 }
                 let sameOwner = current.sameRefreshOwner(as: owner)
-                guard sameOwner, current.sameInventory(as: owner) else {
+                guard sameOwner, current.sameInventory(as: owner), !awaitingEditedReadBack else {
                     if sameOwner, !refresh, self.sourceIsDirty, current.configured,
                        current.sourceURL.utf8.elementsEqual(source.utf8) {
                         self.showSubscriptionNotice(unconfirmedSubscriptionNotice, failed: true, preflight: current)
@@ -174,7 +180,12 @@ extension DobbySessionViewModel {
                     Task { @MainActor [weak self] in
                         guard let self else { return }
                         defer { self.endSubscriptionRefresh() }
-                        guard self.ownsRefresh(revision, source, owner) else { return }
+                        guard self.ownsRefresh(revision, source, owner) else {
+                            self.retainSubscriptionReceiptAfterActivation(
+                                source, revision: revision, owner: owner, receipt: receipt, observed: self.subscriptionInventory
+                            )
+                            return
+                        }
                         if presentation != self.refreshPresentationRevision {
                             // A changed source can commit despite losing its reply. Keep
                             // reconciling for the same editor without presenting a notice.
@@ -199,7 +210,23 @@ extension DobbySessionViewModel {
 
     private func ownsRefresh(_ revision: Int, _ source: String, _ owner: DobbySessionSnapshot) -> Bool {
         revision == loadRevision && subscriptionURL.utf8.elementsEqual(source.utf8) &&
-        snapshot.sameRefreshOwner(as: owner) && !busy && pendingSavedSelection == nil
+        subscriptionInventory.sameRefreshOwner(as: owner) && !busy && pendingSavedSelection == nil
+    }
+
+    private func retainSubscriptionReceiptAfterActivation(_ source: String, revision: Int, owner: DobbySessionSnapshot,
+                                                          receipt: Result<SubscriptionReceipt, Error>,
+                                                          observed: DobbySessionSnapshot) {
+        guard revision == loadRevision, subscriptionURL.utf8.elementsEqual(source.utf8), sourceIsDirty,
+              snapshot.sessionID == owner.sessionID, observed.sessionID == owner.sessionID,
+              observed.generation != owner.generation, observed.sequence >= owner.sequence,
+              case .success(let result) = receipt, result.sequence >= owner.sequence else { return }
+        // A connection can start after Configure commits. Keep its receipt, but leave
+        // the active display alone and suppress the old refresh notice.
+        pendingSubscriptionConfirmation = PendingSubscriptionConfirmation(
+            owner: owner, revision: revision, source: source, receipt: result,
+            showConfirmedNotice: false, waitsForDisconnect: true
+        )
+        refreshSnapshot(retryingVPNSetup: false, subscriptionRefresh: true)
     }
 
     private func endSubscriptionRefresh() {
@@ -224,12 +251,14 @@ extension DobbySessionViewModel {
             if showsNotice && snapshot.sameInventory(as: owner) { showSubscriptionNotice(notice, failed: true) }
             return
         }
-        // While an edited URL is dirty, a poll keeps the previous visible profiles
-        // but may already carry the accepted receipt's new sequence.
-        let polledWhileEditing = sourceIsDirty && snapshot.sequence == latest.sequence &&
-            snapshot.digest == owner.digest && snapshot.sourceURL == owner.sourceURL
+        let observed = subscriptionInventory
         let sameOwner = latest.sameRefreshOwner(as: owner)
-        let stalePostflight = latest.sequence < snapshot.sequence
+        if !sameOwner {
+            retainSubscriptionReceiptAfterActivation(
+                source, revision: loadRevision, owner: owner, receipt: receipt, observed: latest
+            )
+        }
+        let stalePostflight = latest.sequence < observed.sequence
         if sourceIsDirty, sameOwner, !owner.sourceURL.utf8.elementsEqual(source.utf8) {
             let staleOriginal = stalePostflight && latest.sameInventory(as: owner)
             let overtakenReceipt = if case .success(let result) = receipt {
@@ -245,7 +274,7 @@ extension DobbySessionViewModel {
             }
         }
         guard sameOwner, !stalePostflight,
-              snapshot.sameInventory(as: owner) || snapshot.sameInventory(as: latest) || polledWhileEditing else {
+              observed.sameInventory(as: owner) || observed.sameInventory(as: latest) else {
             refreshSnapshot(retryingVPNSetup: false, subscriptionRefresh: true)
             return
         }
@@ -253,7 +282,13 @@ extension DobbySessionViewModel {
             if latest.sameInventory(as: owner) {
                 // A transport failure can precede a commit even when this read still shows the old inventory.
                 retainUnconfirmedSubscription(source, owner: owner, failure: failure)
-                if owner.sourceURL == source { markSourceAccepted(source) }
+                if owner.sourceURL.utf8.elementsEqual(source.utf8) {
+                    markSourceAccepted(source)
+                } else if sourceIsDirty, owner.configured, !owner.digest.isEmpty,
+                          snapshot.sameInventory(as: owner), definitelyRejected(failure),
+                          pendingSubscriptionConfirmation == nil {
+                    recordSourceRejection()
+                }
                 if showsNotice {
                     showSubscriptionNotice(subscriptionFailure(failure, saved: owner.configured), failed: true)
                 }
@@ -281,6 +316,7 @@ extension DobbySessionViewModel {
         pendingSubscriptionConfirmation = nil
         refreshCommitRevision &+= 1
         acceptedSequence = latest.sequence
+        liveSubscriptionInventory = nil
         snapshot = latest
         rememberInventory(latest)
         markSourceAccepted(source)
@@ -318,6 +354,7 @@ extension DobbySessionViewModel {
             pendingSubscriptionConfirmation = nil
             return nil
         }
+        if pending.waitsForDisconnect && !value.allowsSubscriptionRefresh { return nil }
         if let receipt = pending.receipt {
             guard value.sequence >= receipt.sequence else { return nil }
         } else {

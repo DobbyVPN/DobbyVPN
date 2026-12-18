@@ -22,6 +22,11 @@ public final class SubscriptionRefresh {
                     && network == other.network;
         }
 
+        public boolean stillAcceptedBy(Owner latest) {
+            return configured && !digest.isEmpty() && sameSession(latest) && latest.configured
+                    && latest.sequence >= sequence && source.equals(latest.source) && digest.equals(latest.digest);
+        }
+
         // A periodic snapshot may already have reached the UI while the command was in flight.
         public boolean canPublish(Owner latest, Owner observed) {
             return sameSession(latest) && (equals(latest) || latest.equals(observed));
@@ -64,7 +69,11 @@ public final class SubscriptionRefresh {
 
     public record Notice(String text, boolean success) {}
 
-    public record Outcome(Notice notice, Reply receipt, boolean awaitingSnapshot) {}
+    public record Outcome(Notice notice, Reply receipt, boolean awaitingSnapshot, boolean confirmedReplacementRejection) {
+        public Outcome(Notice notice, Reply receipt, boolean awaitingSnapshot) {
+            this(notice, receipt, awaitingSnapshot, false);
+        }
+    }
 
     /** Retains one manual load and its outcome across UI observer replacement. */
     public static final class Retained<T> {
@@ -83,6 +92,13 @@ public final class SubscriptionRefresh {
         }
 
         public record Completion<T>(Attempt attempt, Outcome outcome, T snapshot) {
+            public Owner confirmedRejectedOwner(String editor, Owner latest, Owner observed, Owner displayed) {
+                var saved = attempt.owner;
+                return attempt.current() && attempt.source.equals(editor)
+                        && outcome != null && outcome.confirmedReplacementRejection()
+                        && saved.equals(observed) && saved.stillAcceptedBy(latest) && saved.stillAcceptedBy(displayed) ? saved : null;
+            }
+
             public Notice noticeFor(String editor, Owner owner, Owner observed, boolean freshSnapshot) {
                 if (!attempt.current() || attempt.noticeDismissed || !attempt.source.equals(editor) || outcome == null) return null;
                 if (freshSnapshot && outcome.awaitingSnapshot() && attempt.owner.sameSession(owner) &&
@@ -258,7 +274,8 @@ public final class SubscriptionRefresh {
         }
         if (reply.digest.isEmpty()) {
             if (!owner.equals(after)) return null;
-            return new Outcome(new Notice(failure(reply, owner.configured), false), null, false);
+            boolean rejectedReplacement = owner.configured && !source.equals(owner.source) && !reply.code.isEmpty();
+            return new Outcome(new Notice(failure(reply, owner.configured), false), null, false, rejectedReplacement);
         }
         if (!after.configured || !source.equals(after.source) || !reply.digest.equals(after.digest)
                 || reply.sequence != after.sequence) return null;
