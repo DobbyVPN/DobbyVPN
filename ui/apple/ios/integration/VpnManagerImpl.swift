@@ -451,7 +451,7 @@ public final class VpnManagerImpl: NSObject {
         stage = "preferences"
         let loaded = DispatchSemaphore(value: 0)
         let resultLock = NSLock()
-        var loadedManager: NETunnelProviderManager?
+        var loadedManager: VPNPreparedManager?
         var loadError: Error?
         if trace { logs.writeLog(log: "[provider-message] preferences begin \(identity)") }
         let preferencesStarted = monotonicNow()
@@ -490,7 +490,7 @@ public final class VpnManagerImpl: NSObject {
             }
         }
         resultLock.lock()
-        let current = loadedManager
+        let prepared = loadedManager
         let error = loadError
         resultLock.unlock()
         if trace && error == nil { logs.writeLog(log: "[provider-message] preferences end \(identity)") }
@@ -507,10 +507,11 @@ public final class VpnManagerImpl: NSObject {
             return .setupFailed(setup.localizedDescription)
         }
         if let error { return .failed(String(reflecting: error)) }
-        guard let current else {
+        guard let prepared else {
             logs.writeLog(level: "ERROR", log: "[provider] NetworkExtension manager is unavailable without an error")
             return .failed("NetworkExtension manager is unavailable without an error")
         }
+        let current = prepared.manager
         condition.lock()
         // Bind the loaded (or saved and reloaded) object. Never prefer an
         // older in-memory manager after a provider-process restart.
@@ -521,13 +522,15 @@ public final class VpnManagerImpl: NSObject {
         }
         let observedStatus = providerStatus
         condition.unlock()
-        return waitForProvider(current, status: observedStatus, until: deadline, identity: identity,
-                               started: readinessStarted, passiveSnapshot: passiveSnapshot, stage: &stage)
+        return waitForProvider(current, status: observedStatus, canStart: prepared.canStart, until: deadline,
+                               identity: identity, started: readinessStarted, passiveSnapshot: passiveSnapshot,
+                               stage: &stage)
     }
 
     private func waitForProvider(
-        _ current: NETunnelProviderManager, status initialStatus: NEVPNStatus, until deadline: TimeInterval,
-        identity: String, started readinessStarted: TimeInterval, passiveSnapshot: Bool, stage: inout String
+        _ current: NETunnelProviderManager, status initialStatus: NEVPNStatus, canStart: Bool,
+        until deadline: TimeInterval, identity: String, started readinessStarted: TimeInterval,
+        passiveSnapshot: Bool, stage: inout String
     ) -> ProviderReadiness {
         var observedStatus = initialStatus
         observeDisconnect(current.connection, status: observedStatus)
@@ -553,6 +556,9 @@ public final class VpnManagerImpl: NSObject {
             case .connecting, .reasserting:
                 stage = "provider-ready-wait"
             default:
+                guard canStart else {
+                    return .notSetUp("existing provider stopped before becoming ready")
+                }
                 do {
                     stage = "provider-start"
                     observeDisconnect(current.connection, status: observedStatus)
