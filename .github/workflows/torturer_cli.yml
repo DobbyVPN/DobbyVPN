@@ -1,16 +1,90 @@
 name: Torturer CLI
 on:
-  push:
+  pull_request:
     branches: [main]
   workflow_dispatch:
   schedule:
     - cron: '17 3 * * *'
 permissions:
   contents: read
+concurrency:
+  group: torturer-cli-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 defaults:
   run:
     shell: bash
 jobs:
+  # Non-collaborator/fork PRs fail closed; collaborator PRs use same-repository branches.
+  scope:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      selected: ${{ steps.scope.outputs.selected }}
+    steps:
+      - name: Check out trusted CI helpers
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: refs/heads/main
+          path: trusted-ci
+          persist-credentials: false
+      - name: Move trusted helpers outside the candidate workspace
+        run: mv trusted-ci "$RUNNER_TEMP/trusted-ci"
+      - name: Check out candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: candidate
+          persist-credentials: false
+      - name: Select trusted helpers with digest-checked bootstrap
+        env:
+          TRUSTED_CI: ${{ runner.temp }}/trusted-ci
+        run: |
+          python=python3
+          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
+          "$python" -I - <<'PY'
+          import hashlib, os, shutil
+          from pathlib import Path
+          trusted = Path(os.environ['TRUSTED_CI']) / '.github/scripts'
+          candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
+          approved = {
+              'ci_scope.py': 'b6014e405dce4d78df37c935ff0dd4c8af71d5b83e761e2f0a14390d790baa3b',
+              'run_private_torturer.py': '46355a50d1bffb61a50571de9b6ff03e5e39d831c7e12c2dfd650559d2791507',
+          }
+          for name, digest in approved.items():
+              target = trusted / name
+              # Main always wins when it contains the compatible helper.
+              marker = 'TORTURER_CORE_SCOPE_VERSION = 3' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 3'
+              compatible = target.is_file() and marker in target.read_text()
+              if compatible:
+                  continue
+              source = candidate / name
+              if source.is_symlink() or hashlib.sha256(source.read_bytes().replace(b"\r\n", b"\n")).hexdigest() != digest:
+                  raise SystemExit('untrusted CI helper bootstrap rejected')
+              trusted.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(source, target)
+          PY
+      - id: scope
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+        run: |
+          python3 -I - <<'PY' >> "$GITHUB_OUTPUT"
+          import os, sys
+          sys.path.insert(0, os.path.join(os.environ['RUNNER_TEMP'], 'trusted-ci/.github/scripts'))
+          from ci_scope import select_pull_request_scope
+          scope = 'full'
+          if os.environ['EVENT_NAME'] == 'pull_request':
+              scope, _ = select_pull_request_scope(os.environ['REPOSITORY'], int(os.environ['PR_NUMBER']), os.environ['GITHUB_TOKEN'], expected_head_sha=os.environ['HEAD_SHA'], expected_base_sha=os.environ['BASE_SHA'], expected_changed_files=int(os.environ['CHANGED_FILES']))
+          print('selected=' + str(os.environ['EVENT_NAME'] != 'schedule' and scope != 'light').lower())
+          PY
   reap_hetzner:
     if: github.event_name == 'schedule'
     environment: release-tests
@@ -24,7 +98,7 @@ jobs:
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: beb1be010369100c1642629bdee7a48aefa2ac895b2760c6a62169ac68c7af6f
+          launcher-sha256: 46355a50d1bffb61a50571de9b6ff03e5e39d831c7e12c2dfd650559d2791507
       - name: Reap expired fixtures
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
@@ -43,19 +117,20 @@ jobs:
             rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
           fi
   start_vpn:
-    if: github.event_name != 'schedule' && github.ref == 'refs/heads/main'
+    needs: scope
+    if: needs.scope.outputs.selected == 'true'
     environment: release-tests
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: refs/heads/main
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: beb1be010369100c1642629bdee7a48aefa2ac895b2760c6a62169ac68c7af6f
+          launcher-sha256: 46355a50d1bffb61a50571de9b6ff03e5e39d831c7e12c2dfd650559d2791507
       - name: Start the shared fixture
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
@@ -74,9 +149,10 @@ jobs:
             rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
           fi
   cli:
-    needs: start_vpn
+    needs: [scope, start_vpn]
+    if: needs.scope.outputs.selected == 'true'
     environment: release-tests
-    name: cli / ${{ matrix.platform }}
+    name: cli / ${{ matrix.label }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 55
     strategy:
@@ -84,10 +160,18 @@ jobs:
       matrix:
         include:
           - platform: linux
+            label: linux
             runner: ubuntu-24.04
           - platform: windows
+            label: windows-1
+            shard: 1
+            runner: windows-2022
+          - platform: windows
+            label: windows-2
+            shard: 2
             runner: windows-2022
           - platform: android
+            label: android
             runner: ubuntu-24.04
     env:
       ANDROID_SERIAL: emulator-5554
@@ -95,12 +179,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: refs/heads/main
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: beb1be010369100c1642629bdee7a48aefa2ac895b2760c6a62169ac68c7af6f
+          launcher-sha256: 46355a50d1bffb61a50571de9b6ff03e5e39d831c7e12c2dfd650559d2791507
       - name: Set shared candidate and test deadline
         run: |
           python=python3
@@ -190,10 +274,13 @@ jobs:
         id: cli_run
         env:
           PLATFORM: ${{ matrix.platform }}
+          WINDOWS_SHARD: ${{ matrix.shard }}
         run: |
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
-          "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label cli --timeout-seconds 2700 -- "$python" -m torturer_runner.ci_cli run --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli" --profile "$RUNNER_TEMP/torturer-profile.toml"
+          shard=()
+          if [ -n "$WINDOWS_SHARD" ]; then shard=(--windows-shard "$WINDOWS_SHARD"); fi
+          "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label cli --timeout-seconds 2700 -- "$python" -m torturer_runner.ci_cli run "${shard[@]}" --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli" --profile "$RUNNER_TEMP/torturer-profile.toml"
       - name: Clean installed candidate
         id: candidate_cleanup
         if: always()
@@ -242,7 +329,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: cli-diagnostics-${{ matrix.platform }}-${{ github.run_attempt }}
+          name: cli-diagnostics-${{ matrix.label }}-${{ github.run_attempt }}
           retention-days: ${{ job.status == 'success' && 1 || 7 }}
           if-no-files-found: warn
           include-hidden-files: true
@@ -257,19 +344,19 @@ jobs:
           fi
   stop_vpn:
     needs: [start_vpn, cli]
-    if: always() && github.event_name != 'schedule' && github.ref == 'refs/heads/main'
+    if: always() && needs.start_vpn.result != 'skipped'
     environment: release-tests
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: refs/heads/main
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: beb1be010369100c1642629bdee7a48aefa2ac895b2760c6a62169ac68c7af6f
+          launcher-sha256: 46355a50d1bffb61a50571de9b6ff03e5e39d831c7e12c2dfd650559d2791507
       - name: Delete the shared fixture and verify no resources remain
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
@@ -287,3 +374,28 @@ jobs:
           else
             rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
           fi
+  required:
+    name: Live CLI behavioral tests
+    if: always()
+    needs: [scope, start_vpn, cli, stop_vpn]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require all selected CLI jobs
+        env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          SELECTED: ${{ needs.scope.outputs.selected }}
+          START_RESULT: ${{ needs.start_vpn.result }}
+          CLI_RESULT: ${{ needs.cli.result }}
+          STOP_RESULT: ${{ needs.stop_vpn.result }}
+        run: |
+          set -euo pipefail
+          test "$SCOPE_RESULT" = success
+          case "$SELECTED" in
+            false) ;;
+            true)
+              test "$START_RESULT" = success
+              test "$CLI_RESULT" = success
+              test "$STOP_RESULT" = success
+              ;;
+            *) exit 1 ;;
+          esac

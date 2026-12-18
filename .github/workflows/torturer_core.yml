@@ -2,8 +2,6 @@ name: Torturer Core
 on:
   pull_request:
     branches: [main]
-  push:
-    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
@@ -51,13 +49,13 @@ jobs:
           trusted = Path(os.environ['TRUSTED_CI']) / '.github/scripts'
           candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
           approved = {
-              'ci_scope.py': '493be6ad4e3968bcb2c7e43f6f4aad618fb835b78c397711fea96465222383b4',
-              'run_private_torturer.py': 'beb1be010369100c1642629bdee7a48aefa2ac895b2760c6a62169ac68c7af6f',
+              'ci_scope.py': 'b6014e405dce4d78df37c935ff0dd4c8af71d5b83e761e2f0a14390d790baa3b',
+              'run_private_torturer.py': '46355a50d1bffb61a50571de9b6ff03e5e39d831c7e12c2dfd650559d2791507',
           }
           for name, digest in approved.items():
               target = trusted / name
               # Main always wins when it contains the compatible helper.
-              marker = 'TORTURER_CORE_SCOPE_VERSION = 2' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 2'
+              marker = 'TORTURER_CORE_SCOPE_VERSION = 3' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 3'
               compatible = target.is_file() and marker in target.read_text()
               if compatible:
                   continue
@@ -91,7 +89,7 @@ jobs:
               'macos': ('macos-15', 'go-native-runtime swift-unit swift-mutations'),
               'android': ('ubuntu-24.04', 'android-unit android-mutations'),
           }
-          selected = {'light': [], 'release': [], 'android': ['linux', 'android'], 'apple': ['linux', 'macos']}.get(scope, list(platforms))
+          selected = [] if scope == 'light' else list(platforms)
           print('matrix=' + json.dumps({'include': [dict(platform=p, runner=platforms[p][0], checks=platforms[p][1]) for p in selected]}))
           print('selected=' + str(bool(selected)).lower())
           PY
@@ -131,13 +129,13 @@ jobs:
           trusted = Path(os.environ['TRUSTED_CI']) / '.github/scripts'
           candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
           approved = {
-              'ci_scope.py': '493be6ad4e3968bcb2c7e43f6f4aad618fb835b78c397711fea96465222383b4',
-              'run_private_torturer.py': 'beb1be010369100c1642629bdee7a48aefa2ac895b2760c6a62169ac68c7af6f',
+              'ci_scope.py': 'b6014e405dce4d78df37c935ff0dd4c8af71d5b83e761e2f0a14390d790baa3b',
+              'run_private_torturer.py': '46355a50d1bffb61a50571de9b6ff03e5e39d831c7e12c2dfd650559d2791507',
           }
           for name, digest in approved.items():
               target = trusted / name
               # Main always wins when it contains the compatible helper.
-              marker = 'TORTURER_CORE_SCOPE_VERSION = 2' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 2'
+              marker = 'TORTURER_CORE_SCOPE_VERSION = 3' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 3'
               compatible = target.is_file() and marker in target.read_text()
               if compatible:
                   continue

@@ -393,6 +393,8 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
             'torturer-work-core-1/check/trace.trace', 'emulator-boot.log',
             'dobbyvpn-go-coverage/coverage.out',
             'dobbyvpn-swift-coverage/coverage.json',
+            'dobbyvpn-desktop-windows-1/logs/installer.log',
+            'torturer-emulator/emulator.log',
         )
         excluded = (
             'torturer-cli/tests/torturer_runner/hosted_service_scripts.json',
@@ -407,7 +409,11 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
             'torturer-work-core-1/source/build.log',
             'torturer-work-core-1/torturer/private.txt',
             'torturer/private.json', 'torturer-product-source-orphan/product/private.json',
-            'unrelated/logs/raw.log',
+            'unrelated/logs/raw.log', 'pinned-tool-archives/large/metadata.json',
+            'torturer-go-cache/huge/cache.json', 'cli-diagnostics/old/logs/raw.log',
+            'core-diagnostics/old/logs/raw.log',
+            'torturer-cli/hosted-tools/git/toolcache.json',
+            'torturer-work-core-1/pinned-tool-archives/extracted/readme.txt',
         )
         for name in (*evidence, *excluded):
             path = self.runner / name
@@ -418,6 +424,8 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
         original_scandir = os.scandir
         def scandir(path):
             visited.append(Path(path))
+            if Path(path).name in {'unrelated', 'pinned-tool-archives', 'torturer-go-cache', 'cli-diagnostics', 'core-diagnostics', 'bundle', 'hosted-tools'}:
+                raise AssertionError('collector traversed unrelated/output directory: ' + str(path))
             return original_scandir(path)
         with patch.object(os, 'scandir', scandir):
             launcher.collect_diagnostics(self.runner, destination, self.environment)
@@ -470,10 +478,10 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
         root = Path(__file__).resolve().parents[2]
         digest = hashlib.sha256((root / '.github/scripts/run_private_torturer.py').read_bytes().replace(b'\r\n',b'\n')).hexdigest()
         pins=[]
-        for relative in ('.github/workflows/torturer_core.yml','.github/workflows/torturer_cli.yml','.github/actions/private-torturer/action.yml'):
+        for relative in ('.github/workflows/ci.yml','.github/workflows/torturer_core.yml','.github/workflows/torturer_cli.yml','.github/actions/private-torturer/action.yml'):
             text=(root/relative).read_text()
             pins+=re.findall(r"(?:'run_private_torturer\.py': '|launcher-sha256: |TORTURER_BOOTSTRAP_SHA256: )([0-9a-f]{64})",text)
-        self.assertEqual(len(pins),7)
+        self.assertEqual(len(pins),9)
         self.assertEqual(set(pins),{digest})
 
 

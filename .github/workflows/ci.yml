@@ -1,8 +1,6 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -19,8 +17,8 @@ on:
           - fdroid-preflight
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && 'main-development' || format('run-{0}', github.run_id)) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -40,54 +38,74 @@ jobs:
       windows_ui: ${{ steps.classify.outputs.windows_ui || 'true' }}
     steps:
       - name: Check out trusted CI helpers
-        if: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
-        continue-on-error: true
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.sha }}
-          fetch-depth: 1
+          ref: refs/heads/main
+          path: trusted-ci
           persist-credentials: false
-
+      - name: Move trusted helpers outside the candidate workspace
+        run: mv trusted-ci "$RUNNER_TEMP/trusted-ci"
+      - name: Check out candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: candidate
+          persist-credentials: false
+      - name: Select trusted helpers with digest-checked bootstrap
+        env:
+          TRUSTED_CI: ${{ runner.temp }}/trusted-ci
+        run: |
+          python=python3
+          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
+          "$python" -I - <<'PY'
+          import hashlib, os, shutil
+          from pathlib import Path
+          trusted = Path(os.environ['TRUSTED_CI']) / '.github/scripts'
+          candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
+          approved = {
+              'ci_scope.py': 'b6014e405dce4d78df37c935ff0dd4c8af71d5b83e761e2f0a14390d790baa3b',
+              'run_private_torturer.py': '46355a50d1bffb61a50571de9b6ff03e5e39d831c7e12c2dfd650559d2791507',
+          }
+          for name, digest in approved.items():
+              target = trusted / name
+              # Main always wins when it contains the compatible helper.
+              marker = 'TORTURER_CORE_SCOPE_VERSION = 3' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 3'
+              compatible = target.is_file() and marker in target.read_text()
+              if compatible:
+                  continue
+              source = candidate / name
+              if source.is_symlink() or hashlib.sha256(source.read_bytes().replace(b"\r\n", b"\n")).hexdigest() != digest:
+                  raise SystemExit('untrusted CI helper bootstrap rejected')
+              trusted.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(source, target)
+          PY
       - name: Classify changed paths
         id: classify
         env:
-          EVENT_NAME: ${{ github.event_name }}
           GITHUB_TOKEN: ${{ github.token }}
-          PULL_REQUEST: ${{ github.event.pull_request.number }}
-          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          EVENT_CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+          EVENT_NAME: ${{ github.event_name }}
           REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
         run: |
-          set -euo pipefail
-          if [ "$EVENT_NAME" != "pull_request" ]; then
-            echo "scope=full" >> "$GITHUB_OUTPUT"
-            echo "reason=non-pull-request-event" >> "$GITHUB_OUTPUT"
-            echo "reused_run_id=" >> "$GITHUB_OUTPUT"
-            echo "windows_ui=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          classifier_output="$RUNNER_TEMP/ci-scope-output"
-          if python3 .github/scripts/ci_scope.py \
-            --repository "$REPOSITORY" \
-            --pull-request "$PULL_REQUEST" \
-            --token "$GITHUB_TOKEN" \
-            --expected-head-sha "$EVENT_HEAD_SHA" \
-            --expected-base-sha "$EVENT_BASE_SHA" \
-            --expected-changed-files "$EVENT_CHANGED_FILES" > "$classifier_output"; then
-            cat "$classifier_output" >> "$GITHUB_OUTPUT"
-          else
-            cat "$classifier_output" >&2 || true
-            echo "CI scope classifier failed; selecting full CI." >&2
-            echo "scope=full" >> "$GITHUB_OUTPUT"
-            echo "reason=classifier-failed" >> "$GITHUB_OUTPUT"
-            echo "windows_ui=true" >> "$GITHUB_OUTPUT"
-          fi
+          python3 -I - <<'PYTHON' >> "$GITHUB_OUTPUT"
+          import os, sys
+          sys.path.insert(0, os.path.join(os.environ['RUNNER_TEMP'], 'trusted-ci/.github/scripts'))
+          from ci_scope import select_pull_request_selection
+          scope, reason, windows_ui = 'full', 'non-pull-request-event', True
+          if os.environ['EVENT_NAME'] == 'pull_request':
+              scope, reason, windows_ui = select_pull_request_selection(os.environ['REPOSITORY'], int(os.environ['PR_NUMBER']), os.environ['GITHUB_TOKEN'], expected_head_sha=os.environ['HEAD_SHA'], expected_base_sha=os.environ['BASE_SHA'], expected_changed_files=int(os.environ['CHANGED_FILES']))
+          print('scope=' + scope)
+          print('reason=' + reason)
+          print('windows_ui=' + str(windows_ui).lower())
+          PYTHON
 
   go_build:
     name: Go source build (${{ matrix.name }})
     needs: ci_scope
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') && needs.ci_scope.outputs.scope == 'full' }}
+    if: ${{ !cancelled() && needs.ci_scope.outputs.scope == 'full' }}
     strategy:
       fail-fast: false
       matrix:
@@ -125,9 +143,7 @@ jobs:
   windows_ui_build:
     name: Windows application build
     needs: ci_scope
-    # Full CI always compiles Windows, including when the base classifier is older.
-    # Reduced scopes may also select it through changed Windows paths.
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') && (needs.ci_scope.outputs.scope == 'full' || needs.ci_scope.outputs.windows_ui == 'true') }}
+    if: ${{ !cancelled() && needs.ci_scope.outputs.scope == 'full' }}
     runs-on: windows-2022
     timeout-minutes: 15
     permissions:
@@ -152,7 +168,7 @@ jobs:
   android_lint:
     name: Android lint
     needs: ci_scope
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') && (needs.ci_scope.outputs.scope == 'full' || needs.ci_scope.outputs.scope == 'android') }}
+    if: ${{ !cancelled() && needs.ci_scope.outputs.scope == 'full' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -207,7 +223,7 @@ jobs:
   lint_go:
     name: Go source analysis
     needs: ci_scope
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') && (needs.ci_scope.outputs.scope == 'full' || needs.ci_scope.outputs.scope == 'android' || needs.ci_scope.outputs.scope == 'apple') }}
+    if: ${{ !cancelled() && needs.ci_scope.outputs.scope == 'full' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -228,7 +244,7 @@ jobs:
   duplicate_report:
     name: Duplicate code report
     needs: ci_scope
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') && (needs.ci_scope.outputs.scope == 'full' || needs.ci_scope.outputs.scope == 'android' || needs.ci_scope.outputs.scope == 'apple') }}
+    if: ${{ !cancelled() && needs.ci_scope.outputs.scope == 'full' }}
     continue-on-error: true
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -256,14 +272,14 @@ jobs:
           retention-days: 1
 
   dependency_scan:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.platform == 'ci' }}
+    if: ${{ !cancelled() }}
     name: Early dependency vulnerabilities
     uses: ./.github/workflows/dependency_scan.yml
 
   security:
     name: Git history secret scan
     needs: ci_scope
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -287,7 +303,7 @@ jobs:
             --event-path "$GITHUB_EVENT_PATH"
 
       - name: Check release tooling syntax and safe imports
-        if: ${{ needs.ci_scope.outputs.scope == 'full' || needs.ci_scope.outputs.scope == 'release' }}
+        if: ${{ needs.ci_scope.outputs.scope == 'full' }}
         run: |
           set -euo pipefail
           ruby -I publishing/fastlane/test -e 'Dir["publishing/fastlane/test/*_test.rb"].sort.each { |file| require_relative file }'
@@ -318,7 +334,7 @@ jobs:
   actionlint:
     name: GitHub workflow validation
     needs: ci_scope
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -340,7 +356,7 @@ jobs:
     # Includes stripped GNU build ID checks on the real Gradle/NDK outputs.
     name: Android product build and native library checks
     needs: ci_scope
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci' || inputs.platform == 'debug-packages' || inputs.platform == 'fdroid-preflight') && needs.ci_scope.outputs.scope != 'light' && needs.ci_scope.outputs.scope != 'release' && needs.ci_scope.outputs.scope != 'apple' }}
+    if: ${{ !cancelled() && needs.ci_scope.outputs.scope == 'full' }}
     permissions:
       contents: read
       actions: read
@@ -351,7 +367,7 @@ jobs:
   apple_checks:
     name: Apple development checks
     needs: ci_scope
-    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') && (needs.ci_scope.outputs.scope == 'full' || needs.ci_scope.outputs.scope == 'apple') }}
+    if: ${{ !cancelled() && needs.ci_scope.outputs.scope == 'full' }}
     runs-on: macos-15
     timeout-minutes: 85
     steps:
@@ -406,7 +422,6 @@ jobs:
           test "$IOS_OUTCOME" = success
           case "$CI_SCOPE" in
             full) test "$GO_OUTCOME" = success ;;
-            apple) test "$GO_OUTCOME" = skipped ;;
             *) exit 1 ;;
           esac
 
@@ -484,7 +499,7 @@ jobs:
 
   complete_ci:
     name: Complete CI
-    if: ${{ always() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'ci') }}
+    if: ${{ always() }}
     needs:
       - ci_scope
       - dependency_scan
@@ -505,7 +520,6 @@ jobs:
           DEPENDENCY_SCAN_RESULT: ${{ needs.dependency_scan.result }}
           CI_SCOPE_RESULT: ${{ needs.ci_scope.result }}
           GO_BUILD_RESULT: ${{ needs.go_build.result }}
-          WINDOWS_UI: ${{ needs.ci_scope.outputs.windows_ui || 'true' }}
           WINDOWS_UI_BUILD_RESULT: ${{ needs.windows_ui_build.result }}
           ANDROID_LINT_RESULT: ${{ needs.android_lint.result }}
           LINT_GO_RESULT: ${{ needs.lint_go.result }}
@@ -528,12 +542,6 @@ jobs:
             require_result 'Early dependency vulnerabilities' success "$DEPENDENCY_SCAN_RESULT"
             require_result 'Git history secret scan' success "$SECURITY_RESULT"
             require_result 'GitHub workflow validation' success "$ACTIONLINT_RESULT"
-            # Match windows_ui_build even when an older base classifier returns false.
-            if [ "$CI_SCOPE" = full ] || [ "$WINDOWS_UI" = true ]; then
-              require_result 'Windows application build' success "$WINDOWS_UI_BUILD_RESULT"
-            else
-              require_result 'Windows application build' skipped "$WINDOWS_UI_BUILD_RESULT"
-            fi
           }
           require_unselected_platform_jobs() {
             require_result 'Go source build' skipped "$GO_BUILD_RESULT"
@@ -545,6 +553,7 @@ jobs:
           case "$CI_SCOPE" in
             full)
               require_common
+              require_result 'Windows application build' success "$WINDOWS_UI_BUILD_RESULT"
               require_result 'Go source build' success "$GO_BUILD_RESULT"
               require_result 'Android lint' success "$ANDROID_LINT_RESULT"
               require_result 'Go source analysis' success "$LINT_GO_RESULT"
@@ -552,31 +561,10 @@ jobs:
               require_result 'Android product build' success "$ANDROID_BUILD_RESULT"
               echo "Full CI passed; every qualification job succeeded."
               ;;
-            release)
-              require_common
-              require_unselected_platform_jobs
-              echo "Reduced CI passed: release tooling syntax/import checks, security, and actionlint; app compilation was not selected."
-              ;;
-            android)
-              require_common
-              require_result 'Android lint' success "$ANDROID_LINT_RESULT"
-              require_result 'Go source analysis' success "$LINT_GO_RESULT"
-              require_result 'Android product build' success "$ANDROID_BUILD_RESULT"
-              require_result 'Go source build' skipped "$GO_BUILD_RESULT"
-              require_result 'Apple development checks' skipped "$APPLE_RESULT"
-              echo "Reduced CI passed: Android build, Android lint, Go analysis, security, and actionlint."
-              ;;
-            apple)
-              require_common
-              require_result 'Go source analysis' success "$LINT_GO_RESULT"
-              require_result 'Apple development checks' success "$APPLE_RESULT"
-              require_result 'Go source build' skipped "$GO_BUILD_RESULT"
-              require_result 'Android lint' skipped "$ANDROID_LINT_RESULT"
-              require_result 'Android product build' skipped "$ANDROID_BUILD_RESULT"
-              echo "Reduced CI passed: Apple production analysis, Swift and Go analysis, security, and actionlint."
-              ;;
             light)
+              test "$CI_SCOPE_REASON" = markdown-only
               require_common
+              require_result 'Windows application build' skipped "$WINDOWS_UI_BUILD_RESULT"
               require_unselected_platform_jobs
               echo "Reduced CI passed: documentation security and workflow validation; app compilation was not selected."
               ;;

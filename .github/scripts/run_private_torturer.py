@@ -239,7 +239,7 @@ def failure_reason(stream) -> str:
     )
     return next((code for signature, code in signatures if signature in data), "COMMAND_EXECUTION")
 
-DIAGNOSTICS_VERSION = 2
+DIAGNOSTICS_VERSION = 3
 CORE_LABELS = frozenset(LABELS[:10])
 CI_SECRET_NAMES = frozenset({
     "HETZNER_API_TOKEN", "HETZNER_SSH_KEY", "TORTURER_READ_KEY",
@@ -380,26 +380,30 @@ def collect_diagnostics(runner_temp: Path, destination: Path, environment) -> No
 
     def evidence_directory(path):
         name = path.name.casefold()
-        return (not path.is_symlink() and name not in {"tests", "source", "torturer"}
-                and not name.startswith("torturer-product-source-"))
+        return (not path.is_symlink() and name not in {
+            "tests", "source", "torturer", "cli-diagnostics", "core-diagnostics",
+            "torturer-go-cache", "torturer-tool-cache", "pinned-tool-archives",
+            "hosted-tools", "screenshot-python", ".local-tools", ".gradle", "__pycache__",
+        } and not name.startswith("torturer-product-source-"))
 
     def walk_error(error):
         raise error
 
     # Command capture and dedicated log/output roots contain evidence of any
     # file type. Other CLI/scratch directories contribute diagnostic files only.
-    roots = [(root, True) for root in runner_temp.glob("torturer-logs-*")]
-    roots.extend((runner_temp / name, True) for name in
-                 ("dobbyvpn-go-coverage", "dobbyvpn-swift-coverage"))
-    roots.extend((root, False) for root in runner_temp.glob("torturer-work-*"))
-    cli = runner_temp / "torturer-cli"
+    roots = []
     try:
-        if cli.is_dir() and not cli.is_symlink():
-            for path in cli.iterdir():
-                if path.is_dir():
-                    roots.append((path, path.name in {"logs", "output"}))
-                elif diagnostic.search(path.name):
-                    paths.append(path)
+        for root in runner_temp.iterdir():
+            if root == destination or not root.name.startswith(("torturer-", "dobbyvpn-")):
+                continue
+            # These are dependency caches, not evidence. Never enumerate them.
+            if root.name in {"torturer-go-cache", "torturer-tool-cache"}:
+                continue
+            if root.is_dir():
+                roots.append((root, root.name.startswith("torturer-logs-")
+                              or root.name in {"dobbyvpn-go-coverage", "dobbyvpn-swift-coverage"}))
+            elif diagnostic.search(root.name):
+                paths.append(root)
     except Exception:
         errors.append(traceback.format_exc())
     for root, all_files in roots:
@@ -410,8 +414,9 @@ def collect_diagnostics(runner_temp: Path, destination: Path, environment) -> No
                 # Prune before descent: an interrupted check may leave a full
                 # staged product tree at any depth inside a scratch directory.
                 subdirs[:] = [name for name in subdirs if evidence_directory(Path(directory) / name)]
+                keep_all = all_files or bool({"logs", "output"}.intersection(Path(directory).relative_to(root).parts))
                 paths.extend(Path(directory) / name for name in files
-                             if all_files or diagnostic.search(name))
+                             if keep_all or diagnostic.search(name))
         except Exception:
             errors.append(traceback.format_exc())
     for path in sorted(set(paths)):
