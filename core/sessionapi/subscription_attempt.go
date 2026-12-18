@@ -5,7 +5,10 @@ import (
 	"slices"
 )
 
-const subscriptionAttemptLimit = 32
+const (
+	subscriptionAttemptLimit    = 32
+	subscriptionAttemptReserved = "reserved"
+)
 
 // SubscriptionAttempt is a process-local receipt for one explicitly reserved manual load.
 // The status carries no URL or profiles. A fresh Snapshot must still confirm the inventory.
@@ -53,7 +56,7 @@ func (m *Manager) ReserveSubscriptionAttempt(sessionID, id string) error {
 		s.subscriptionAttempts = slices.Delete(s.subscriptionAttempts, i, i+1)
 	}
 	s.subscriptionAttempts = append(s.subscriptionAttempts, &subscriptionAttemptRecord{id: id,
-		result: SubscriptionAttempt{State: "reserved"}})
+		result: SubscriptionAttempt{State: subscriptionAttemptReserved}})
 	return nil
 }
 
@@ -69,7 +72,7 @@ func (m *Manager) RunSubscriptionAttempt(sessionID, id string, run func() (Confi
 	}
 	s.mu.Lock()
 	i := slices.IndexFunc(s.subscriptionAttempts, func(r *subscriptionAttemptRecord) bool { return r.id == id })
-	if i < 0 || s.subscriptionAttempts[i].result.State != "reserved" {
+	if i < 0 || s.subscriptionAttempts[i].result.State != subscriptionAttemptReserved {
 		s.mu.Unlock()
 		return ConfigureResult{}, failure(FailureConflict, "subscription attempt is no longer reserved")
 	}
@@ -104,7 +107,7 @@ func (m *Manager) SubscriptionAttemptStatus(sessionID, id string) SubscriptionAt
 	if i < 0 {
 		return unknown
 	}
-	if s.subscriptionAttempts[i].result.State == "reserved" {
+	if s.subscriptionAttempts[i].result.State == subscriptionAttemptReserved {
 		s.subscriptionAttempts[i].result = unknown
 	}
 	return s.subscriptionAttempts[i].result
