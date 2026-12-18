@@ -1,4 +1,4 @@
-"""Choose the least expensive CI scope supported by a complete PR file list."""
+"""Select docs-only or full CI from a complete PR file list."""
 
 from __future__ import annotations
 
@@ -11,32 +11,12 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 
-TORTURER_CORE_SCOPE_VERSION = 2
+TORTURER_CORE_SCOPE_VERSION = 3
 
 PAGE_SIZE = 100
 MAX_PULL_REQUEST_FILES = 3000
 API_TIMEOUT_SECONDS = 15
 MARKDOWN_SUFFIXES = {".md", ".markdown"}
-
-# Keep this allowlist intentionally narrow. A path not named here can affect
-# shared behavior, so it receives full CI until its ownership is understood.
-ANDROID_PREFIXES = (
-    ".github/scripts/android/",
-    "ui/android/",
-    "core/cmd/dobbyandroid/",
-    "core/ffi/android/",
-)
-APPLE_PREFIXES = (
-    ".github/scripts/ios/",
-    "ui/apple/",
-    "core/ffi/ios/",
-)
-RELEASE_PREFIXES = (".github/scripts/release/",)
-APPLE_CORE_SCRIPTS = {
-    "core/scripts/build_ios_xcframework.sh",
-    "core/scripts/ios_runtime_framework.py",
-    "core/scripts/package_ios_app.sh",
-}
 
 
 class ScopeDetectionError(RuntimeError):
@@ -203,38 +183,9 @@ def _allowed_markdown(path: str) -> bool:
     return candidate.suffix.lower() in MARKDOWN_SUFFIXES
 
 
-def _path_scope(path: str) -> str:
-    if path.startswith((".github/workflows/", ".github/scripts/")):
-        return "shared"
-    if _allowed_markdown(path):
-        return "docs"
-    if path.startswith(RELEASE_PREFIXES):
-        return "release"
-    if path.startswith(ANDROID_PREFIXES) or path.endswith("_android.go"):
-        return "android"
-    if (
-        path.startswith(APPLE_PREFIXES)
-        or path in APPLE_CORE_SCRIPTS
-        or path.endswith("_ios.go")
-    ):
-        return "apple"
-    return "shared"
-
-
 def windows_ui_changed(paths: Iterable[object]) -> bool:
-    """True when a changed path is in the Windows UI project (its lock file included) or is global.json.
-
-    An empty list and the paths that cannot be read as repository paths fail toward True, like every other CI scope decision.
-    """
-    paths = list(paths)
-    if not paths:
-        return True
-    for path in paths:
-        if not isinstance(path, str) or not path:
-            return True
-        if path == "global.json" or path.startswith(("ui/windows/", ".github/workflows/", ".github/scripts/")):
-            return True
-    return False
+    """Every code change or uncertain path list builds the Windows application."""
+    return classify_paths(paths)[0] != "light"
 
 
 def windows_ui_changed_in_files(files: Iterable[dict[str, object]]) -> bool:
@@ -250,11 +201,11 @@ def windows_ui_changed_in_files(files: Iterable[dict[str, object]]) -> bool:
 
 
 def classify_paths(paths: Iterable[str]) -> tuple[str, str]:
-    """Select a narrow scope only when every changed path has one clear owner."""
+    """Skip application checks only for a proven nonempty Markdown-only list."""
     selected = tuple(paths)
     if not selected:
         return "full", "no-changed-files"
-    scopes: set[str] = set()
+    markdown_only = True
     for path in selected:
         segments = path.split("/") if isinstance(path, str) else ()
         if (
@@ -265,15 +216,10 @@ def classify_paths(paths: Iterable[str]) -> tuple[str, str]:
             or any(part in {"", ".", ".."} for part in segments)
         ):
             return "full", "unrecognized-path"
-        scopes.add(_path_scope(path))
-    if len(scopes) > 1:
-        scopes.discard("docs")
-    if len(scopes) != 1 or "shared" in scopes:
-        return "full", "shared-or-mixed-paths"
-    scope = scopes.pop()
-    if scope == "docs":
+        markdown_only = markdown_only and _allowed_markdown(path)
+    if markdown_only:
         return "light", "markdown-only"
-    return scope, f"{scope}-only"
+    return "full", "non-markdown"
 
 
 def classify_pull_request_files(

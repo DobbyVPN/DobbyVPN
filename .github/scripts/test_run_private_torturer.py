@@ -318,6 +318,19 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
         self.assertIn('timeout detail', output)
         self.assertIn('TimeoutExpired', output)
 
+    def test_absent_secrets_skip_regex(self):
+        text = 'ordinary diagnostic output\n' * 100000
+        with patch.object(launcher.re, 'compile', side_effect=AssertionError('unexpected regex compilation')):
+            self.assertIs(launcher.redact_text(text, ['absent-secret-731']), text)
+
+    def test_sparse_secrets_preserve_boundaries_encodings_and_longest_match(self):
+        values = [f'absent-secret-{i}' for i in range(100)] + ['secret.731', 'secret.731/long']
+        text = ('ordinary diagnostic output\n' * 100000
+                + 'secret.731/long secret.731 secret.731%2Flong c2VjcmV0LjczMQ== xsecret.731 secret.731x')
+        expected = ('ordinary diagnostic output\n' * 100000
+                    + '[redacted] [redacted] [redacted] [redacted] xsecret.731 secret.731x')
+        self.assertEqual(launcher.redact_text(text, values), expected)
+
     def test_profile_and_ci_values_are_the_only_redactions(self):
         profile = ('[[Outline]]\nServer="vpn.example.net"\nPassword="vpn-password-731"\n'
                    '[[Xray]]\noutbounds=[{settings={vnext=[{address="198.51.100.73",'
@@ -393,6 +406,8 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
             'torturer-work-core-1/check/trace.trace', 'emulator-boot.log',
             'dobbyvpn-go-coverage/coverage.out',
             'dobbyvpn-swift-coverage/coverage.json',
+            'dobbyvpn-desktop-windows-1/logs/installer.log',
+            'torturer-emulator/emulator.log',
         )
         excluded = (
             'torturer-cli/tests/torturer_runner/hosted_service_scripts.json',
@@ -407,7 +422,11 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
             'torturer-work-core-1/source/build.log',
             'torturer-work-core-1/torturer/private.txt',
             'torturer/private.json', 'torturer-product-source-orphan/product/private.json',
-            'unrelated/logs/raw.log',
+            'unrelated/logs/raw.log', 'pinned-tool-archives/large/metadata.json',
+            'torturer-go-cache/huge/cache.json', 'cli-diagnostics/old/logs/raw.log',
+            'core-diagnostics/old/logs/raw.log',
+            'torturer-cli/hosted-tools/git/toolcache.json',
+            'torturer-work-core-1/pinned-tool-archives/extracted/readme.txt',
         )
         for name in (*evidence, *excluded):
             path = self.runner / name
@@ -418,6 +437,8 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
         original_scandir = os.scandir
         def scandir(path):
             visited.append(Path(path))
+            if Path(path).name in {'unrelated', 'pinned-tool-archives', 'torturer-go-cache', 'cli-diagnostics', 'core-diagnostics', 'bundle', 'hosted-tools'}:
+                raise AssertionError('collector traversed unrelated/output directory: ' + str(path))
             return original_scandir(path)
         with patch.object(os, 'scandir', scandir):
             launcher.collect_diagnostics(self.runner, destination, self.environment)
@@ -470,10 +491,10 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
         root = Path(__file__).resolve().parents[2]
         digest = hashlib.sha256((root / '.github/scripts/run_private_torturer.py').read_bytes().replace(b'\r\n',b'\n')).hexdigest()
         pins=[]
-        for relative in ('.github/workflows/torturer_core.yml','.github/workflows/torturer_cli.yml','.github/actions/private-torturer/action.yml'):
+        for relative in ('.github/workflows/ci.yml','.github/workflows/torturer_core.yml','.github/workflows/torturer_cli.yml','.github/actions/private-torturer/action.yml'):
             text=(root/relative).read_text()
             pins+=re.findall(r"(?:'run_private_torturer\.py': '|launcher-sha256: |TORTURER_BOOTSTRAP_SHA256: )([0-9a-f]{64})",text)
-        self.assertEqual(len(pins),7)
+        self.assertEqual(len(pins),9)
         self.assertEqual(set(pins),{digest})
 
 
