@@ -300,8 +300,9 @@ extension DobbySessionViewModel {
         loadWorker.async { [weak self] in
             let reply = client.callForSubscriptionRefresh("SubscriptionAttemptStatus", parameters: attempt.parameters)
             let status = try? DobbyResponse.result(from: reply, as: SubscriptionAttemptStatus.self)
+            let unknown = status?.state == "unknown"
             let receipt = status?.terminalReceipt
-            let latest = receipt.map { _ in Self.subscriptionSnapshot(client) }
+            let latest = unknown || receipt != nil ? Self.subscriptionSnapshot(client) : nil
             Task { @MainActor [weak self] in
                 guard let self, self.pendingSubscriptionAttempt?.id == attempt.id else { return }
                 self.pendingSubscriptionAttempt?.checking = false
@@ -309,13 +310,25 @@ extension DobbySessionViewModel {
                     self.pendingSubscriptionAttempt = nil
                     return
                 }
-                if status?.state == "unknown" {
-                    // Unknown is authoritative for this ID, never evidence of a commit.
-                    self.pendingSubscriptionAttempt = nil
-                } else if let receipt, let latest {
-                    self.pendingSubscriptionAttempt = nil
-                    self.finishTrackedSubscriptionAttempt(attempt, receipt: receipt, latest: latest)
+                // A terminal status releases the command, not the displayed inventory.
+                // Keep it fenced until a live read can establish what is safe to use.
+                guard let latest, case .success(let observed) = latest else { return }
+                let current = self.subscriptionInventory
+                guard observed.sessionID == current.sessionID, observed.generation == current.generation,
+                      observed.networkGeneration == current.networkGeneration else {
+                    self.refreshSnapshot(retryingVPNSetup: false, subscriptionRefresh: true)
+                    return
                 }
+                self.pendingSubscriptionAttempt = nil
+                if unknown {
+                    if self.pendingSubscriptionConfirmation?.unconfirmedAttemptID == attempt.id {
+                        self.pendingSubscriptionConfirmation = nil
+                    }
+                    guard !observed.sameInventory(as: attempt.owner) else { return }
+                }
+                self.finishTrackedSubscriptionAttempt(
+                    attempt, receipt: receipt ?? .failure(DobbyClientError.invalidResponse), latest: latest
+                )
             }
         }
     }
