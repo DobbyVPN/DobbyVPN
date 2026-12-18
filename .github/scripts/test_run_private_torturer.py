@@ -168,6 +168,66 @@ raise RuntimeError('primary failure with complete traceback')
         log, = destination.glob("torturer-logs-cli-*/raw.log")
         self.assertEqual(log.read_text(), "[credential] before timeout\n")
 
+    def test_cli_collector_scrubs_escaped_credentials_absent_from_snapshot(self):
+        secret = 'unlisted secret "with quotes" and \\slashes'
+        messages = [
+            'password=' + json.dumps(secret),
+            'connection_url=' + json.dumps(secret),
+            json.dumps({"password": secret}),
+            "pwd='unlisted single quoted secret'",
+        ]
+        source = self.runner / "torturer-logs-cli-escaped/raw.log"
+        source.parent.mkdir()
+        original = "\n".join(json.dumps({"message": message + "; diagnostic retained"})
+                             for message in messages) + "\nFINAL-DETAIL\n"
+        source.write_text(original)
+        destination = self.runner / "public"
+        launcher.collect_cli_diagnostics(self.runner, destination, {})
+        text = (destination / source.relative_to(self.runner)).read_text()
+        self.assertNotIn("unlisted", text)
+        self.assertNotIn("with quotes", text)
+        self.assertNotIn("slashes", text)
+        self.assertEqual(text.count("diagnostic retained"), len(messages))
+        self.assertTrue(text.endswith("\nFINAL-DETAIL\n"))
+        self.assertEqual(source.read_text(), original)
+
+    def test_cli_collector_scrubs_connection_material_from_malformed_profiles(self):
+        secrets = ("profile-password-73", "1812de70-cdec-4aeb-9abd-6ef64bac8147",
+                   "https://vpn.example.net/subscription/opaque-profile-73", "opaque-connection-73",
+                   "dotted-secret-73", "inline-secret-73", "inline-profile-id-73",
+                   "https://vpn.example.net/subscription/inline-profile-73")
+        profile = ('Password = "profile-password-\\u0037\\u0033"\n'
+                   "id = '1812de70-cdec-4aeb-9abd-6ef64bac8147'\n"
+                   'source = "https://vpn.example.net/subscription/opaque-profile-73"\n'
+                   'connection_profile = "opaque-connection-73"\n'
+                   'server.password = "dotted-secret-73"\n'
+                   'servers=[{password="inline-secret-73",id="inline-profile-id-73",'
+                   'source="https://vpn.example.net/subscription/inline-profile-73"}]\n')
+        for name in ("torturer-profile.toml", "torturer-cli/profile"):
+            for suffix in ("", "invalid = ["):
+                with self.subTest(profile=name, malformed=bool(suffix)):
+                    runner = self.runner / (name.replace("/", "-") + str(bool(suffix)))
+                    source = runner / "torturer-logs-cli-profile/raw.log"
+                    source.parent.mkdir(parents=True)
+                    snapshot = runner / name
+                    snapshot.parent.mkdir(parents=True, exist_ok=True)
+                    profile_text = ("missing_value =\n" if suffix else "") + profile + suffix
+                    snapshot.write_text(profile_text)
+                    text = "\n".join(form for secret in secrets for form in (
+                        secret, json.dumps(secret)[1:-1], urllib.parse.quote(secret, safe=""),
+                        base64.b64encode(secret.encode()).decode())) + "\nFAILURE-DETAIL\n"
+                    source.write_text(text)
+                    destination = runner / "public"
+                    launcher.collect_cli_diagnostics(runner, destination, {})
+                    log = (destination / source.relative_to(runner)).read_text()
+                    for secret in secrets:
+                        for form in (secret, urllib.parse.quote(secret, safe=""),
+                                     base64.b64encode(secret.encode()).decode()):
+                            self.assertNotIn(form, log)
+                    self.assertTrue(log.endswith("\nFAILURE-DETAIL\n"))
+                    self.assertEqual(source.read_text(), text)
+                    self.assertEqual(snapshot.read_text(), profile_text)
+
     def test_bundle_retains_complete_output_and_each_candidate_invocation(self):
         # Larger than the status parser's tail, with non-UTF8 bytes, both
         # streams, and an exception chain/notes that must remain private.

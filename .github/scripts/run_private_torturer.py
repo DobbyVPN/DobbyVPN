@@ -1526,10 +1526,15 @@ _CLI_CREDENTIAL = re.compile(
     r"(?:[a-z0-9_-]*(?:password|passwd|secret|token|credential|credentials|"
     r"privatekey|publickey|private_key|public_key|api_key|apikey|accesskey|presharedkey|psk|_key)|"
     r"key|pwd|authorization|cookie|username)", re.IGNORECASE)
-_CLI_VALUE = r'''"(?:\\.|[^"\\])*"|'[^']*'|[^\s,;}\]"']+'''
+# Match JSON-escaped quoted values before ordinary quotes or bare tokens.
+_CLI_VALUE = (r'''\\"(?:\\\\(?:\\.|[^"\\])|\\[^"\\]|[^"\\])*\\"|'''
+              r'''"(?:\\.|[^"\\])*"|'[^']*'|[^\s,;}\]"']+''')
 _CLI_ASSIGNMENT = re.compile(
-    r'''(?i)(?<![\w-])(["']?(''' + _CLI_CREDENTIAL.pattern
-    + r'''|connection[_-]?(?:url|profile))["']?\s*[:=]\s*)(''' + _CLI_VALUE + r''')''')
+    r'''(?i)(?<![\w-])((?:\\?["'])?(''' + _CLI_CREDENTIAL.pattern
+    + r'''|connection[_-]?(?:url|profile))(?:\\?["'])?\s*[:=]\s*)(''' + _CLI_VALUE + r''')''')
+# Overlapping matches keep a malformed outer value from hiding nested keys.
+_CLI_PROFILE_ASSIGNMENT = re.compile(
+    r'''(?i)(?=(?<![\w-])["']?([a-z0-9_-]+)["']?\s*=\s*(''' + _CLI_VALUE + r'''))''')
 _CLI_VPN_URL = re.compile(
     r"(?i)\b(?:ss|ssconf|ssr|vmess|vless|trojan|hysteria2?|hy2|tuic|mieru|wireguard|"
     r"outline|trusttunnel|dobbyvpn|dobby|vpn)(?:://|:\\/\\/|%3a%2f%2f)[^\s\"'<>]+")
@@ -1569,7 +1574,8 @@ def collect_cli_diagnostics(runner_temp: Path, destination: Path, environment) -
         if isinstance(record, dict):
             for key, value in record.items():
                 if isinstance(value, str) and ((_CLI_CREDENTIAL.fullmatch(key) and key.lower() != "username")
-                                              or key.lower() == "id" or "://" in value):
+                                              or key.lower() == "id" or "://" in value
+                                              or re.fullmatch(r"connection[_-]?(?:url|profile)", key, re.I)):
                     values.append(value)
                 else:
                     profile_values(value)
@@ -1585,9 +1591,12 @@ def collect_cli_diagnostics(runner_temp: Path, destination: Path, environment) -
                 profile_values(tomllib.loads(text))
             except tomllib.TOMLDecodeError:
                 # Invalid profile preparation must still leave failure output.
-                for match in _CLI_ASSIGNMENT.finditer(text):
-                    if _CLI_CREDENTIAL.fullmatch(match[2]) and match[2].lower() != "username":
-                        values.append(match[3].strip("\"'"))
+                for match in _CLI_PROFILE_ASSIGNMENT.finditer(text):
+                    try:
+                        value = tomllib.loads("value = " + match[2])["value"]
+                    except tomllib.TOMLDecodeError:
+                        value = match[2].strip("\"'")
+                    profile_values({match[1]: value})
 
     paths = [path for label in ("candidate", "cli")
              for path in runner_temp.glob(f"torturer-logs-{label}-*/raw.log")]
