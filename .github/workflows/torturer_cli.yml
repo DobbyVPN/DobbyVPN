@@ -51,7 +51,7 @@ jobs:
           candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
           approved = {
               'ci_scope.py': 'b6014e405dce4d78df37c935ff0dd4c8af71d5b83e761e2f0a14390d790baa3b',
-              'run_private_torturer.py': '46355a50d1bffb61a50571de9b6ff03e5e39d831c7e12c2dfd650559d2791507',
+              'run_private_torturer.py': 'c03a92160afb29e461656e27a74dfd5322b2bfce1614ed04e265856483d82851',
           }
           for name, digest in approved.items():
               target = trusted / name
@@ -98,7 +98,7 @@ jobs:
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: 46355a50d1bffb61a50571de9b6ff03e5e39d831c7e12c2dfd650559d2791507
+          launcher-sha256: c03a92160afb29e461656e27a74dfd5322b2bfce1614ed04e265856483d82851
       - name: Reap expired fixtures
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
@@ -130,7 +130,7 @@ jobs:
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: 46355a50d1bffb61a50571de9b6ff03e5e39d831c7e12c2dfd650559d2791507
+          launcher-sha256: c03a92160afb29e461656e27a74dfd5322b2bfce1614ed04e265856483d82851
       - name: Start the shared fixture
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
@@ -184,7 +184,7 @@ jobs:
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: 46355a50d1bffb61a50571de9b6ff03e5e39d831c7e12c2dfd650559d2791507
+          launcher-sha256: c03a92160afb29e461656e27a74dfd5322b2bfce1614ed04e265856483d82851
       - name: Set shared candidate and test deadline
         run: |
           python=python3
@@ -356,7 +356,7 @@ jobs:
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: 46355a50d1bffb61a50571de9b6ff03e5e39d831c7e12c2dfd650559d2791507
+          launcher-sha256: c03a92160afb29e461656e27a74dfd5322b2bfce1614ed04e265856483d82851
       - name: Delete the shared fixture and verify no resources remain
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}

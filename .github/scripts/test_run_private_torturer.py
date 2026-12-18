@@ -318,6 +318,19 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
         self.assertIn('timeout detail', output)
         self.assertIn('TimeoutExpired', output)
 
+    def test_absent_secrets_skip_regex(self):
+        text = 'ordinary diagnostic output\n' * 100000
+        with patch.object(launcher.re, 'compile', side_effect=AssertionError('unexpected regex compilation')):
+            self.assertIs(launcher.redact_text(text, ['absent-secret-731']), text)
+
+    def test_sparse_secrets_preserve_boundaries_encodings_and_longest_match(self):
+        values = [f'absent-secret-{i}' for i in range(100)] + ['secret.731', 'secret.731/long']
+        text = ('ordinary diagnostic output\n' * 100000
+                + 'secret.731/long secret.731 secret.731%2Flong c2VjcmV0LjczMQ== xsecret.731 secret.731x')
+        expected = ('ordinary diagnostic output\n' * 100000
+                    + '[redacted] [redacted] [redacted] [redacted] xsecret.731 secret.731x')
+        self.assertEqual(launcher.redact_text(text, values), expected)
+
     def test_profile_and_ci_values_are_the_only_redactions(self):
         profile = ('[[Outline]]\nServer="vpn.example.net"\nPassword="vpn-password-731"\n'
                    '[[Xray]]\noutbounds=[{settings={vnext=[{address="198.51.100.73",'

@@ -58,7 +58,8 @@ def require_hosted_suites(repository, source_sha, api):
             if len(values) < 100:
                 break
             page += 1
-        required = {'Fast behavioral tests'}
+        required = {'Core / linux', 'Core / linux-arm', 'Core / windows',
+                    'Core / macos', 'Core / android', 'Fast behavioral tests'}
         if workflow == 'torturer_cli.yml':
             required = {'start_vpn', 'stop_vpn', 'cli / linux', 'cli / android', 'Live CLI behavioral tests'}
             windows = {j.get('name') for j in jobs if isinstance(j, dict)

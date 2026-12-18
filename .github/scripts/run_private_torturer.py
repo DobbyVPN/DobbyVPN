@@ -354,12 +354,12 @@ def redact_text(text, values):
         for variant in variants:
             forms.update((variant, json.dumps(variant, ensure_ascii=False)[1:-1],
                           urllib.parse.quote(variant, safe=""), base64.b64encode(variant.encode()).decode()))
-    if not forms:
+    present = [value for value in sorted(forms, key=len, reverse=True) if value in text]
+    if not present:
         return text
     # Short credentials and exact IPs must not erase parts of unrelated identifiers.
-    pattern = "|".join(r"(?<![\w])" + re.escape(value) + r"(?![\w])"
-                       for value in sorted(forms, key=len, reverse=True))
-    return re.sub(pattern, "[redacted]", text)
+    pattern = re.compile(r"(?<![\w])(?:" + "|".join(re.escape(value) for value in present) + r")(?![\w])")
+    return pattern.sub("[redacted]", text)
 
 
 def collect_diagnostics(runner_temp: Path, destination: Path, environment) -> None:
