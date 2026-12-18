@@ -73,6 +73,7 @@ class DobbyVpnService : VpnService() {
     private var lastClosedGeneration: Long = -1
     private var lastClosedFd: Int = -1
     private var lastCloseSucceeded: Boolean? = null
+    private var lastClosedForegroundConsumed = false
 
     override fun onCreate() {
         super.onCreate()
@@ -303,6 +304,8 @@ class DobbyVpnService : VpnService() {
         val removal = foregroundOwnership.takeRemoval(restorePending, resourcesHeld) ?: return
         stopForeground(STOP_FOREGROUND_REMOVE)
         foregroundReady = false
+        // Keep the release receipt for native retries, but it no longer owns 101.
+        if (lastCloseSucceeded == true) lastClosedForegroundConsumed = true
         if (removal == ForegroundOwnership.Removal.STOP_SERVICE && stopSelfResult(latestStartId)) retiring = true
     }
 
@@ -512,12 +515,14 @@ class DobbyVpnService : VpnService() {
         restorePending: Boolean = false,
     ) {
         val released = matchesReleasedTunnel(sessionID, generation)
+        val ownsReleasedForeground = released && !lastClosedForegroundConsumed
         val hasLifecycleEvidence = logicalGeneration >= 0 && sequence >= 0
         if (hasLifecycleEvidence) {
             foregroundOwnership.observeSnapshot(
                 ForegroundOwnership.Accepted(sessionID, logicalGeneration, sequence),
                 terminalCleanup, restorePending, ownsDescriptor = false,
-                ownsReleasedDescriptor = foregroundReady && state == "CONFIGURED" && activeSession == null && released,
+                ownsReleasedDescriptor = foregroundReady && state == "CONFIGURED" &&
+                    activeSession == null && ownsReleasedForeground,
             )
             removeForegroundIfUnusedLocked()
         }
@@ -540,7 +545,9 @@ class DobbyVpnService : VpnService() {
                 generation == packageRestorePreviousNetworkGeneration) return
             // Explicit Stop leaves this service reusable for the next Start.
             // A native release alone does not confirm the rest of Go's cleanup.
-            if (!hasLifecycleEvidence || terminalCleanup) foregroundOwnership.tunnelReleased()
+            if ((!released || ownsReleasedForeground) && (!hasLifecycleEvidence || terminalCleanup)) {
+                foregroundOwnership.tunnelReleased()
+            }
             removeForegroundIfUnusedLocked()
         }
     }
@@ -619,6 +626,7 @@ class DobbyVpnService : VpnService() {
         lastClosedGeneration = closingGeneration
         lastClosedFd = closingFd
         lastCloseSucceeded = true
+        lastClosedForegroundConsumed = false
         return true
     }
 
@@ -674,7 +682,7 @@ class DobbyVpnService : VpnService() {
                 ForegroundOwnership.Accepted(session.sessionId, session.generation, session.sequence),
                 terminal, session.serviceRestorePending, ownsDescriptor,
                 ownsReleasedDescriptor = session.state == "CONFIGURED" && activeSession == null &&
-                    matchesReleasedTunnel(session.sessionId, session.networkGeneration.toLong()),
+                    !lastClosedForegroundConsumed && matchesReleasedTunnel(session.sessionId, session.networkGeneration.toLong()),
             )
             removeForegroundIfUnusedLocked()
             if (!foregroundReady) return
