@@ -48,7 +48,7 @@ public final class VpnManagerImpl: NSObject {
     public static var dobbyName = "Dobby_VPN_4"
     static let defaultServerAddress = "Dobby VPN"
 
-    let logs = IOSAppCompositionRoot.logsRepository
+    let logs: DobbyLogStore
     let native: IOSNativeVPN
     let condition = NSCondition()
     var vpnManager: NETunnelProviderManager?
@@ -98,8 +98,9 @@ public final class VpnManagerImpl: NSObject {
         self.init(native: IOSNativeVPN())
     }
 
-    init(native: IOSNativeVPN) {
+    init(native: IOSNativeVPN, logs: DobbyLogStore = IOSAppCompositionRoot.logsRepository) {
         self.native = native
+        self.logs = logs
         super.init()
         observer = NotificationCenter.default.addObserver(
             forName: .NEVPNStatusDidChange,
@@ -192,11 +193,11 @@ public final class VpnManagerImpl: NSObject {
         stage = "readiness"
         if trace { logs.writeLog(log: "[provider-message] readiness begin \(identity)") }
         logCachedReadinessFailures()
-        // Readiness never repairs defaults for Stop; native restart cleanup is independent.
-        let access: VPNPreferenceAccess = userSetup ? .setUp : commandMethod == "Stop" ? .loadOnly : passiveAccess()
+        // Readiness never repairs defaults for Stop or passive Snapshot; native restart cleanup is independent.
+        let access: VPNPreferenceAccess = userSetup ? .setUp : commandMethod == "Snapshot" || commandMethod == "Stop" ? .loadOnly : passiveAccess()
         let trigger = userSetup ? "user_setup" : commandMethod ?? "unknown"
         let readinessFailure: String
-        switch ensureProviderReady(until: deadline, identity: identity, trace: trace,
+        switch ensureProviderReady(until: deadline, identity: identity, commandMethod: commandMethod, trace: trace,
                                    trigger: trigger, access: access, passiveSnapshot: commandMethod == "Snapshot" && !userSetup,
                                    stage: &stage) {
         case .ready:
@@ -419,7 +420,8 @@ public final class VpnManagerImpl: NSObject {
                       "elapsed=\(monotonicNow() - started)")
     }
 
-    private func ensureProviderReady(until deadline: TimeInterval, identity: String, trace: Bool, trigger: String,
+    private func ensureProviderReady(until deadline: TimeInterval, identity: String, commandMethod: String?,
+                                     trace: Bool, trigger: String,
                                      access: VPNPreferenceAccess, passiveSnapshot: Bool,
                                      stage: inout String) -> ProviderReadiness {
         if Thread.isMainThread {
@@ -453,7 +455,10 @@ public final class VpnManagerImpl: NSObject {
         var loadError: Error?
         if trace { logs.writeLog(log: "[provider-message] preferences begin \(identity)") }
         let preferencesStarted = monotonicNow()
-        preferences.prepareManager(access: access == .passive ? self.passiveAccess() : access, trigger: trigger) { value, error in
+        preferences.prepareManager(
+            access: access == .passive && commandMethod != "Snapshot" && commandMethod != "Stop"
+                ? self.passiveAccess() : access,
+            trigger: trigger) { value, error in
             if let setup = error as? VPNSetupFailure {
                 // Record it before the next queued operation reads the access kind.
                 self.condition.lock()
