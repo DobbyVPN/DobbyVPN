@@ -177,8 +177,10 @@ public final class VpnManagerImpl: NSObject {
 
     func sendSavedConnectSnapshot(_ messageData: Data, revision: UInt64,
                                   isCurrent: @escaping @Sendable () -> Bool,
+                                  hasCommittedNativeLaunch: @escaping @Sendable () -> Bool,
                                   commitNativeLaunch: @escaping @Sendable () -> Bool) -> Data {
-        let preparation = SavedConnect(revision: revision, isCurrent: isCurrent, commitNativeLaunch: commitNativeLaunch)
+        let preparation = SavedConnect(revision: revision, isCurrent: isCurrent,
+                                       hasCommittedNativeLaunch: hasCommittedNativeLaunch, commitNativeLaunch: commitNativeLaunch)
         let response = sendProviderMessage(messageData, setUpVPN: false, runningProviderOnly: false,
                                            savedConnect: preparation)
         guard isCurrent(), savedConnectRevision == revision else {
@@ -195,6 +197,7 @@ public final class VpnManagerImpl: NSObject {
     private struct SavedConnect {
         let revision: UInt64
         let isCurrent: @Sendable () -> Bool
+        let hasCommittedNativeLaunch: @Sendable () -> Bool
         let commitNativeLaunch: @Sendable () -> Bool
     }
 
@@ -605,7 +608,7 @@ extension VpnManagerImpl {
         observeDisconnect(current.connection, status: observedStatus)
         var previousStatus: NEVPNStatus?
         var previousPath: Bool?
-        var savedConnectStartAttempted = false
+        var savedConnectStartAttempted = savedConnect?.hasCommittedNativeLaunch() == true
         while remaining(until: deadline) != nil {
             if let savedConnect, !savedConnect.isCurrent() || savedConnectRevision != savedConnect.revision {
                 return .passiveStartDenied

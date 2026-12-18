@@ -128,7 +128,8 @@ public protocol DobbySavedInventoryProviding: DobbyVPNSetupProviding {
 /// One preparation request made on the user's saved-profile Connect. It reads
 /// an authoritative Snapshot without granting permission to background polls.
 public typealias DobbySavedConnectSnapshot = @Sendable (
-    _ isCurrent: @escaping @Sendable () -> Bool, _ commitNativeLaunch: @escaping @Sendable () -> Bool
+    _ isCurrent: @escaping @Sendable () -> Bool, _ hasCommittedNativeLaunch: @escaping @Sendable () -> Bool,
+    _ commitNativeLaunch: @escaping @Sendable () -> Bool
 ) -> String
 
 public protocol DobbySavedConnectPreparing: DobbySessionClient {
