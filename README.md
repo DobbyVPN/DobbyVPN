@@ -536,5 +536,18 @@ control from public failure excerpts; unexpected or incomplete tests remain
 visible. A later infrastructure error still fails the job and retains its own
 diagnostics.
 
+Pull requests to `main` run CI, Core and live CLI before merge; these workflows
+also support manual dispatch and do not run again on a `main` push. Markdown-only
+PRs run static/security/workflow checks and skip application builds, Core and CLI.
+All other changes select every platform. External fork PRs fail the private gates
+without accessing private credentials. The CLI gate is **Live CLI behavioral tests**.
+Windows CLI uses two parallel runners, partitioning the complete scenario matrix
+and running the final sustained load once. The daily CLI schedule only reaps leases.
+
+Hosted Core and CLI diagnostic artifacts retain command logs, receipts,
+screenshots, traces and coverage evidence. Collection prunes private test
+checkouts, product source copies and staged build trees before traversal, and
+only visits Torturer/DobbyVPN scratch roots rather than unrelated runner caches.
+
 ## References:
 * 1. [Connection Prefix Disguises](https://developers.google.com/outline/docs/guides/service-providers/prefixing)

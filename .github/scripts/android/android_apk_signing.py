@@ -89,11 +89,18 @@ def _run(command: Sequence[str], *, environment: dict[str, str], label: str) -> 
         )
     except OSError as error:
         raise SigningError(f"{label} could not start: {error}") from error
-    _emit(sys.stdout, completed.stdout)
-    _emit(sys.stderr, completed.stderr)
+    stdout, stderr = completed.stdout, completed.stderr
+    for name in ("DOBBYVPN_TEMP_ANDROID_KEYSTORE_PASSWORD", "DOBBYVPN_TEMP_ANDROID_KEY_PASSWORD",
+                 "KEYSTORE_PASSWORD", "KEY_PASSWORD"):
+        if environment.get(name):
+            value = environment[name].encode()
+            stdout = stdout.replace(value, b"[redacted]")
+            stderr = stderr.replace(value, b"[redacted]")
+    _emit(sys.stdout, stdout)
+    _emit(sys.stderr, stderr)
     if completed.returncode != 0:
         raise SigningError(f"{label} failed with exit code {completed.returncode}")
-    return completed.stdout + completed.stderr
+    return stdout + stderr
 
 
 def _signer_digest(apksigner: Path, apk: Path, environment: dict[str, str]) -> str:

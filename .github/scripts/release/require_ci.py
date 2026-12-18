@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Require a successful full CI run for the selected product commit."""
+"""Require a successful Complete CI run for the selected product commit."""
 
 from __future__ import annotations
 
@@ -24,16 +24,23 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", required=True)
     parser.add_argument("--source-sha", required=True)
-    parser.add_argument("--release", action="store_true", help="also require exact-commit Core and hosted CLI")
+    parser.add_argument("--release", action="store_true", help="require full CI, Core and completed main-dispatch CLI")
     args = parser.parse_args()
     token = os.environ.get("GH_TOKEN")
     if not token:
         parser.error("GH_TOKEN is required")
-    run_id, reason = find_reusable_ci_run(args.repository, args.source_sha, token)
+    required = REQUIRED_CI_JOB_NAMES if args.release else (
+        "Select CI scope", "Early dependency vulnerabilities / Scan public Product dependencies",
+        "Git history secret scan", "GitHub workflow validation", "Complete CI",
+    )
+    run_id, reason = find_reusable_ci_run(
+        args.repository, args.source_sha, token,
+        allow_merged_pr=True, required_job_names=required,
+    )
     if run_id is None:
         print(
-            f"no trusted successful full CI run exists for {args.source_sha}: {reason}; "
-            "run complete CI on this commit before Release",
+            f"no trusted successful Complete CI run exists for {args.source_sha}: {reason}; "
+            "run complete CI on this commit",
             file=sys.stderr,
         )
         return 1
