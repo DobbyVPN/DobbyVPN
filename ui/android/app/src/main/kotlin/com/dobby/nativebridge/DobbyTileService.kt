@@ -130,24 +130,32 @@ open class DobbyTileService : TileService() {
      * the tile. If the app is in use or the core refuses the Start, the tile opens the app.
      */
     private fun start() {
-        NativeVpnBridge.prepareForSelection(applicationContext, "source=quick_tile") { result ->
+        lateinit var preparation: NativeVpnBridge.Preparation
+        preparation = NativeVpnBridge.prepareForSelection(applicationContext, "source=quick_tile") { result ->
             if (result != NativeVpnBridge.PreparationResult.Ready) { openApp(); return@prepareForSelection }
-            worker.execute {
+            val submitted = Runnable {
                 val outcome = runCatching {
                     val fresh = snapshot()
                     val request = QuickTile.startFrom(fresh, AppInUse.now())
                     if (request == null) "the app is in use or the session cannot start now"
-                    else refused(NativeGoSession.startSelection(
+                    else refused(NativeVpnBridge.startSelection(
                         request.sessionId, request.expectedSequence, request.mode, request.index,
-                        request.digest, request.replaceCurrent,
+                        request.digest, request.replaceCurrent, preparation,
                     ))
                 }
+                preparation.releaseStart()
                 val reason = outcome.exceptionOrNull()?.toString() ?: outcome.getOrNull()
                 if (reason != null) {
                     NativeVpnBridge.recordServiceDiagnostic(this, "tile.start_refused", reason)
                     main.post { openApp() }
                 }
                 refresh()
+            }
+            try {
+                worker.execute(submitted)
+            } catch (rejected: java.util.concurrent.RejectedExecutionException) {
+                preparation.releaseStart()
+                throw rejected
             }
         }
     }

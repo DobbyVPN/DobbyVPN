@@ -8,6 +8,7 @@ import android.net.VpnService
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import com.dobby.presentation.ForegroundOwnership
 import com.dobby.presentation.PartialTunnelCleanup
 import com.dobby.vpn.R
 import com.dobby.ui.decodeSessionSnapshot
@@ -41,7 +42,8 @@ class DobbyVpnService : VpnService() {
     private var goStopConfirmed = false
     @Volatile private var restorationRunning = false
     private var restoreNoticeSerial = 0L
-    private var restoreStartId = 0
+    private var latestStartId = 0
+    private val foregroundOwnership = ForegroundOwnership()
     private var runningPackageGeneration = 0L
     private var packageRestorePreviousNetworkGeneration = -1L
     private var queuedPackageGeneration = 0L
@@ -71,6 +73,7 @@ class DobbyVpnService : VpnService() {
     private var lastClosedGeneration: Long = -1
     private var lastClosedFd: Int = -1
     private var lastCloseSucceeded: Boolean? = null
+    private var lastClosedForegroundConsumed = false
 
     override fun onCreate() {
         super.onCreate()
@@ -120,13 +123,7 @@ class DobbyVpnService : VpnService() {
         val packageGeneration = if (packageRestore) intent?.getLongExtra(EXTRA_RESTORE_GENERATION, 0) ?: 0 else 0
         if (action == ACTION_PREPARE || action == ACTION_RETRY || action == ACTION_DISCONNECT) {
             synchronized(this) {
-                if (action == ACTION_DISCONNECT && restorationRunning) {
-                    // The running restore will clean up its foreground
-                    // state after Stop, including this newer start ID.
-                    restoreStartId = startId
-                } else {
-                    dismissRestoreFailure()
-                }
+                if (action != ACTION_DISCONNECT || !restorationRunning) dismissRestoreFailure()
             }
         }
         // A null intent restarts the sticky service. SERVICE_INTERFACE is
@@ -137,11 +134,12 @@ class DobbyVpnService : VpnService() {
             val admitted = synchronized(this) {
                 // Earlier Restore cleanup takes the same lock. It must see
                 // the admitted request before it can remove its foreground.
+                latestStartId = startId
                 ensureForeground()
                 foregroundReady = true
                 redrawNotification()
                 ready = isReadyForTunnel()
-                if (restore && ready) admitRestoreLocked(startId, packageGeneration) else null
+                if (restore && ready) admitRestoreLocked(packageGeneration) else null
             }
             NativeVpnBridge.serviceReady(this)
             admitted
@@ -169,8 +167,7 @@ class DobbyVpnService : VpnService() {
         return START_STICKY
     }
 
-    private fun admitRestoreLocked(startId: Int, packageGeneration: Long): Long? {
-        restoreStartId = startId
+    private fun admitRestoreLocked(packageGeneration: Long): Long? {
         if (!restorationRunning) return beginRestoreLocked(packageGeneration)
         // Go can reserve the update once the previous call returns,
         // while this service is still handling its result.
@@ -182,12 +179,13 @@ class DobbyVpnService : VpnService() {
 
     private fun beginRestoreLocked(packageGeneration: Long): Long {
         restorationRunning = true
+        goStopConfirmed = false
+        foregroundOwnership.beginRestore()
         runningPackageGeneration = packageGeneration
         if (packageGeneration > 0) {
             // The package token is not a network generation. A late state from the
             // last released network must not retire this restore before it acquires.
             packageRestorePreviousNetworkGeneration = lastClosedGeneration
-            goStopConfirmed = false
         }
         return beginRestoreNotice(packageGeneration > 0)
     }
@@ -205,14 +203,7 @@ class DobbyVpnService : VpnService() {
                 val reply = JSONObject(raw)
                 if (reply.optBoolean("ok")) {
                     NativeVpnBridge.recordServiceDiagnostic(this, "vpn.service.restored", reply.toString())
-                    if (reply.getJSONObject("result").optLong("generation") == 0L) {
-                        synchronized(this) {
-                            if (serial == restoreNoticeSerial && !retiring && !shuttingDown) {
-                                stopRestoreForegroundIfUnusedLocked()
-                                restoreNoticeSerial++
-                            }
-                        }
-                    }
+                    finishRestoreSuccess(serial, reply.getJSONObject("result").getLong("generation"))
                 } else {
                     NativeVpnBridge.recordServiceDiagnostic(this, "vpn.service.restore_failed", reply.toString(), level = "ERROR")
                     val error = reply.getJSONObject("error")
@@ -237,6 +228,7 @@ class DobbyVpnService : VpnService() {
             } else {
                 restorationRunning = false
                 runningPackageGeneration = 0
+                removeForegroundIfUnusedLocked()
                 null
             }
         }
@@ -252,30 +244,69 @@ class DobbyVpnService : VpnService() {
         }, "dobby-vpn-restore-refused").start()
     }
 
+    @Synchronized
+    private fun finishRestoreSuccess(serial: Long, generation: Long) {
+        if (retiring || shuttingDown || generation != 0L) return
+        foregroundOwnership.restoreFinishedWithoutTunnel(vpnInterface != null || underlyingNetwork != null)
+        if (serial == restoreNoticeSerial) restoreNoticeSerial++
+        removeForegroundIfUnusedLocked()
+    }
+
+    @Synchronized
     internal fun finishRestoreFailure(serial: Long, failureCode: String, failureMessage: String) {
-        synchronized(this) {
-            if (serial != restoreNoticeSerial || retiring || shuttingDown) return
+        if (retiring || shuttingDown) return
+        if (serial == restoreNoticeSerial) {
             val benign = failureCode == "CANCELED" || failureCode == "STALE_GENERATION" ||
                 (failureCode == "CONFLICT" && failureMessage == "automatic startup was superseded")
             if (!benign) {
-                if (vpnInterface != null) {
-                    redrawNotification()
-                } else {
-                    postRestoreFailureNotification(this, failureCode)
-                }
+                if (vpnInterface != null) redrawNotification()
+                else postRestoreFailureNotification(this, failureCode)
             }
-            stopRestoreForegroundIfUnusedLocked()
-            // Consume this presentation only after its posting and cleanup decisions.
             restoreNoticeSerial++
         }
+        foregroundOwnership.restoreFinishedWithoutTunnel(vpnInterface != null || underlyingNetwork != null)
+        removeForegroundIfUnusedLocked()
     }
 
-    private fun stopRestoreForegroundIfUnusedLocked() {
-        // Pending package work and partial native cleanup both need this owner.
-        if (queuedPackageGeneration != 0L || vpnInterface != null || underlyingNetwork != null) return
+    @Synchronized
+    internal fun prepareStart(): ForegroundOwnership.Preparation? =
+        if (isReadyForTunnel()) foregroundOwnership.prepare() else null
+
+    @Synchronized
+    internal fun cancelStart(preparation: ForegroundOwnership.Preparation) {
+        foregroundOwnership.cancel(preparation)
+        removeForegroundIfUnusedLocked()
+    }
+
+    @Synchronized
+    internal fun submitStart(preparation: ForegroundOwnership.Preparation?): ForegroundOwnership.Submission? =
+        if (isReadyForTunnel()) {
+            foregroundOwnership.submit(preparation)?.also { goStopConfirmed = false }
+        } else null
+
+    @Synchronized
+    internal fun finishStart(submission: ForegroundOwnership.Submission, owner: ForegroundOwnership.Accepted?) {
+        foregroundOwnership.complete(submission, owner)
+        if (owner != null) {
+            goStopConfirmed = false
+            // A terminal callback can precede the JNI reply, including failures before acquireTunnel.
+            redrawNotification()
+        }
+        removeForegroundIfUnusedLocked()
+    }
+
+    private fun removeForegroundIfUnusedLocked() {
+        if (retiring || shuttingDown) return
+        val restorePending = restorationRunning || queuedPackageGeneration != 0L || foregroundOwnership.restorePending
+        val resourcesHeld = vpnInterface != null || underlyingNetwork != null
+        goStopConfirmed = foregroundOwnership.hasConfirmedStop && !restorePending && !resourcesHeld
+        if (!foregroundReady) return
+        val removal = foregroundOwnership.takeRemoval(restorePending, resourcesHeld) ?: return
         stopForeground(STOP_FOREGROUND_REMOVE)
         foregroundReady = false
-        stopSelf(restoreStartId)
+        // Keep the release receipt for native retries, but it no longer owns 101.
+        if (lastCloseSucceeded == true) lastClosedForegroundConsumed = true
+        if (removal == ForegroundOwnership.Removal.STOP_SERVICE && stopSelfResult(latestStartId)) retiring = true
     }
 
     @Synchronized
@@ -469,10 +500,35 @@ class DobbyVpnService : VpnService() {
     fun cancelUnderlying(queryID: Long) { synchronized(this) { underlyingNetwork }?.cancel(queryID) }
     fun finishUnderlying(queryID: Long) { synchronized(this) { underlyingNetwork }?.finish(queryID) }
 
+    private fun matchesReleasedTunnel(sessionID: String, generation: Long): Boolean =
+        generation >= 0 && sessionID == lastClosedSession && generation == lastClosedGeneration && lastCloseSucceeded == true
+
     @Synchronized
-    fun publishState(sessionID: String, generation: Long, state: String, failureCode: String) {
+    fun publishState(
+        sessionID: String,
+        generation: Long,
+        state: String,
+        failureCode: String,
+        logicalGeneration: Long = -1,
+        sequence: Long = -1,
+        terminalCleanup: Boolean = false,
+        restorePending: Boolean = false,
+    ) {
+        val released = matchesReleasedTunnel(sessionID, generation)
+        val ownsReleasedForeground = released && !lastClosedForegroundConsumed
+        val hasLifecycleEvidence = logicalGeneration >= 0 && sequence >= 0
+        if (hasLifecycleEvidence) {
+            foregroundOwnership.observeSnapshot(
+                ForegroundOwnership.Accepted(sessionID, logicalGeneration, sequence),
+                terminalCleanup, restorePending, ownsDescriptor = false,
+                ownsReleasedDescriptor = foregroundReady && state == "CONFIGURED" &&
+                    activeSession == null && ownsReleasedForeground,
+            )
+            removeForegroundIfUnusedLocked()
+        }
+        val terminal = state == "IDLE" || state == "FAILED"
+        if (terminal && foregroundOwnership.hasAcceptedStart) redrawNotification()
         val active = sessionID == activeSession && generation == activeGeneration
-        val released = sessionID == lastClosedSession && generation == lastClosedGeneration && lastCloseSucceeded == true
         if ((!active && !released) || (vpnInterface != null && !active)) return
         if (!retiring && !shuttingDown && (active || (released && activeSession == null)) &&
             (state == "CONNECTED" || state == "IDLE")) {
@@ -484,18 +540,16 @@ class DobbyVpnService : VpnService() {
         NativeVpnBridge.recordServiceDiagnostic(this, "vpn.service.state", message)
         if (vpnInterface != null) {
             redrawNotification()
-        } else if (state == "IDLE" || state == "FAILED") {
+        } else if (terminal) {
             if (state == "FAILED" && released && runningPackageGeneration != 0L &&
                 generation == packageRestorePreviousNetworkGeneration) return
-            goStopConfirmed = released && underlyingNetwork == null
-            // Explicit Stop releases the network, not this reusable Android
-            // service instance. Queuing stopSelf here races an immediate Start
-            // and can destroy the service after it accepts the new network.
-            // Android still owns termination of the now-background service.
-            if (queuedPackageGeneration == 0L) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                foregroundReady = false
+            // Explicit Stop leaves this service reusable for the next Start.
+            // A native release alone does not confirm the rest of Go's cleanup.
+            // Reconciliation above may already have consumed this release.
+            if ((!released || !lastClosedForegroundConsumed) && (!hasLifecycleEvidence || terminalCleanup)) {
+                foregroundOwnership.tunnelReleased()
             }
+            removeForegroundIfUnusedLocked()
         }
     }
 
@@ -518,7 +572,7 @@ class DobbyVpnService : VpnService() {
             // Invalidate work still running, but leave an already posted terminal
             // notification visible after this service is destroyed.
             restoreNoticeSerial++
-            goStopConfirmed && vpnInterface == null && underlyingNetwork == null
+            goStopConfirmed && !foregroundOwnership.hasSubmittedStart && vpnInterface == null && underlyingNetwork == null
         }
         val owner = "service=${System.identityHashCode(this)}"
         if (alreadyReleased) {
@@ -573,6 +627,7 @@ class DobbyVpnService : VpnService() {
         lastClosedGeneration = closingGeneration
         lastClosedFd = closingFd
         lastCloseSucceeded = true
+        lastClosedForegroundConsumed = false
         return true
     }
 
@@ -618,6 +673,20 @@ class DobbyVpnService : VpnService() {
         val retryAt = snapshot.getJSONObject("result").optLong("next_retry_at_unix_ms")
         synchronized(this) {
             if (!foregroundReady || retiring) return
+            val terminal = session.cleanupComplete && !session.vpnActive && !session.recovering &&
+                session.pendingTarget == null &&
+                (session.state == "IDLE" || session.state == "CONFIGURED" || session.state == "FAILED")
+            val ownsDescriptor = vpnInterface != null && activeSession == session.sessionId &&
+                activeGeneration >= 0L && activeGeneration.toULong() == session.networkGeneration &&
+                !session.recovering && session.pendingTarget == null
+            foregroundOwnership.observeSnapshot(
+                ForegroundOwnership.Accepted(session.sessionId, session.generation, session.sequence),
+                terminal, session.serviceRestorePending, ownsDescriptor,
+                ownsReleasedDescriptor = session.state == "CONFIGURED" && activeSession == null &&
+                    !lastClosedForegroundConsumed && matchesReleasedTunnel(session.sessionId, session.networkGeneration.toLong()),
+            )
+            removeForegroundIfUnusedLocked()
+            if (!foregroundReady) return
             shownState = session.state
             shownCanRetry = session.protectedFailure
             shownRetryAt = retryAt
@@ -647,7 +716,7 @@ class DobbyVpnService : VpnService() {
                 val envelope = NativeGoSession.snapshot("")
                 val session = decodeSessionSnapshot(JSONObject(envelope), envelope)
                 when {
-                    session.protectedFailure && prepare(this) == null -> NativeGoSession.startSelection(
+                    session.protectedFailure && prepare(this) == null -> NativeVpnBridge.startSelection(
                         session.sessionId, session.sequence, session.activeMode, session.activeIndex, session.activeDigest, false,
                     )
                     else -> "retry skipped: state=${session.state} can_retry=${session.protectedFailure}"
