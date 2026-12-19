@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(DobbyDiagnosticFiles)
+import DobbyDiagnosticFiles
+#else
+import IOSIntegration
+#endif
 
 struct DobbyInventoryReadinessObservation: Equatable {
     let sessionID: String
@@ -148,6 +153,8 @@ extension DobbySessionViewModel {
         let previous = networkAvailable
         networkAvailable = saved.networkAvailable
         if networkAvailable == true {
+            // Path callbacks read the latest value and may coalesce a brief loss.
+            onlinePathRevision &+= 1
             providerOffline = false
             if previous != true { restoredLoad = "" }
         }
@@ -157,6 +164,11 @@ extension DobbySessionViewModel {
             if snapshotInFlight { snapshotRefreshPending = true }
             else { refreshSnapshot() }
         }
+    }
+
+    private func hasNewerOnlinePath(than revision: UInt64) -> Bool {
+        networkAvailable == true && onlinePathRevision != revision &&
+            (client as? DobbySavedInventoryProviding)?.networkAvailable == true
     }
 
     func rememberInventory(_ value: DobbySessionSnapshot) {
@@ -217,13 +229,66 @@ extension DobbySessionViewModel {
         return true
     }
 
+    struct PendingSavedSelection {
+        let source: String
+        let digest: String
+        let index: Int?
+        let revision: UInt64
+        let preparation: SavedConnectPreparation?
+    }
+
+    final class SavedConnectPreparation: @unchecked Sendable {
+        private enum State { case queued, running, waitingForSetup, prepared, canceled }
+        private let lock = NSLock()
+        private var state = State.queued
+        private var launchCommitted = false
+        let request: DobbySavedConnectSnapshot
+
+        init(request: @escaping DobbySavedConnectSnapshot) { self.request = request }
+
+        var isCurrent: Bool { lock.withLock { state != .canceled } }
+        var isPrepared: Bool { lock.withLock { state == .prepared } }
+        var isWaitingForSetup: Bool { lock.withLock { state == .waitingForSetup } }
+        var hasCommittedNativeLaunch: Bool { lock.withLock { launchCommitted } }
+
+        func begin() -> Bool {
+            lock.withLock {
+                guard state == .queued else { return false }
+                state = .running
+                return true
+            }
+        }
+
+        func commitNativeLaunch() -> Bool {
+            lock.withLock {
+                // Commit and Cancel are ordered by the same token lock.
+                guard state == .running, !launchCommitted else { return false }
+                launchCommitted = true
+                return true
+            }
+        }
+
+        func prepared() { lock.withLock { if state != .canceled { state = .prepared } } }
+
+        func waitForNetwork() {
+            lock.withLock {
+                if state == .running { state = .queued }
+            }
+        }
+
+        func waitForSetup() { lock.withLock { if state == .running { state = .waitingForSetup } } }
+        func cancel() { lock.withLock { state = .canceled } }
+    }
+
     func cancelSavedSelection() {
         selectionRevision &+= 1
+        pendingSavedSelection?.preparation?.cancel()
         pendingSavedSelection = nil
     }
 
     private func resumeSavedSelection() {
         guard let pending = pendingSavedSelection, pending.revision == selectionRevision,
+              pending.preparation?.isPrepared != false,
               !inventoryIsOffline, !busy, !loading, !sourceIsDirty,
               snapshot.configured, !snapshot.serviceRestorePending, !snapshot.sessionID.isEmpty else { return }
         guard snapshot.sourceURL == pending.source else {
@@ -236,7 +301,7 @@ extension DobbySessionViewModel {
             setError("Saved profiles changed. Choose a profile again.", origin: .other)
             return
         }
-        pendingSavedSelection = nil
+        cancelSavedSelection()
         if snapshot.state != "STOPPING" && networkCanBeStopped && isStopTarget(pending.index) { return }
         performCommand(index: pending.index, stopping: false)
     }
@@ -251,16 +316,34 @@ extension DobbySessionViewModel {
            networkAvailable == nil || networkAvailable == false && providerOffline { return }
         guard !snapshotInFlight else { return }
         snapshotInFlight = true
+        let selection = subscriptionRefresh ? nil : pendingSavedSelection
+        let recoveringSetup = selection?.preparation?.isWaitingForSetup == true
+        let preparation: SavedConnectPreparation?
+        if !retryingVPNSetup, !inventoryIsOffline, let candidate = selection?.preparation, candidate.begin() {
+            preparation = candidate
+        } else {
+            preparation = nil
+        }
         if retryingVPNSetup { updateVPNSetup { $0.retryRunning = true } }
         let currentID = snapshot.sessionID
         let observedCommit = refreshCommitRevision
+        let observedOnlinePath = onlinePathRevision
         let recoveringFromSnapshotFailure = currentID.isEmpty && snapshotFailureMessage != nil
         let client = client
         worker.async { [weak self, client] in
             let observer = client as? DobbyDisconnectObserving
             let ticket = observer?.beginSnapshotObservation()
-            let decoded = readSnapshot(client: client, sessionID: currentID, retryingVPNSetup: retryingVPNSetup,
+            let decoded: Result<(DobbySessionSnapshot, reattached: Bool), Error>
+            if let preparation {
+                decoded = Result {
+                    let response = preparation.request({ preparation.isCurrent }, { preparation.hasCommittedNativeLaunch },
+                                                       { preparation.commitNativeLaunch() })
+                    return (try DobbyResponse.result(from: response, as: DobbySessionSnapshot.self), false)
+                }
+            } else {
+                decoded = readSnapshot(client: client, sessionID: currentID, retryingVPNSetup: retryingVPNSetup,
                                        subscriptionRefresh: subscriptionRefresh)
+            }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.snapshotInFlight = false
@@ -271,8 +354,12 @@ extension DobbySessionViewModel {
                         self.refreshSnapshot()
                     }
                 }
-                guard observedCommit == self.refreshCommitRevision else { return }
+                guard observedCommit == self.refreshCommitRevision else {
+                    if preparation?.isCurrent == true { self.cancelSavedSelection() }
+                    return
+                }
                 if subscriptionRefresh, case .failure = decoded { return }
+                if let preparation, !preparation.isCurrent { return }
                 let retryPending = self.updateVPNSetup { $0.finishSnapshot(retrying: retryingVPNSetup) }
                 self.disconnectFailure = observer?.disconnectFailure ?? ""
                 switch decoded {
@@ -281,8 +368,40 @@ extension DobbySessionViewModel {
                                                     recovering: recoveringFromSnapshotFailure,
                                                     subscriptionRefresh: subscriptionRefresh,
                                                     observer: observer, ticket: ticket) else { return }
+                    if !subscriptionRefresh {
+                        self.settleSavedPreparation(selection, live: value, preparedByRequest: preparation != nil || retryingVPNSetup,
+                                                    recoveringSetup: recoveringSetup)
+                        self.resumeSavedSelection()
+                    }
+                    self.checkPendingSubscriptionAttempt()
                 case let .failure(failure):
+                    if preparation == nil, !retryingVPNSetup,
+                       case DobbyClientError.command(code: "PASSIVE_START_SUPPRESSED", message: _) = failure {
+                        self.passiveSnapshotSuppressed = true
+                        self.clearLiveSnapshot()
+                        self.clearSnapshotFailure()
+                        self.reconcileSourceReceipt(nil)
+                        self.loadNext()
+                        break
+                    }
+                    var showSetup = false
+                    if case DobbyClientError.command(code: "NO_NETWORK", message: _) = failure {
+                        preparation?.waitForNetwork()
+                        if self.hasNewerOnlinePath(than: observedOnlinePath) {
+                            // The newer callback already queued a refresh. Preserve its online state.
+                            break
+                        }
+                    } else if let preparation {
+                        switch DobbyVPNSetupFlow.report(failure, client: client) {
+                        case .failed: preparation.waitForSetup()
+                        case .notSetUp:
+                            self.cancelSavedSelection()
+                            showSetup = true
+                        case nil: self.cancelSavedSelection()
+                        }
+                    }
                     self.observeSnapshotFailure(failure)
+                    if showSetup { self.requestVPNSetup() }
                     self.reconcileSourceReceipt(nil)
                 }
                 self.pruneClosedFailures()
@@ -294,13 +413,31 @@ extension DobbySessionViewModel {
         }
     }
 
+    private func settleSavedPreparation(_ selection: PendingSavedSelection?, live: DobbySessionSnapshot,
+                                        preparedByRequest: Bool, recoveringSetup: Bool) {
+        guard let selection, let preparation = selection.preparation, preparation.isCurrent,
+              pendingSavedSelection?.revision == selection.revision else { return }
+        if recoveringSetup {
+            guard live.configured, !live.serviceRestorePending, !live.sessionID.isEmpty else { return }
+            guard live.sourceURL == selection.source, live.digest == selection.digest else {
+                cancelSavedSelection()
+                setError("Saved profiles changed. Choose a profile again.", origin: .other)
+                return
+            }
+        }
+        if preparedByRequest || recoveringSetup { preparation.prepared() }
+    }
+
     private func applySessionSnapshot(_ value: DobbySessionSnapshot, reattached: Bool, recovering: Bool,
                                       subscriptionRefresh: Bool, observer: DobbyDisconnectObserving?,
                                       ticket: UInt64?) -> Bool {
-        if value.sessionID == self.snapshot.sessionID && value.sequence < max(self.snapshot.sequence, self.acceptedSequence) { return false }
+        if value.sessionID == self.snapshot.sessionID && value.sequence < max(self.snapshot.sequence, self.acceptedSequence) {
+            return false
+        }
         self.updateVPNSetup { $0.ready() }
         self.hasLiveSnapshot = true
         self.providerOffline = false
+        self.passiveSnapshotSuppressed = false
         if let observer, let ticket {
             observer.observedSnapshot(value, ticket: ticket)
             self.disconnectFailure = observer.disconnectFailure
@@ -345,8 +482,6 @@ extension DobbySessionViewModel {
         self.loadNext()
         if reattached || recovering { self.clearSnapshotFailure() }
         self.observeSourceError(value.sourceError, sessionID: value.sessionID)
-        if !subscriptionRefresh { self.resumeSavedSelection() }
-        self.checkPendingSubscriptionAttempt()
         return true
     }
 
@@ -400,6 +535,16 @@ extension DobbySessionViewModel {
         scheduleSourceLoad(value, immediate: immediate, automaticOwner: nil)
     }
 
+    func cancelPreparedSourceLoad() {
+        guard let sourceLoadPreparation else { return }
+        sourceLoadPreparation.cancel()
+        self.sourceLoadPreparation = nil
+        loadRevision += 1
+        pendingLoad = nil
+        debounce?.cancel()
+        debounce = nil
+    }
+
     func scheduleSourceLoad(_ value: String, immediate: Bool, automaticOwner: String?) {
         if !immediate && value == sourceText { return }
         if refreshingSubscription && value == sourceText { return }
@@ -420,6 +565,8 @@ extension DobbySessionViewModel {
         let revision = loadRevision
         pendingLoad = nil
         pendingSourceReceipt = nil
+        sourceLoadPreparation?.cancel()
+        sourceLoadPreparation = nil
         debounce?.cancel()
         debounce = nil
         let source = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -427,6 +574,10 @@ extension DobbySessionViewModel {
         guard !source.isEmpty else { return }
         let valid = validSubscription(source)
         guard valid || typed else { return }
+        if valid, automaticOwner == nil, sourceIsDirty, let client = client as? DobbySavedConnectPreparing {
+            sourceLoadPreparation = SourceLoadPreparation(request: client.savedConnectSnapshotRequest(),
+                                                         requiresRunningProvider: passiveSnapshotSuppressed)
+        }
         let settle: @MainActor () -> Void = { [weak self] in
             guard let self, self.loadRevision == revision else { return }
             self.debounce = nil
@@ -444,6 +595,176 @@ extension DobbySessionViewModel {
         } else {
             debounce = debounceScheduler.schedule(afterNanoseconds: 400_000_000, action: settle)
         }
+    }
+
+    func loadNext() {
+        guard !loadInFlight, let (source, automaticOwner, typed) = pendingLoad else { return }
+        let preparation = automaticOwner == nil ? sourceLoadPreparation : nil
+        let needsPreparation = snapshot.sessionID.isEmpty
+        guard !needsPreparation ||
+            (passiveSnapshotSuppressed && !inventoryIsOffline && !vpnSetup.notSetUp && preparation != nil) else { return }
+        pendingLoad = nil
+        loadInFlight = true
+        loading = true
+        let revision = loadRevision
+        let ownerSessionID = snapshot.sessionID
+        let observedOnlinePath = onlinePathRevision
+        let client = client
+        loadWorker.async { [weak self, client] in
+            var configuredSessionID = ownerSessionID
+            var dispatchedFailureOwner: DobbySourceLoadFailure?
+            var usedPreparation = needsPreparation
+            let result = Result { () -> Int64? in
+                guard preparation?.isCurrent != false else { return nil }
+                let current = try readSourcePreflight(client, preparation: preparation, usedPreparation: &usedPreparation)
+                configuredSessionID = current.sessionID
+                if let automaticOwner, current.sessionID != automaticOwner || current.serviceRestorePending || current.configured {
+                    // Recheck the live owner before loading its saved source. Configure supersedes its restore.
+                    return nil
+                }
+                let scoped = usedPreparation || preparation?.requiresRunningProvider == true
+                if scoped {
+                    guard !current.sessionID.isEmpty, !current.vpnActive, !current.recovering, !current.serviceRestorePending else {
+                        throw DobbyClientError.command(code: "CONFLICT",
+                                                       message: "The service session changed. Retry the subscription link.")
+                    }
+                    guard preparation?.commitConfigure() == true else { return nil }
+                } else if preparation?.isCurrent == false {
+                    return nil
+                }
+                dispatchedFailureOwner = DobbySourceLoadFailure(revision: revision, snapshot: current)
+                let parameters: [String: Any] = [
+                    "session_id": current.sessionID, "expected_sequence": current.sequence, "source": source,
+                ]
+                let response: String
+                if scoped {
+                    response = client.callForSubscriptionRefresh("Configure", parameters: parameters)
+                } else if let preparation, let client = client as? DobbySourceConfigureClient {
+                    response = client.configureSource(parameters, admission: preparation)
+                } else {
+                    response = client.call("Configure", parameters: parameters)
+                }
+                return try DobbyResponse.result(from: response, as: ConfigurationReceipt.self).sequence
+            }
+            let owner = (ownerSessionID, configuredSessionID, dispatchedFailureOwner)
+            let preparedSource = usedPreparation
+            Task { @MainActor [weak self] in
+                self?.finishSourceLoad(result, load: (source, automaticOwner, typed), revision: revision,
+                                       owner: owner, preflight: (preparedSource, observedOnlinePath))
+            }
+        }
+    }
+
+    private func finishSourceLoad(
+        _ result: Result<Int64?, Error>, load: (source: String, automaticOwner: String?, typed: Bool),
+        revision: Int, owner: (original: String, completed: String, failure: DobbySourceLoadFailure?),
+        preflight: (prepared: Bool, onlineRevision: UInt64)
+    ) {
+        let (source, automaticOwner, typed) = load
+        let (ownerSessionID, completedSessionID, completedFailureOwner) = owner
+        self.loadInFlight = false
+        self.loading = false
+        // Preflight identifies the only session allowed to accept this receipt.
+        if revision == self.loadRevision, preflight.prepared, completedFailureOwner == nil, case let .failure(failure) = result,
+           self.isOfflineSnapshotFailure(failure) || DobbyVPNSetupFlow.report(failure, client: client) != nil {
+            self.pendingLoad = (source, automaticOwner, typed)
+            if !self.isOfflineSnapshotFailure(failure) || !self.hasNewerOnlinePath(than: preflight.onlineRevision) {
+                self.observeSnapshotFailure(failure)
+            }
+        } else if revision == self.loadRevision && completedSessionID == self.snapshot.sessionID {
+            switch result {
+            case let .success(sequence?):
+                self.acceptedSequence = sequence
+                self.pendingSourceReceipt = DobbySourceReceipt(
+                    revision: revision, sessionID: completedSessionID, source: source, sequence: sequence, typed: typed)
+            case .success(nil):
+                self.sourceIsDirty = false
+            case let .failure(failure) where automaticOwner != nil && self.isOfflineSnapshotFailure(failure):
+                self.sourceIsDirty = false
+                if self.pendingLoad == nil { self.pendingLoad = (source, automaticOwner, typed) }
+                self.observeSnapshotFailure(failure)
+            case let .failure(failure) where DobbyVPNSetupFlow.report(failure, client: client) != nil:
+                // The VPN profile is gone; keep the subscription until setup succeeds.
+                if self.pendingLoad == nil { self.pendingLoad = (source, automaticOwner, typed) }
+            case let .failure(failure):
+                if automaticOwner != nil { self.sourceIsDirty = false }
+                let accepted = self.snapshot.sourceURL
+                let sameSource = self.snapshot.configured && !accepted.isEmpty && accepted == source
+                if sameSource { self.sourceIsDirty = false }
+                let owner = self.snapshot.configured && !sameSource && !accepted.isEmpty
+                    ? " Showing profiles from the previously accepted subscription." : ""
+                let detail = DobbyDiagnosticRedaction.redact(failure.localizedDescription)
+                self.rejectSource("Could not load the subscription link: \(detail).\(owner)",
+                                  inline: typed, owner: completedFailureOwner)
+                if self.sourceLoadFailureIsSuperseded(by: self.snapshot) {
+                    self.acceptedSequence = self.snapshot.sequence
+                    self.markSourceAccepted(self.snapshot.sourceURL)
+                    self.pruneClosedFailures()
+                }
+            }
+        } else if revision == self.loadRevision {
+            switch result {
+            case let .failure(failure) where automaticOwner != nil && self.isOfflineSnapshotFailure(failure):
+                self.sourceIsDirty = false
+                self.pendingLoad = (source, automaticOwner, typed)
+                self.observeSnapshotFailure(failure)
+            case let .failure(failure) where DobbyVPNSetupFlow.report(failure, client: client) != nil:
+                self.pendingLoad = (source, automaticOwner, typed)
+            case let .success(sequence?) where automaticOwner == nil &&
+                (self.snapshot.sessionID.isEmpty || self.snapshot.sessionID == ownerSessionID):
+                self.pendingSourceReceipt = DobbySourceReceipt(
+                    revision: revision, sessionID: completedSessionID, source: source, sequence: sequence, typed: typed)
+            case .success(nil):
+                self.sourceIsDirty = false
+            case .success where automaticOwner != nil:
+                self.sourceIsDirty = false
+            default:
+                self.interruptSourceLoad(typed: typed)
+            }
+        }
+        if revision == self.loadRevision && self.pendingLoad == nil {
+            self.sourceLoadPreparation = nil
+        }
+        self.recoverSourceFeedbackAfterAdoption()
+        self.recordInventoryReadiness()
+        if self.snapshotInFlight {
+            self.snapshotRefreshPending = true
+        } else {
+            self.refreshSnapshot()
+        }
+        self.loadNext()
+    }
+
+    private func isOfflineSnapshotFailure(_ failure: Error) -> Bool {
+        guard client is DobbyVPNSetupProviding,
+              case DobbyClientError.command(code: "NO_NETWORK", message: _) = failure else { return false }
+        return true
+    }
+
+    func clearLiveSnapshot() {
+        rememberInventory(snapshot)
+        liveSubscriptionInventory = nil
+        snapshot = .empty
+    }
+
+    func observeSnapshotFailure(_ failure: Error) {
+        clearLiveSnapshot()
+        if isOfflineSnapshotFailure(failure) {
+            providerOffline = true
+            clearSnapshotFailure()
+            recordInventoryState()
+            return
+        }
+        guard let report = DobbyVPNSetupFlow.report(failure, client: client) else {
+            updateVPNSetup { $0.ready() }
+            snapshotFailureMessage = failure.localizedDescription
+            setError(failure.localizedDescription, origin: .other, preservingSnapshotFailure: true)
+            return
+        }
+        if let newFailure = updateVPNSetup({ $0.observe(report) }) { recordError("VPN setup failed: \(newFailure)") }
+        // An earlier transport error no longer describes this state.
+        clearSnapshotFailure()
+        if report == .notSetUp && (pendingLoad != nil || pendingSavedSelection != nil) { requestVPNSetup() }
     }
 
     var hasCurrentSourceRejection: Bool {
@@ -541,5 +862,60 @@ extension DobbySessionViewModel {
         recordSourceRejection()
         sourceLoadFailure = owner
         recordError(message)
+    }
+}
+
+private struct ConfigurationReceipt: Decodable { let sequence: Int64 }
+
+final class SourceLoadPreparation: DobbySourceConfigureAdmission, @unchecked Sendable {
+    let requiresRunningProvider: Bool
+    private let request: DobbySavedConnectSnapshot
+    private let lock = NSLock()
+    private var canceled = false
+    private var launchCommitted = false
+    private var configureCommitted = false
+
+    init(request: @escaping DobbySavedConnectSnapshot, requiresRunningProvider: Bool) {
+        self.request = request
+        self.requiresRunningProvider = requiresRunningProvider
+    }
+
+    var isCurrent: Bool { lock.withLock { !canceled } }
+
+    func cancel() { lock.withLock { canceled = true } }
+
+    func snapshot() throws -> DobbySessionSnapshot {
+        let response = request({ self.isCurrent }, { self.lock.withLock { self.launchCommitted } },
+                               { self.commitNativeLaunch() })
+        return try DobbyResponse.result(from: response, as: DobbySessionSnapshot.self)
+    }
+
+    func commitNativeLaunch() -> Bool {
+        lock.withLock {
+            guard !canceled, !launchCommitted else { return false }
+            launchCommitted = true
+            return true
+        }
+    }
+
+    func commitConfigure() -> Bool {
+        lock.withLock {
+            guard !canceled, !configureCommitted else { return false }
+            configureCommitted = true
+            return true
+        }
+    }
+}
+
+private func readSourcePreflight(_ client: DobbySessionClient, preparation: SourceLoadPreparation?,
+                                 usedPreparation: inout Bool) throws -> DobbySessionSnapshot {
+    if usedPreparation, let preparation { return try preparation.snapshot() }
+    do {
+        return try DobbyResponse.result(from: client.call("Snapshot", parameters: ["session_id": ""]),
+                                        as: DobbySessionSnapshot.self)
+    } catch DobbyClientError.command(code: "PASSIVE_START_SUPPRESSED", message: let message) {
+        guard let preparation else { throw DobbyClientError.command(code: "PASSIVE_START_SUPPRESSED", message: message) }
+        usedPreparation = true
+        return try preparation.snapshot()
     }
 }
