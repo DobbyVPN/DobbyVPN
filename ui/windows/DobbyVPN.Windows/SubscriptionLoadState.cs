@@ -57,6 +57,10 @@ internal sealed class SubscriptionLoadState
         return FeedbackRevision;
     }
 
+    internal TimeSpan ValidationDelay(long feedbackRevision, TimeSpan now) =>
+        feedbackRevision == FeedbackRevision && _feedbackDeadline is { } deadline && deadline > now
+            ? deadline - now : TimeSpan.Zero;
+
     internal bool PublishValidation(long feedbackRevision, TimeSpan now)
     {
         if (feedbackRevision != FeedbackRevision || _feedbackDeadline is not { } deadline || now < deadline) return false;
