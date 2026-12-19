@@ -119,7 +119,7 @@ the current connection running. Failed loads offer **Retry**; **Stop** or
 the accepted URL and restores it when the app reopens. The startup log shows the
 version and commit. File and inline configuration remain available in the CLI.
 
-On Apple platforms, editing or replacing rejected subscription input clears its
+On Apple and Android, editing or replacing rejected subscription input clears its
 validation message. Closing a later load failure keeps earlier validation dismissed.
 
 On iOS, the last accepted subscription and profiles are available without starting
