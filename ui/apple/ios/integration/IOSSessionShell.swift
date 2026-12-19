@@ -2,16 +2,59 @@ import Foundation
 
 /// Containing-app side of the iOS session bridge. Go in the provider owns state.
 public final class IOSSessionShell: NSObject {
-    private let secrets = SharedKeychainSecretStore.shared
+    public struct ConfigureAdmission: Sendable {
+        let isCurrent: @Sendable () -> Bool
+        let commitNativeLaunch: @Sendable () -> Bool
+        let commitConfigure: @Sendable () -> Bool
+
+        public init(isCurrent: @escaping @Sendable () -> Bool, commitNativeLaunch: @escaping @Sendable () -> Bool,
+                    commitConfigure: @escaping @Sendable () -> Bool) {
+            self.isCurrent = isCurrent
+            self.commitNativeLaunch = commitNativeLaunch
+            self.commitConfigure = commitConfigure
+        }
+    }
+
+    struct ConfigurationMailbox {
+        let read: () -> Data?
+        let write: (Data) -> Bool
+        let remove: () -> Void
+
+        static let keychain = Self(
+            read: { SharedKeychainSecretStore.shared.data(for: SharedKeychainSecretStore.sessionConfigurationMailboxKey) },
+            write: { SharedKeychainSecretStore.shared.set($0, for: SharedKeychainSecretStore.sessionConfigurationMailboxKey) },
+            remove: { _ = SharedKeychainSecretStore.shared.remove(SharedKeychainSecretStore.sessionConfigurationMailboxKey) }
+        )
+    }
+
+    private let mailboxStore: ConfigurationMailbox
     private let manager: VpnManagerImpl
     private let logs: DobbyLogStore
     private let configurationLock = NSLock()
     private let diagnosticSampler = IOSCommandLogSampler()
 
-    init(manager: VpnManagerImpl) {
+    init(manager: VpnManagerImpl, mailbox: ConfigurationMailbox = .keychain) {
+        self.mailboxStore = mailbox
         self.manager = manager
         self.logs = manager.logs
         super.init()
+    }
+
+    public var savedConnectRevision: UInt64 { manager.savedConnectRevision }
+
+    public func savedConnectSnapshot(revision: UInt64, isCurrent: @escaping @Sendable () -> Bool,
+                                     hasCommittedNativeLaunch: @escaping @Sendable () -> Bool = { false },
+                                     commitNativeLaunch: @escaping @Sendable () -> Bool) -> String {
+        IOSSessionExchange.execute(
+            method: "Snapshot", requestID: requestID(for: "Snapshot"),
+            params: Data(#"{"session_id":""}"#.utf8), trace: diagnosticSampler.shouldTrace(method: "Snapshot"),
+            send: {
+                manager.sendSavedConnectSnapshot($0, revision: revision, isCurrent: isCurrent,
+                                                 hasCommittedNativeLaunch: hasCommittedNativeLaunch, commitNativeLaunch: commitNativeLaunch)
+            },
+            failure: { self.failure($0, message: $1) },
+            log: { level, message in _ = self.logs.writeLog(level: level, log: message) }
+        ).response
     }
 
     /// Sends the frontend's method and parameters through the provider as JSON.
@@ -22,7 +65,8 @@ public final class IOSSessionShell: NSObject {
     public func call(
         method: String, parameters: [String: Any],
         attemptID: String? = nil, setUpVPN: Bool = false, runningProviderOnly: Bool = false,
-        subscriptionRequestID: String? = nil, observedResponse: ((IOSProviderResponse) -> Void)? = nil
+        subscriptionRequestID: String? = nil, observedResponse: ((IOSProviderResponse) -> Void)? = nil,
+        configureAdmission: ConfigureAdmission? = nil
     ) -> String {
         let usesMailbox = method == "Configure"
         if usesMailbox { configurationLock.lock() }
@@ -35,6 +79,9 @@ public final class IOSSessionShell: NSObject {
         var hasConfigurationMailbox = false
 
         if usesMailbox {
+            guard configureAdmission?.isCurrent() != false else {
+                return failure("CANCELED", message: "Subscription edit was superseded.")
+            }
             let source = parameters["source"] as? String ?? ""
             let mailbox: IOSConfigurationMailbox
             do {
@@ -46,7 +93,7 @@ public final class IOSSessionShell: NSObject {
                 logs.writeLog(level: "ERROR", log: "source mailbox encoding failed request_id=\(requestID):\n\(diagnosticErrorDescription(error))")
                 return failure("INTERNAL", message: "source mailbox could not be encoded")
             }
-            guard secrets.set(mailbox.encoded(), for: SharedKeychainSecretStore.sessionConfigurationMailboxKey) else {
+            guard mailboxStore.write(mailbox.encoded()) else {
                 logs.writeLog(level: "ERROR", log: "iOS session source mailbox write returned failure request_id=\(requestID)")
                 return failure("PLATFORM_FAILED", message: "source mailbox write returned failure")
             }
@@ -70,7 +117,8 @@ public final class IOSSessionShell: NSObject {
         let result = executeResult(
             method: method, requestID: requestID, params: params,
             attemptID: attemptID, setUpVPN: setUpVPN, runningProviderOnly: runningProviderOnly,
-            subscriptionRequestID: subscriptionRequestID, observedResponse: observedResponse
+            subscriptionRequestID: subscriptionRequestID,
+            delivery: (observedResponse, configureAdmission)
         )
         if hasConfigurationMailbox,
            result.isGoResult,
@@ -91,13 +139,16 @@ public final class IOSSessionShell: NSObject {
         setUpVPN: Bool,
         runningProviderOnly: Bool,
         subscriptionRequestID: String?,
-        observedResponse: ((IOSProviderResponse) -> Void)?
+        delivery: (observe: ((IOSProviderResponse) -> Void)?, configure: ConfigureAdmission?)
     ) -> (response: String, isGoResult: Bool) {
         IOSSessionExchange.execute(
             method: method, requestID: requestID, params: params, attemptID: attemptID,
             trace: diagnosticSampler.shouldTrace(method: method),
-            subscriptionRequestID: subscriptionRequestID, observedResponse: observedResponse,
-            send: { manager.sendProviderMessage($0, setUpVPN: setUpVPN, runningProviderOnly: runningProviderOnly) },
+            subscriptionRequestID: subscriptionRequestID, observedResponse: delivery.observe,
+            send: {
+                if let admission = delivery.configure { return manager.sendSourceConfigure($0, admission: admission) }
+                return manager.sendProviderMessage($0, setUpVPN: setUpVPN, runningProviderOnly: runningProviderOnly)
+            },
             failure: { self.failure($0, message: $1) },
             log: { level, message in _ = self.logs.writeLog(level: level, log: message) }
         )
@@ -108,14 +159,13 @@ public final class IOSSessionShell: NSObject {
     }
 
     private func consumeConfiguration(requestID: String) {
-        let key = SharedKeychainSecretStore.sessionConfigurationMailboxKey
-        guard let bytes = secrets.data(for: key),
+        guard let bytes = mailboxStore.read(),
               let mailbox = try? IOSConfigurationMailbox.decode(bytes),
               mailbox.requestID == requestID else {
             logs.writeLog(level: "ERROR", log: "iOS session configuration mailbox identity did not match request_id=\(requestID)")
             return
         }
-        secrets.remove(key)
+        mailboxStore.remove()
     }
 
     private func failure(_ code: String, message: String) -> String {
