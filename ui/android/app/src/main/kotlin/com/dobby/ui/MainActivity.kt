@@ -823,7 +823,7 @@ internal class SessionController(
         private set
 
     private val main = Handler(Looper.getMainLooper())
-    private var pasteValidationError: String? = null
+    private var inputValidationError: String? = null
     private val lifetime = CallbackLifetime { action -> main.post { action() } }
     private val closed: Boolean get() = lifetime.isClosed
     private fun post(action: () -> Unit) = lifetime.post(action)
@@ -938,7 +938,7 @@ internal class SessionController(
             selectionAdmission.sourceChanged { sourceLoads.change(source, trigger, isHttpsSubscription(source)) }
             return
         }
-        if (trigger != LoadTrigger.RESTORE) clearPasteValidation()
+        if (trigger != LoadTrigger.RESTORE) clearInputValidation()
         selectionAdmission.invalidate()
         retainedSubscription.invalidateSource()
         state = state.copy(
@@ -1653,22 +1653,22 @@ internal class SessionController(
         val clip = try {
             if (clipboard.hasPrimaryClip()) clipboard.primaryClip else null
         } catch (failure: Exception) {
-            report("Android could not read the clipboard", failure, pasteValidation = true)
+            report("Android could not read the clipboard", failure, inputValidation = true)
             return
         }
         if (clip == null || clip.itemCount == 0) {
-            report("Clipboard is empty. Copy an HTTPS subscription URL first", pasteValidation = true)
+            report("Clipboard is empty. Copy an HTTPS subscription URL first", inputValidation = true)
             return
         }
         val value = try {
             val item = clip.getItemAt(0)
             (item.text ?: item.coerceToText(activity))?.toString()?.trim().orEmpty()
         } catch (failure: Exception) {
-            report("Clipboard item could not be read. Copy an HTTPS subscription URL first", failure, pasteValidation = true)
+            report("Clipboard item could not be read. Copy an HTTPS subscription URL first", failure, inputValidation = true)
             return
         }
         if (value.isEmpty()) {
-            report("Clipboard item has no text. Copy an HTTPS subscription URL first", pasteValidation = true)
+            report("Clipboard item has no text. Copy an HTTPS subscription URL first", inputValidation = true)
             return
         }
         importSubscription(value, LoadTrigger.PASTE)
@@ -1676,10 +1676,10 @@ internal class SessionController(
 
     private fun importSubscription(value: String, trigger: LoadTrigger) {
         if (!isHttpsSubscription(value)) {
-            report("Paste an HTTPS subscription URL with a host", pasteValidation = true)
+            report("Paste an HTTPS subscription URL with a host", inputValidation = true)
             return
         }
-        clearPasteValidation()
+        clearInputValidation()
         val source = value.trim()
         if (source == state.source && sourceLoads.hasOutstanding(source)) return
         val noOutstandingLoad = !sourceLoads.hasWork
@@ -1708,7 +1708,7 @@ internal class SessionController(
             }
         } catch (failure: LinkageError) {
             handleNativeLinkageFailure(failure, "import_parse")
-        } catch (failure: Exception) { report("Use dobbyvpn://import?url= followed by an encoded HTTPS subscription URL", failure) }
+        } catch (failure: Exception) { report("Use dobbyvpn://import?url= followed by an encoded HTTPS subscription URL", failure, inputValidation = true) }
     }
 
     fun confirmImport() {
@@ -2034,18 +2034,18 @@ internal class SessionController(
     private fun commandError(failure: Exception, fallback: String = "Go backend command failed"): String =
         failure.message?.takeIf(String::isNotBlank) ?: fallback
 
-    private fun clearPasteValidation() {
-        val message = pasteValidationError ?: return
-        pasteValidationError = null
+    private fun clearInputValidation() {
+        val message = inputValidationError ?: return
+        inputValidationError = null
         if (state.error == message && state.sourceErrorSessionId == null) {
             state = state.copy(error = "")
         }
     }
 
-    private fun report(message: String, failure: Throwable? = null, pasteValidation: Boolean = false) {
+    private fun report(message: String, failure: Throwable? = null, inputValidation: Boolean = false) {
         NativeVpnBridge.recordDiagnostic(activity, "ui.failure", message, failure)
         post {
-            pasteValidationError = message.takeIf { pasteValidation }
+            inputValidationError = message.takeIf { inputValidation }
             dismissedErrors = dismissedErrors - message
             state = state.copy(busy = false, waitingForVpnPermission = false, error = message, sourceErrorSessionId = null)
         }
