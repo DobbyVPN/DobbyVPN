@@ -557,6 +557,7 @@ extension DobbySessionViewModel {
         if automaticOwner == nil {
             if !importError.isEmpty && error == importError { setError("", origin: .other) }
             importError = ""
+            clearError(from: .pasteValidation)
         }
         clearSourceFeedback()
         // Typing only forgets the closed failures it cleared; persistent ones stay dismissed.

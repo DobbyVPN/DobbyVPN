@@ -1279,7 +1279,11 @@ public sealed partial class MainWindow : Window
             {
                 if (source.Length == 0) return;
                 if (kind == SubscriptionInputKind.Typed)
-                    await Task.Delay(SubscriptionLoadState.DebounceMilliseconds, cancellation);
+                {
+                    // A timer can wake before the monotonic debounce deadline on Windows.
+                    while (_subscriptionLoad.ValidationDelay(feedbackRevision, LoadNow) is var delay && delay > TimeSpan.Zero)
+                        await Task.Delay(delay, cancellation);
+                }
                 cancellation.ThrowIfCancellationRequested();
                 if (_lifetime.IsClosing || feedbackRevision != _subscriptionLoad.FeedbackRevision) return;
                 if (kind != SubscriptionInputKind.Typed ||

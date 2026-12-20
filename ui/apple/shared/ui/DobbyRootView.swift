@@ -245,9 +245,13 @@ public struct DobbyRootView: View {
         return min(max(height - pt(180) - height / 4, pt(72)), fourRows)
     }
 
-    // Compact accessibility iOS windows tighten vertical gaps so controls, the 60pt log floor, and footer fit.
+    // At accessibility sizes, compact windows and upload notices need the
+    // smaller gaps so actions, the 60pt log floor and footer remain reachable.
 #if os(iOS)
-    private var compactA11y: Bool { verticalSizeClass == .compact && sizeCategory.isAccessibilityCategory }
+    private var compactA11y: Bool {
+        sizeCategory.isAccessibilityCategory && (verticalSizeClass == .compact ||
+            model.uploadResult != nil || !model.uploadError.isEmpty)
+    }
 #else
     private let compactA11y = false
 #endif
