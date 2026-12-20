@@ -175,6 +175,7 @@ public sealed partial class MainWindow : Window
         }
         args.Cancel = true;
         if (!_lifetime.BeginClosing()) return;
+        SetSourceEditorText(SubscriptionSourcePresentation.Mask(_sourceText));
         _failureLayoutTimer.Stop();
         ResetCopy(UploadCopy);
         ResetCopy(UploadErrorCopy);
@@ -1278,7 +1279,11 @@ public sealed partial class MainWindow : Window
             {
                 if (source.Length == 0) return;
                 if (kind == SubscriptionInputKind.Typed)
-                    await Task.Delay(SubscriptionLoadState.DebounceMilliseconds, cancellation);
+                {
+                    // A timer can wake before the monotonic debounce deadline on Windows.
+                    while (_subscriptionLoad.ValidationDelay(feedbackRevision, LoadNow) is var delay && delay > TimeSpan.Zero)
+                        await Task.Delay(delay, cancellation);
+                }
                 cancellation.ThrowIfCancellationRequested();
                 if (_lifetime.IsClosing || feedbackRevision != _subscriptionLoad.FeedbackRevision) return;
                 if (kind != SubscriptionInputKind.Typed ||
@@ -1645,6 +1650,11 @@ public sealed partial class MainWindow : Window
         if (_lifetime.IsClosing) return;
         var value = _windowActive && SourceEditor.FocusState != FocusState.Unfocused
             ? _sourceText : SubscriptionSourcePresentation.Mask(_sourceText);
+        SetSourceEditorText(value);
+    }
+
+    private void SetSourceEditorText(string value)
+    {
         if (SourceEditor.Text == value) return;
         _updatingSource = true;
         _programmaticSourceText = value;

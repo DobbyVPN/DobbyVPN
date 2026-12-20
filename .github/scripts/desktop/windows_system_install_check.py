@@ -95,7 +95,7 @@ def _powershell(script: str, environment: dict[str, str] | None = None, *, run=s
                     env={**os.environ, **(environment or {})})
     output = (completed.stdout or b"").decode("utf-8", errors="replace")
     if completed.returncode != 0:
-        raise CheckError(f"PowerShell exited {completed.returncode}: {(completed.stderr or b'').decode('utf-8', 'replace')[-400:]}")
+        raise CheckError(f"PowerShell exited {completed.returncode}\nstdout:\n{output}\nstderr:\n{(completed.stderr or b'').decode('utf-8', 'replace')}")
     return output
 
 

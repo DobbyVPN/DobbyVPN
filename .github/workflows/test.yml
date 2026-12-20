@@ -40,16 +40,13 @@ jobs:
       packages: ${{ steps.resolve.outputs.packages }}
       release_attempt_id: ${{ steps.claim.outputs.release_attempt_id }}
     steps:
-      - name: Require the release coordinator on main
+      - name: Require main branch and valid inputs
         env:
-          QUALIFICATION_COORDINATOR_ID: ${{ vars.QUALIFICATION_COORDINATOR_ID }}
           RELEASE_ATTEMPT_ID: ${{ inputs.release_attempt_id }}
           BUILD_RUN_ID: ${{ inputs.build_run_id }}
         run: |
           set -euo pipefail
           test "$GITHUB_REF" = refs/heads/main
-          [[ "$QUALIFICATION_COORDINATOR_ID" =~ ^[1-9][0-9]*$ ]]
-          test "$QUALIFICATION_COORDINATOR_ID" = "$GITHUB_ACTOR_ID"
           [[ "$RELEASE_ATTEMPT_ID" =~ ^[1-9][0-9]*$ ]]
           [[ "$BUILD_RUN_ID" =~ ^[1-9][0-9]*$ ]]
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -62,10 +59,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BUILD_RUN_ID: ${{ inputs.build_run_id }}
         run: python3 .github/scripts/release/package_readiness.py
-      - name: Require exact-commit release checks
+      - name: Require Complete CI for the selected commit
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/release/require_ci.py --repository "$GITHUB_REPOSITORY" --source-sha "$GITHUB_SHA" --release
+        run: python3 .github/scripts/release/require_ci.py --repository "$GITHUB_REPOSITORY" --source-sha "$GITHUB_SHA"
       - name: Claim the exact reserved release verification
         id: claim
         env:

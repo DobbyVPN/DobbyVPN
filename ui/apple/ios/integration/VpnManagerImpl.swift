@@ -1,25 +1,6 @@
 import NetworkExtension
 import Foundation
 
-/// The NetworkExtension calls VpnManagerImpl makes. Production uses the
-/// system; tests replace only these calls, keeping the readiness logic real.
-struct IOSNativeVPN {
-    var load: VPNPreferenceCoordinator.Inventory = { NETunnelProviderManager.loadAllFromPreferences(completionHandler: $0) }
-    var save: VPNPreferenceCoordinator.Operation = { $0.saveToPreferences(completionHandler: $1) }
-    var reload: VPNPreferenceCoordinator.Operation = { $0.loadFromPreferences(completionHandler: $1) }
-    var status: (NETunnelProviderManager) -> NEVPNStatus = { $0.connection.status }
-    var start: (NETunnelProviderManager, [String: NSObject]) throws -> Void = { try $0.connection.startVPNTunnel(options: $1) }
-    var send: (NETunnelProviderManager, Data, @escaping (Data?) -> Void) throws -> Void = { manager, data, response in
-        guard let session = manager.connection as? NETunnelProviderSession else {
-            throw NSError(domain: "VpnManagerImpl.sessionapi", code: -1,
-                          userInfo: [NSLocalizedDescriptionKey: "provider session is unavailable"])
-        }
-        try session.sendProviderMessage(data, responseHandler: response)
-    }
-    var messageTimeout = IOSProviderTiming.appMessageTimeout
-    var networkAvailable: () -> Bool? = { IOSNetworkAvailability.shared.available }
-}
-
 /// Response codes for a containing app whose VPN profile is missing or was refused.
 public enum IOSVPNSetupCode {
     /// No DobbyVPN profile exists yet; the window shows its ordinary first screen.
@@ -30,7 +11,11 @@ public enum IOSVPNSetupCode {
 }
 
 private enum ProviderReadiness {
-    case ready
+    case ready(NETunnelProviderManager)
+    case passiveStartDenied
+    case passiveStartSuppressed
+    case sourceConfigureCanceled
+    case stopOwnerUnconfirmed(Error)
     case offline
     case notSetUp(String)
     case setupFailed(String)
@@ -76,6 +61,11 @@ public final class VpnManagerImpl: NSObject {
         preferenceCoordinator = coordinator
         return coordinator
     }
+    private let startIntentLock = NSLock()
+    private let passiveStarts = DispatchGroup()
+    private var startIntentRevision: UInt64 = 0
+    private var pendingStopIntents: Set<UInt64> = []
+    private var stoppedWithoutNewStart = false
     private var snapshotReadinessFailureCooldown = IOSReadinessFailureCooldown()
     private var setupFailure: String?
     private var reportedNotSetUp = false
@@ -161,12 +151,55 @@ public final class VpnManagerImpl: NSObject {
     /// only it may create the VPN profile and show the iOS permission prompt.
     public func sendProviderMessage(_ messageData: Data, setUpVPN: Bool = false,
                                     runningProviderOnly: Bool = false) -> Data {
+        sendProviderMessage(messageData, setUpVPN: setUpVPN,
+                            runningProviderOnly: runningProviderOnly, savedConnect: nil)
+    }
+
+    func sendSourceConfigure(_ data: Data, admission: IOSSessionShell.ConfigureAdmission) -> Data {
+        sendProviderMessage(data, setUpVPN: false, runningProviderOnly: false, savedConnect: nil,
+                            configureAdmission: admission)
+    }
+
+    var savedConnectRevision: UInt64 { startIntentLock.withLock { startIntentRevision } }
+
+    func sendSavedConnectSnapshot(_ messageData: Data, revision: UInt64,
+                                  isCurrent: @escaping @Sendable () -> Bool,
+                                  hasCommittedNativeLaunch: @escaping @Sendable () -> Bool,
+                                  commitNativeLaunch: @escaping @Sendable () -> Bool) -> Data {
+        let preparation = SavedConnect(revision: revision, isCurrent: isCurrent,
+                                       hasCommittedNativeLaunch: hasCommittedNativeLaunch, commitNativeLaunch: commitNativeLaunch)
+        let response = sendProviderMessage(messageData, setUpVPN: false, runningProviderOnly: false,
+                                           savedConnect: preparation)
+        guard isCurrent(), savedConnectRevision == revision else {
+            return staleSavedConnectResponse(for: messageData)
+        }
+        return response
+    }
+
+    private func staleSavedConnectResponse(for messageData: Data) -> Data {
+        transportFailureResponse(for: messageData, code: "PLATFORM_FAILED",
+                                 message: "Saved Connect preparation is no longer current.")
+    }
+
+    private struct SavedConnect {
+        let revision: UInt64
+        let isCurrent: @Sendable () -> Bool
+        let hasCommittedNativeLaunch: @Sendable () -> Bool
+        let commitNativeLaunch: @Sendable () -> Bool
+    }
+
+    private func sendProviderMessage(_ messageData: Data, setUpVPN: Bool,
+                                     runningProviderOnly: Bool, savedConnect: SavedConnect?,
+                                     configureAdmission: IOSSessionShell.ConfigureAdmission? = nil) -> Data {
         guard !messageData.isEmpty else {
             logs.writeLog(level: "ERROR", log: "[provider-message] rejected empty command")
             return Self.transportFailure("INTERNAL", message: "provider command is empty")
         }
         let command = try? IOSProviderCommand.decode(messageData)
         let commandMethod = command?.method
+        if let configureAdmission, commandMethod != "Configure" || !configureAdmission.isCurrent() {
+            return canceledSourceConfigureResponse(for: messageData)
+        }
         if commandMethod == "FlushDiagnostics" {
             return sendToRunningProvider(messageData, timeout: min(1, native.messageTimeout),
                                          inactiveMessage: "No running VPN provider to flush.")
@@ -179,14 +212,20 @@ public final class VpnManagerImpl: NSObject {
             return sendToRunningProvider(messageData, timeout: native.messageTimeout,
                                          inactiveMessage: "The VPN service is unavailable. Try again.")
         }
+        let userSetup = setUpVPN && commandMethod == "Snapshot"
+        let passiveRevision = commandMethod == "Snapshot" && !userSetup
+            ? savedConnect?.revision ?? startIntentLock.withLock { startIntentRevision } : nil
+        if let savedConnect, commandMethod != "Snapshot" || !savedConnect.isCurrent()
+            || savedConnectRevision != savedConnect.revision {
+            return staleSavedConnectResponse(for: messageData)
+        }
         let identity = command?.diagnosticIdentity ?? "request_id=unavailable method=unavailable"
         let started = monotonicNow()
         let trace = diagnosticSampler.shouldTrace(method: commandMethod ?? "")
         var stage = "begin"
         traceMessage(trace, "[provider-message] begin \(identity)")
         defer { traceMessage(trace, "[provider-message] end \(identity) stage=\(stage) elapsed=\(monotonicNow() - started)") }
-        let userSetup = setUpVPN && commandMethod == "Snapshot"
-        let useSnapshotReadinessCooldown = commandMethod == "Snapshot" && !Thread.isMainThread && !userSetup
+        let useSnapshotReadinessCooldown = passiveRevision != nil && savedConnect == nil && !Thread.isMainThread
         if useSnapshotReadinessCooldown, native.networkAvailable() != false,
            let readinessFailure = cachedSnapshotReadinessFailure() {
             return transportFailureResponse(
@@ -197,23 +236,49 @@ public final class VpnManagerImpl: NSObject {
         }
         let deadline = monotonicNow() + native.messageTimeout
         let cleanupCommand = stopCleanupCommand(for: command)
+        let stopIntent = recordProviderStartIntent(method: commandMethod,
+                                                  isExplicitStop: (try? cleanupCommand.get()) != nil)
+        defer { if let stopIntent { finishStopIntent(stopIntent, suppressPassiveStart: true) } }
         let stopRevision = stopPreferenceRevision(for: cleanupCommand)
         var stopPreferencesHandled = false
         defer { if let revision = stopRevision, !stopPreferencesHandled { disableUnconfirmedStop(revision) } }
+        if stopIntent != nil && !Thread.isMainThread {
+            // New passive starts are already barred. Drain starts admitted before
+            // Stop without holding a lock or occupying the preference queue.
+            stage = "passive-start-drain"
+            let timeout = remaining(until: deadline) ?? 0
+            guard passiveStarts.wait(timeout: .now() + timeout) == .success else {
+                return transportFailureResponse(
+                    for: messageData, code: "PLATFORM_FAILED",
+                    message: "Could not confirm Stop cleanup: an earlier VPN start did not finish before the command deadline."
+                )
+            }
+        }
         stage = "readiness"
         traceMessage(trace, "[provider-message] readiness begin \(identity)")
         logCachedReadinessFailures()
         // Readiness never repairs defaults for Stop or passive Snapshot; native restart cleanup is independent.
         let access: VPNPreferenceAccess = userSetup ? .setUp : commandMethod == "Snapshot" || commandMethod == "Stop" ? .loadOnly : passiveAccess()
         let trigger = userSetup ? "user_setup" : commandMethod ?? "unknown"
-        let readiness = ensureProviderReady(until: deadline, identity: identity, commandMethod: commandMethod, trace: trace,
-                                   trigger: trigger, access: access, passiveSnapshot: commandMethod == "Snapshot" && !userSetup,
-                                   stage: &stage)
+        let readinessRequest = ReadinessRequest(
+            deadline: deadline, identity: identity, command: command, trace: trace,
+            trigger: trigger, access: access, passiveRevision: passiveRevision, savedConnect: savedConnect,
+            configureAdmission: configureAdmission, stopIntent: stopIntent
+        )
+        let readiness = ensureProviderReady(readinessRequest, stage: &stage)
+        if case .stopOwnerUnconfirmed = readiness {
+            stopPreferencesHandled = true
+            if let stopIntent { finishStopIntent(stopIntent, suppressPassiveStart: false) }
+        }
         if let rejection = providerReadinessRejection(
             readiness, for: messageData, access: access, recordsCooldown: commandMethod != nil && !Thread.isMainThread,
             diagnostic: (identity, stage, started)
         ) {
             return rejection
+        }
+        guard case let .ready(readyProvider) = readiness else {
+            return transportFailureResponse(for: messageData, code: "PLATFORM_FAILED",
+                                            message: "VPN provider readiness was not confirmed.")
         }
         traceMessage(trace, "[provider-message] readiness end \(identity) elapsed=\(monotonicNow() - started)")
         guard let timeout = remaining(until: deadline) else {
@@ -230,15 +295,16 @@ public final class VpnManagerImpl: NSObject {
                 traceMessage(trace, "[provider-message] send begin \(identity)")
                 let response: Data
                 let onDemandFailure: String?
-                if let command, let cleanup = try cleanupCommand.get(), let stopRevision {
+                if let cleanup = try cleanupCommand.get(), let stopRevision, let stopIntent {
                     let cleanupData = try cleanup.encoded()
                     stopPreferencesHandled = true
-                    (response, onDemandFailure) = try preferences.performStop(
-                        until: deadline, preferenceRevision: stopRevision, authorizeStop: {
-                            try self.authorizeCleanupStop(cleanupData, requestID: command.requestID, until: deadline)
-                    }, acknowledgeStop: {
-                        try self.sendOnce(messageData, timeout: self.remaining(until: deadline) ?? 0)
-                    })
+                    (response, onDemandFailure) = try performGuardedStop(
+                        cleanup, data: (original: messageData, cleanup: cleanupData), on: readyProvider,
+                        until: deadline, intent: (preferences: stopRevision, start: stopIntent)
+                    )
+                } else if commandMethod == "Stop" {
+                    response = try sendStopOnce(messageData, until: deadline, using: readyProvider)
+                    onDemandFailure = nil
                 } else if commandMethod == "Start" {
                     // Enqueue the advisory restart preference before dispatch.
                     // Go Start never waits for a native preference callback.
@@ -250,7 +316,7 @@ public final class VpnManagerImpl: NSObject {
                     response = try sendOnce(messageData, timeout: timeout)
                     onDemandFailure = nil
                 } else {
-                    response = try sendOnce(messageData, timeout: timeout)
+                    response = try sendOnce(messageData, timeout: timeout, configureAdmission: configureAdmission)
                     onDemandFailure = nil
                 }
                 traceMessage(trace, "[provider-message] send end \(identity) elapsed=\(monotonicNow() - started)")
@@ -321,13 +387,14 @@ public final class VpnManagerImpl: NSObject {
         }
     }
 
-    private func boundManager() -> NETunnelProviderManager? {
+    func boundManager() -> NETunnelProviderManager? {
         condition.lock()
         defer { condition.unlock() }
         return vpnManager
     }
 
-    private func sendOnce(_ messageData: Data, timeout: TimeInterval, using manager: NETunnelProviderManager? = nil) throws -> Data {
+    private func sendOnce(_ messageData: Data, timeout: TimeInterval, using manager: NETunnelProviderManager? = nil,
+                          configureAdmission: IOSSessionShell.ConfigureAdmission? = nil) throws -> Data {
         guard let manager = manager ?? boundManager() else {
             throw NSError(
                 domain: "VpnManagerImpl.sessionapi",
@@ -338,6 +405,7 @@ public final class VpnManagerImpl: NSObject {
         let semaphore = DispatchSemaphore(value: 0)
         let responseLock = NSLock()
         var response: Data?
+        guard configureAdmission?.commitConfigure() != false else { return canceledSourceConfigureResponse(for: messageData) }
         try native.send(manager, messageData) { value in
             responseLock.lock()
             response = value
@@ -363,6 +431,10 @@ public final class VpnManagerImpl: NSObject {
         return response
     }
 
+    private func canceledSourceConfigureResponse(for data: Data) -> Data {
+        transportFailureResponse(for: data, code: "CANCELED", message: "Subscription edit was superseded.")
+    }
+
     private func monotonicNow() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     /// After a failed setup, polls only load: the next save waits for the user's tap.
@@ -372,8 +444,9 @@ public final class VpnManagerImpl: NSObject {
         return setupFailure == nil ? .passive : .loadOnly
     }
 
-    private func canSendWithoutStarting(status: NEVPNStatus, passiveSnapshot: Bool) -> Bool {
-        status == .connected || passiveSnapshot && (status == .connecting || status == .reasserting)
+    private func canSendWithoutStarting(status: NEVPNStatus, passiveSnapshot: Bool, boundStop: Bool = false) -> Bool {
+        status == .connected || (status == .reasserting && (passiveSnapshot || boundStop)) ||
+            (status == .connecting && passiveSnapshot)
     }
 
     private func cachedSnapshotReadinessFailure() -> String? {
@@ -397,11 +470,47 @@ public final class VpnManagerImpl: NSObject {
                       "raw=\(status.rawValue) path=\(native.networkAvailable().map(String.init) ?? "unknown") " +
                       "elapsed=\(monotonicNow() - started)")
     }
+}
 
-    private func ensureProviderReady(until deadline: TimeInterval, identity: String, commandMethod: String?,
-                                     trace: Bool, trigger: String,
-                                     access: VPNPreferenceAccess, passiveSnapshot: Bool,
-                                     stage: inout String) -> ProviderReadiness {
+extension VpnManagerImpl {
+    func validateStopIntent(_ intent: UInt64?) throws {
+        guard let intent else { return }
+        guard startIntentLock.withLock({ pendingStopIntents.contains(intent) }) else { throw StopSuperseded() }
+    }
+
+    func sendStopOnce(_ data: Data, until deadline: TimeInterval, using provider: NETunnelProviderManager,
+                      intent: UInt64? = nil) throws -> Data {
+        let status = native.status(provider)
+        guard boundManager() === provider else { throw StopBindingChanged() }
+        guard [.connected, .reasserting].contains(status) else {
+            throw NSError(domain: "DobbyVPN.Stop", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Could not confirm Stop cleanup: the VPN provider changed or is not running."
+            ])
+        }
+        guard let timeout = remaining(until: deadline) else {
+            throw NSError(domain: "DobbyVPN.Stop", code: 3,
+                          userInfo: [NSLocalizedDescriptionKey: "Could not confirm Stop cleanup before the command deadline."])
+        }
+        try validateStopIntent(intent)
+        return try sendOnce(data, timeout: timeout, using: provider)
+    }
+
+    private struct ReadinessRequest {
+        let deadline: TimeInterval
+        let identity: String
+        let command: IOSProviderCommand?
+        let trace: Bool
+        let trigger: String
+        let access: VPNPreferenceAccess
+        let passiveRevision: UInt64?
+        let savedConnect: SavedConnect?
+        let configureAdmission: IOSSessionShell.ConfigureAdmission?
+        let stopIntent: UInt64?
+
+        var commandMethod: String? { command?.method }
+    }
+
+    private func ensureProviderReady(_ request: ReadinessRequest, stage: inout String) -> ProviderReadiness {
         if Thread.isMainThread {
             // Provider readiness waits must never freeze the UI thread. Refuse
             // a main-thread call if a caller violates that boundary.
@@ -409,20 +518,23 @@ public final class VpnManagerImpl: NSObject {
             return .failed("readiness check rejected on the main thread")
         }
         let readinessStarted = monotonicNow()
-        if trace {
+        let passiveSnapshot = request.passiveRevision != nil
+        if request.trace {
             logReadiness("begin", status: boundManager().map { native.status($0) } ?? .invalid,
-                         identity: identity, started: readinessStarted)
+                         identity: request.identity, started: readinessStarted)
         }
         // An existing provider can report its authoritative Snapshot during
         // connection/reassertion too. Reuse its exact bound object rather than
         // re-reading preferences or starting another control-only provider.
         condition.lock()
+        let boundStopProvider = request.commandMethod == "Stop" ? vpnManager : nil
         if let current = vpnManager {
             providerStatus = native.status(current)
-            if canSendWithoutStarting(status: providerStatus, passiveSnapshot: passiveSnapshot) {
+            if canSendWithoutStarting(status: providerStatus, passiveSnapshot: passiveSnapshot,
+                                      boundStop: boundStopProvider === current) {
                 snapshotReadinessFailureCooldown.clear()
                 condition.unlock()
-                return .ready
+                return .ready(current)
             }
         }
         condition.unlock()
@@ -431,12 +543,12 @@ public final class VpnManagerImpl: NSObject {
         let resultLock = NSLock()
         var loadedManager: VPNPreparedManager?
         var loadError: Error?
-        if trace { logs.writeLog(log: "[provider-message] preferences begin \(identity)") }
+        if request.trace { logs.writeLog(log: "[provider-message] preferences begin \(request.identity)") }
         let preferencesStarted = monotonicNow()
         preferences.prepareManager(
-            access: access == .passive && commandMethod != "Snapshot" && commandMethod != "Stop"
-                ? self.passiveAccess() : access,
-            trigger: trigger) { value, error in
+            access: request.access == .passive && request.commandMethod != "Snapshot" && request.commandMethod != "Stop"
+                ? self.passiveAccess() : request.access,
+            trigger: request.trigger) { value, error in
             if let setup = error as? VPNSetupFailure {
                 // Record it before the next queued operation reads the access kind.
                 self.condition.lock()
@@ -449,15 +561,15 @@ public final class VpnManagerImpl: NSObject {
             resultLock.unlock()
             loaded.signal()
         }
-        guard let loadRemaining = remaining(until: deadline),
+        guard let loadRemaining = remaining(until: request.deadline),
               loaded.wait(timeout: .now() + loadRemaining) == .success else {
             let elapsed = monotonicNow() - preferencesStarted
-            switch access == .setUp ? .setUp : passiveAccess() {
+            switch request.access == .setUp ? .setUp : passiveAccess() {
             case .setUp:
                 // Usually the iOS permission prompt is still open. This is the same
                 // setup failure as a refusal: the user can tap Allow VPN again.
                 logs.writeLog(level: "ERROR",
-                              log: "[provider] VPN setup trigger=\(trigger) operation=save timed_out=true elapsed=\(elapsed)")
+                              log: "[provider] VPN setup trigger=\(request.trigger) operation=save timed_out=true elapsed=\(elapsed)")
                 return .setupFailed("Timed out after \(Int(elapsed.rounded())) s waiting for the VPN configuration to be saved.")
             case .loadOnly:
                 // An earlier setup save still holds the preference queue.
@@ -471,7 +583,7 @@ public final class VpnManagerImpl: NSObject {
         let prepared = loadedManager
         let error = loadError
         resultLock.unlock()
-        if trace && error == nil { logs.writeLog(log: "[provider-message] preferences end \(identity)") }
+        if request.trace && error == nil { logs.writeLog(log: "[provider-message] preferences end \(request.identity)") }
         if let notSetUp = error as? VPNNotSetUp {
             condition.lock()
             // The profile may have been removed in Settings; never keep using it.
@@ -495,36 +607,55 @@ public final class VpnManagerImpl: NSObject {
         // older in-memory manager after a provider-process restart.
         vpnManager = current
         providerStatus = native.status(current)
-        if canSendWithoutStarting(status: providerStatus, passiveSnapshot: passiveSnapshot) {
+        let boundStop = boundStopProvider === current
+        if canSendWithoutStarting(status: providerStatus, passiveSnapshot: passiveSnapshot, boundStop: boundStop) {
             snapshotReadinessFailureCooldown.clear()
         }
         let observedStatus = providerStatus
         condition.unlock()
-        return waitForProvider(current, status: observedStatus, canStart: prepared.canStart, until: deadline,
-                               identity: identity, started: readinessStarted, passiveSnapshot: passiveSnapshot,
-                               stage: &stage)
+        return waitForProvider(prepared, observed: (status: observedStatus, boundStop: boundStop),
+                               request: request, started: readinessStarted, stage: &stage)
     }
 
     private func waitForProvider(
-        _ current: NETunnelProviderManager, status initialStatus: NEVPNStatus, canStart: Bool, until deadline: TimeInterval,
-        identity: String, started readinessStarted: TimeInterval, passiveSnapshot: Bool, stage: inout String
+        _ prepared: VPNPreparedManager, observed: (status: NEVPNStatus, boundStop: Bool),
+        request: ReadinessRequest, started readinessStarted: TimeInterval, stage: inout String
     ) -> ProviderReadiness {
-        var observedStatus = initialStatus
+        let current = prepared.manager
+        let deadline = request.deadline
+        let passiveRevision = request.passiveRevision
+        let savedConnect = request.savedConnect
+        let passiveSnapshot = passiveRevision != nil
+        var observedStatus = observed.status
         observeDisconnect(current.connection, status: observedStatus)
         var previousStatus: NEVPNStatus?
         var previousPath: Bool?
+        var savedConnectStartAttempted = savedConnect?.hasCommittedNativeLaunch() == true
         while remaining(until: deadline) != nil {
+            if request.configureAdmission?.isCurrent() == false { return .sourceConfigureCanceled }
+            if let savedConnect, !savedConnect.isCurrent() || savedConnectRevision != savedConnect.revision {
+                return .passiveStartDenied
+            }
             let path = native.networkAvailable()
             if previousStatus != observedStatus || previousPath != path {
-                logReadiness("status", status: observedStatus, identity: identity, started: readinessStarted)
+                logReadiness("status", status: observedStatus, identity: request.identity, started: readinessStarted)
                 previousStatus = observedStatus
                 previousPath = path
             }
-            if canSendWithoutStarting(status: observedStatus, passiveSnapshot: passiveSnapshot) {
+            if canSendWithoutStarting(status: observedStatus, passiveSnapshot: passiveSnapshot, boundStop: observed.boundStop) {
                 condition.lock()
                 snapshotReadinessFailureCooldown.clear()
                 condition.unlock()
-                return .ready
+                return .ready(current)
+            }
+            if let command = request.command, command.method == "Stop", observedStatus == .reasserting {
+                // A reloaded object is only a candidate, even after it was bound.
+                do {
+                    try confirmReassertingStopOwner(command, until: deadline, using: current, intent: request.stopIntent)
+                    return .ready(current)
+                } catch {
+                    return .stopOwnerUnconfirmed(error)
+                }
             }
             if passiveSnapshot && path == false { return .offline }
             switch observedStatus {
@@ -533,26 +664,36 @@ public final class VpnManagerImpl: NSObject {
             case .connecting, .reasserting:
                 stage = "provider-ready-wait"
             default:
-                guard canStart else { return .notSetUp("existing provider stopped before becoming ready") }
-                do {
-                    stage = "provider-start"
-                    observeDisconnect(current.connection, status: observedStatus)
-                    try native.start(current, ["dobby_control_only": NSNumber(value: true)])
-                } catch {
-                    logs.writeLog(level: "ERROR", log: "[provider] control-mode start failed:\n\(diagnosticErrorDescription(error))")
-                    return .failed(String(reflecting: error))
+                guard prepared.canStart else { return .notSetUp("existing provider stopped before becoming ready") }
+                if request.commandMethod == "Stop" {
+                    return .failed("Could not confirm Stop cleanup: the VPN provider is not running.")
+                }
+                if savedConnect != nil && savedConnectStartAttempted {
+                    stage = "provider-ready-wait"
+                } else {
+                    do {
+                        stage = "provider-start"
+                        observeDisconnect(current.connection, status: observedStatus)
+                        if let denial = try startProvider(current, request: request) {
+                            return denial
+                        }
+                        savedConnectStartAttempted = true
+                    } catch {
+                        logs.writeLog(level: "ERROR", log: "[provider] control-mode start failed:\n\(diagnosticErrorDescription(error))")
+                        return .failed(String(reflecting: error))
+                    }
                 }
             }
             condition.lock()
             providerStatus = native.status(current)
-            if !canSendWithoutStarting(status: providerStatus, passiveSnapshot: passiveSnapshot) {
+            if !canSendWithoutStarting(status: providerStatus, passiveSnapshot: passiveSnapshot, boundStop: observed.boundStop) {
                 condition.wait(until: Date().addingTimeInterval(min(0.1, remaining(until: deadline) ?? 0)))
                 providerStatus = native.status(current)
             }
             observedStatus = providerStatus
             condition.unlock()
         }
-        logReadiness("deadline", status: observedStatus, identity: identity, started: readinessStarted)
+        logReadiness("deadline", status: observedStatus, identity: request.identity, started: readinessStarted)
         if observedStatus == .disconnecting {
             logs.writeLog(level: "ERROR", log: "[provider] disconnect did not settle before the readiness deadline")
             return .failed("disconnect did not settle before the readiness deadline")
@@ -561,13 +702,66 @@ public final class VpnManagerImpl: NSObject {
         return .failed("control-mode provider did not reach connected state before the readiness deadline")
     }
 
-    private func remaining(until deadline: TimeInterval) -> TimeInterval? {
+    func remaining(until deadline: TimeInterval) -> TimeInterval? {
         let value = deadline - monotonicNow()
         return value > 0 ? value : nil
     }
 }
 
 private extension VpnManagerImpl {
+    func recordProviderStartIntent(method: String?, isExplicitStop: Bool) -> UInt64? {
+        guard method == "Start" || isExplicitStop else { return nil }
+        return startIntentLock.withLock {
+            startIntentRevision &+= 1
+            if isExplicitStop {
+                pendingStopIntents.insert(startIntentRevision)
+                return startIntentRevision
+            }
+            pendingStopIntents.removeAll()
+            stoppedWithoutNewStart = false
+            return nil
+        }
+    }
+
+    func finishStopIntent(_ intent: UInt64, suppressPassiveStart: Bool) {
+        startIntentLock.withLock {
+            // A newer Start owns admission. Its removal of older pending
+            // intents prevents a late Stop callback from closing it again.
+            if pendingStopIntents.remove(intent) != nil && suppressPassiveStart {
+                stoppedWithoutNewStart = true
+            }
+        }
+    }
+
+    private func startProvider(_ provider: NETunnelProviderManager, request: ReadinessRequest) throws -> ProviderReadiness? {
+        let savedConnect = request.savedConnect
+        let configureAdmission = request.configureAdmission
+        if let passiveRevision = request.passiveRevision {
+            let denial = startIntentLock.withLock { () -> ProviderReadiness? in
+                // Capture before readiness: an old poll cannot reuse a newer Connect's admission.
+                guard passiveRevision == startIntentRevision, pendingStopIntents.isEmpty else { return .passiveStartDenied }
+                if let savedConnect {
+                    guard savedConnect.isCurrent() else { return .passiveStartDenied }
+                } else if stoppedWithoutNewStart {
+                    return .passiveStartSuppressed
+                }
+                passiveStarts.enter()
+                return nil
+            }
+            if let denial { return denial }
+        } else if configureAdmission != nil {
+            passiveStarts.enter()
+        }
+        // Stop drains starts already handed off. Cancel competes with the handoff under the edit's lock.
+        defer { if request.passiveRevision != nil || configureAdmission != nil { passiveStarts.leave() } }
+        let options = ["dobby_control_only": NSNumber(value: true)]
+        // After the token commits, the native call owns launch. A later Cancel still discards its reply.
+        if let savedConnect, !savedConnect.commitNativeLaunch() { return .passiveStartDenied }
+        if configureAdmission?.commitNativeLaunch() == false { return .sourceConfigureCanceled }
+        try native.start(provider, options)
+        return nil
+    }
+
     func stopCleanupCommand(for command: IOSProviderCommand?) -> Result<IOSProviderCommand?, Error> {
         Result {
             guard let command, command.method == "Stop" else { return nil }
@@ -588,8 +782,109 @@ private extension VpnManagerImpl {
         }
     }
 
-    func authorizeCleanupStop(_ data: Data, requestID: String, until deadline: TimeInterval) throws -> (Data, Bool) {
-        let response = try sendOnce(data, timeout: remaining(until: deadline) ?? 0)
+    func stopOwnerFailure(_ error: Error, for data: Data) -> Data {
+        let detail: String
+        let code: String
+        switch error {
+        case is StopOwnerMismatch:
+            detail = "the VPN owner changed."
+            code = "CONFLICT"
+        case is StopSuperseded:
+            detail = "a newer Start superseded Stop."
+            code = "CONFLICT"
+        case is StopBindingChanged:
+            detail = "the VPN provider binding changed."
+            code = "CONFLICT"
+        default:
+            detail = error.localizedDescription
+            code = "PLATFORM_FAILED"
+        }
+        return transportFailureResponse(for: data, code: code, message: "Could not confirm Stop cleanup: \(detail)")
+    }
+
+    func performGuardedStop(_ cleanup: IOSProviderCommand, data: (original: Data, cleanup: Data),
+                            on readyProvider: NETunnelProviderManager, until deadline: TimeInterval,
+                            intent: (preferences: UInt64, start: UInt64)) throws -> (Data, String?) {
+        var validatedProvider: NETunnelProviderManager?
+        var reboundAfterCleanup = false
+        func reject(_ error: Error) -> (Data, Bool) {
+            finishStopIntent(intent.start, suppressPassiveStart: false)
+            return (stopOwnerFailure(error, for: data.original), false)
+        }
+        return try preferences.performStop(until: deadline, preferenceRevision: intent.preferences, authorizeStop: {
+            let firstIntent = validatedProvider == nil ? intent.start : nil
+            var retryBinding = firstIntent != nil
+            // Before the first delivery, recheck a changed binding once. After an
+            // accepted cleanup, only a transient owner probe on the replacement may retry.
+            while true {
+                let provider: NETunnelProviderManager
+                do {
+                    try self.validateStopIntent(firstIntent)
+                    provider = try self.revalidatedStopProvider(validatedProvider, fallback: readyProvider,
+                                                                command: cleanup, until: deadline, intent: intent.start,
+                                                                retryTransientProbe: validatedProvider != nil)
+                } catch is StopBindingChanged where retryBinding {
+                    retryBinding = false
+                    continue
+                } catch {
+                    return reject(error)
+                }
+                do {
+                    let isDifferentProvider = validatedProvider !== provider
+                    let result = try self.authorizeCleanupStop(data.cleanup, requestID: cleanup.requestID,
+                                                               until: deadline, using: provider,
+                                                               intent: isDifferentProvider ? intent.start : nil)
+                    if result.1 {
+                        reboundAfterCleanup = validatedProvider != nil && isDifferentProvider
+                        validatedProvider = provider
+                    } else {
+                        self.finishStopIntent(intent.start, suppressPassiveStart: false)
+                    }
+                    return result
+                } catch is StopBindingChanged where retryBinding {
+                    retryBinding = false
+                    continue
+                } catch let error where error is StopBindingChanged || error is StopSuperseded {
+                    return reject(error)
+                }
+            }
+        }, acknowledgeStop: {
+            let ackIntent = reboundAfterCleanup ? intent.start : nil
+            let provider: NETunnelProviderManager
+            do {
+                try self.validateStopIntent(ackIntent)
+                provider = try self.revalidatedStopProvider(validatedProvider, fallback: readyProvider,
+                                                            command: cleanup, until: deadline, intent: ackIntent)
+            } catch {
+                return reject(error).0
+            }
+            do {
+                return try self.sendStopOnce(data.original, until: deadline, using: provider, intent: ackIntent)
+            } catch let error where error is StopBindingChanged || error is StopSuperseded {
+                return reject(error).0
+            }
+        })
+    }
+
+    func revalidatedStopProvider(_ previous: NETunnelProviderManager?, fallback: NETunnelProviderManager,
+                                 command: IOSProviderCommand, until deadline: TimeInterval, intent: UInt64?,
+                                 retryTransientProbe: Bool = false) throws -> NETunnelProviderManager {
+        let confirmed = previous ?? fallback
+        let current = boundManager() ?? confirmed
+        if current !== confirmed {
+            do {
+                try confirmStopOwner(command, until: deadline, using: current, intent: intent)
+            } catch let unavailable as StopOwnerProbeUnavailable where retryTransientProbe && unavailable.isTransportFailure {
+                // Keep the original deadline and object. This retries only the read-only owner probe.
+                try confirmStopOwner(command, until: deadline, using: current, intent: intent)
+            }
+        }
+        return current
+    }
+
+    func authorizeCleanupStop(_ data: Data, requestID: String, until deadline: TimeInterval,
+                              using provider: NETunnelProviderManager, intent: UInt64? = nil) throws -> (Data, Bool) {
+        let response = try sendStopOnce(data, until: deadline, using: provider, intent: intent)
         let envelope = try IOSProviderResponse.decode(response, expectedRequestID: requestID)
         let payload = try JSONSerialization.jsonObject(with: envelope.payload) as? [String: Any]
         guard envelope.kind == .go, let accepted = payload?["ok"] as? Bool else {
@@ -627,6 +922,18 @@ private extension VpnManagerImpl {
             reportedNotSetUp = false
             condition.unlock()
             return nil
+        case .passiveStartDenied:
+            // This result belongs to one intent; it must not put a newer
+            // explicit Connect or its following polls into failure cooldown.
+            return transportFailureResponse(for: messageData, code: "PLATFORM_FAILED",
+                                            message: "Passive Snapshot could not start the VPN provider.")
+        case .sourceConfigureCanceled:
+            return canceledSourceConfigureResponse(for: messageData)
+        case .passiveStartSuppressed:
+            return transportFailureResponse(for: messageData, code: "PASSIVE_START_SUPPRESSED",
+                                            message: "Passive Snapshot deferred while the VPN provider is stopped.")
+        case let .stopOwnerUnconfirmed(error):
+            return stopOwnerFailure(error, for: messageData)
         case .offline:
             return transportFailureResponse(for: messageData, code: "NO_NETWORK",
                                             message: "No network — showing saved profiles")

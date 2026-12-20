@@ -95,6 +95,39 @@ def _workflow_path_matches(value: object, repository: str, workflow_path: str) -
     return path in {workflow_path, f"{repository}/{workflow_path}"}
 
 
+def merged_pr_head_shas(repository: str, source_sha: str, api) -> set[str]:
+    """Find same-repository merged PR heads with the exact source root tree.
+
+    api accepts repository-relative GitHub API endpoints. Comparing the complete
+    Git tree also covers workflow and documentation changes, not just app code.
+    """
+    heads = set()
+    page = 1
+    source_tree = None
+    while True:
+        pulls = api(f"commits/{source_sha}/pulls?per_page={PAGE_SIZE}&page={page}")
+        if not isinstance(pulls, list) or any(not isinstance(pr, dict) for pr in pulls):
+            raise ValueError("GitHub merged PR list is invalid")
+        for pr in pulls:
+            head, base = pr.get("head") or {}, pr.get("base") or {}
+            sha = head.get("sha")
+            if (not pr.get("merged_at") or pr.get("merge_commit_sha") != source_sha
+                    or base.get("ref") != "main"
+                    or _full_name(base.get("repo")) != repository
+                    or _full_name(head.get("repo")) != repository
+                    or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha)):
+                continue
+            if source_tree is None:
+                source_tree = api(f"commits/{source_sha}")["commit"]["tree"]["sha"]
+                if not isinstance(source_tree, str) or not re.fullmatch(r"[0-9a-f]{40}", source_tree):
+                    raise ValueError("GitHub source tree SHA is invalid")
+            if api(f"commits/{sha}")["commit"]["tree"]["sha"] == source_tree:
+                heads.add(sha)
+        if len(pulls) < PAGE_SIZE:
+            return heads
+        page += 1
+
+
 def ci_run_rejection_reason(
     run: object,
     *,
@@ -102,6 +135,7 @@ def ci_run_rejection_reason(
     source_sha: str,
     current_run_id: int | None = None,
     workflow_path: str = CI_WORKFLOW_PATH,
+    verified_pr_heads: set[str] | frozenset[str] = frozenset(),
 ) -> str | None:
     """Return why a run is untrusted, or None when its identity is eligible."""
     if not isinstance(run, dict):
@@ -111,7 +145,8 @@ def ci_run_rejection_reason(
         return "invalid run ID"
     if current_run_id is not None and run_id == current_run_id:
         return "current run cannot reuse itself"
-    if run.get("head_sha") != source_sha:
+    merged_pr = run.get("event") == "pull_request" and run.get("head_sha") in verified_pr_heads
+    if run.get("head_sha") != source_sha and not merged_pr:
         return "commit SHA differs"
     if _full_name(run.get("repository")) != repository:
         return "run repository differs"
@@ -120,7 +155,7 @@ def ci_run_rejection_reason(
     if not _workflow_path_matches(run.get("path"), repository, workflow_path):
         return "workflow path differs"
     event = run.get("event")
-    if event not in {"push", "workflow_dispatch"}:
+    if event not in {"push", "workflow_dispatch"} and not merged_pr:
         return "event is not trusted"
     if event == "push" and run.get("head_branch") != "main":
         return "push was not on main"
@@ -140,6 +175,7 @@ def full_ci_run_rejection_reason(
     current_run_id: int | None = None,
     workflow_path: str = CI_WORKFLOW_PATH,
     required_job_names: tuple[str, ...] = REQUIRED_CI_JOB_NAMES,
+    verified_pr_heads: set[str] | frozenset[str] = frozenset(),
 ) -> str | None:
     """Purely validate run identity and every required full CI job result."""
     reason = ci_run_rejection_reason(
@@ -148,6 +184,7 @@ def full_ci_run_rejection_reason(
         source_sha=source_sha,
         current_run_id=current_run_id,
         workflow_path=workflow_path,
+        verified_pr_heads=verified_pr_heads,
     )
     if reason is not None:
         return reason
@@ -211,6 +248,8 @@ def find_reusable_ci_run(
     *,
     current_run_id: int | None = None,
     workflow_path: str = CI_WORKFLOW_PATH,
+    allow_merged_pr: bool = False,
+    required_job_names: tuple[str, ...] = REQUIRED_CI_JOB_NAMES,
     opener=None,
 ) -> tuple[int | None, str]:
     """Return a verified reusable run ID, or a reason to run ordinary full CI."""
@@ -219,44 +258,40 @@ def find_reusable_ci_run(
     if not re.fullmatch(r"[0-9a-f]{40}", source_sha):
         return None, "source SHA must be a full lowercase commit SHA"
     try:
-        runs = _all_pages(
-            repository,
-            f"actions/workflows/{quote(workflow_path.rsplit('/', 1)[-1], safe='')}/runs?{urlencode({'head_sha': source_sha})}",
-            "workflow_runs",
-            token,
-            opener=opener,
-        )
-        candidates = sorted(runs, key=lambda item: item.get("id", 0), reverse=True)
         rejected: list[str] = []
-        for run in candidates:
-            identity_reason = ci_run_rejection_reason(
-                run,
-                repository=repository,
-                source_sha=source_sha,
-                current_run_id=current_run_id,
-                workflow_path=workflow_path,
-            )
-            if identity_reason is not None:
-                rejected.append(identity_reason)
-                continue
-            jobs = _all_pages(
-                repository,
-                f"actions/runs/{run['id']}/jobs",
-                "jobs",
-                token,
-                opener=opener,
-            )
-            reason = full_ci_run_rejection_reason(
-                run,
-                {"jobs": jobs},
-                repository=repository,
-                source_sha=source_sha,
-                current_run_id=current_run_id,
-                workflow_path=workflow_path,
-            )
-            if reason is None:
-                return run["id"], "verified full CI"
-            rejected.append(reason)
+        for merged_pr in ((False, True) if allow_merged_pr else (False,)):
+            heads = merged_pr_head_shas(
+                repository, source_sha,
+                lambda path: _api_json(repository, path, token, opener=opener),
+            ) if merged_pr else set()
+            runs = []
+            for sha in sorted(heads) if merged_pr else (source_sha,):
+                runs.extend(_all_pages(
+                    repository,
+                    f"actions/workflows/{quote(workflow_path.rsplit('/', 1)[-1], safe='')}/runs?{urlencode({'head_sha': sha})}",
+                    "workflow_runs", token, opener=opener,
+                ))
+            candidates = sorted(runs, key=lambda item: item.get("id", 0), reverse=True)
+            for run in candidates:
+                identity_reason = ci_run_rejection_reason(
+                    run, repository=repository, source_sha=source_sha,
+                    current_run_id=current_run_id, workflow_path=workflow_path,
+                    verified_pr_heads=heads,
+                )
+                if identity_reason is not None:
+                    rejected.append(identity_reason)
+                    continue
+                jobs = _all_pages(
+                    repository, f"actions/runs/{run['id']}/jobs", "jobs", token, opener=opener,
+                )
+                reason = full_ci_run_rejection_reason(
+                    run, {"jobs": jobs}, repository=repository, source_sha=source_sha,
+                    current_run_id=current_run_id, workflow_path=workflow_path,
+                    required_job_names=required_job_names, verified_pr_heads=heads,
+                )
+                if reason is None:
+                    return run["id"], "verified full CI" if required_job_names == REQUIRED_CI_JOB_NAMES else "verified Complete CI"
+                rejected.append(reason)
         if rejected:
             return None, "no trusted complete full CI run (" + "; ".join(rejected) + ")"
         return None, "no completed full CI run found"

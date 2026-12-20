@@ -119,6 +119,9 @@ the current connection running. Failed loads offer **Retry**; **Stop** or
 the accepted URL and restores it when the app reopens. The startup log shows the
 version and commit. File and inline configuration remain available in the CLI.
 
+On Apple and Android, editing or replacing rejected subscription input clears its
+validation message. Closing a later load failure keeps earlier validation dismissed.
+
 On iOS, the last accepted subscription and profiles are available without starting
 the VPN provider. Offline startup shows the saved inventory with a network notice.
 Connect can wait for the network while the app remains open; **Cancel** clears
@@ -535,6 +538,19 @@ reject former behavior. A validated mutation result excludes only that negative
 control from public failure excerpts; unexpected or incomplete tests remain
 visible. A later infrastructure error still fails the job and retains its own
 diagnostics.
+
+Pull requests to `main` run CI, Core and live CLI before merge; these workflows
+also support manual dispatch and do not run again on a `main` push. Markdown-only
+PRs run static/security/workflow checks and skip application builds, Core and CLI.
+All other changes select every platform. External fork PRs fail the private gates
+without accessing private credentials. The CLI gate is **Live CLI behavioral tests**.
+Windows CLI uses two parallel runners, partitioning the complete scenario matrix
+and running the final sustained load once. The daily CLI schedule only reaps leases.
+
+Hosted Core and CLI diagnostic artifacts retain command logs, receipts,
+screenshots, traces and coverage evidence. Collection prunes private test
+checkouts, product source copies and staged build trees before traversal, and
+only visits Torturer/DobbyVPN scratch roots rather than unrelated runner caches.
 
 ## References:
 * 1. [Connection Prefix Disguises](https://developers.google.com/outline/docs/guides/service-providers/prefixing)
