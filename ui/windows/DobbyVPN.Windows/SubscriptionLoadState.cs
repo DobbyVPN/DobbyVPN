@@ -59,7 +59,8 @@ internal sealed class SubscriptionLoadState
 
     internal TimeSpan ValidationDelay(long feedbackRevision, TimeSpan now) =>
         feedbackRevision == FeedbackRevision && _feedbackDeadline is { } deadline && deadline > now
-            ? deadline - now : TimeSpan.Zero;
+            // Task.Delay truncates sub-millisecond waits; keep positive waits asynchronous.
+            ? TimeSpan.FromMilliseconds(Math.Max(1, Math.Ceiling((deadline - now).TotalMilliseconds))) : TimeSpan.Zero;
 
     internal bool PublishValidation(long feedbackRevision, TimeSpan now)
     {
