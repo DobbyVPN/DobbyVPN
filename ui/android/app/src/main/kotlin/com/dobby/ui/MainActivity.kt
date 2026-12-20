@@ -1679,14 +1679,18 @@ internal class SessionController(
             report("Paste an HTTPS subscription URL with a host", inputValidation = true)
             return
         }
-        clearInputValidation()
+        if (trigger != LoadTrigger.RESTORE) clearInputValidation()
         val source = value.trim()
         if (source == state.source && sourceLoads.hasOutstanding(source)) return
         val noOutstandingLoad = !sourceLoads.hasWork
         if (noOutstandingLoad && state.loadError.isEmpty() &&
             sourceLoads.isAlreadyAccepted(source, latest.configured, latest.sourceUrl)
         ) {
-            state = state.copy(source = source, sourceDirty = false, loadError = "", loadErrorInline = false, error = "", sourceErrorSessionId = null)
+            state = state.copy(
+                source = source, sourceDirty = false, loadError = "", loadErrorInline = false,
+                error = if (trigger == LoadTrigger.RESTORE) state.error else "",
+                sourceErrorSessionId = if (trigger == LoadTrigger.RESTORE) state.sourceErrorSessionId else null,
+            )
             return
         }
         sourceChanged(value, trigger)
