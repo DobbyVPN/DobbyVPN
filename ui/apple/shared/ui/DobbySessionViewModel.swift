@@ -26,6 +26,7 @@ enum SubscriptionSourcePresentation {
 
 enum DobbySessionErrorOrigin: Equatable {
     case sourceSnapshot
+    case pasteValidation
     case other
 }
 
@@ -248,9 +249,10 @@ public final class DobbySessionViewModel: ObservableObject {
             let message = "Paste an HTTPS subscription URL with a host"
             // Closing the popup keeps the error, so a repeated rejection is logged here.
             if error == message { recordError(message) }
-            setError(message, origin: .other)
+            setError(message, origin: .pasteValidation)
             return
         }
+        clearError(from: .pasteValidation)
         if source == sourceText && (loading || snapshot.configured && !sourceIsDirty) { return }
         sourceChanged(source, immediate: true)
     }

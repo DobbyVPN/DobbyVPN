@@ -119,6 +119,9 @@ the current connection running. Failed loads offer **Retry**; **Stop** or
 the accepted URL and restores it when the app reopens. The startup log shows the
 version and commit. File and inline configuration remain available in the CLI.
 
+On Apple and Android, editing or replacing rejected subscription input clears its
+validation message. Closing a later load failure keeps earlier validation dismissed.
+
 On iOS, the last accepted subscription and profiles are available without starting
 the VPN provider. Offline startup shows the saved inventory with a network notice.
 Connect can wait for the network while the app remains open; **Cancel** clears
