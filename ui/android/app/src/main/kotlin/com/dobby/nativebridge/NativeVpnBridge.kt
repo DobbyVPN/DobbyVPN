@@ -74,6 +74,7 @@ object NativeVpnBridge {
     ) {
         internal val delivery = PreparationDelivery(PreparationResult.Cancelled as PreparationResult, callback)
         internal val canceled: Boolean get() = delivery.canceled
+        internal val keepsPreparedService: Boolean get() = !tracksStart && !canceled
         private var start: Pair<DobbyVpnService, ForegroundOwnership.Preparation>? = null
 
         @Synchronized
@@ -265,11 +266,24 @@ object NativeVpnBridge {
         }
     }
 
-    internal fun serviceReady(candidate: DobbyVpnService) {
-        if (lifecycleOwner !== candidate) return
-        mainHandler.post {
-            if (lifecycleOwner === candidate && service === candidate) serviceQueue.ready(candidate)
+    internal fun serviceReady(candidate: DobbyVpnService, finishPrepare: ((Boolean) -> Unit)? = null) {
+        if (lifecycleOwner !== candidate) {
+            finishPrepare?.invoke(false)
+            return
         }
+        val posted = mainHandler.post {
+            var keepPreparedService = false
+            try {
+                if (lifecycleOwner === candidate && service === candidate) {
+                    serviceQueue.ready(candidate) {
+                        if (it.keepsPreparedService) keepPreparedService = true
+                    }
+                }
+            } finally {
+                finishPrepare?.invoke(keepPreparedService)
+            }
+        }
+        if (!posted) finishPrepare?.invoke(false)
     }
 
     internal fun serviceFailed(candidate: DobbyVpnService, failure: Throwable) {

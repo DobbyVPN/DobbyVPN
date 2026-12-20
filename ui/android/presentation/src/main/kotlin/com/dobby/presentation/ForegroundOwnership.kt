@@ -29,6 +29,12 @@ class ForegroundOwnership {
 
     fun cancel(preparation: Preparation) { preparations.remove(preparation) }
 
+    fun finishPrepareCommand(preparation: Preparation, removeIfUnused: Boolean) {
+        if (preparations.remove(preparation) && removeIfUnused && removal == null) {
+            removal = Removal.FOREGROUND_ONLY
+        }
+    }
+
     fun submit(preparation: Preparation?): Submission? {
         if (preparation != null && !preparations.remove(preparation)) return null
         return Submission().also { submissions.add(it) }

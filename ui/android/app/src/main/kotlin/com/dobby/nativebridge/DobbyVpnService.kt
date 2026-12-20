@@ -130,18 +130,22 @@ class DobbyVpnService : VpnService() {
         // Android's always-on start. PREPARE belongs to an app command.
         val restore = intent == null || action == SERVICE_INTERFACE || packageGeneration > 0
         val ready: Boolean
+        val finishPrepare: ((Boolean) -> Unit)?
         val serial = try {
             val admitted = synchronized(this) {
                 // Earlier Restore cleanup takes the same lock. It must see
                 // the admitted request before it can remove its foreground.
                 latestStartId = startId
+                // Hold this command until the main-thread bridge has either
+                // reserved Start for its waiter or discarded the canceled work.
+                finishPrepare = if (action == ACTION_PREPARE) prepareCommandLocked(startId) else null
                 ensureForeground()
                 foregroundReady = true
                 redrawNotification()
                 ready = isReadyForTunnel()
                 if (restore && ready) admitRestoreLocked(packageGeneration) else null
             }
-            NativeVpnBridge.serviceReady(this)
+            NativeVpnBridge.serviceReady(this, finishPrepare)
             admitted
         } catch (failure: Throwable) {
             retiring = true
@@ -265,6 +269,18 @@ class DobbyVpnService : VpnService() {
             restoreNoticeSerial++
         }
         foregroundOwnership.restoreFinishedWithoutTunnel(vpnInterface != null || underlyingNetwork != null)
+        removeForegroundIfUnusedLocked()
+    }
+
+    private fun prepareCommandLocked(startId: Int): (Boolean) -> Unit {
+        val token = foregroundOwnership.prepare()
+        val enteredForeground = !foregroundReady
+        return { keepPreparedService -> finishPrepareCommand(token, startId, enteredForeground && !keepPreparedService) }
+    }
+
+    @Synchronized
+    private fun finishPrepareCommand(token: ForegroundOwnership.Preparation, startId: Int, removeIfUnused: Boolean) {
+        foregroundOwnership.finishPrepareCommand(token, removeIfUnused && latestStartId == startId)
         removeForegroundIfUnusedLocked()
     }
 
