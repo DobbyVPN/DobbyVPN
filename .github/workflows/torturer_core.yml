@@ -22,6 +22,8 @@ jobs:
     outputs:
       matrix: ${{ steps.scope.outputs.matrix }}
       selected: ${{ steps.scope.outputs.selected }}
+      scope: ${{ steps.scope.outputs.scope }}
+      reason: ${{ steps.scope.outputs.reason }}
     steps:
       - name: Check out trusted CI helpers
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -49,13 +51,13 @@ jobs:
           trusted = Path(os.environ['TRUSTED_CI']) / '.github/scripts'
           candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
           approved = {
-              'ci_scope.py': 'b6014e405dce4d78df37c935ff0dd4c8af71d5b83e761e2f0a14390d790baa3b',
+              'ci_scope.py': '8e81de291b9d599409aa8928c3c3546c4df314ca010efbdf68b68a51e7f50148',
               'run_private_torturer.py': 'c03a92160afb29e461656e27a74dfd5322b2bfce1614ed04e265856483d82851',
           }
           for name, digest in approved.items():
               target = trusted / name
               # Main always wins when it contains the compatible helper.
-              marker = 'TORTURER_CORE_SCOPE_VERSION = 3' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 3'
+              marker = 'TORTURER_CORE_SCOPE_VERSION = 4' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 3'
               compatible = target.is_file() and marker in target.read_text()
               if compatible:
                   continue
@@ -79,9 +81,13 @@ jobs:
           import json, os, sys
           sys.path.insert(0, os.path.join(os.environ['RUNNER_TEMP'], 'trusted-ci/.github/scripts'))
           from ci_scope import select_pull_request_scope
-          scope = 'full'
+          scope, reason = 'full', 'non-pull-request-event'
           if os.environ['EVENT_NAME'] == 'pull_request':
-              scope, _ = select_pull_request_scope(os.environ['REPOSITORY'], int(os.environ['PR_NUMBER']), os.environ['GITHUB_TOKEN'], expected_head_sha=os.environ['HEAD_SHA'], expected_base_sha=os.environ['BASE_SHA'], expected_changed_files=int(os.environ['CHANGED_FILES']))
+              scope, reason = select_pull_request_scope(os.environ['REPOSITORY'], int(os.environ['PR_NUMBER']), os.environ['GITHUB_TOKEN'], expected_head_sha=os.environ['HEAD_SHA'], expected_base_sha=os.environ['BASE_SHA'], expected_changed_files=int(os.environ['CHANGED_FILES']))
+          if scope not in {'full', 'light'} or (scope == 'light' and reason not in {'markdown-only', 'version-bump-only'}):
+              raise SystemExit('unsupported CI scope or light reason')
+          print('scope=' + scope)
+          print('reason=' + reason)
           platforms = {
               'linux': ('ubuntu-24.04', 'go-tests python-tests local-protocol'),
               'linux-arm': ('ubuntu-24.04-arm', 'go-native-runtime'),
@@ -129,13 +135,13 @@ jobs:
           trusted = Path(os.environ['TRUSTED_CI']) / '.github/scripts'
           candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
           approved = {
-              'ci_scope.py': 'b6014e405dce4d78df37c935ff0dd4c8af71d5b83e761e2f0a14390d790baa3b',
+              'ci_scope.py': '8e81de291b9d599409aa8928c3c3546c4df314ca010efbdf68b68a51e7f50148',
               'run_private_torturer.py': 'c03a92160afb29e461656e27a74dfd5322b2bfce1614ed04e265856483d82851',
           }
           for name, digest in approved.items():
               target = trusted / name
               # Main always wins when it contains the compatible helper.
-              marker = 'TORTURER_CORE_SCOPE_VERSION = 3' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 3'
+              marker = 'TORTURER_CORE_SCOPE_VERSION = 4' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 3'
               compatible = target.is_file() and marker in target.read_text()
               if compatible:
                   continue
@@ -271,12 +277,18 @@ jobs:
         env:
           SCOPE_RESULT: ${{ needs.scope.result }}
           SELECTED: ${{ needs.scope.outputs.selected }}
+          CI_SCOPE: ${{ needs.scope.outputs.scope }}
+          CI_SCOPE_REASON: ${{ needs.scope.outputs.reason }}
           CORE_RESULT: ${{ needs.core.result }}
         run: |
           set -euo pipefail
           test "$SCOPE_RESULT" = success
           case "$SELECTED" in
             true) test "$CORE_RESULT" = success ;;
-            false) test "$CORE_RESULT" = skipped ;;
+            false)
+              test "$CI_SCOPE" = light
+              case "$CI_SCOPE_REASON" in markdown-only|version-bump-only) ;; *) exit 1 ;; esac
+              test "$CORE_RESULT" = skipped
+              ;;
             *) exit 1 ;;
           esac

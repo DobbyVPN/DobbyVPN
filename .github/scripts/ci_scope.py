@@ -1,4 +1,4 @@
-"""Select docs-only or full CI from a complete PR file list."""
+"""Select proven Markdown/version-only light CI or full CI from PR files."""
 
 from __future__ import annotations
 
@@ -6,17 +6,20 @@ import argparse
 from collections.abc import Callable, Iterable
 import json
 from pathlib import PurePosixPath
+import re
 import sys
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 
-TORTURER_CORE_SCOPE_VERSION = 3
+TORTURER_CORE_SCOPE_VERSION = 4
 
 PAGE_SIZE = 100
 MAX_PULL_REQUEST_FILES = 3000
 API_TIMEOUT_SECONDS = 15
 MARKDOWN_SUFFIXES = {".md", ".markdown"}
+ANDROID_GRADLE_PROPERTIES = "ui/android/gradle.properties"
+VERSION_PATHS = {"VERSION", ANDROID_GRADLE_PROPERTIES}
 
 
 class ScopeDetectionError(RuntimeError):
@@ -183,21 +186,50 @@ def _allowed_markdown(path: str) -> bool:
     return candidate.suffix.lower() in MARKDOWN_SUFFIXES
 
 
-def windows_ui_changed(paths: Iterable[object]) -> bool:
-    """Every code change or uncertain path list builds the Windows application."""
-    return classify_paths(paths)[0] != "light"
+def _version_only_gradle_patch(item: dict[str, object]) -> bool:
+    """Prove all changed lines and complete hunks against GitHub's diff totals."""
+    patch = item.get("patch")
+    totals = [item.get(key) for key in ("additions", "deletions", "changes")]
+    if not isinstance(patch, str) or not patch or any(
+        type(count) is not int or count < 0 for count in totals
+    ):
+        return False
+    additions, deletions, changes = totals
+    if not changes or changes != additions + deletions:
+        return False
 
-
-def windows_ui_changed_in_files(files: Iterable[dict[str, object]]) -> bool:
-    """The same decision for pull request file entries (both names of a rename count)."""
-    paths: list[object] = []
-    for item in files:
-        if not isinstance(item, dict):
-            return True
-        paths.append(item.get("filename"))
-        if item.get("previous_filename") is not None:
-            paths.append(item["previous_filename"])
-    return windows_ui_changed(paths)
+    added = removed = old_remaining = new_remaining = 0
+    hunks = 0
+    for line in patch.removesuffix("\n").split("\n"):
+        line = line[:-1] if line.endswith("\r") else line
+        if line.startswith("@@"):
+            if old_remaining or new_remaining:
+                return False
+            header = re.fullmatch(r"@@ -[0-9]+(?:,([0-9]+))? \+[0-9]+(?:,([0-9]+))? @@(?: .*)?", line)
+            if header is None:
+                return False
+            old_remaining = int(header[1]) if header[1] is not None else 1
+            new_remaining = int(header[2]) if header[2] is not None else 1
+            hunks += 1
+        elif line == "\\ No newline at end of file" and hunks:
+            continue
+        elif hunks and line.startswith(("+", "-", " ")):
+            prefix = line[0]
+            if prefix in {"+", "-"} and re.fullmatch(
+                r"(versionName=[0-9]+\.[0-9]+\.[0-9]+|versionCode=[0-9]+)", line[1:]
+            ) is None:
+                return False
+            if prefix != "+":
+                old_remaining -= 1
+            if prefix != "-":
+                new_remaining -= 1
+            added += prefix == "+"
+            removed += prefix == "-"
+            if old_remaining < 0 or new_remaining < 0:
+                return False
+        else:
+            return False
+    return bool(hunks) and old_remaining == new_remaining == 0 and (added, removed) == (additions, deletions)
 
 
 def classify_paths(paths: Iterable[str]) -> tuple[str, str]:
@@ -225,8 +257,9 @@ def classify_paths(paths: Iterable[str]) -> tuple[str, str]:
 def classify_pull_request_files(
     files: Iterable[dict[str, object]],
 ) -> tuple[str, str]:
-    """Classify both names of renamed files and the path of deleted files."""
+    """Classify a proven file list; version-only scope also requires diff evidence."""
     paths: list[str] = []
+    version_only = True
     for item in files:
         if not isinstance(item, dict):
             return "full", "invalid-file-entry"
@@ -239,6 +272,14 @@ def classify_pull_request_files(
             if not isinstance(previous_filename, str):
                 return "full", "invalid-rename-entry"
             paths.append(previous_filename)
+        version_only = version_only and (
+            item.get("status") == "modified"
+            and previous_filename is None
+            and filename in VERSION_PATHS
+            and (filename != ANDROID_GRADLE_PROPERTIES or _version_only_gradle_patch(item))
+        )
+    if paths and version_only:
+        return "light", "version-bump-only"
     return classify_paths(paths)
 
 
@@ -253,23 +294,6 @@ def select_pull_request_scope(
     opener: Callable | None = None,
 ) -> tuple[str, str]:
     """Choose full CI whenever the API cannot establish the complete file set."""
-    return select_pull_request_selection(
-        repository, pull_request, token, expected_head_sha=expected_head_sha,
-        expected_base_sha=expected_base_sha, expected_changed_files=expected_changed_files, opener=opener,
-    )[:2]
-
-
-def select_pull_request_selection(
-    repository: str,
-    pull_request: int,
-    token: str,
-    *,
-    expected_head_sha: str,
-    expected_base_sha: str,
-    expected_changed_files: int,
-    opener: Callable | None = None,
-) -> tuple[str, str, bool]:
-    """The scope, its reason and whether the Windows application build is needed; an uncertain file list selects all of them."""
     try:
         files = pull_request_files(
             repository,
@@ -282,9 +306,8 @@ def select_pull_request_selection(
         )
     except ScopeDetectionError as error:
         print(f"CI scope detection is uncertain; selecting full CI: {error}", file=sys.stderr)
-        return "full", "file-list-incomplete", True
-    files = list(files)
-    return (*classify_pull_request_files(files), windows_ui_changed_in_files(files))
+        return "full", "file-list-incomplete"
+    return classify_pull_request_files(files)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -297,7 +320,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--expected-changed-files", required=True, type=int)
     args = parser.parse_args(argv)
 
-    scope, reason, windows_ui = select_pull_request_selection(
+    scope, reason = select_pull_request_scope(
         args.repository,
         args.pull_request,
         args.token,
@@ -307,7 +330,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"scope={scope}")
     print(f"reason={reason}")
-    print(f"windows_ui={'true' if windows_ui else 'false'}")
     return 0
 
 
