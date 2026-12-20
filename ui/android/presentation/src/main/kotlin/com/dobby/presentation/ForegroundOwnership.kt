@@ -92,6 +92,12 @@ class ForegroundOwnership {
         if (removal == null) removal = Removal.FOREGROUND_ONLY
     }
 
+    fun requestForegroundOnlyRemoval(): Boolean {
+        if (removal == Removal.STOP_SERVICE) return false
+        tunnelReleased()
+        return true
+    }
+
     fun takeRemoval(restorePending: Boolean, resourcesHeld: Boolean): Removal? {
         if (restorePending || resourcesHeld || preparations.isNotEmpty() ||
             submissions.isNotEmpty() || accepted.isNotEmpty()) return null

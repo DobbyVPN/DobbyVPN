@@ -43,6 +43,7 @@ class DobbyVpnService : VpnService() {
     @Volatile private var restorationRunning = false
     private var restoreNoticeSerial = 0L
     private var latestStartId = 0
+    private var retryForegroundStartId: Int? = null
     private val foregroundOwnership = ForegroundOwnership()
     private var runningPackageGeneration = 0L
     private var packageRestorePreviousNetworkGeneration = -1L
@@ -136,6 +137,11 @@ class DobbyVpnService : VpnService() {
                 // Earlier Restore cleanup takes the same lock. It must see
                 // the admitted request before it can remove its foreground.
                 latestStartId = startId
+                // Consecutive Retry commands can share the foreground the first
+                // one raised. A different command supersedes that ownership.
+                retryForegroundStartId = startId.takeIf {
+                    action == ACTION_RETRY && (!foregroundReady || retryForegroundStartId != null)
+                }
                 // Hold this command until the main-thread bridge has either
                 // reserved Start for its waiter or discarded the canceled work.
                 finishPrepare = if (action == ACTION_PREPARE) prepareCommandLocked(startId) else null
@@ -164,7 +170,7 @@ class DobbyVpnService : VpnService() {
             return START_NOT_STICKY
         }
         if (action == ACTION_RETRY || action == ACTION_DISCONNECT) {
-            onNotifier { runNotificationAction(action == ACTION_RETRY, disconnectOwner) }
+            onNotifier { runNotificationAction(action == ACTION_RETRY, disconnectOwner, startId) }
             return START_STICKY
         }
         if (serial != null) runRestore(intent == null, packageGeneration, serial)
@@ -320,6 +326,7 @@ class DobbyVpnService : VpnService() {
         val removal = foregroundOwnership.takeRemoval(restorePending, resourcesHeld) ?: return
         stopForeground(STOP_FOREGROUND_REMOVE)
         foregroundReady = false
+        retryForegroundStartId = null
         // Keep the release receipt for native retries, but it no longer owns 101.
         if (lastCloseSucceeded == true) lastClosedForegroundConsumed = true
         if (removal == ForegroundOwnership.Removal.STOP_SERVICE && stopSelfResult(latestStartId)) retiring = true
@@ -723,7 +730,8 @@ class DobbyVpnService : VpnService() {
 
     // Retry repeats the current failed selection. Disconnect belongs only to
     // the displayed notification; Go decides whether that captured owner is stale.
-    private fun runNotificationAction(retry: Boolean, owner: NotificationOwner?) {
+    private fun runNotificationAction(retry: Boolean, owner: NotificationOwner?, startId: Int) {
+        var skippedRetry = false
         val outcome = runCatching {
             if (!retry) {
                 if (owner == null) "disconnect skipped: notification has no captured owner"
@@ -735,12 +743,25 @@ class DobbyVpnService : VpnService() {
                     session.protectedFailure && prepare(this) == null -> NativeVpnBridge.startSelection(
                         session.sessionId, session.sequence, session.activeMode, session.activeIndex, session.activeDigest, false,
                     )
-                    else -> "retry skipped: state=${session.state} can_retry=${session.protectedFailure}"
+                    else -> {
+                        skippedRetry = true
+                        "retry skipped: state=${session.state} can_retry=${session.protectedFailure}"
+                    }
                 }
             }
         }
+        if (retry) finishNotificationRetry(startId, skippedRetry)
         NativeVpnBridge.recordServiceDiagnostic(this, "vpn.service.notification_action",
             "action=${if (retry) "retry" else "disconnect"} reply=${outcome.getOrNull()}", outcome.exceptionOrNull())
+    }
+
+    @Synchronized
+    private fun finishNotificationRetry(startId: Int, skipped: Boolean) {
+        if (retryForegroundStartId != startId) return
+        retryForegroundStartId = null
+        if (skipped && foregroundOwnership.requestForegroundOnlyRemoval()) {
+            removeForegroundIfUnusedLocked()
+        }
     }
 
     private fun buildNotification(): Notification {
