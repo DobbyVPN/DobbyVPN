@@ -51,13 +51,13 @@ jobs:
           trusted = Path(os.environ['TRUSTED_CI']) / '.github/scripts'
           candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
           approved = {
-              'ci_scope.py': '8e81de291b9d599409aa8928c3c3546c4df314ca010efbdf68b68a51e7f50148',
+              'ci_scope.py': 'f4654303e468ad06f1a57fd4d769866eed49c96f42f65d63e5e8d7b34fe80808',
               'run_private_torturer.py': 'c03a92160afb29e461656e27a74dfd5322b2bfce1614ed04e265856483d82851',
           }
           for name, digest in approved.items():
               target = trusted / name
               # Main always wins when it contains the compatible helper.
-              marker = 'TORTURER_CORE_SCOPE_VERSION = 4' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 3'
+              marker = 'TORTURER_CORE_SCOPE_VERSION = 5' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 3'
               compatible = target.is_file() and marker in target.read_text()
               if compatible:
                   continue
@@ -135,13 +135,13 @@ jobs:
           trusted = Path(os.environ['TRUSTED_CI']) / '.github/scripts'
           candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
           approved = {
-              'ci_scope.py': '8e81de291b9d599409aa8928c3c3546c4df314ca010efbdf68b68a51e7f50148',
+              'ci_scope.py': 'f4654303e468ad06f1a57fd4d769866eed49c96f42f65d63e5e8d7b34fe80808',
               'run_private_torturer.py': 'c03a92160afb29e461656e27a74dfd5322b2bfce1614ed04e265856483d82851',
           }
           for name, digest in approved.items():
               target = trusted / name
               # Main always wins when it contains the compatible helper.
-              marker = 'TORTURER_CORE_SCOPE_VERSION = 4' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 3'
+              marker = 'TORTURER_CORE_SCOPE_VERSION = 5' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 3'
               compatible = target.is_file() and marker in target.read_text()
               if compatible:
                   continue

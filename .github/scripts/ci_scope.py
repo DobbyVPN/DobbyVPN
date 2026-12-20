@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 
-TORTURER_CORE_SCOPE_VERSION = 4
+TORTURER_CORE_SCOPE_VERSION = 5
 
 PAGE_SIZE = 100
 MAX_PULL_REQUEST_FILES = 3000
@@ -20,6 +20,7 @@ API_TIMEOUT_SECONDS = 15
 MARKDOWN_SUFFIXES = {".md", ".markdown"}
 ANDROID_GRADLE_PROPERTIES = "ui/android/gradle.properties"
 VERSION_PATHS = {"VERSION", ANDROID_GRADLE_PROPERTIES}
+CONTROL_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f\u2028\u2029]")
 
 
 class ScopeDetectionError(RuntimeError):
@@ -201,7 +202,6 @@ def _version_only_gradle_patch(item: dict[str, object]) -> bool:
     added = removed = old_remaining = new_remaining = 0
     hunks = 0
     for line in patch.removesuffix("\n").split("\n"):
-        line = line[:-1] if line.endswith("\r") else line
         if line.startswith("@@"):
             if old_remaining or new_remaining:
                 return False
@@ -276,6 +276,9 @@ def classify_pull_request_files(
             item.get("status") == "modified"
             and previous_filename is None
             and filename in VERSION_PATHS
+            and isinstance(item.get("patch"), str)
+            and bool(item["patch"])
+            and CONTROL_RE.search(item["patch"]) is None
             and (filename != ANDROID_GRADLE_PROPERTIES or _version_only_gradle_patch(item))
         )
     if paths and version_only:

@@ -10,7 +10,7 @@ import re
 
 
 VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
-CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+CONTROL_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f\u2028\u2029]")
 ANDROID_MAX_VERSION_CODE = 2_100_000_000
 
 
@@ -42,16 +42,10 @@ class VersionMetadata:
         return f"versionCode={self.android_version_code}\nversionName={self.version_name}\n"
 
 
-def _lf_lines(content: str) -> list[str]:
-    """Split only at LF, preserving embedded controls for validation."""
-    return [line[:-1] if line.endswith("\r") else line for line in content.split("\n")]
-
-
 def parse_version(raw: str) -> VersionMetadata:
-    lines = _lf_lines(raw)
-    if any(CONTROL_RE.search(line) for line in lines):
+    if CONTROL_RE.search(raw):
         raise ValueError("version must not contain control characters or line separators")
-    value = "\n".join(lines).strip()
+    value = raw.strip()
     match = VERSION_RE.fullmatch(value)
     if not match:
         raise ValueError("version must use canonical X.Y.Z numeric format")
@@ -66,17 +60,24 @@ def parse_version(raw: str) -> VersionMetadata:
 
 def check_android_gradle(metadata: VersionMetadata, properties: str) -> None:
     """Require exactly one canonical assignment of each derived version key."""
+    if CONTROL_RE.search(properties):
+        raise ValueError("Android properties must not contain control characters or non-LF line separators")
     expected = {
         "versionName": f"versionName={metadata.version_name}",
         "versionCode": f"versionCode={metadata.android_version_code}",
     }
     seen: set[str] = set()
-    for line in _lf_lines(properties):
-        match = re.match(r"(versionName|versionCode)(?:\s|[=:]|$)", line.lstrip())
-        if match is None:
+    for line in properties.split("\n"):
+        stripped = line.lstrip(" ")
+        if not stripped or stripped.startswith(("#", "!")):
             continue
-        key = match[1]
-        if CONTROL_RE.search(line) or key in seen or line != expected[key]:
+        # Reject Java Properties syntax that can hide or consume version keys.
+        key = re.split(r"[ =:]", stripped, maxsplit=1)[0]
+        if "\\" in key or (len(line) - len(line.rstrip("\\"))) % 2:
+            raise ValueError("Android properties must not use escaped keys or line continuations")
+        if key not in expected:
+            continue
+        if key in seen or line != expected[key]:
             raise ValueError(f"Android {key} must occur exactly once as {expected[key]}")
         seen.add(key)
     if seen != expected.keys():

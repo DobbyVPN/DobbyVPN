@@ -545,6 +545,9 @@ PRs and proven version-only PRs run version metadata, secret, dependency and wor
 checks and skip application builds, Core and CLI; Critic remains required.
 Version-only means modifications to `VERSION` and/or only the `versionName=` and
 `versionCode=` lines in `ui/android/gradle.properties`, with complete diff evidence.
+Both version files require LF line endings and no other control characters.
+Android properties reject escaped keys and continued assignments so Java Properties
+cannot hide or consume a version assignment.
 Other changes select every platform. External fork PRs fail the private gates
 without accessing private credentials. The CLI gate is **Live CLI behavioral tests**.
 Windows CLI uses two parallel runners, partitioning the complete scenario matrix
