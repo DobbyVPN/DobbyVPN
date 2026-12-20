@@ -14,7 +14,7 @@ import org.junit.Test
  */
 class DiagnosticRedactionTest {
     @Test
-    fun `text table matches the Go redaction table`() {
+    fun `text table redacts identifiers and preserves diagnostic text`() {
         val cases = listOf(
             "Loading subscription revision=104 source=https://example.test/sub?token=SYNTHETIC_SECRET&id=7" to
                 "Loading subscription revision=104 source=[redacted]",
@@ -73,7 +73,7 @@ class DiagnosticRedactionTest {
     }
 
     @Test
-    fun `superseded subscription failure keeps its types and frames readable`() {
+    fun `nested failure redacts messages and keeps types and frames readable`() {
         val handshake = SSLHandshakeException("handshake with tunnel.example.xn--p1ai failed")
         handshake.stackTrace = arrayOf(
             StackTraceElement("com.dobby.ui.MainActivity\$load\$1", "invokeSuspend", "MainActivity.kt", 869),
