@@ -31,7 +31,7 @@ def main() -> int:
         parser.error("GH_TOKEN is required")
     required = REQUIRED_CI_JOB_NAMES if args.release else (
         "Select CI scope", "Early dependency vulnerabilities / Scan public Product dependencies",
-        "Git history secret scan", "GitHub workflow validation", "Complete CI",
+        "Version metadata consistency", "Git history secret scan", "GitHub workflow validation", "Complete CI",
     )
     run_id, reason = find_reusable_ci_run(
         args.repository, args.source_sha, token,
@@ -40,7 +40,11 @@ def main() -> int:
     if run_id is None:
         print(
             f"no trusted successful Complete CI run exists for {args.source_sha}: {reason}; "
-            "run complete CI on this commit",
+            + (
+                "dispatch full CI (and Torturer Core if needed) on main when the selected commit "
+                "only ran light PR checks (markdown-only or version-bump-only)"
+                if args.release else "run complete CI on this commit"
+            ),
             file=sys.stderr,
         )
         return 1

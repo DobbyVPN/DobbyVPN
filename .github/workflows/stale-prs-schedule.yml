@@ -1,0 +1,12 @@
+name: Close stale pull requests
+
+on:
+  schedule:
+    - cron: '23 3 * * *'
+
+permissions:
+  pull-requests: write
+
+jobs:
+  stale-prs:
+    uses: DobbyVPN/.github/.github/workflows/stale-prs.yml@main
