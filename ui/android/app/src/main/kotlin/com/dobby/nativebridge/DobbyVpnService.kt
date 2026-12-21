@@ -43,6 +43,7 @@ class DobbyVpnService : VpnService() {
     @Volatile private var restorationRunning = false
     private var restoreNoticeSerial = 0L
     private var latestStartId = 0
+    private var prepareForegroundStartId: Int? = null
     private var retryForegroundStartId: Int? = null
     private val foregroundOwnership = ForegroundOwnership()
     private var runningPackageGeneration = 0L
@@ -137,10 +138,15 @@ class DobbyVpnService : VpnService() {
                 // Earlier Restore cleanup takes the same lock. It must see
                 // the admitted request before it can remove its foreground.
                 latestStartId = startId
-                // Consecutive Retry commands can share the foreground the first
-                // one raised. A different command supersedes that ownership.
-                retryForegroundStartId = startId.takeIf {
-                    action == ACTION_RETRY && (!foregroundReady || retryForegroundStartId != null)
+                // PREPARE and Retry can share a foreground raised by either
+                // command. Keep the Retry's cleanup until its outcome is known.
+                if (action == ACTION_RETRY) {
+                    retryForegroundStartId = startId.takeIf {
+                        !foregroundReady || retryForegroundStartId != null || prepareForegroundStartId != null
+                    }
+                } else if (action != ACTION_PREPARE) {
+                    prepareForegroundStartId = null
+                    retryForegroundStartId = null
                 }
                 // Hold this command until the main-thread bridge has either
                 // reserved Start for its waiter or discarded the canceled work.
@@ -280,14 +286,23 @@ class DobbyVpnService : VpnService() {
 
     private fun prepareCommandLocked(startId: Int): (Boolean) -> Unit {
         val token = foregroundOwnership.prepare()
-        val enteredForeground = !foregroundReady
-        return { keepPreparedService -> finishPrepareCommand(token, startId, enteredForeground && !keepPreparedService) }
+        if (!foregroundReady) prepareForegroundStartId = startId
+        return { keepPreparedService -> finishPrepareCommand(token, startId, keepPreparedService) }
     }
 
     @Synchronized
-    private fun finishPrepareCommand(token: ForegroundOwnership.Preparation, startId: Int, removeIfUnused: Boolean) {
-        foregroundOwnership.finishPrepareCommand(token, removeIfUnused && latestStartId == startId)
+    private fun finishPrepareCommand(token: ForegroundOwnership.Preparation, startId: Int, keepPreparedService: Boolean) {
+        val enteredForeground = prepareForegroundStartId == startId
+        if (enteredForeground) prepareForegroundStartId = null
+        foregroundOwnership.finishPrepareCommand(token, enteredForeground && !keepPreparedService && latestStartId == startId)
         removeForegroundIfUnusedLocked()
+    }
+
+    @Synchronized
+    internal fun keepPreparedForeground() {
+        prepareForegroundStartId = null
+        retryForegroundStartId = null
+        foregroundOwnership.keepPreparedForeground()
     }
 
     @Synchronized
@@ -326,6 +341,7 @@ class DobbyVpnService : VpnService() {
         val removal = foregroundOwnership.takeRemoval(restorePending, resourcesHeld) ?: return
         stopForeground(STOP_FOREGROUND_REMOVE)
         foregroundReady = false
+        prepareForegroundStartId = null
         retryForegroundStartId = null
         // Keep the release receipt for native retries, but it no longer owns 101.
         if (lastCloseSucceeded == true) lastClosedForegroundConsumed = true
@@ -759,7 +775,7 @@ class DobbyVpnService : VpnService() {
     private fun finishNotificationRetry(startId: Int, skipped: Boolean) {
         if (retryForegroundStartId != startId) return
         retryForegroundStartId = null
-        if (skipped && foregroundOwnership.requestForegroundOnlyRemoval()) {
+        if (skipped && foregroundOwnership.requestRetryForegroundRemoval()) {
             removeForegroundIfUnusedLocked()
         }
     }

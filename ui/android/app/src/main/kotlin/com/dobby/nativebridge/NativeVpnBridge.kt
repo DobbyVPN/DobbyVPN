@@ -219,6 +219,7 @@ object NativeVpnBridge {
             PreparationResult.Failed(IllegalStateException("VPN service unavailable for Start"))
         } else result
         if (delivered != PreparationResult.Ready) request.releaseStart()
+        else if (request.keepsPreparedService) service?.keepPreparedForeground()
         tracePreparation(request, "completed result=${delivered.javaClass.simpleName} canceled=${request.canceled}", (delivered as? PreparationResult.Failed)?.error)
         request.delivery.finish(delivered)
     }

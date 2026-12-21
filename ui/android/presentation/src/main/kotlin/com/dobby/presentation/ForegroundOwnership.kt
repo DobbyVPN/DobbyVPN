@@ -17,6 +17,7 @@ class ForegroundOwnership {
     private val submissions = mutableSetOf<Submission>()
     private val accepted = mutableMapOf<Submission, Accepted>()
     private var removal: Removal? = null
+    private var retryRemovalPending = false
     private var startAcceptedDuringRestore = false
     private var observation: Observation? = null
 
@@ -45,6 +46,7 @@ class ForegroundOwnership {
         startAcceptedDuringRestore = true
         // A successful Start supersedes any earlier request to stop the service.
         removal = null
+        retryRemovalPending = false
         if (observation?.owner?.sessionId != owner.sessionId) observation = null
         val latest = observation
         if (latest?.terminal == true && latest.owner.covers(owner)) {
@@ -59,6 +61,7 @@ class ForegroundOwnership {
         startAcceptedDuringRestore = accepted.isNotEmpty()
         // The newly admitted Restore replaces cleanup deferred by a previous Restore.
         removal = null
+        retryRemovalPending = false
     }
 
     fun restoreFinishedWithoutTunnel(resourcesHeld: Boolean) {
@@ -92,16 +95,21 @@ class ForegroundOwnership {
         if (removal == null) removal = Removal.FOREGROUND_ONLY
     }
 
-    fun requestForegroundOnlyRemoval(): Boolean {
+    fun requestRetryForegroundRemoval(): Boolean {
         if (removal == Removal.STOP_SERVICE) return false
-        tunnelReleased()
+        retryRemovalPending = true
         return true
     }
+
+    fun keepPreparedForeground() { retryRemovalPending = false }
 
     fun takeRemoval(restorePending: Boolean, resourcesHeld: Boolean): Removal? {
         if (restorePending || resourcesHeld || preparations.isNotEmpty() ||
             submissions.isNotEmpty() || accepted.isNotEmpty()) return null
-        return removal.also { removal = null }
+        return (removal ?: Removal.FOREGROUND_ONLY.takeIf { retryRemovalPending }).also {
+            removal = null
+            retryRemovalPending = false
+        }
     }
 
     val restorePending: Boolean get() = observation?.restorePending == true
