@@ -137,9 +137,23 @@ func DialContextWithProtect(ctx context.Context, cache *dnscache.Cache, network,
 	if err != nil {
 		return nil, err
 	}
+	serverEndpoint := isServerEndpoint(ctx)
+	endpointHost := endpointDialHost(address)
 	return DialEach(ctx, addresses, func(ctx context.Context, dialAddress string) (net.Conn, error) {
-		return dialResolvedTCP(ctx, network, dialAddress)
+		started := time.Now()
+		conn, dialErr := dialResolvedTCP(ctx, network, dialAddress)
+		if serverEndpoint {
+			dnscache.LogEndpointDial(ctx, endpointHost, dialAddress, network, started, dialErr)
+		}
+		return conn, dialErr
 	})
+}
+
+func endpointDialHost(address string) string {
+	if host, _, err := net.SplitHostPort(address); err == nil {
+		return host
+	}
+	return address
 }
 
 func dialResolvedTCP(ctx context.Context, network, address string) (net.Conn, error) {
@@ -190,8 +204,15 @@ func DialUDPConnWithProtect(ctx context.Context, cache *dnscache.Cache, network,
 	if err != nil {
 		return nil, err
 	}
+	serverEndpoint := isServerEndpoint(ctx)
+	endpointHost := endpointDialHost(address)
 	return DialEach(ctx, addresses, func(ctx context.Context, dialAddress string) (net.Conn, error) {
-		return dialResolvedUDPConn(ctx, network, address, dialAddress, start)
+		attemptStart := time.Now()
+		conn, dialErr := dialResolvedUDPConn(ctx, network, address, dialAddress, start)
+		if serverEndpoint {
+			dnscache.LogEndpointDial(ctx, endpointHost, dialAddress, network, attemptStart, dialErr)
+		}
+		return conn, dialErr
 	})
 }
 
@@ -223,8 +244,15 @@ func DialUDPWithProtect(ctx context.Context, cache *dnscache.Cache, network, add
 	if err != nil {
 		return nil, err
 	}
+	serverEndpoint := isServerEndpoint(ctx)
+	endpointHost := endpointDialHost(address)
 	return DialEach(ctx, addresses, func(ctx context.Context, dialAddress string) (net.PacketConn, error) {
-		return dialResolvedUDPPacket(ctx, network, address, dialAddress, start)
+		attemptStart := time.Now()
+		conn, dialErr := dialResolvedUDPPacket(ctx, network, address, dialAddress, start)
+		if serverEndpoint {
+			dnscache.LogEndpointDial(ctx, endpointHost, dialAddress, network, attemptStart, dialErr)
+		}
+		return conn, dialErr
 	})
 }
 

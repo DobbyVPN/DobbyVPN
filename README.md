@@ -154,6 +154,10 @@ the details copies the complete message; diagnostic exports retain it too.
 
 VPN DNS uses the IPv4 resolvers `9.9.9.9` and `1.1.1.1` on every platform;
 they also answer AAAA queries. Gateway hostnames use the underlying network's DNS.
+On Linux and macOS, a static `/etc/hosts` entry for the VPN endpoint hostname
+takes precedence over that DNS lookup while the configured hostname still
+provides the TLS identity. Static entries are not reused as remembered DNS
+answers.
 If that resolver temporarily fails, DobbyVPN can reuse a recent address for
 the VPN server from the same network.
 IPv4 and IPv6 application traffic are supported independently of the gateway's

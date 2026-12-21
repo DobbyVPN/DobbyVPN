@@ -89,6 +89,9 @@ type Cache struct {
 	revision uint64
 	changed  chan struct{} // closed when revision changes
 	source   ResolverSource
+	// staticHosts checks local static host mappings for server endpoints.
+	// Nil disables the static stage and preserves DNS plus stale fallback.
+	staticHosts Resolver
 	// lastGood holds the last successful answer per host, used only when a
 	// later query in the same revision fails or is slow.
 	lastGood map[string]staleAnswer
@@ -121,13 +124,17 @@ type capture struct {
 // refresh is one query that may outlive its caller. Its fields are written
 // before done is closed.
 type refresh struct {
-	revision  uint64
-	ctx       context.Context
-	cancel    context.CancelFunc
-	done      chan struct{}
-	addresses []net.IPAddr
-	err       error
-	failed    bool
+	revision      uint64
+	ctx           context.Context
+	cancel        context.CancelFunc
+	done          chan struct{}
+	staticDone    chan struct{}
+	staticMiss    bool
+	staticFailure bool
+	staticHit     bool
+	addresses     []net.IPAddr
+	err           error
+	failed        bool
 }
 
 type staleAnswer struct {
@@ -183,7 +190,11 @@ func (c *Cache) revisionChanged(revision uint64) <-chan struct{} {
 
 func New() *Cache {
 	life, end := context.WithCancel(context.Background())
-	return &Cache{revision: 1, changed: make(chan struct{}), life: life, end: end}
+	cache := &Cache{revision: 1, changed: make(chan struct{}), life: life, end: end}
+	if platformStaticHostsEnabled {
+		cache.staticHosts = platformStaticHostLookup
+	}
+	return cache
 }
 
 // Close cancels background queries when the network session that owns the
@@ -313,12 +324,20 @@ func (c *Cache) resolve(ctx context.Context, host string, server bool) ([]net.IP
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	started := time.Now()
 	host = NormalizeHost(host)
 	if host == "" {
 		return nil, errors.New("empty host")
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
-		return []net.IPAddr{{IP: net.IP(ip.AsSlice()), Zone: ip.Zone()}}, nil
+		addresses := []net.IPAddr{{IP: net.IP(ip.AsSlice()), Zone: ip.Zone()}}
+		if server {
+			c.mu.RLock()
+			identity, revision := c.identity, c.revision
+			c.mu.RUnlock()
+			logEndpointResolution(ctx, started, host, "literal", "not_applicable", addresses, revision, identity, nil)
+		}
+		return addresses, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, ServerResolveTimeout)
 	defer cancel()
@@ -379,7 +398,7 @@ func (c *Cache) resolveOnNetwork(ctx context.Context, source ResolverSource, rev
 		// wait for a resolver that ignores its context.
 		return c.resolveWithStaleAnswer(ctx, source, resolve, identity, host, revision)
 	}
-	addresses, _, err := c.lookup(ctx, resolve, identity, host, revision, server)
+	addresses, _, err := c.lookup(ctx, resolve, identity, host, revision, server, "not_applicable")
 	if err != nil {
 		return nil, fmt.Errorf("resolve endpoint %s: %w", host, err)
 	}
@@ -402,9 +421,11 @@ func (c *Cache) acceptCapture(identity string, resolver Resolver, revision uint6
 // lookup runs one query. A successful server answer is remembered and a
 // negative one (no such host, empty answer) forgets the remembered answer;
 // failed reports a query that failed in this revision.
-func (c *Cache) lookup(ctx context.Context, resolve Resolver, identity, host string, revision uint64, server bool) ([]net.IPAddr, bool, error) {
+func (c *Cache) lookup(ctx context.Context, resolve Resolver, identity, host string, revision uint64, server bool, staticOverride string) ([]net.IPAddr, bool, error) {
 	started := time.Now()
-	addresses, err := resolve(ctx, host)
+	resolveCtx, sourceMarker := withResolutionSourceMarker(ctx)
+	addresses, err := resolve(resolveCtx, host)
+	source := resolutionSourceOf(sourceMarker)
 	var dnsErr *net.DNSError
 	failed := (err != nil && (!errors.As(err, &dnsErr) || !dnsErr.IsNotFound)) || ctx.Err() != nil
 	c.mu.RLock()
@@ -421,6 +442,13 @@ func (c *Cache) lookup(ctx context.Context, resolve Resolver, identity, host str
 		err = errors.New("underlying resolver returned no addresses")
 	}
 	log.Debugf(Category, "underlying lookup identity_hash=%s revision=%d host=%s addresses=%v elapsed=%s err=%v", resolverLogIdentity(identity), revision, host, addresses, time.Since(started), err)
+	if server {
+		logged := addresses
+		if err != nil {
+			logged = nil
+		}
+		logEndpointResolution(ctx, started, host, source, staticOverride, logged, revision, identity, err)
+	}
 	if err != nil {
 		if !failed && current == revision {
 			c.forget(host, revision)
@@ -448,21 +476,78 @@ func (c *Cache) hasStaleAnswer(host string, revision uint64) bool {
 // With a remembered answer at hand the caller waits at most staleAnswerWait
 // before using it, and a later answer replaces the remembered one.
 func (c *Cache) resolveWithStaleAnswer(parent context.Context, source ResolverSource, resolve Resolver, identity, host string, revision uint64) ([]net.IPAddr, error) {
-	timer, stop := staleTimer()
-	defer stop()
-	wait := &staleWait{timer: timer, end: time.Now().Add(staleAnswerWait)}
+	wait := &staleWait{}
+	var stop func() bool
+	defer func() {
+		if stop != nil {
+			stop()
+		}
+	}()
+	timerStarted := false
 	for {
-		r, err := c.startRefresh(resolve, identity, host, revision)
+		r, err := c.startRefresh(parent, source, resolve, identity, host, revision)
 		if err != nil {
 			return nil, fmt.Errorf("resolve endpoint %s: %w", host, err)
+		}
+		if finished, err := c.awaitStatic(parent, r, host, revision); finished {
+			return nil, err
+		}
+		if err := parent.Err(); err != nil {
+			return nil, fmt.Errorf("resolve endpoint %s: %w", host, err)
+		}
+		if err := c.endedFor(revision); err != nil {
+			return nil, fmt.Errorf("resolve endpoint %s: %w", host, err)
+		}
+		if !timerStarted && r.staticMiss {
+			timer, stopTimer := staleTimer()
+			stop = stopTimer
+			wait.timer = timer
+			wait.end = time.Now().Add(staleAnswerWait)
+			timerStarted = true
 		}
 		if addresses, finished, err := c.awaitRefresh(parent, source, r, host, revision, wait); finished {
 			return addresses, err
 		}
 		if addresses, retry, err := c.refreshResult(parent, source, r, host, revision, wait.end); !retry {
+			if checkErr := c.checkStaticResult(parent, r, host, revision); checkErr != nil {
+				return nil, checkErr
+			}
 			return addresses, err
 		}
 	}
+}
+
+// awaitStatic waits for a shared refresh's local static-host decision before
+// any stale DNS answer is considered.
+func (c *Cache) awaitStatic(parent context.Context, r *refresh, host string, revision uint64) (bool, error) {
+	changed := c.revisionChanged(revision)
+	for {
+		select {
+		case <-r.staticDone:
+			return false, nil
+		case <-r.done:
+			return false, nil
+		case <-changed:
+			return true, fmt.Errorf("resolve endpoint %s: %w", host, errors.Join(r.ctx.Err(), errNetworkChanged))
+		case <-c.life.Done():
+			return true, fmt.Errorf("resolve endpoint %s: %w", host, errors.Join(r.ctx.Err(), c.life.Err()))
+		case <-parent.Done():
+			return true, fmt.Errorf("resolve endpoint %s: %w", host, parent.Err())
+		}
+	}
+}
+
+func (c *Cache) checkStaticResult(parent context.Context, r *refresh, host string, revision uint64) error {
+	if !r.staticHit {
+		return nil
+	}
+	if err := parent.Err(); err != nil {
+		return fmt.Errorf("resolve endpoint %s: %w", host, err)
+	}
+	if err := c.endedFor(revision); err != nil {
+		return fmt.Errorf("resolve endpoint %s: %w", host, err)
+	}
+	return nil
 }
 
 // staleWait is a caller's client response timer and the end of its wait.
@@ -487,7 +572,7 @@ func (c *Cache) awaitRefresh(parent context.Context, source ResolverSource, r *r
 			if parent.Err() == nil && c.life.Err() == nil && c.hasStaleAnswer(host, revision) {
 				// The network may have changed while waiting; confirm it.
 				current := c.confirmNetwork(parent, source, revision, wait.end)
-				if stale, ok := c.staleAnswer(host, current, slow); ok {
+				if stale, ok := c.staleAnswer(parent, host, current, slow); ok {
 					return stale, true, nil
 				}
 			}
@@ -515,12 +600,12 @@ func (c *Cache) refreshResult(parent context.Context, source ResolverSource, r *
 		// The failure may come from a replaced network; read it again.
 		current := c.confirmNetwork(parent, source, revision, waitEnd)
 		if parent.Err() == nil {
-			if stale, ok := c.staleAnswer(host, current, r.err); ok {
+			if stale, ok := c.staleAnswer(parent, host, current, r.err); ok {
 				return stale, false, nil
 			}
 		}
 	}
-	if errors.Is(r.ctx.Err(), context.DeadlineExceeded) && parent.Err() == nil && c.endedFor(revision) == nil {
+	if !r.staticFailure && errors.Is(r.ctx.Err(), context.DeadlineExceeded) && parent.Err() == nil && c.endedFor(revision) == nil {
 		return nil, true, nil
 	}
 	return nil, false, fmt.Errorf("resolve endpoint %s: %w", host, r.err)
@@ -544,7 +629,7 @@ func (c *Cache) endedFor(revision uint64) error {
 // a resolver ignores cancellation, and none starts after Close. A query of an
 // older network is cancelled but may still run; it does not hold the new
 // network's lookups, and Wait waits for it too.
-func (c *Cache) startRefresh(resolve Resolver, identity, host string, revision uint64) (*refresh, error) {
+func (c *Cache) startRefresh(parent context.Context, source ResolverSource, resolve Resolver, identity, host string, revision uint64) (*refresh, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if r := c.refreshing[host]; r != nil && r.revision == revision {
@@ -557,7 +642,8 @@ func (c *Cache) startRefresh(resolve Resolver, identity, host string, revision u
 		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(c.life, ServerResolveTimeout)
-	r := &refresh{revision: revision, ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	ctx = InheritEndpointIdentity(ctx, parent)
+	r := &refresh{revision: revision, ctx: ctx, cancel: cancel, done: make(chan struct{}), staticDone: make(chan struct{})}
 	if c.refreshing == nil {
 		c.refreshing = make(map[string]*refresh)
 	}
@@ -566,7 +652,7 @@ func (c *Cache) startRefresh(resolve Resolver, identity, host string, revision u
 	go func() {
 		defer c.running.Done()
 		defer cancel()
-		r.addresses, r.failed, r.err = c.lookup(ctx, resolve, identity, host, revision, true)
+		c.runRefresh(ctx, source, resolve, identity, host, revision, r)
 		c.mu.Lock()
 		if c.refreshing[host] == r {
 			delete(c.refreshing, host)
@@ -575,6 +661,103 @@ func (c *Cache) startRefresh(resolve Resolver, identity, host string, revision u
 		close(r.done)
 	}()
 	return r, nil
+}
+
+// runRefresh performs the static-host stage and, on a miss, the shared
+// physical-network lookup. staticDone is closed after the static decision.
+func (c *Cache) runRefresh(ctx context.Context, source ResolverSource, resolve Resolver, identity, host string, revision uint64, r *refresh) {
+	staticClosed := false
+	closeStatic := func(miss bool) {
+		if staticClosed {
+			return
+		}
+		r.staticMiss = miss
+		staticClosed = true
+		close(r.staticDone)
+	}
+	defer closeStatic(false)
+
+	if c.staticHosts != nil {
+		c.runStaticRefresh(ctx, source, resolve, identity, host, revision, r, closeStatic)
+		return
+	}
+	closeStatic(true)
+	r.addresses, r.failed, r.err = c.lookup(ctx, resolve, identity, host, revision, true, "not_applicable")
+}
+
+// runStaticRefresh resolves a server endpoint from static hosts before the
+// captured physical DNS lookup. Static answers never enter the stale store.
+func (c *Cache) runStaticRefresh(ctx context.Context, source ResolverSource, resolve Resolver, identity, host string, revision uint64, r *refresh, closeStatic func(bool)) {
+	staticHosts := c.staticHosts
+	started := time.Now()
+	addresses, staticErr := staticHosts(ctx, host)
+	if staticErr != nil {
+		if err := c.endedFor(revision); err != nil {
+			staticErr = errors.Join(staticErr, err)
+		}
+		if err := ctx.Err(); err != nil {
+			staticErr = errors.Join(staticErr, err)
+		}
+		if err := c.life.Err(); err != nil {
+			staticErr = errors.Join(staticErr, err)
+		}
+		closeStatic(false)
+		r.err = staticErr
+		r.failed = false
+		r.staticFailure = true
+		logEndpointResolution(ctx, started, host, "static_hosts", "error", nil, revision, identity, staticErr)
+		return
+	}
+	if len(addresses) == 0 {
+		closeStatic(true)
+		r.addresses, r.failed, r.err = c.lookup(ctx, resolve, identity, host, revision, true, "miss")
+		return
+	}
+	if fenceErr := c.currentNetwork(ctx, source, revision); fenceErr != nil {
+		closeStatic(false)
+		r.err = fenceErr
+		r.failed = false
+		logEndpointResolution(ctx, started, host, "static_hosts", "hit", nil, revision, identity, fenceErr)
+		return
+	}
+	accepted, ok := c.ofRevision(addresses, revision)
+	if !ok {
+		err := errors.Join(errNetworkChanged, ctx.Err(), c.life.Err())
+		closeStatic(false)
+		r.err = err
+		r.failed = false
+		logEndpointResolution(ctx, started, host, "static_hosts", "hit", nil, revision, identity, err)
+		return
+	}
+	closeStatic(false)
+	r.addresses = accepted
+	r.failed = false
+	r.err = nil
+	r.staticHit = true
+	logEndpointResolution(ctx, started, host, "static_hosts", "hit", accepted, revision, identity, nil)
+}
+
+// currentNetwork rechecks the live physical network before accepting a static
+// host answer. A replaced or unavailable network rejects the answer.
+func (c *Cache) currentNetwork(ctx context.Context, source ResolverSource, revision uint64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := c.endedFor(revision); err != nil {
+		return err
+	}
+	if source != nil {
+		if current := c.recapture(ctx, source, revision); current != revision {
+			return errors.Join(errNetworkChanged, ctx.Err(), c.life.Err())
+		}
+	}
+	if err := c.endedFor(revision); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return nil
 }
 
 // ofRevision copies a background answer if its revision is still current.
@@ -663,12 +846,13 @@ func (c *Cache) recapture(ctx context.Context, source ResolverSource, revision u
 // revision and is recent enough. The revision is checked under the same lock
 // as the decision. The first use in a failure episode is logged once; a
 // successful lookup ends it.
-func (c *Cache) staleAnswer(host string, revision uint64, cause error) ([]net.IPAddr, bool) {
+func (c *Cache) staleAnswer(ctx context.Context, host string, revision uint64, cause error) ([]net.IPAddr, bool) {
+	started := time.Now()
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	answer, ok := c.lastGood[host]
 	age := now().Sub(answer.at)
 	if !ok || revision == 0 || answer.revision != revision || c.revision != revision || age > StaleAnswerLimit {
+		c.mu.Unlock()
 		return nil, false
 	}
 	if !answer.warned {
@@ -678,7 +862,16 @@ func (c *Cache) staleAnswer(host string, revision uint64, cause error) ([]net.IP
 			"host": host, "answer_age_ms": age.Milliseconds(), "cause": cause.Error(),
 		})
 	}
-	return cloneAddresses(answer.addresses), true
+	identity := c.identity
+	hasStaticHosts := c.staticHosts != nil
+	staticOverride := "not_applicable"
+	if hasStaticHosts {
+		staticOverride = "miss"
+	}
+	addresses := cloneAddresses(answer.addresses)
+	c.mu.Unlock()
+	logEndpointResolution(ctx, started, host, "stale_dns", staticOverride, addresses, revision, identity, nil)
+	return addresses, true
 }
 
 func NormalizeHost(host string) string {

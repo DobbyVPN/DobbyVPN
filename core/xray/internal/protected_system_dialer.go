@@ -65,22 +65,55 @@ func (d *protectedSystemDialer) Dial(ctx context.Context, source xraynet.Address
 			return nil, err
 		}
 	}
+	ctx = dnscache.InheritEndpointIdentity(ctx, d.owner)
+	serverEndpoint := isServerOutboundEndpoint(ctx)
+	dialNetwork := endpointDialNetwork(destination.Network)
 	if destination.Address.Family().IsDomain() {
-		addresses, err := d.resolveDestination(ctx, destination.Address.Domain())
+		domain := destination.Address.Domain()
+		addresses, err := d.resolveDestination(ctx, domain)
 		if err != nil {
 			return nil, err
 		}
 		return protected_dialer.DialEach(ctx, addresses, func(ctx context.Context, address net.IPAddr) (net.Conn, error) {
 			resolved := destination
 			resolved.Address = xraynet.IPAddress(address.IP)
-			conn, err := d.dialResolved(ctx, source, resolved, net.JoinHostPort(address.String(), destination.Port.String()), sockopt)
+			dialAddress := net.JoinHostPort(address.String(), destination.Port.String())
+			started := time.Now()
+			conn, err := d.dialResolved(ctx, source, resolved, dialAddress, sockopt)
+			if serverEndpoint {
+				dnscache.LogEndpointDial(ctx, domain, dialAddress, dialNetwork, started, err)
+			}
 			if err != nil {
 				xrayerrors.LogDebug(ctx, "underlying destination ", resolved.String(), " unavailable: ", err)
 			}
 			return conn, err
 		})
 	}
+	if serverEndpoint {
+		started := time.Now()
+		dialAddress := destination.NetAddr()
+		conn, err := d.dialResolved(ctx, source, destination, dialAddress, sockopt)
+		dnscache.LogEndpointDial(ctx, destination.Address.String(), dialAddress, dialNetwork, started, err)
+		return conn, err
+	}
 	return d.dialResolved(ctx, source, destination, destination.NetAddr(), sockopt)
+}
+
+func isServerOutboundEndpoint(ctx context.Context) bool {
+	outbounds := session.OutboundsFromContext(ctx)
+	return len(outbounds) > 0 && serverOutbounds[outbounds[len(outbounds)-1].Name]
+}
+
+func endpointDialNetwork(network xraynet.Network) string {
+	switch network {
+	case xraynet.Network_TCP:
+		return "tcp"
+	case xraynet.Network_UDP:
+		return "udp"
+	case xraynet.Network_Unknown, xraynet.Network_UNIX:
+		return "unknown"
+	}
+	return "unknown"
 }
 
 // serverOutbounds are the Xray outbounds whose destination is the server from
@@ -94,7 +127,7 @@ var serverOutbounds = map[string]bool{
 // dialing outbound proxies to the profile's server; any other name, and a dial
 // whose outbound is unknown, is resolved without remembered answers.
 func (d *protectedSystemDialer) resolveDestination(ctx context.Context, host string) ([]net.IPAddr, error) {
-	if outbounds := session.OutboundsFromContext(ctx); len(outbounds) > 0 && serverOutbounds[outbounds[len(outbounds)-1].Name] {
+	if isServerOutboundEndpoint(ctx) {
 		return d.resolver.ResolveServerAddresses(ctx, host)
 	}
 	return d.resolver.ResolveAddresses(ctx, host)
