@@ -331,10 +331,12 @@ func (c *Cache) resolve(ctx context.Context, host string, server bool) ([]net.IP
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
 		addresses := []net.IPAddr{{IP: net.IP(ip.AsSlice()), Zone: ip.Zone()}}
-		c.mu.RLock()
-		identity, revision := c.identity, c.revision
-		c.mu.RUnlock()
-		logEndpointResolution(ctx, started, host, "literal", "not_applicable", addresses, revision, identity, nil)
+		if server {
+			c.mu.RLock()
+			identity, revision := c.identity, c.revision
+			c.mu.RUnlock()
+			logEndpointResolution(ctx, started, host, "literal", "not_applicable", addresses, revision, identity, nil)
+		}
 		return addresses, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, ServerResolveTimeout)
