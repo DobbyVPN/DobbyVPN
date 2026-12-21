@@ -18,10 +18,10 @@ class ServiceReadinessQueue<T, S : Any>(
         owner = candidate
         return true
     }
-    fun ready(candidate: S) {
+    fun ready(candidate: S, delivering: ((T) -> Unit)? = null) {
         if (owner !== candidate || !ready()) return
         startRequested = false
-        advance()
+        advance(delivering)
     }
     fun failed(candidate: S, error: Throwable) {
         if (owner !== candidate) return
@@ -39,12 +39,15 @@ class ServiceReadinessQueue<T, S : Any>(
         waiting.clear()
         failed.forEach { complete(it, error) }
     }
-    private fun advance() {
+    private fun advance(delivering: ((T) -> Unit)? = null) {
         if (waiting.isEmpty()) return
         if (ready()) {
             val completed = waiting.toList()
             waiting.clear()
-            completed.forEach { complete(it, null) }
+            completed.forEach {
+                delivering?.invoke(it)
+                complete(it, null)
+            }
         } else if (!retiring() && !startRequested) {
             startRequested = true
             try { start() } catch (error: Throwable) {

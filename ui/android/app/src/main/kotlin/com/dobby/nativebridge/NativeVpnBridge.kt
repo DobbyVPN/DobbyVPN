@@ -12,6 +12,7 @@ import com.dobby.ui.MainActivity
 import com.dobby.presentation.ConsentLaunchQueue
 import com.dobby.presentation.versionLine
 import com.dobby.presentation.DiagnosticRedaction
+import com.dobby.presentation.ForegroundOwnership
 import com.dobby.presentation.ServiceReadinessQueue
 import com.dobby.presentation.PreparationDelivery
 import java.io.File
@@ -69,12 +70,55 @@ object NativeVpnBridge {
         internal val callback: (PreparationResult) -> Unit,
         internal val identity: String,
         internal val details: String,
+        private val tracksStart: Boolean = false,
     ) {
         internal val delivery = PreparationDelivery(PreparationResult.Cancelled as PreparationResult, callback)
         internal val canceled: Boolean get() = delivery.canceled
+        internal val keepsPreparedService: Boolean get() = !tracksStart && !canceled
+        private var start: Pair<DobbyVpnService, ForegroundOwnership.Preparation>? = null
+
+        @Synchronized
+        internal fun holdStart(): Boolean {
+            if (canceled) return false
+            if (!tracksStart) return true
+            if (start?.first?.let(::isCurrentStartOwner) == true) return true
+
+            // An eager reservation can outlive its service while consent or
+            // readiness is queued. Only the original owner may release it.
+            releaseStart()
+            val owner = service ?: return false
+            if (canceled) return false
+            val token = owner.prepareStart() ?: return false
+            start = owner to token
+            if (isCurrentStartOwner(owner)) return true
+            releaseStart()
+            return false
+        }
+
+        private fun isCurrentStartOwner(owner: DobbyVpnService): Boolean =
+            owner.isReadyForTunnel() && service === owner && !canceled
+
+        @Synchronized
+        internal fun releaseStart() {
+            val (owner, token) = start ?: return
+            start = null
+            owner.cancelStart(token)
+        }
+
+        @Synchronized
+        internal fun submitStart(): Pair<DobbyVpnService, ForegroundOwnership.Submission>? {
+            if (canceled) return null
+            val (owner, token) = start ?: return null
+            if (service !== owner) return null
+            val submission = owner.submitStart(token) ?: return null
+            start = null
+            return owner to submission
+        }
+
         fun cancel() {
             tracePreparation(this, "cancel_requested")
             delivery.markCanceled()
+            releaseStart()
             mainHandler.post {
                 serviceQueue.cancel(this)
                 consentQueue.cancel(this)
@@ -110,6 +154,7 @@ object NativeVpnBridge {
                     serviceQueue.submit(request)
                     false
                 } else {
+                    request.releaseStart()
                     consentLaunchState = CONSENT_LAUNCH_STARTED
                     val activity = request.context as? MainActivity
                         ?: throw IllegalStateException("VPN consent requires the product Activity result handler")
@@ -142,11 +187,15 @@ object NativeVpnBridge {
 
     @JvmStatic
     fun prepare(context: Context, completed: (PreparationResult) -> Unit): Preparation =
-        prepareForSelection(context, "", completed)
+        prepare(context, "", false, completed)
 
-    fun prepareForSelection(context: Context, details: String, completed: (PreparationResult) -> Unit): Preparation {
+    fun prepareForSelection(context: Context, details: String, completed: (PreparationResult) -> Unit): Preparation =
+        prepare(context, details, true, completed)
+
+    private fun prepare(context: Context, details: String, tracksStart: Boolean, completed: (PreparationResult) -> Unit): Preparation {
+        val request = Preparation(context, completed, "$diagnosticRun-${preparationSequence.incrementAndGet()}", details, tracksStart)
+        if (tracksStart) request.holdStart()
         service?.dismissRestoreFailure()
-        val request = Preparation(context, completed, "$diagnosticRun-${preparationSequence.incrementAndGet()}", details)
         tracePreparation(request, "submitted")
         val posted = mainHandler.post {
             if (!request.canceled) {
@@ -157,7 +206,7 @@ object NativeVpnBridge {
         if (!posted) {
             val error = IllegalStateException("main thread rejected VPN preparation")
             tracePreparation(request, "failure", error)
-            request.delivery.finish(PreparationResult.Failed(error))
+            completePreparation(request, PreparationResult.Failed(error))
         }
         return request
     }
@@ -166,8 +215,40 @@ object NativeVpnBridge {
     fun consentResult(granted: Boolean) { consentQueue.result(granted) }
 
     private fun completePreparation(request: Preparation, result: PreparationResult) {
-        tracePreparation(request, "completed result=${result.javaClass.simpleName} canceled=${request.canceled}", (result as? PreparationResult.Failed)?.error)
-        request.delivery.finish(result)
+        val delivered = if (result == PreparationResult.Ready && !request.holdStart()) {
+            PreparationResult.Failed(IllegalStateException("VPN service unavailable for Start"))
+        } else result
+        if (delivered != PreparationResult.Ready) request.releaseStart()
+        else if (request.keepsPreparedService) service?.keepPreparedForeground()
+        tracePreparation(request, "completed result=${delivered.javaClass.simpleName} canceled=${request.canceled}", (delivered as? PreparationResult.Failed)?.error)
+        request.delivery.finish(delivered)
+    }
+
+    internal fun startSelection(
+        sessionId: String,
+        expectedSequence: Long,
+        mode: String,
+        index: Int,
+        digest: String,
+        replaceCurrent: Boolean,
+        preparation: Preparation? = null,
+    ): String {
+        val (owner, submission) = checkNotNull(
+            if (preparation != null) preparation.submitStart()
+            else service?.let { current -> current.submitStart(null)?.let { current to it } },
+        ) { "VPN service unavailable for Start" }
+        var accepted: ForegroundOwnership.Accepted? = null
+        try {
+            val raw = NativeGoSession.startSelection(sessionId, expectedSequence, mode, index, digest, replaceCurrent)
+            val reply = JSONObject(raw)
+            if (reply.getBoolean("ok")) {
+                val result = reply.getJSONObject("result")
+                accepted = ForegroundOwnership.Accepted(sessionId, result.getLong("generation"), result.getLong("sequence"))
+            }
+            return raw
+        } finally {
+            owner.finishStart(submission, accepted)
+        }
     }
 
     private fun tracePreparation(request: Preparation, phase: String, failure: Throwable? = null) {
@@ -197,11 +278,24 @@ object NativeVpnBridge {
         }
     }
 
-    internal fun serviceReady(candidate: DobbyVpnService) {
-        if (lifecycleOwner !== candidate) return
-        mainHandler.post {
-            if (lifecycleOwner === candidate && service === candidate) serviceQueue.ready(candidate)
+    internal fun serviceReady(candidate: DobbyVpnService, finishPrepare: ((Boolean) -> Unit)? = null) {
+        if (lifecycleOwner !== candidate) {
+            finishPrepare?.invoke(false)
+            return
         }
+        val posted = mainHandler.post {
+            var keepPreparedService = false
+            try {
+                if (lifecycleOwner === candidate && service === candidate) {
+                    serviceQueue.ready(candidate) {
+                        if (it.keepsPreparedService) keepPreparedService = true
+                    }
+                }
+            } finally {
+                finishPrepare?.invoke(keepPreparedService)
+            }
+        }
+        if (!posted) finishPrepare?.invoke(false)
     }
 
     internal fun serviceFailed(candidate: DobbyVpnService, failure: Throwable) {
@@ -266,8 +360,17 @@ object NativeVpnBridge {
     fun redrawNotification() { service?.redrawNotification() }
 
     @JvmStatic
-    fun publishState(sessionID: String, generation: Long, state: String, failureCode: String) {
-        service?.publishState(sessionID, generation, state, failureCode)
+    fun publishState(
+        sessionID: String,
+        generation: Long,
+        state: String,
+        failureCode: String,
+        logicalGeneration: Long,
+        sequence: Long,
+        terminalCleanup: Boolean,
+        restorePending: Boolean,
+    ) {
+        service?.publishState(sessionID, generation, state, failureCode, logicalGeneration, sequence, terminalCleanup, restorePending)
     }
 
     @JvmStatic

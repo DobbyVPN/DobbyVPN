@@ -1439,12 +1439,15 @@ internal class SessionController(
         if (!selectionAdmission.register(target, target.fence.sourceRevision)) { consentRecovery.handoffComplete(); return }
         val details = "session_id=${target.session.sessionId} generation=${target.session.generation} " +
             "source_revision=${target.fence.sourceRevision} selection=${target.selection} retry=${target.retry}"
-        preparation = NativeVpnBridge.prepareForSelection(activity, details) { result ->
-            if (closed || permissionTarget !== target) return@prepareForSelection
+        lateinit var request: NativeVpnBridge.Preparation
+        request = NativeVpnBridge.prepareForSelection(activity, details) { result ->
+            if (closed || permissionTarget !== target) {
+                if (result == NativeVpnBridge.PreparationResult.Ready) request.releaseStart()
+                return@prepareForSelection
+            }
             when (result) {
                 NativeVpnBridge.PreparationResult.Ready -> {
-                    preparation = null
-                    continuePermission(true)
+                    continuePermission(true, request)
                     activity.offerNotificationPermissionOnce()
                 }
                 NativeVpnBridge.PreparationResult.PermissionRequired -> {
@@ -1465,6 +1468,7 @@ internal class SessionController(
                 }
             }
         }
+        preparation = request
     }
 
     /** The connection the user asked for, from the click until the start command is issued. */
@@ -1516,7 +1520,7 @@ internal class SessionController(
         if (permissionTarget == null) consentRecovery.handoffComplete()
     }
 
-    private fun continuePermission(granted: Boolean) {
+    private fun continuePermission(granted: Boolean, startPreparation: NativeVpnBridge.Preparation? = null) {
         val target = permissionTarget ?: return
         state = state.copy(waitingForVpnPermission = false)
         // One step for the tile: the pending consent takes over before the permission target is cleared.
@@ -1533,11 +1537,12 @@ internal class SessionController(
             )) {
             consentRecovery.handoffComplete()
             selectionAdmission.invalidate(target)
+            startPreparation?.releaseStart()
             worker.execute { refreshSnapshot(clearBusy = true) }
             return
         }
         state = state.copy(busy = true, error = "", sourceErrorSessionId = null)
-        worker.execute {
+        val submitted = Runnable {
             var admitted = false
             val command = runCatching {
                 val envelope = NativeGoSession.snapshot(selected.sessionId)
@@ -1593,16 +1598,19 @@ internal class SessionController(
                     admitted = true
                     NativeVpnBridge.recordDiagnostic(activity.applicationContext, "ui.selection_admitted",
                         "session_id=$sessionId generation=$generation source_revision=${target.fence.sourceRevision} selection=${target.selection} retry=${target.retry}")
-                    NativeGoSession.startSelection(
+                    NativeVpnBridge.startSelection(
                         sessionId,
                         sequence,
                         target.selection.mode,
                         target.selection.index,
                         target.selection.digest,
                         !target.retry,
+                        checkNotNull(startPreparation),
                     )
                 }
             }
+            startPreparation?.releaseStart()
+            post { if (preparation === startPreparation) preparation = null }
             // The start command is issued (or rejected); the backend now owns the attempt.
             consentRecovery.handoffComplete()
             if (!admitted) selectionAdmission.invalidate(target)
@@ -1616,6 +1624,14 @@ internal class SessionController(
                 else consumeSnapshotCommand(encoded, "Connect failed")
             }
                 .onFailure { report(it.message ?: "Connect failed", it) }
+        }
+        try {
+            worker.execute(submitted)
+        } catch (rejected: java.util.concurrent.RejectedExecutionException) {
+            startPreparation?.releaseStart()
+            consentRecovery.handoffComplete()
+            selectionAdmission.invalidate(target)
+            if (!closed) throw rejected
         }
     }
 

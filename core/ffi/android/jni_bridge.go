@@ -271,7 +271,8 @@ static bool dobby_call_protect(const char *session, int64_t generation, int32_t 
 	return result == JNI_TRUE;
 }
 
-static void dobby_call_publish(const char *session, int64_t generation, const char *state, const char *failure) {
+static void dobby_call_publish(const char *session, int64_t generation, const char *state, const char *failure,
+		int64_t logical, int64_t sequence, bool terminal, bool restorePending) {
 	bool attached = false; JNIEnv *env = dobby_env(&attached);
 	if (env == NULL) { dobby_detach(attached); return; }
 	pthread_mutex_lock(&dobby_bridge_lock);
@@ -280,7 +281,7 @@ static void dobby_call_publish(const char *session, int64_t generation, const ch
 		dobby_detach(attached);
 		return;
 	}
-	jmethodID method = (*env)->GetStaticMethodID(env, dobby_bridge, "publishState", "(Ljava/lang/String;JLjava/lang/String;Ljava/lang/String;)V");
+	jmethodID method = (*env)->GetStaticMethodID(env, dobby_bridge, "publishState", "(Ljava/lang/String;JLjava/lang/String;Ljava/lang/String;JJZZ)V");
 	if (method == NULL) {
 		dobby_record_jni_failure(env, "jni.publish_state_failed");
 		pthread_mutex_unlock(&dobby_bridge_lock);
@@ -299,7 +300,8 @@ static void dobby_call_publish(const char *session, int64_t generation, const ch
 		dobby_detach(attached);
 		return;
 	}
-	(*env)->CallStaticVoidMethod(env, dobby_bridge, method, id, (jlong)generation, stateValue, failureValue);
+	(*env)->CallStaticVoidMethod(env, dobby_bridge, method, id, (jlong)generation, stateValue, failureValue,
+			(jlong)logical, (jlong)sequence, (jboolean)terminal, (jboolean)restorePending);
 	(*env)->DeleteLocalRef(env, id);
 	(*env)->DeleteLocalRef(env, stateValue);
 	(*env)->DeleteLocalRef(env, failureValue);
@@ -433,14 +435,21 @@ func (jniPlatformCallbacks) ProtectSocket(sessionID string, generation int64, fd
 	return bool(C.dobby_call_protect(value, C.int64_t(generation), C.int32_t(fd)))
 }
 
-func (jniPlatformCallbacks) PublishState(sessionID string, generation int64, state string, failureCode string) {
+func (p jniPlatformCallbacks) PublishState(sessionID string, generation int64, state string, failureCode string) {
+	p.PublishForegroundState(sessionID, generation, state, failureCode, -1, -1, false, false)
+}
+
+func (jniPlatformCallbacks) PublishForegroundState(sessionID string, generation int64, state string, failureCode string,
+	logical, sequence int64, terminal, restorePending bool,
+) {
 	id := C.CString(sessionID)
 	stateValue := C.CString(state)
 	failure := C.CString(failureCode)
 	defer C.free(unsafe.Pointer(id))
 	defer C.free(unsafe.Pointer(stateValue))
 	defer C.free(unsafe.Pointer(failure))
-	C.dobby_call_publish(id, C.int64_t(generation), stateValue, failure)
+	C.dobby_call_publish(id, C.int64_t(generation), stateValue, failure, C.int64_t(logical), C.int64_t(sequence),
+		C.bool(terminal), C.bool(restorePending))
 }
 
 func setAndroidContext(vm, env, context uintptr) {
