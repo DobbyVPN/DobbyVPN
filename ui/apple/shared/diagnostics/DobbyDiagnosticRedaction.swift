@@ -107,7 +107,7 @@ public enum DobbyDiagnosticRedaction {
             let next = scalars.index(after: index)
             if split {
                 if index > segmentStart {
-                    let segment = String(text[segmentStart..<index])
+                    let segment = String(String.UnicodeScalarView(scalars[segmentStart..<index]))
                     output.append(needsScan ? redact(segment) : segment)
                 }
                 output.unicodeScalars.append(scalar)
@@ -120,7 +120,7 @@ public enum DobbyDiagnosticRedaction {
             index = next
         }
         if segmentStart < scalars.endIndex {
-            let segment = String(text[segmentStart..<scalars.endIndex])
+            let segment = String(String.UnicodeScalarView(scalars[segmentStart..<scalars.endIndex]))
             output.append(needsScan ? redact(segment) : segment)
         }
         return output
@@ -417,38 +417,38 @@ public enum DobbyDiagnosticRedaction {
             while cursor < scalars.endIndex {
                 let scalar = scalars[cursor]
                 cursor = scalars.index(after: cursor)
-                if scalar != "\\" {
+                if scalar.value != 0x5C {
                     output.append(String(scalar))
                     continue
                 }
                 guard cursor < scalars.endIndex else { throw JSONRecordError.invalid }
                 let escape = scalars[cursor]
                 cursor = scalars.index(after: cursor)
-                switch escape {
-                case "\"":
+                switch escape.value {
+                case 0x22:
                     output.append("\"")
-                case "\\":
+                case 0x5C:
                     output.append("\\")
-                case "/":
+                case 0x2F:
                     output.append("/")
-                case "b":
+                case 0x62:
                     output.append("\u{08}")
-                case "f":
+                case 0x66:
                     output.append("\u{0C}")
-                case "n":
+                case 0x6E:
                     output.append("\n")
-                case "r":
+                case 0x72:
                     output.append("\r")
-                case "t":
+                case 0x74:
                     output.append("\t")
-                case "u":
+                case 0x75:
                     let unit = try readHexFromScalars(scalars, &cursor)
                     if unit >= 0xD800 && unit <= 0xDBFF {
-                        guard cursor < scalars.endIndex, scalars[cursor] == "\\" else {
+                        guard cursor < scalars.endIndex, scalars[cursor].value == 0x5C else {
                             throw JSONRecordError.invalid
                         }
                         cursor = scalars.index(after: cursor)
-                        guard cursor < scalars.endIndex, scalars[cursor] == "u" else {
+                        guard cursor < scalars.endIndex, scalars[cursor].value == 0x75 else {
                             throw JSONRecordError.invalid
                         }
                         cursor = scalars.index(after: cursor)
