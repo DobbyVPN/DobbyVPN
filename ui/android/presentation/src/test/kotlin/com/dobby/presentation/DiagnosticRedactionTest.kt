@@ -1,8 +1,10 @@
 package com.dobby.presentation
 
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.UnknownHostException
 import javax.net.ssl.SSLHandshakeException
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -49,10 +51,113 @@ class DiagnosticRedactionTest {
             "config.json" to "[redacted]",
             "phase=connect generation=2 session=abc123" to "phase=connect generation=2 session=abc123",
             "mapped ::ffff:192.168.0.1" to "mapped [redacted]",
+            """{"message":"https://example.test/sub?id=1\u0026token=SYNTHETIC_SECRET""" to
+                """{"message":"[redacted]""",
+            """{"message":"https:\/\/example.test\/sub?token=SYNTHETIC_SECRET""" to
+                """{"message":"[redacted]""",
         )
         for ((input, expected) in cases) {
             assertEquals(input, expected, DiagnosticRedaction.redact(input))
         }
+    }
+
+    @Test
+    fun `record redaction preserves envelope duplicates formatting and untouched bytes`() {
+        val input = """{"timestamp":"2026-10-04T10:00:01Z","schema":"dobby.log/v1","event":"test.projection","category":"session.connect","build":{"version":"1.2.3.4"},"message":"first https://example.test/private?token=SYNTHETIC_SECRET","message":"second customer-token.Com","nested":["peer fe80::1",{"ip":"10.20.30.40"}],"count":1.2300}"""
+        val expected = """{"timestamp":"2026-10-04T10:00:01Z","schema":"dobby.log/v1","event":"test.projection","category":"session.connect","build":{"version":"1.2.3.4"},"message":"first [redacted]","message":"second [redacted]","nested":["peer [redacted]",{"ip":"[redacted]"}],"count":1.2300}"""
+        val output = ByteArrayOutputStream()
+        val bytes = input.toByteArray(Charsets.UTF_8)
+        DiagnosticExportRedaction.writeRecord(bytes, 0, bytes.size, output)
+        assertEquals(expected, output.toString("UTF-8"))
+        assertArrayEquals(
+            """["[redacted]","safe"]""".toByteArray(Charsets.UTF_8),
+            redactRecord("""["https://example.test/x?token=SYNTHETIC_SECRET","safe"]""".toByteArray()),
+        )
+        val safeInvalid = byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0x41, 0x42, 0xFD.toByte(), 0xFC.toByte())
+        assertArrayEquals(safeInvalid, redactRecord(safeInvalid))
+    }
+
+    @Test
+    fun `record framing preserves delimiters and flushes final unterminated record`() {
+        val first = """{"message":"first https://example.test/private?token=SYNTHETIC_SECRET"}"""
+        val firstExpected = """{"message":"first [redacted]"}"""
+        val escaped = """{"message":"https:\/\/example.test\/sub?token=SYNTHETIC_SECRET\u0026id=7","safe":"ok"}"""
+        val escapedExpected = """{"message":"[redacted]","safe":"ok"}"""
+        val malformed = "{\"message\":\"https://example.test/private?token=SYNTHETIC_SECRET\""
+        val malformedExpected = "{\"message\":\"[redacted]\""
+        val validNext = """{"message":"customer-token.Com"}"""
+        val validNextExpected = """{"message":"[redacted]"}"""
+        val invalid = byteArrayOf(0xFF.toByte(), 0xFE.toByte()) +
+            " https://example.test/private?token=SYNTHETIC_SECRET ".toByteArray() +
+            byteArrayOf(0xFD.toByte(), 0xFC.toByte())
+        val invalidExpected = byteArrayOf(0xFF.toByte(), 0xFE.toByte()) +
+            " [redacted] ".toByteArray() +
+            byteArrayOf(0xFD.toByte(), 0xFC.toByte())
+        val tail = "raw-final https://example.test/private?token=SYNTHETIC_SECRET"
+        val tailExpected = "raw-final [redacted]"
+        val input = ByteArrayOutputStream().apply {
+            write((first + "\r\n").toByteArray())
+            write("\r\n".toByteArray())
+            write((escaped + "\n").toByteArray())
+            write((malformed + "\n").toByteArray())
+            write((validNext + "\r\n").toByteArray())
+            write(invalid)
+            write("\r\n".toByteArray())
+            write(tail.toByteArray())
+        }.toByteArray()
+        val expected = ByteArrayOutputStream().apply {
+            write((firstExpected + "\r\n").toByteArray())
+            write("\r\n".toByteArray())
+            write((escapedExpected + "\n").toByteArray())
+            write((malformedExpected + "\n").toByteArray())
+            write((validNextExpected + "\r\n").toByteArray())
+            write(invalidExpected)
+            write("\r\n".toByteArray())
+            write(tailExpected.toByteArray())
+        }.toByteArray()
+        val output = ByteArrayOutputStream()
+        val redactor = DiagnosticRecordRedactor(output)
+        var offset = 0
+        while (offset < input.size) {
+            val count = minOf(7, input.size - offset)
+            redactor.write(input, offset, count)
+            offset += count
+        }
+        redactor.finish()
+        assertArrayEquals(expected, output.toByteArray())
+        val canceled = DiagnosticRecordRedactor(ByteArrayOutputStream()) { throw IOException("fixture cancellation") }
+        val failure = runCatching { canceled.write("safe\n".toByteArray(), 0, 5) }.exceptionOrNull()
+        assertTrue(failure is IOException && failure.message == "fixture cancellation")
+    }
+
+    @Test
+    fun `record framing keeps complete large records across the read boundary`() {
+        val prefix = "{\"message\":\""
+        val pad = "p".repeat(65_535 - prefix.toByteArray().size)
+        val tail = "z".repeat(1_100_000)
+        val big = prefix + pad + "λ https://example.test/private?token=SYNTHETIC_SECRET " + tail + "\"}"
+        val bigExpected = prefix + pad + "λ [redacted] " + tail + "\"}"
+        val finalJSON = """{"event":"test.final","message":"final https://example.test/private?token=SYNTHETIC_SECRET"}"""
+        val finalExpected = """{"event":"test.final","message":"final [redacted]"}"""
+        val input = (big + "\n" + finalJSON).toByteArray()
+        val expected = (bigExpected + "\n" + finalExpected).toByteArray()
+        val output = ByteArrayOutputStream()
+        val redactor = DiagnosticRecordRedactor(output)
+        var offset = 0
+        while (offset < input.size) {
+            val count = minOf(65_536, input.size - offset)
+            redactor.write(input, offset, count)
+            offset += count
+        }
+        redactor.finish()
+        assertArrayEquals(expected, output.toByteArray())
+        assertTrue(output.size() > 1_100_000)
+    }
+
+    private fun redactRecord(bytes: ByteArray): ByteArray {
+        val output = ByteArrayOutputStream()
+        DiagnosticExportRedaction.writeRecord(bytes, 0, bytes.size, output)
+        return output.toByteArray()
     }
 
     @Test

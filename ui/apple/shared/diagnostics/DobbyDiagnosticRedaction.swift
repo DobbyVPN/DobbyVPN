@@ -6,7 +6,8 @@ import Foundation
 /// resolves a host.
 public enum DobbyDiagnosticRedaction {
     private static let redacted = "[redacted]"
-    private static let url = expression(#"[A-Za-z][A-Za-z0-9+.\-]*://(?:\\[^\r\n]|[^\s"\\])+"#)
+    private static let url = expression(#"[A-Za-z][A-Za-z0-9+.\-]*:(?:\\?/){2}(?:\\[^\r\n]|[^\s"\\])+"#)
+    private static let envelopeKeys: Set<String> = ["schema", "event", "category", "build"]
     private static let bracketIPv6 = expression(#"\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?\]"#)
     private static let ipv6Token = expression(#"[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?"#)
     private static let macAddress = expression(#"\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b"#)
@@ -38,6 +39,509 @@ public enum DobbyDiagnosticRedaction {
                   typeConvention.firstMatch(in: label, range: fullRange) == nil else { return nil }
             return redacted
         }
+    }
+
+    /// Redacts one historical diagnostic record without rewriting its source.
+    /// Valid UTF-8 JSON preserves untouched tokens and duplicate properties;
+    /// malformed JSON and raw stderr use the shared text redactor.
+    public static func redactRecord(_ data: Data) -> Data {
+        if data.isEmpty { return data }
+        let valid = data.withUnsafeBytes { raw -> Bool in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            return isValidUTF8(bytes)
+        }
+        guard valid else { return redactRaw(data, encoding: .isoLatin1) }
+        let edits = data.withUnsafeBytes { raw -> [JSONEdit]? in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            var scanner = JSONRecordScanner(bytes: bytes)
+            return scanner.scan()
+        }
+        if let edits {
+            if edits.isEmpty { return data }
+            var output = Data()
+            output.reserveCapacity(data.count)
+            data.withUnsafeBytes { raw in
+                let bytes = raw.bindMemory(to: UInt8.self)
+                var cursor = 0
+                for edit in edits {
+                    if edit.start > cursor { output.append(contentsOf: bytes[cursor..<edit.start]) }
+                    output.append(edit.replacement)
+                    cursor = edit.end
+                }
+                if cursor < bytes.count { output.append(contentsOf: bytes[cursor..<bytes.count]) }
+            }
+            return output
+        }
+        return redactRaw(data, encoding: .utf8)
+    }
+
+    private static func redactRaw(_ data: Data, encoding: String.Encoding) -> Data {
+        guard let text = String(data: data, encoding: encoding) else { return data }
+        let redacted = redact(text)
+        if redacted == text { return data }
+        if encoding == .isoLatin1 {
+            return redacted.data(using: .isoLatin1) ?? data
+        }
+        return Data(redacted.utf8)
+    }
+
+    private static func isValidUTF8(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+        let end = bytes.count
+        var index = 0
+        func continuation(_ at: Int) -> Bool {
+            at < end && bytes[at] >= 0x80 && bytes[at] <= 0xBF
+        }
+        while index < end {
+            let first = bytes[index]
+            if first <= 0x7F {
+                index += 1
+            } else if first >= 0xC2 && first <= 0xDF {
+                guard continuation(index + 1) else { return false }
+                index += 2
+            } else if first == 0xE0 {
+                guard index + 2 < end, bytes[index + 1] >= 0xA0, bytes[index + 1] <= 0xBF,
+                      continuation(index + 2) else { return false }
+                index += 3
+            } else if (first >= 0xE1 && first <= 0xEC) || (first >= 0xEE && first <= 0xEF) {
+                guard continuation(index + 1), continuation(index + 2) else { return false }
+                index += 3
+            } else if first == 0xED {
+                guard index + 2 < end, bytes[index + 1] >= 0x80, bytes[index + 1] <= 0x9F,
+                      continuation(index + 2) else { return false }
+                index += 3
+            } else if first == 0xF0 {
+                guard index + 3 < end, bytes[index + 1] >= 0x90, bytes[index + 1] <= 0xBF,
+                      continuation(index + 2), continuation(index + 3) else { return false }
+                index += 4
+            } else if first >= 0xF1 && first <= 0xF3 {
+                guard continuation(index + 1), continuation(index + 2), continuation(index + 3) else { return false }
+                index += 4
+            } else if first == 0xF4 {
+                guard index + 3 < end, bytes[index + 1] >= 0x80, bytes[index + 1] <= 0x8F,
+                      continuation(index + 2), continuation(index + 3) else { return false }
+                index += 4
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private struct JSONEdit {
+        let start: Int
+        let end: Int
+        let replacement: Data
+    }
+
+    private enum JSONRecordError: Error {
+        case invalid
+    }
+
+    private enum JSONPhase {
+        case objectKeyOrEnd
+        case objectKey
+        case objectColon
+        case objectValue
+        case objectCommaOrEnd
+        case arrayValueOrEnd
+        case arrayValue
+        case arrayCommaOrEnd
+    }
+
+    private struct JSONFrame {
+        var phase: JSONPhase
+        let suppress: Bool
+        let root: Bool
+        var key: String?
+    }
+
+    private struct JSONRecordScanner {
+        let bytes: UnsafeBufferPointer<UInt8>
+        let end: Int
+        var index = 0
+        var stack: [JSONFrame] = []
+        var edits: [JSONEdit] = []
+        var stringTokenStart = 0
+        var stringContentStart = 0
+        var stringContentEnd = 0
+
+        init(bytes: UnsafeBufferPointer<UInt8>) {
+            self.bytes = bytes
+            self.end = bytes.count
+        }
+
+        mutating func scan() -> [JSONEdit]? {
+            do {
+                try scanRecord()
+                return edits
+            } catch {
+                return nil
+            }
+        }
+
+        private mutating func scanRecord() throws {
+            skipWhitespace()
+            guard index < end else { throw JSONRecordError.invalid }
+            try parseValue(suppress: false, root: true)
+            while !stack.isEmpty { try step() }
+            skipWhitespace()
+            guard index == end else { throw JSONRecordError.invalid }
+        }
+
+        private mutating func step() throws {
+            let last = stack.count - 1
+            switch stack[last].phase {
+            case .objectKeyOrEnd:
+                skipWhitespace()
+                if peek() == 0x7D {
+                    index += 1
+                    stack.removeLast()
+                    return
+                }
+                let key = try parseKey()
+                stack[last].key = key
+                stack[last].phase = .objectColon
+            case .objectKey:
+                stack[last].key = try parseKey()
+                stack[last].phase = .objectColon
+            case .objectColon:
+                skipWhitespace()
+                guard peek() == 0x3A else { throw JSONRecordError.invalid }
+                index += 1
+                stack[last].phase = .objectValue
+            case .objectValue:
+                let key = stack[last].key
+                let suppress = stack[last].suppress ||
+                    (stack[last].root && (key.map { DobbyDiagnosticRedaction.envelopeKeys.contains($0) } ?? false))
+                stack[last].phase = .objectCommaOrEnd
+                stack[last].key = nil
+                try parseValue(suppress: suppress, root: false)
+            case .objectCommaOrEnd:
+                skipWhitespace()
+                switch peek() {
+                case 0x2C:
+                    index += 1
+                    stack[last].phase = .objectKey
+                case 0x7D:
+                    index += 1
+                    stack.removeLast()
+                default:
+                    throw JSONRecordError.invalid
+                }
+            case .arrayValueOrEnd:
+                skipWhitespace()
+                if peek() == 0x5D {
+                    index += 1
+                    stack.removeLast()
+                    return
+                }
+                let suppress = stack[last].suppress
+                stack[last].phase = .arrayCommaOrEnd
+                try parseValue(suppress: suppress, root: false)
+            case .arrayValue:
+                let suppress = stack[last].suppress
+                stack[last].phase = .arrayCommaOrEnd
+                try parseValue(suppress: suppress, root: false)
+            case .arrayCommaOrEnd:
+                skipWhitespace()
+                switch peek() {
+                case 0x2C:
+                    index += 1
+                    stack[last].phase = .arrayValue
+                case 0x5D:
+                    index += 1
+                    stack.removeLast()
+                default:
+                    throw JSONRecordError.invalid
+                }
+            }
+        }
+
+        private mutating func parseValue(suppress: Bool, root: Bool) throws {
+            skipWhitespace()
+            guard index < end else { throw JSONRecordError.invalid }
+            switch bytes[index] {
+            case 0x7B:
+                index += 1
+                stack.append(JSONFrame(phase: .objectKeyOrEnd, suppress: suppress, root: root, key: nil))
+            case 0x5B:
+                index += 1
+                stack.append(JSONFrame(phase: .arrayValueOrEnd, suppress: suppress, root: false, key: nil))
+            case 0x22:
+                try parseStringValue(suppress: suppress)
+            case 0x74:
+                try expectLiteral("true")
+            case 0x66:
+                try expectLiteral("false")
+            case 0x6E:
+                try expectLiteral("null")
+            case 0x2D, 0x30...0x39:
+                try parseNumber()
+            default:
+                throw JSONRecordError.invalid
+            }
+        }
+
+        private mutating func parseKey() throws -> String {
+            skipWhitespace()
+            guard peek() == 0x22 else { throw JSONRecordError.invalid }
+            try scanString()
+            return try decodeString(stringContentStart, stringContentEnd)
+        }
+
+        private mutating func parseStringValue(suppress: Bool) throws {
+            try scanString()
+            let tokenStart = stringTokenStart
+            let contentStart = stringContentStart
+            let contentEnd = stringContentEnd
+            let tokenEnd = index
+            if suppress { return }
+            let decoded = try decodeString(contentStart, contentEnd)
+            let redacted = DobbyDiagnosticRedaction.redact(decoded)
+            guard redacted != decoded else { return }
+            edits.append(JSONEdit(start: tokenStart, end: tokenEnd,
+                                  replacement: DobbyDiagnosticRedaction.jsonEncodedString(redacted)))
+        }
+
+        private mutating func scanString() throws {
+            guard peek() == 0x22 else { throw JSONRecordError.invalid }
+            stringTokenStart = index
+            index += 1
+            stringContentStart = index
+            while index < end {
+                let value = bytes[index]
+                if value == 0x22 {
+                    stringContentEnd = index
+                    index += 1
+                    return
+                }
+                if value == 0x5C {
+                    index += 1
+                    guard index < end else { throw JSONRecordError.invalid }
+                    switch bytes[index] {
+                    case 0x22, 0x5C, 0x2F, 0x62, 0x66, 0x6E, 0x72, 0x74:
+                        index += 1
+                    case 0x75:
+                        index += 1
+                        let unit = try readHex4()
+                        if unit >= 0xD800 && unit <= 0xDBFF {
+                            guard index + 1 < end, bytes[index] == 0x5C, bytes[index + 1] == 0x75 else {
+                                throw JSONRecordError.invalid
+                            }
+                            index += 2
+                            let low = try readHex4()
+                            guard low >= 0xDC00 && low <= 0xDFFF else { throw JSONRecordError.invalid }
+                        } else if unit >= 0xDC00 && unit <= 0xDFFF {
+                            throw JSONRecordError.invalid
+                        }
+                    default:
+                        throw JSONRecordError.invalid
+                    }
+                } else if value < 0x20 {
+                    throw JSONRecordError.invalid
+                } else {
+                    index += 1
+                }
+            }
+            throw JSONRecordError.invalid
+        }
+
+        private mutating func readHex4() throws -> UInt32 {
+            guard index + 4 <= end else { throw JSONRecordError.invalid }
+            var value: UInt32 = 0
+            for _ in 0..<4 {
+                let byte = bytes[index]
+                let digit: UInt32
+                if byte >= 0x30 && byte <= 0x39 {
+                    digit = UInt32(byte - 0x30)
+                } else if byte >= 0x61 && byte <= 0x66 {
+                    digit = UInt32(byte - 0x61 + 10)
+                } else if byte >= 0x41 && byte <= 0x46 {
+                    digit = UInt32(byte - 0x41 + 10)
+                } else {
+                    throw JSONRecordError.invalid
+                }
+                value = (value << 4) | digit
+                index += 1
+            }
+            return value
+        }
+
+        private func decodeString(_ start: Int, _ end: Int) throws -> String {
+            let raw = String(decoding: bytes[start..<end], as: UTF8.self)
+            var output = String()
+            output.reserveCapacity(raw.utf8.count)
+            let scalars = raw.unicodeScalars
+            var cursor = scalars.startIndex
+            while cursor < scalars.endIndex {
+                let scalar = scalars[cursor]
+                scalars.formIndex(after: &cursor)
+                if scalar != "\\" {
+                    output.unicodeScalars.append(scalar)
+                    continue
+                }
+                guard cursor < scalars.endIndex else { throw JSONRecordError.invalid }
+                let escape = scalars[cursor]
+                scalars.formIndex(after: &cursor)
+                switch escape {
+                case "\"":
+                    output.append("\"")
+                case "\\":
+                    output.append("\\")
+                case "/":
+                    output.append("/")
+                case "b":
+                    output.append("\u{08}")
+                case "f":
+                    output.append("\u{0C}")
+                case "n":
+                    output.append("\n")
+                case "r":
+                    output.append("\r")
+                case "t":
+                    output.append("\t")
+                case "u":
+                    let unit = try readHexFromScalars(scalars, &cursor)
+                    if unit >= 0xD800 && unit <= 0xDBFF {
+                        guard cursor < scalars.endIndex, scalars[cursor] == "\\" else {
+                            throw JSONRecordError.invalid
+                        }
+                        scalars.formIndex(after: &cursor)
+                        guard cursor < scalars.endIndex, scalars[cursor] == "u" else {
+                            throw JSONRecordError.invalid
+                        }
+                        scalars.formIndex(after: &cursor)
+                        let low = try readHexFromScalars(scalars, &cursor)
+                        guard low >= 0xDC00 && low <= 0xDFFF else { throw JSONRecordError.invalid }
+                        let combined = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00)
+                        guard let decoded = UnicodeScalar(combined) else { throw JSONRecordError.invalid }
+                        output.unicodeScalars.append(decoded)
+                    } else if unit >= 0xDC00 && unit <= 0xDFFF {
+                        throw JSONRecordError.invalid
+                    } else {
+                        guard let decoded = UnicodeScalar(unit) else { throw JSONRecordError.invalid }
+                        output.unicodeScalars.append(decoded)
+                    }
+                default:
+                    throw JSONRecordError.invalid
+                }
+            }
+            return output
+        }
+
+        private func readHexFromScalars(
+            _ scalars: String.UnicodeScalarView,
+            _ cursor: inout String.UnicodeScalarView.Index
+        ) throws -> UInt32 {
+            var value: UInt32 = 0
+            for _ in 0..<4 {
+                guard cursor < scalars.endIndex else { throw JSONRecordError.invalid }
+                let scalar = scalars[cursor]
+                scalars.formIndex(after: &cursor)
+                let digit: UInt32
+                switch scalar.value {
+                case 48...57:
+                    digit = scalar.value - 48
+                case 65...70:
+                    digit = scalar.value - 65 + 10
+                case 97...102:
+                    digit = scalar.value - 97 + 10
+                default:
+                    throw JSONRecordError.invalid
+                }
+                value = (value << 4) | digit
+            }
+            return value
+        }
+
+        private mutating func parseNumber() throws {
+            if peek() == 0x2D { index += 1 }
+            guard index < end else { throw JSONRecordError.invalid }
+            let first = bytes[index]
+            if first == 0x30 {
+                index += 1
+                if index < end && bytes[index] >= 0x30 && bytes[index] <= 0x39 {
+                    throw JSONRecordError.invalid
+                }
+            } else if first >= 0x31 && first <= 0x39 {
+                index += 1
+                while index < end && bytes[index] >= 0x30 && bytes[index] <= 0x39 { index += 1 }
+            } else {
+                throw JSONRecordError.invalid
+            }
+            if index < end && bytes[index] == 0x2E {
+                index += 1
+                guard index < end, bytes[index] >= 0x30, bytes[index] <= 0x39 else {
+                    throw JSONRecordError.invalid
+                }
+                while index < end && bytes[index] >= 0x30 && bytes[index] <= 0x39 { index += 1 }
+            }
+            if index < end && (bytes[index] == 0x65 || bytes[index] == 0x45) {
+                index += 1
+                if index < end && (bytes[index] == 0x2B || bytes[index] == 0x2D) { index += 1 }
+                guard index < end, bytes[index] >= 0x30, bytes[index] <= 0x39 else {
+                    throw JSONRecordError.invalid
+                }
+                while index < end && bytes[index] >= 0x30 && bytes[index] <= 0x39 { index += 1 }
+            }
+        }
+
+        private mutating func expectLiteral(_ literal: String) throws {
+            let expected = Array(literal.utf8)
+            guard index + expected.count <= end else { throw JSONRecordError.invalid }
+            for byte in expected {
+                guard bytes[index] == byte else { throw JSONRecordError.invalid }
+                index += 1
+            }
+        }
+
+        private mutating func skipWhitespace() {
+            while index < end {
+                switch bytes[index] {
+                case 0x20, 0x09, 0x0A, 0x0D:
+                    index += 1
+                default:
+                    return
+                }
+            }
+        }
+
+        private func peek() -> UInt8? {
+            index < end ? bytes[index] : nil
+        }
+    }
+
+    private static func jsonEncodedString(_ text: String) -> Data {
+        var output = Data()
+        output.reserveCapacity(text.utf8.count + 2)
+        output.append(0x22)
+        let hex = Array("0123456789abcdef".utf8)
+        for scalar in text.unicodeScalars {
+            switch scalar.value {
+            case 0x22:
+                output.append(contentsOf: [0x5C, 0x22])
+            case 0x5C:
+                output.append(contentsOf: [0x5C, 0x5C])
+            case 0x08:
+                output.append(contentsOf: [0x5C, 0x62])
+            case 0x0C:
+                output.append(contentsOf: [0x5C, 0x66])
+            case 0x0A:
+                output.append(contentsOf: [0x5C, 0x6E])
+            case 0x0D:
+                output.append(contentsOf: [0x5C, 0x72])
+            case 0x09:
+                output.append(contentsOf: [0x5C, 0x74])
+            case 0..<0x20:
+                let value = scalar.value
+                output.append(contentsOf: [0x5C, 0x75, 0x30, 0x30,
+                                           hex[Int((value >> 4) & 0xF)], hex[Int(value & 0xF)]])
+            default:
+                output.append(contentsOf: String(scalar).utf8)
+            }
+        }
+        output.append(0x22)
+        return output
     }
 
     private static func expression(_ pattern: String) -> NSRegularExpression {
