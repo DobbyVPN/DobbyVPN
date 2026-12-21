@@ -99,7 +99,11 @@ var (
 	connectionSourceStore = controlplane.ConnectionSourceStore
 )
 
-func removeDesktopInstallationState(ctx context.Context, installationStore func() (sessionapi.SourceStore, error)) error {
+func releaseDesktopInstallationProtection(
+	ctx context.Context,
+	installationStore func() (sessionapi.SourceStore, error),
+	clearState func(sessionapi.FileSourceStore, context.Context) error,
+) error {
 	var policyErr error
 	if desktopProtection != nil {
 		policyErr = desktopProtection.SetEnabled(ctx, false)
@@ -112,7 +116,7 @@ func removeDesktopInstallationState(ctx context.Context, installationStore func(
 	if !ok {
 		return errors.Join(policyErr, errors.New("installed configuration storage unavailable"))
 	}
-	return errors.Join(policyErr, file.RemoveInstallation(ctx))
+	return errors.Join(policyErr, clearState(file, ctx))
 }
 
 func prepareServiceProtection() error {
