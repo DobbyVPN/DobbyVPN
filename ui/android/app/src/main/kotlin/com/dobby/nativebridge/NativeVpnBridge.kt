@@ -80,12 +80,23 @@ object NativeVpnBridge {
         @Synchronized
         internal fun holdStart(): Boolean {
             if (canceled) return false
-            if (!tracksStart || start != null) return true
+            if (!tracksStart) return true
+            if (start?.first?.let(::isCurrentStartOwner) == true) return true
+
+            // An eager reservation can outlive its service while consent or
+            // readiness is queued. Only the original owner may release it.
+            releaseStart()
             val owner = service ?: return false
+            if (canceled) return false
             val token = owner.prepareStart() ?: return false
             start = owner to token
-            return true
+            if (isCurrentStartOwner(owner)) return true
+            releaseStart()
+            return false
         }
+
+        private fun isCurrentStartOwner(owner: DobbyVpnService): Boolean =
+            owner.isReadyForTunnel() && service === owner && !canceled
 
         @Synchronized
         internal fun releaseStart() {
