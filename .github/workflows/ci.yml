@@ -34,8 +34,6 @@ jobs:
     outputs:
       scope: ${{ steps.classify.outputs.scope || 'full' }}
       reason: ${{ steps.classify.outputs.reason || 'classification-unavailable' }}
-      # Whether Windows application compilation is selected; uncertainty selects it too.
-      windows_ui: ${{ steps.classify.outputs.windows_ui || 'true' }}
     steps:
       - name: Check out trusted CI helpers
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -63,13 +61,13 @@ jobs:
           trusted = Path(os.environ['TRUSTED_CI']) / '.github/scripts'
           candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
           approved = {
-              'ci_scope.py': 'b6014e405dce4d78df37c935ff0dd4c8af71d5b83e761e2f0a14390d790baa3b',
+              'ci_scope.py': 'f4654303e468ad06f1a57fd4d769866eed49c96f42f65d63e5e8d7b34fe80808',
               'run_private_torturer.py': 'c03a92160afb29e461656e27a74dfd5322b2bfce1614ed04e265856483d82851',
           }
           for name, digest in approved.items():
               target = trusted / name
               # Main always wins when it contains the compatible helper.
-              marker = 'TORTURER_CORE_SCOPE_VERSION = 3' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 3'
+              marker = 'TORTURER_CORE_SCOPE_VERSION = 5' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 3'
               compatible = target.is_file() and marker in target.read_text()
               if compatible:
                   continue
@@ -93,13 +91,12 @@ jobs:
           python3 -I - <<'PYTHON' >> "$GITHUB_OUTPUT"
           import os, sys
           sys.path.insert(0, os.path.join(os.environ['RUNNER_TEMP'], 'trusted-ci/.github/scripts'))
-          from ci_scope import select_pull_request_selection
-          scope, reason, windows_ui = 'full', 'non-pull-request-event', True
+          from ci_scope import select_pull_request_scope
+          scope, reason = 'full', 'non-pull-request-event'
           if os.environ['EVENT_NAME'] == 'pull_request':
-              scope, reason, windows_ui = select_pull_request_selection(os.environ['REPOSITORY'], int(os.environ['PR_NUMBER']), os.environ['GITHUB_TOKEN'], expected_head_sha=os.environ['HEAD_SHA'], expected_base_sha=os.environ['BASE_SHA'], expected_changed_files=int(os.environ['CHANGED_FILES']))
+              scope, reason = select_pull_request_scope(os.environ['REPOSITORY'], int(os.environ['PR_NUMBER']), os.environ['GITHUB_TOKEN'], expected_head_sha=os.environ['HEAD_SHA'], expected_base_sha=os.environ['BASE_SHA'], expected_changed_files=int(os.environ['CHANGED_FILES']))
           print('scope=' + scope)
           print('reason=' + reason)
-          print('windows_ui=' + str(windows_ui).lower())
           PYTHON
 
   go_build:
@@ -275,6 +272,22 @@ jobs:
     if: ${{ !cancelled() }}
     name: Early dependency vulnerabilities
     uses: ./.github/workflows/dependency_scan.yml
+
+  version_metadata:
+    name: Version metadata consistency
+    needs: ci_scope
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Check VERSION and Android version properties
+        run: |
+          python3 .github/scripts/release/version_metadata.py \
+            --version-file VERSION --check-android-gradle ui/android/gradle.properties
 
   security:
     name: Git history secret scan
@@ -503,6 +516,7 @@ jobs:
     needs:
       - ci_scope
       - dependency_scan
+      - version_metadata
       - go_build
       - windows_ui_build
       - android_lint
@@ -518,6 +532,7 @@ jobs:
           CI_SCOPE: ${{ needs.ci_scope.outputs.scope || 'full' }}
           CI_SCOPE_REASON: ${{ needs.ci_scope.outputs.reason || 'classification-unavailable' }}
           DEPENDENCY_SCAN_RESULT: ${{ needs.dependency_scan.result }}
+          VERSION_METADATA_RESULT: ${{ needs.version_metadata.result }}
           CI_SCOPE_RESULT: ${{ needs.ci_scope.result }}
           GO_BUILD_RESULT: ${{ needs.go_build.result }}
           WINDOWS_UI_BUILD_RESULT: ${{ needs.windows_ui_build.result }}
@@ -540,6 +555,7 @@ jobs:
           }
           require_common() {
             require_result 'Early dependency vulnerabilities' success "$DEPENDENCY_SCAN_RESULT"
+            require_result 'Version metadata consistency' success "$VERSION_METADATA_RESULT"
             require_result 'Git history secret scan' success "$SECURITY_RESULT"
             require_result 'GitHub workflow validation' success "$ACTIONLINT_RESULT"
           }
@@ -562,11 +578,11 @@ jobs:
               echo "Full CI passed; every qualification job succeeded."
               ;;
             light)
-              test "$CI_SCOPE_REASON" = markdown-only
+              case "$CI_SCOPE_REASON" in markdown-only|version-bump-only) ;; *) exit 1 ;; esac
               require_common
               require_result 'Windows application build' skipped "$WINDOWS_UI_BUILD_RESULT"
               require_unselected_platform_jobs
-              echo "Reduced CI passed: documentation security and workflow validation; app compilation was not selected."
+              echo "Light CI passed: version metadata, security, dependencies and workflow validation."
               ;;
             *)
               echo "Unsupported CI scope: $CI_SCOPE" >&2

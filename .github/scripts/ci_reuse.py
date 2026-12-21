@@ -16,6 +16,7 @@ CI_WORKFLOW_PATH = ".github/workflows/ci.yml"
 # Keep this set in sync with the jobs required by complete_ci in ci.yml.
 REQUIRED_CI_JOB_NAMES = (
     "Select CI scope",
+    "Version metadata consistency",
     "Go source build (Linux x86_64)",
     "Go source build (Linux ARM64)",
     "Go source build (Windows)",
