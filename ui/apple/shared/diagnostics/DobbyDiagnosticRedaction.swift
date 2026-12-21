@@ -155,6 +155,86 @@ public enum DobbyDiagnosticRedaction {
         return redactRaw(data, encoding: .utf8)
     }
 
+    private static func expression(_ pattern: String) -> NSRegularExpression {
+        do {
+            return try NSRegularExpression(pattern: pattern)
+        } catch {
+            preconditionFailure("Invalid diagnostic redaction pattern")
+        }
+    }
+
+    private static func replacing(
+        _ pattern: NSRegularExpression, in text: String,
+        replacement: @escaping (Substring, NSRange) -> String?
+    ) -> String {
+        var output: String?
+        var last = text.startIndex
+        pattern.enumerateMatches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)) { match, _, _ in
+            guard let match, let range = Range(match.range, in: text),
+                  let value = replacement(text[range], match.range) else { return }
+            if output == nil {
+                output = String()
+                output?.reserveCapacity(text.utf8.count)
+            }
+            output?.append(contentsOf: text[last..<range.lowerBound])
+            output?.append(value)
+            last = range.upperBound
+        }
+        output?.append(contentsOf: text[last...])
+        return output ?? text
+    }
+
+    private static func isAddressByte(_ value: UInt16) -> Bool {
+        (48...57).contains(value) || (65...90).contains(value) || (97...122).contains(value)
+            || value == 58 || value == 46 || value == 95 || value == 45
+    }
+
+    private static func isIPv6Address(_ token: Substring) -> Bool {
+        let address: Substring
+        if let zoneStart = token.firstIndex(of: "%") {
+            let zone = token[token.index(after: zoneStart)...]
+            guard !zone.isEmpty, zone.utf16.allSatisfy({ isAddressByte($0) && $0 != 58 }) else { return false }
+            address = token[..<zoneStart]
+        } else {
+            address = token
+        }
+        guard address.contains(":") else { return false }
+        let compression = address.range(of: "::")
+        let compressed = compression != nil
+        if let compression, address[compression.upperBound...].range(of: "::") != nil { return false }
+        let groups = address.split(separator: ":", omittingEmptySubsequences: false)
+        var total = 0
+        var empties = 0
+        for (index, group) in groups.enumerated() {
+            if group.isEmpty {
+                empties += 1
+            } else if group.contains(".") {
+                guard index == groups.count - 1, isIPv4Tail(group) else { return false }
+                total += 2
+            } else {
+                guard group.utf16.count <= 4, group.utf16.allSatisfy({
+                    (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
+                }) else { return false }
+                total += 1
+            }
+        }
+        if !compressed { return total == 8 && empties == 0 }
+        let expectedEmpties = address.hasPrefix("::") || address.hasSuffix("::") ? 2 : 1
+        return empties == expectedEmpties && total < 8
+    }
+
+    private static func isIPv4Tail(_ group: Substring) -> Bool {
+        let octets = group.split(separator: ".", omittingEmptySubsequences: false)
+        guard octets.count == 4 else { return false }
+        return octets.allSatisfy { octet in
+            !octet.isEmpty && octet.utf16.count <= 3 && octet.utf16.allSatisfy({ (48...57).contains($0) })
+                && (octet.count == 1 || octet.first != "0") && (Int(octet) ?? 256) <= 255
+        }
+    }
+}
+
+extension DobbyDiagnosticRedaction {
+
     private static func redactRaw(_ data: Data, encoding: String.Encoding) -> Data {
         guard let text = String(data: data, encoding: encoding) else { return data }
         let redacted = redactRecordText(text)
@@ -664,82 +744,5 @@ public enum DobbyDiagnosticRedaction {
         }
         output.append(0x22)
         return output
-    }
-
-    private static func expression(_ pattern: String) -> NSRegularExpression {
-        do {
-            return try NSRegularExpression(pattern: pattern)
-        } catch {
-            preconditionFailure("Invalid diagnostic redaction pattern")
-        }
-    }
-
-    private static func replacing(
-        _ pattern: NSRegularExpression, in text: String,
-        replacement: @escaping (Substring, NSRange) -> String?
-    ) -> String {
-        var output: String?
-        var last = text.startIndex
-        pattern.enumerateMatches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)) { match, _, _ in
-            guard let match, let range = Range(match.range, in: text),
-                  let value = replacement(text[range], match.range) else { return }
-            if output == nil {
-                output = String()
-                output?.reserveCapacity(text.utf8.count)
-            }
-            output?.append(contentsOf: text[last..<range.lowerBound])
-            output?.append(value)
-            last = range.upperBound
-        }
-        output?.append(contentsOf: text[last...])
-        return output ?? text
-    }
-
-    private static func isAddressByte(_ value: UInt16) -> Bool {
-        (48...57).contains(value) || (65...90).contains(value) || (97...122).contains(value)
-            || value == 58 || value == 46 || value == 95 || value == 45
-    }
-
-    private static func isIPv6Address(_ token: Substring) -> Bool {
-        let address: Substring
-        if let zoneStart = token.firstIndex(of: "%") {
-            let zone = token[token.index(after: zoneStart)...]
-            guard !zone.isEmpty, zone.utf16.allSatisfy({ isAddressByte($0) && $0 != 58 }) else { return false }
-            address = token[..<zoneStart]
-        } else {
-            address = token
-        }
-        guard address.contains(":") else { return false }
-        let compression = address.range(of: "::")
-        let compressed = compression != nil
-        if let compression, address[compression.upperBound...].range(of: "::") != nil { return false }
-        let groups = address.split(separator: ":", omittingEmptySubsequences: false)
-        var total = 0
-        var empties = 0
-        for (index, group) in groups.enumerated() {
-            if group.isEmpty {
-                empties += 1
-            } else if group.contains(".") {
-                guard index == groups.count - 1, isIPv4Tail(group) else { return false }
-                total += 2
-            } else {
-                guard group.utf16.count <= 4, group.utf16.allSatisfy({
-                    (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
-                }) else { return false }
-                total += 1
-            }
-        }
-        if !compressed { return total == 8 && empties == 0 }
-        let expectedEmpties = address.hasPrefix("::") || address.hasSuffix("::") ? 2 : 1
-        return empties == expectedEmpties && total < 8
-    }
-
-    private static func isIPv4Tail(_ group: Substring) -> Bool {
-        let octets = group.split(separator: ".", omittingEmptySubsequences: false)
-        guard octets.count == 4 else { return false }
-        return octets.allSatisfy { octet in
-            !octet.isEmpty && octet.utf16.count <= 3 && octet.utf16.allSatisfy({ (48...57).contains($0) })
-                && (octet.count == 1 || octet.first != "0") && (Int(octet) ?? 256) <= 255
-        }
     }
 }

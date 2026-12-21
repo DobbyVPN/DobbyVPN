@@ -17,9 +17,8 @@ import java.util.IdentityHashMap
 object DiagnosticRedaction {
     const val REDACTED = "[redacted]"
 
-    private val urlPattern = Regex("""[A-Za-z][A-Za-z0-9+.\-]*:(?:\\?/){2}(?:\\[^\r\n]|[^\s"\\])+""")
+    private val urlPattern = Regex("""[A-Za-z][A-Za-z0-9+.\-]*:(?:\\?/){2}(?:\\[^\r\n]|[^\s"\\])++""")
     private val bracketIPv6 = Regex("""\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?\]""")
-    private val ipv6Token = Regex("""[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?""")
     private val macAddress = Regex("""\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b""")
     private val dottedIpv4 = Regex("""\b\d{1,3}(?:\.\d{1,3}){3}\b""")
 
@@ -136,28 +135,50 @@ object DiagnosticRedaction {
     }
 
     private fun replaceAddressTokens(text: String): String {
+        var output: StringBuilder? = null
         var last = 0
-        var changed = false
-        val output = StringBuilder(text.length)
-        for (match in ipv6Token.findAll(text)) {
-            val start = match.range.first
-            val end = match.range.last + 1
-            if (start > 0 && isAddressByte(text[start - 1]) || end < text.length && isAddressByte(text[end])) continue
-            val token = match.value
+        var index = 0
+        while (index < text.length) {
+            if (!isIpv6CandidateChar(text[index])) {
+                index++
+                continue
+            }
+            val start = index
+            var colons = 0
+            while (index < text.length && isIpv6CandidateChar(text[index])) {
+                if (text[index] == ':') colons++
+                index++
+            }
+            if (colons < 2) continue
+            var end = index
+            if (end < text.length && text[end] == '%') {
+                var zoneEnd = end + 1
+                while (zoneEnd < text.length && isAddressByte(text[zoneEnd]) && text[zoneEnd] != ':') zoneEnd++
+                if (zoneEnd > end + 1) {
+                    end = zoneEnd
+                    index = zoneEnd
+                }
+            }
+            if (start > 0 && isAddressByte(text[start - 1]) ||
+                end < text.length && isAddressByte(text[end])) continue
+            val token = text.substring(start, end)
             val address = token.trimEnd('.')
             if (!isIpv6Address(address)) continue
-            output.append(text, last, start)
+            val builder = output ?: StringBuilder(text.length).also { output = it }
+            builder.append(text, last, start)
                 .append(REDACTED)
                 .append(token, address.length, token.length)
             last = end
-            changed = true
         }
-        return if (!changed) text else output.append(text, last, text.length).toString()
+        return output?.append(text, last, text.length)?.toString() ?: text
     }
 
     private fun isAddressByte(value: Char): Boolean =
         value in '0'..'9' || value in 'a'..'z' || value in 'A'..'Z' ||
             value == ':' || value == '.' || value == '_' || value == '-'
+
+    private fun isIpv6CandidateChar(value: Char): Boolean =
+        value.isHexDigit() || value == ':' || value == '.'
 
     // A syntactic IPv6 check keeps the logger independent of name resolution;
     // InetAddress would block on a network lookup for invalid tokens.

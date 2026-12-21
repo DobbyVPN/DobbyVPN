@@ -51,6 +51,12 @@ class DiagnosticRedactionTest {
             "config.json" to "[redacted]",
             "phase=connect generation=2 session=abc123" to "phase=connect generation=2 session=abc123",
             "mapped ::ffff:192.168.0.1" to "mapped [redacted]",
+            "fe80::1%wlan0." to "[redacted].",
+            "::ffff:192.168.0.1" to "[redacted]",
+            "prefixfe80::1" to "prefixfe80::1",
+            "fe80::1suffix" to "fe80::1suffix",
+            "fe80::1%" to "[redacted]%",
+            "a%fe80::1" to "a%[redacted]",
             """{"message":"https://example.test/sub?id=1\u0026token=SYNTHETIC_SECRET""" to
                 """{"message":"[redacted]""",
             """{"message":"https:\/\/example.test\/sub?token=SYNTHETIC_SECRET""" to
@@ -134,6 +140,42 @@ class DiagnosticRedactionTest {
     fun `long token redaction stays linear beside dotted identifiers`() {
         val input = "go_app_logs.jsonl-0:" + "x".repeat(131_000) + ":END-0"
         assertArrayEquals(input.toByteArray(), redactRecord(input.toByteArray()))
+    }
+
+    @Test
+    fun `long URLs remain stack-safe in direct and record redaction`() {
+        for (length in listOf(2_000, 8_192)) {
+            val url = "https://example.test/" + "z".repeat(length)
+            assertEquals("[redacted]", DiagnosticRedaction.redact(url))
+            val raw = "prefix=$url suffix"
+            assertEquals("prefix=[redacted] suffix", DiagnosticRedaction.redact(raw))
+            assertArrayEquals("prefix=[redacted] suffix".toByteArray(), redactRecord(raw.toByteArray()))
+            val json = """{"event":"test.large","message":"$url","count":1.2300}"""
+            val expected = """{"event":"test.large","message":"[redacted]","count":1.2300}"""
+            assertArrayEquals(expected.toByteArray(), redactRecord(json.toByteArray()))
+        }
+        val escapedSlash = """https:\/\/example.test\/""" + "z".repeat(8_192)
+        assertEquals("[redacted]", DiagnosticRedaction.redact(escapedSlash))
+        assertArrayEquals("[redacted]".toByteArray(), redactRecord(escapedSlash.toByteArray()))
+        val escapedQuote = "https://example.test/" + "z".repeat(2_000) + "\\\"tail"
+        assertEquals("[redacted]", DiagnosticRedaction.redact(escapedQuote))
+        assertArrayEquals("[redacted]".toByteArray(), redactRecord(escapedQuote.toByteArray()))
+    }
+
+    @Test(timeout = 5_000)
+    fun `long hexadecimal runs stay bounded and preserve neighboring addresses`() {
+        val hex = "hex=" + "a".repeat(32_000) + ":END-0"
+        assertEquals(hex, DiagnosticRedaction.redact(hex))
+        assertArrayEquals(hex.toByteArray(), redactRecord(hex.toByteArray()))
+        val json = """{"message":"$hex"}"""
+        assertArrayEquals(json.toByteArray(), redactRecord(json.toByteArray()))
+        val near = "$hex peer=fe80::1."
+        val nearExpected = "$hex peer=[redacted]."
+        assertEquals(nearExpected, DiagnosticRedaction.redact(near))
+        assertArrayEquals(nearExpected.toByteArray(), redactRecord(near.toByteArray()))
+        val nearJson = """{"message":"$near"}"""
+        val nearJsonExpected = """{"message":"$hex peer=[redacted]."}"""
+        assertArrayEquals(nearJsonExpected.toByteArray(), redactRecord(nearJson.toByteArray()))
     }
 
     @Test
