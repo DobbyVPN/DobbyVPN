@@ -3,10 +3,29 @@ from __future__ import annotations
 
 import re
 
-from ci_reuse import merged_pr_head_shas, missing_or_failed_required_jobs
+
+def is_trusted_hosted_run(run, repository, source_sha, workflow, merged_pr_heads=()):
+    """Check hosted-run identity; callers check completion and required jobs."""
+    if not isinstance(run, dict):
+        return False
+    event = run.get('event')
+    exact = (run.get('head_sha') == source_sha and (
+        (event == 'workflow_dispatch' or (event == 'push' and run.get('head_branch') == 'main'))
+        if workflow == 'torturer_core.yml' else
+        (event == 'workflow_dispatch' and run.get('head_branch') == 'main')))
+    pr = event == 'pull_request' and run.get('head_sha') in merged_pr_heads
+    return (bool(exact or pr)
+            and run.get('path', '').split('@')[0] in {
+                f'.github/workflows/{workflow}', f'{repository}/.github/workflows/{workflow}'}
+            and (run.get('repository') or {}).get('full_name') == repository
+            and (run.get('head_repository') or {}).get('full_name') == repository
+            and type(run.get('id')) is int and run['id'] > 0
+            and type(run.get('run_attempt')) is int and run['run_attempt'] >= 1)
 
 
 def require_hosted_suites(repository, source_sha, api):
+    from ci_reuse import merged_pr_head_shas, missing_or_failed_required_jobs
+
     selected = {}
     for workflow in ('torturer_core.yml', 'torturer_cli.yml'):
         eligible = []
@@ -22,23 +41,8 @@ def require_hosted_suites(repository, source_sha, api):
                     if not isinstance(runs, list):
                         raise ValueError(f'{workflow}: workflow list unavailable')
                     for run in runs:
-                        if not isinstance(run, dict):
-                            continue
-                        event = run.get('event')
-                        exact = (run.get('head_sha') == source_sha and (
-                            (event == 'workflow_dispatch' or (event == 'push' and run.get('head_branch') == 'main'))
-                            if workflow == 'torturer_core.yml' else
-                            (event == 'workflow_dispatch' and run.get('head_branch') == 'main')))
-                        pr = event == 'pull_request' and run.get('head_sha') in heads
-                        if (not (exact or pr)
-                                or run.get('path', '').split('@')[0] not in {
-                                    f'.github/workflows/{workflow}', f'{repository}/.github/workflows/{workflow}'}
-                                or (run.get('repository') or {}).get('full_name') != repository
-                                or (run.get('head_repository') or {}).get('full_name') != repository
-                                or type(run.get('id')) is not int or run['id'] <= 0
-                                or type(run.get('run_attempt')) is not int or run['run_attempt'] < 1):
-                            continue
-                        eligible.append(run)
+                        if is_trusted_hosted_run(run, repository, source_sha, workflow, heads):
+                            eligible.append(run)
                     if len(runs) < 100:
                         break
                     page += 1
