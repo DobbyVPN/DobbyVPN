@@ -557,8 +557,8 @@ public enum DobbyDiagnosticRedaction {
         output.reserveCapacity(text.utf8.count + 2)
         output.append(0x22)
         let hex = Array("0123456789abcdef".utf8)
-        for scalar in text.unicodeScalars {
-            switch scalar.value {
+        for byte in text.utf8 {
+            switch byte {
             case 0x22:
                 output.append(contentsOf: [0x5C, 0x22])
             case 0x5C:
@@ -574,11 +574,10 @@ public enum DobbyDiagnosticRedaction {
             case 0x09:
                 output.append(contentsOf: [0x5C, 0x74])
             case 0..<0x20:
-                let value = scalar.value
                 output.append(contentsOf: [0x5C, 0x75, 0x30, 0x30,
-                                           hex[Int((value >> 4) & 0xF)], hex[Int(value & 0xF)]])
+                                           hex[Int((byte >> 4) & 0xF)], hex[Int(byte & 0xF)]])
             default:
-                output.append(contentsOf: String(scalar).utf8)
+                output.append(byte)
             }
         }
         output.append(0x22)
