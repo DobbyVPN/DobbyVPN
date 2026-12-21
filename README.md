@@ -541,8 +541,14 @@ diagnostics.
 
 Pull requests to `main` run CI, Core and live CLI before merge; these workflows
 also support manual dispatch and do not run again on a `main` push. Markdown-only
-PRs run static/security/workflow checks and skip application builds, Core and CLI.
-All other changes select every platform. External fork PRs fail the private gates
+PRs and proven version-only PRs run version metadata, secret, dependency and workflow
+checks and skip application builds, Core and CLI; Critic remains required.
+Version-only means modifications to `VERSION` and/or only the `versionName=` and
+`versionCode=` lines in `ui/android/gradle.properties`, with complete diff evidence.
+Both version files require LF line endings and no other control characters.
+Android properties reject escaped keys and continued assignments so Java Properties
+cannot hide or consume a version assignment.
+Other changes select every platform. External fork PRs fail the private gates
 without accessing private credentials. The CLI gate is **Live CLI behavioral tests**.
 Windows CLI uses two parallel runners, partitioning the complete scenario matrix
 and running the final sustained load once. The daily CLI schedule only reaps leases.
