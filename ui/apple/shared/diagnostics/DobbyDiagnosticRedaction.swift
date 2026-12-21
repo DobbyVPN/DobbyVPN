@@ -110,7 +110,7 @@ public enum DobbyDiagnosticRedaction {
                     let segment = String(String.UnicodeScalarView(scalars[segmentStart..<index]))
                     output.append(needsScan ? redact(segment) : segment)
                 }
-                output.unicodeScalars.append(scalar)
+                output.append(String(scalar))
                 segmentStart = next
                 needsScan = false
             } else if value == 0x3A || value == 0x2E || value == 0x5B {
