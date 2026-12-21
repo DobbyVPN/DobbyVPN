@@ -48,6 +48,7 @@ type linkAddress struct {
 }
 
 func resolveOnLink(ctx context.Context, index int32, host string) (addresses []net.IPAddr, resultErr error) {
+	markResolutionSource(ctx, "native")
 	conn, link, err := openResolvedLink(ctx, index)
 	if err != nil {
 		return nil, err

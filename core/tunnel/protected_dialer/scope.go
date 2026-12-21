@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"sync"
 
+	"core/dnscache"
 	"core/log"
 )
 
@@ -84,6 +85,7 @@ func withSocketScope(ctx, owner context.Context) context.Context {
 	if owner == nil {
 		return ctx
 	}
+	ctx = dnscache.InheritEndpointIdentity(ctx, owner)
 	if scope, ok := owner.Value(scopeKey{}).(*SocketScope); ok {
 		return context.WithValue(ctx, scopeKey{}, scope)
 	}

@@ -96,16 +96,19 @@ func NewMieruDevice(ctx context.Context, accepted *protocol.MieruConfig, cache *
 	warn := newFailureLogger()
 	config.Transport = mierudbby.Transport{
 		Dialer: func(ctx context.Context, network, address string) (net.Conn, error) {
+			ctx = dnscache.InheritEndpointIdentity(ctx, attemptCtx)
 			conn, dialErr := protected_dialer.DialContextWithProtect(protected_dialer.WithServerEndpoint(ctx), cache, network, address)
 			warn("carrier_dial", dialErr)
 			return conn, dialErr
 		},
 		PacketDialer: func(ctx context.Context, network, address string) (net.PacketConn, error) {
+			ctx = dnscache.InheritEndpointIdentity(ctx, attemptCtx)
 			conn, dialErr := protected_dialer.DialUDPWithProtect(protected_dialer.WithServerEndpoint(ctx), cache, network, address)
 			warn("carrier_packet_dial", dialErr)
 			return conn, dialErr
 		},
 		Resolver: func(ctx context.Context, host string) ([]net.IP, error) {
+			ctx = dnscache.InheritEndpointIdentity(ctx, attemptCtx)
 			addresses, resolveErr := cache.ResolveServerAddresses(ctx, host)
 			if resolveErr != nil {
 				warn("resolve", resolveErr)

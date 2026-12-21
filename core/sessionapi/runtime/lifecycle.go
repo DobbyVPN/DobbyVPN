@@ -344,6 +344,11 @@ func (r *runtime) startLocked(ctx context.Context, ref sessionapi.SessionRef, pr
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx = dnscache.WithEndpointIdentity(ctx, dnscache.EndpointIdentity{
+		SessionID:    ref.SessionID,
+		Generation:   ref.Generation,
+		ProfileIndex: profile.Summary.Index,
+	})
 	owned := &lease{}
 	fail := func(cause error) (*lease, error) {
 		cleanupErr := owned.Stop(sessionapi.CleanupContext(ctx))
