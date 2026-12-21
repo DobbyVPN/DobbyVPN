@@ -15,6 +15,7 @@ import (
 
 	"core/clientserver/controljson"
 	"core/clientserver/controlplane"
+	"core/sessionapi"
 
 	"core/log"
 
@@ -195,7 +196,15 @@ func (c *Executor) Execute(mode string) {
 			exitWithShutdownError(err)
 		}
 	case "release-protection":
-		if err := removeDesktopInstallationState(context.Background(), connectionSourceStore); err != nil {
+		clearState := sessionapi.FileSourceStore.RemoveInstallation
+		if runtime.GOOS == "linux" {
+			clearState = sessionapi.FileSourceStore.ClearActivation
+		}
+		if err := releaseDesktopInstallationProtection(
+			context.Background(),
+			connectionSourceStore,
+			clearState,
+		); err != nil {
 			exitWithShutdownError(err)
 		}
 	case "normal":
