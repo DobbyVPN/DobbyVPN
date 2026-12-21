@@ -518,7 +518,8 @@ private struct DiagnosticRecordRedactor {
 
     private func emit(_ record: Data) throws {
         let crlf = record.last == 0x0D
-        let content = crlf ? record[record.startIndex..<record.index(before: record.endIndex)] : record
+        var content = record
+        if crlf { content.removeLast() }
         try output(DobbyDiagnosticRedaction.redactRecord(content))
         try output(crlf ? Self.crlf : Self.lf)
     }

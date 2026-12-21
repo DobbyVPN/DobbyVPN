@@ -259,7 +259,8 @@ public enum DobbyDiagnosticRedaction {
                 try parseValue(suppress: suppress, root: false)
             case .objectCommaOrEnd:
                 skipWhitespace()
-                switch peek() {
+                guard let next = peek() else { throw JSONRecordError.invalid }
+                switch next {
                 case 0x2C:
                     index += 1
                     stack[last].phase = .objectKey
@@ -285,7 +286,8 @@ public enum DobbyDiagnosticRedaction {
                 try parseValue(suppress: suppress, root: false)
             case .arrayCommaOrEnd:
                 skipWhitespace()
-                switch peek() {
+                guard let next = peek() else { throw JSONRecordError.invalid }
+                switch next {
                 case 0x2C:
                     index += 1
                     stack[last].phase = .arrayValue
