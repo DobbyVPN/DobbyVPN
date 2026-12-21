@@ -77,12 +77,53 @@ public enum DobbyDiagnosticRedaction {
 
     private static func redactRaw(_ data: Data, encoding: String.Encoding) -> Data {
         guard let text = String(data: data, encoding: encoding) else { return data }
-        let redacted = redact(text)
+        let redacted = redactRecordText(text)
         if redacted == text { return data }
         if encoding == .isoLatin1 {
             return redacted.data(using: .isoLatin1) ?? data
         }
         return Data(redacted.utf8)
+    }
+
+    // Avoid backtracking a large whitespace-free tail through the token
+    // patterns. No pattern spans unescaped whitespace, so segments have the
+    // same matches as whole-text redaction. Trigger characters keep segments
+    // without any possible match on the direct copy path.
+    private static func redactRecordText(_ text: String) -> String {
+        if text.utf8.count < 4096 { return redact(text) }
+        let scalars = text.unicodeScalars
+        var output = String()
+        output.reserveCapacity(text.utf8.count)
+        var segmentStart = scalars.startIndex
+        var needsScan = false
+        var previousWasBackslash = false
+        var index = scalars.startIndex
+        while index < scalars.endIndex {
+            let scalar = scalars[index]
+            let value = scalar.value
+            let split = value == 0x0A || value == 0x0D ||
+                (!previousWasBackslash &&
+                    (value == 0x20 || value == 0x09 || value == 0x0B || value == 0x0C))
+            let next = scalars.index(after: index)
+            if split {
+                if index > segmentStart {
+                    let segment = String(text[segmentStart..<index])
+                    output.append(needsScan ? redact(segment) : segment)
+                }
+                output.unicodeScalars.append(scalar)
+                segmentStart = next
+                needsScan = false
+            } else if value == 0x3A || value == 0x2E || value == 0x5B {
+                needsScan = true
+            }
+            previousWasBackslash = value == 0x5C
+            index = next
+        }
+        if segmentStart < scalars.endIndex {
+            let segment = String(text[segmentStart..<scalars.endIndex])
+            output.append(needsScan ? redact(segment) : segment)
+        }
+        return output
     }
 
     private static func isValidUTF8(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
@@ -297,7 +338,7 @@ public enum DobbyDiagnosticRedaction {
             let tokenEnd = index
             if suppress { return }
             let decoded = try decodeString(contentStart, contentEnd)
-            let redacted = DobbyDiagnosticRedaction.redact(decoded)
+            let redacted = DobbyDiagnosticRedaction.redactRecordText(decoded)
             guard redacted != decoded else { return }
             edits.append(JSONEdit(start: tokenStart, end: tokenEnd,
                                   replacement: DobbyDiagnosticRedaction.jsonEncodedString(redacted)))
@@ -375,14 +416,14 @@ public enum DobbyDiagnosticRedaction {
             var cursor = scalars.startIndex
             while cursor < scalars.endIndex {
                 let scalar = scalars[cursor]
-                scalars.formIndex(after: &cursor)
+                cursor = scalars.index(after: cursor)
                 if scalar != "\\" {
-                    output.unicodeScalars.append(scalar)
+                    output.append(String(scalar))
                     continue
                 }
                 guard cursor < scalars.endIndex else { throw JSONRecordError.invalid }
                 let escape = scalars[cursor]
-                scalars.formIndex(after: &cursor)
+                cursor = scalars.index(after: cursor)
                 switch escape {
                 case "\"":
                     output.append("\"")
@@ -406,21 +447,21 @@ public enum DobbyDiagnosticRedaction {
                         guard cursor < scalars.endIndex, scalars[cursor] == "\\" else {
                             throw JSONRecordError.invalid
                         }
-                        scalars.formIndex(after: &cursor)
+                        cursor = scalars.index(after: cursor)
                         guard cursor < scalars.endIndex, scalars[cursor] == "u" else {
                             throw JSONRecordError.invalid
                         }
-                        scalars.formIndex(after: &cursor)
+                        cursor = scalars.index(after: cursor)
                         let low = try readHexFromScalars(scalars, &cursor)
                         guard low >= 0xDC00 && low <= 0xDFFF else { throw JSONRecordError.invalid }
                         let combined = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00)
                         guard let decoded = UnicodeScalar(combined) else { throw JSONRecordError.invalid }
-                        output.unicodeScalars.append(decoded)
+                        output.append(String(decoded))
                     } else if unit >= 0xDC00 && unit <= 0xDFFF {
                         throw JSONRecordError.invalid
                     } else {
                         guard let decoded = UnicodeScalar(unit) else { throw JSONRecordError.invalid }
-                        output.unicodeScalars.append(decoded)
+                        output.append(String(decoded))
                     }
                 default:
                     throw JSONRecordError.invalid
@@ -437,7 +478,7 @@ public enum DobbyDiagnosticRedaction {
             for _ in 0..<4 {
                 guard cursor < scalars.endIndex else { throw JSONRecordError.invalid }
                 let scalar = scalars[cursor]
-                scalars.formIndex(after: &cursor)
+                cursor = scalars.index(after: cursor)
                 let digit: UInt32
                 switch scalar.value {
                 case 48...57:

@@ -48,9 +48,52 @@ object DiagnosticExportRedaction {
         output: OutputStream,
     ) {
         val text = String(bytes, offset, length, charset)
-        val redacted = DiagnosticRedaction.redact(text)
+        val redacted = redactText(text)
         if (redacted == text) output.write(bytes, offset, length)
         else output.write(redacted.toByteArray(charset))
+    }
+
+    // Avoid backtracking a large whitespace-free tail through the token
+    // patterns. No pattern spans unescaped whitespace, so segments have the
+    // same matches as whole-text redaction. Trigger characters keep segments
+    // without any possible match on the direct copy path.
+    private fun redactText(text: String): String {
+        if (text.length < 4096) return DiagnosticRedaction.redact(text)
+        val output = StringBuilder(text.length)
+        var segmentStart = 0
+        var index = 0
+        while (index < text.length) {
+            val value = text[index]
+            val previous = if (index > 0) text[index - 1] else '\u0000'
+            val split = when (value) {
+                '\n', '\r' -> true
+                ' ', '\t', '\u000B', '\u000C' -> previous != '\\'
+                else -> false
+            }
+            if (split) {
+                appendSegment(output, text, segmentStart, index)
+                output.append(value)
+                segmentStart = index + 1
+            }
+            index++
+        }
+        appendSegment(output, text, segmentStart, text.length)
+        return output.toString()
+    }
+
+    private fun appendSegment(output: StringBuilder, text: String, start: Int, end: Int) {
+        if (start >= end) return
+        var needsScan = false
+        for (index in start until end) {
+            when (text[index]) {
+                ':', '.', '[' -> {
+                    needsScan = true
+                    break
+                }
+            }
+        }
+        if (needsScan) output.append(DiagnosticRedaction.redact(text.substring(start, end)))
+        else output.append(text, start, end)
     }
 
     private fun validUtf8(bytes: ByteArray, offset: Int, length: Int): Boolean {
@@ -263,7 +306,7 @@ object DiagnosticExportRedaction {
             val tokenEnd = index
             if (suppress) return
             val decoded = decodeString(contentStart, contentEnd)
-            val redacted = DiagnosticRedaction.redact(decoded)
+            val redacted = redactText(decoded)
             if (redacted == decoded) return
             edits.add(Edit(tokenStart, tokenEnd, encodeString(redacted)))
         }
@@ -327,8 +370,8 @@ object DiagnosticExportRedaction {
             return value
         }
 
-        private fun decodeString(offset: Int, length: Int): String {
-            val raw = String(bytes, offset, length, Charsets.UTF_8)
+        private fun decodeString(start: Int, endExclusive: Int): String {
+            val raw = String(bytes, start, endExclusive - start, Charsets.UTF_8)
             val output = StringBuilder(raw.length)
             var cursor = 0
             while (cursor < raw.length) {
