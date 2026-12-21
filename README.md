@@ -252,6 +252,24 @@ select it with `--release-inventory`; explicit `--asset` lists remain supported.
 The [publication workflow](.github/workflows/publish.yml) independently verifies
 prepared, existing and downloaded release assets.
 
+`Test` also uploads `change-summary-attempt-<N>` with seven-day retention. Its
+`change-summary.json` uses public GitHub metadata and complete git history, with
+no AI calls. `since_last_release` starts at the latest published stable release
+(falling back to the highest semantic tag); `since_previous_integration` starts
+at the previous green main `Test` on an ancestor commit, excluding same-SHA
+reruns, or falls back to the release base. An absent base is null with empty
+lists. File entries contain paths, statuses and line counts, with the original
+path for renames. File entries omit raw patches to keep the artifact compact;
+downstream consumers needing line-level diff verification check the recorded
+`compare_url` or the GitHub compare API.
+The artifact contains only these two named ranges and top-level identity fields.
+`cli_run_id` is the newest completed, successful `torturer_cli.yml` run verified
+by the shared hosted-suite trust filter: a `workflow_dispatch` on `main` for the
+same head SHA, with both repositories matching the target repository and a valid
+workflow path, run ID and attempt. It is null if no such run exists. The companion
+is independent of `test-result.json` and release provenance; its job allows errors, so companion
+generation or upload failures cannot fail the overall `Test` workflow.
+
 Desktop Debug installers replace the regular installation. Android Debug uses
 a separate app named **DobbyVPN Debug** and a development certificate; a later
 Debug APK may require uninstalling the previous Debug app first. The iOS archive
