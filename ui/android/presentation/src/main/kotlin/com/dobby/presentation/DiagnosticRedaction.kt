@@ -22,21 +22,18 @@ object DiagnosticRedaction {
     private val ipv6Token = Regex("""[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?""")
     private val macAddress = Regex("""\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b""")
     private val dottedIpv4 = Regex("""\b\d{1,3}(?:\.\d{1,3}){3}\b""")
-    private val dottedName = Regex("""[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+""")
-    private val typeConvention = Regex("""^(?:[A-Z][A-Za-z]*)?(?:Error|Exception)$""")
-    private val lettersOnly = Regex("""^(?:[A-Za-z]{2,}|[Xx][Nn]--[A-Za-z0-9-]+)$""")
 
     fun redact(text: String): String {
-        var result = urlPattern.replace(text, REDACTED)
+        var result = if (text.contains(":/") || text.contains(":\\/")) {
+            urlPattern.replace(text, REDACTED)
+        } else {
+            text
+        }
         result = bracketIPv6.replace(result, REDACTED)
         result = replaceAddressTokens(result)
         result = macAddress.replace(result, REDACTED)
         result = dottedIpv4.replace(result, REDACTED)
-        return dottedName.replace(result) { match ->
-            val token = match.value
-            val label = token.substringAfterLast('.')
-            if (lettersOnly.matches(label) && !typeConvention.matches(label)) REDACTED else token
-        }
+        return replaceDottedNames(result)
     }
 
     /**
@@ -70,6 +67,72 @@ object DiagnosticRedaction {
     ) : Throwable(sanitizedMessage) {
         override fun toString(): String =
             if (sanitizedMessage.isNullOrEmpty()) type else "$type: $sanitizedMessage"
+    }
+
+    private fun replaceDottedNames(text: String): String {
+        if (!text.contains('.')) return text
+        val output = StringBuilder(text.length)
+        var index = 0
+        while (index < text.length) {
+            if (!isLabelChar(text[index])) {
+                output.append(text[index])
+                index++
+                continue
+            }
+            val start = index
+            while (index < text.length && isLabelChar(text[index])) index++
+            var matchedDot = false
+            var lastLabelStart = start
+            while (index + 1 < text.length && text[index] == '.' && isLabelChar(text[index + 1])) {
+                matchedDot = true
+                index++
+                lastLabelStart = index
+                while (index < text.length && isLabelChar(text[index])) index++
+            }
+            if (!matchedDot) {
+                output.append(text, start, index)
+                continue
+            }
+            if (isLettersOnly(text, lastLabelStart, index) && !isTypeConvention(text, lastLabelStart, index)) {
+                output.append(REDACTED)
+            } else {
+                output.append(text, start, index)
+            }
+        }
+        return output.toString()
+    }
+
+    private fun isLabelChar(value: Char): Boolean =
+        value in 'A'..'Z' || value in 'a'..'z' || value in '0'..'9' || value == '-'
+
+    private fun isLettersOnly(text: String, start: Int, end: Int): Boolean {
+        val length = end - start
+        if (length >= 2 && (start until end).all { text[it] in 'A'..'Z' || text[it] in 'a'..'z' }) return true
+        if (length >= 5 &&
+            (text[start] == 'X' || text[start] == 'x') &&
+            (text[start + 1] == 'N' || text[start + 1] == 'n') &&
+            text[start + 2] == '-' && text[start + 3] == '-') {
+            return (start + 4 until end).all {
+                text[it] in 'A'..'Z' || text[it] in 'a'..'z' || text[it] in '0'..'9' || text[it] == '-'
+            }
+        }
+        return false
+    }
+
+    private fun isTypeConvention(text: String, start: Int, end: Int): Boolean {
+        val length = end - start
+        val suffix = when {
+            length >= 5 && text.regionMatches(end - 5, "Error", 0, 5) -> 5
+            length >= 9 && text.regionMatches(end - 9, "Exception", 0, 9) -> 9
+            else -> return false
+        }
+        val prefixEnd = end - suffix
+        if (prefixEnd == start) return true
+        if (text[start] !in 'A'..'Z') return false
+        for (index in start + 1 until prefixEnd) {
+            if (text[index] !in 'A'..'Z' && text[index] !in 'a'..'z') return false
+        }
+        return true
     }
 
     private fun replaceAddressTokens(text: String): String {

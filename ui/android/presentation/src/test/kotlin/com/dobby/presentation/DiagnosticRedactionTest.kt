@@ -131,6 +131,12 @@ class DiagnosticRedactionTest {
     }
 
     @Test
+    fun `long token redaction stays linear beside dotted identifiers`() {
+        val input = "go_app_logs.jsonl-0:" + "x".repeat(131_000) + ":END-0"
+        assertArrayEquals(input.toByteArray(), redactRecord(input.toByteArray()))
+    }
+
+    @Test
     fun `record framing keeps complete large records across the read boundary`() {
         val prefix = "{\"message\":\""
         val pad = "p".repeat(65_535 - prefix.toByteArray().size)

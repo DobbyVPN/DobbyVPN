@@ -6,18 +6,20 @@ import Foundation
 /// resolves a host.
 public enum DobbyDiagnosticRedaction {
     private static let redacted = "[redacted]"
+    private static let errorSuffix: [UInt8] = Array("Error".utf8)
+    private static let exceptionSuffix: [UInt8] = Array("Exception".utf8)
     private static let url = expression(#"[A-Za-z][A-Za-z0-9+.\-]*:(?:\\?/){2}(?:\\[^\r\n]|[^\s"\\])+"#)
     private static let envelopeKeys: Set<String> = ["schema", "event", "category", "build"]
     private static let bracketIPv6 = expression(#"\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?\]"#)
     private static let ipv6Token = expression(#"[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?"#)
     private static let macAddress = expression(#"\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b"#)
     private static let dottedIPv4 = expression(#"\b[0-9]{1,3}(?:\.[0-9]{1,3}){3}\b"#)
-    private static let dottedName = expression(#"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"#)
-    private static let typeConvention = expression(#"^(?:[A-Z][A-Za-z]*)?(?:Error|Exception)$"#)
-    private static let lettersOnly = expression(#"^(?:[A-Za-z]{2,}|[Xx][Nn]--[A-Za-z0-9-]+)$"#)
 
     public static func redact(_ text: String) -> String {
-        var result = replacing(url, in: text) { _, _ in redacted }
+        var result = text
+        if text.contains(":/") || text.contains(":\\/") {
+            result = replacing(url, in: text) { _, _ in redacted }
+        }
         result = replacing(bracketIPv6, in: result) { _, _ in redacted }
         result = replacing(ipv6Token, in: result) { token, range in
             let units = result.utf16
@@ -31,14 +33,92 @@ public enum DobbyDiagnosticRedaction {
         }
         result = replacing(macAddress, in: result) { _, _ in redacted }
         result = replacing(dottedIPv4, in: result) { _, _ in redacted }
-        return replacing(dottedName, in: result) { token, _ in
-            guard let separator = token.lastIndex(of: ".") else { return nil }
-            let label = String(token[token.index(after: separator)...])
-            let fullRange = NSRange(location: 0, length: label.utf16.count)
-            guard lettersOnly.firstMatch(in: label, range: fullRange) != nil,
-                  typeConvention.firstMatch(in: label, range: fullRange) == nil else { return nil }
-            return redacted
+        return replaceDottedNames(result)
+    }
+
+    private static func replaceDottedNames(_ text: String) -> String {
+        guard text.utf8.contains(0x2E) else { return text }
+        let bytes = Array(text.utf8)
+        var output: [UInt8] = []
+        output.reserveCapacity(bytes.count)
+        var index = 0
+        while index < bytes.count {
+            if !isLabelByte(bytes[index]) {
+                output.append(bytes[index])
+                index += 1
+                continue
+            }
+            let start = index
+            while index < bytes.count && isLabelByte(bytes[index]) { index += 1 }
+            var matchedDot = false
+            var lastLabelStart = start
+            while index + 1 < bytes.count && bytes[index] == 0x2E && isLabelByte(bytes[index + 1]) {
+                matchedDot = true
+                index += 1
+                lastLabelStart = index
+                while index < bytes.count && isLabelByte(bytes[index]) { index += 1 }
+            }
+            if !matchedDot {
+                output.append(contentsOf: bytes[start..<index])
+                continue
+            }
+            if isLettersOnly(bytes, lastLabelStart, index) && !isTypeConvention(bytes, lastLabelStart, index) {
+                output.append(contentsOf: redacted.utf8)
+            } else {
+                output.append(contentsOf: bytes[start..<index])
+            }
         }
+        return String(decoding: output, as: UTF8.self)
+    }
+
+    private static func isLabelByte(_ byte: UInt8) -> Bool {
+        (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A) ||
+            (byte >= 0x30 && byte <= 0x39) || byte == 0x2D
+    }
+
+    private static func isASCIILetter(_ byte: UInt8) -> Bool {
+        (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A)
+    }
+
+    private static func isLettersOnly(_ bytes: [UInt8], _ start: Int, _ end: Int) -> Bool {
+        let length = end - start
+        if length >= 2 {
+            var letters = true
+            for index in start..<end where !isASCIILetter(bytes[index]) {
+                letters = false
+                break
+            }
+            if letters { return true }
+        }
+        if length >= 5, (bytes[start] == 0x58 || bytes[start] == 0x78),
+           (bytes[start + 1] == 0x4E || bytes[start + 1] == 0x6E),
+           bytes[start + 2] == 0x2D, bytes[start + 3] == 0x2D {
+            for index in (start + 4)..<end {
+                let byte = bytes[index]
+                if !isASCIILetter(byte) && !(byte >= 0x30 && byte <= 0x39) && byte != 0x2D { return false }
+            }
+            return true
+        }
+        return false
+    }
+
+    private static func isTypeConvention(_ bytes: [UInt8], _ start: Int, _ end: Int) -> Bool {
+        let length = end - start
+        let suffix: Int
+        if length >= 5 && bytes[(end - 5)..<end].elementsEqual(errorSuffix) {
+            suffix = 5
+        } else if length >= 9 && bytes[(end - 9)..<end].elementsEqual(exceptionSuffix) {
+            suffix = 9
+        } else {
+            return false
+        }
+        let prefixEnd = end - suffix
+        if prefixEnd == start { return true }
+        guard bytes[start] >= 0x41 && bytes[start] <= 0x5A else { return false }
+        for index in (start + 1)..<prefixEnd where !isASCIILetter(bytes[index]) {
+            return false
+        }
+        return true
     }
 
     /// Redacts one historical diagnostic record without rewriting its source.
