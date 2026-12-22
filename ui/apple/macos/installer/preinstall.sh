@@ -6,6 +6,13 @@ set -euo pipefail
 # The DOBBYVPN_* overrides exist only so these checks can be run without a real
 # installation.
 
+# Refuse before examining the installed service or replacing any payload.
+host_version="$(/usr/bin/sw_vers -productVersion 2>/dev/null || true)"
+if ! [[ "$host_version" =~ ^[1-9][0-9]{0,2}([.][0-9]+){1,2}$ ]] || (( ${host_version%%.*} < 13 )); then
+    echo "DobbyVPN requires macOS 13 or later. Nothing was installed." >&2
+    exit 1
+fi
+
 PACKAGE_ARCH="${DOBBYVPN_PACKAGE_ARCH:-@PACKAGE_ARCH@}"
 PACKAGE_VERSION="${DOBBYVPN_PACKAGE_VERSION:-@PACKAGE_VERSION@}"
 PLIST_DEST="${DOBBYVPN_DAEMON_PLIST:-/Library/LaunchDaemons/com.dobby.vpnservice.plist}"

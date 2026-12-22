@@ -734,7 +734,7 @@ func readSource(source string) (data []byte, resultErr error) {
 	if isURL {
 		return sourceURL, nil
 	}
-	resolved, err := filepath.EvalSymlinks(cleanPath)
+	resolved, err := resolveSourcePath(cleanPath)
 	if err != nil {
 		return nil, fmt.Errorf("cannot read configuration file: %w", err)
 	}
@@ -768,7 +768,7 @@ func readStdinSource(input io.Reader) ([]byte, error) {
 }
 
 func readInlineTOMLSource(source, path string) ([]byte, error) {
-	resolved, statErr := filepath.EvalSymlinks(path)
+	resolved, statErr := resolveSourcePath(path)
 	if statErr == nil {
 		return readSourceFile(resolved)
 	}
@@ -786,7 +786,7 @@ func readInlineTOMLSource(source, path string) ([]byte, error) {
 func readSourceFile(path string) (data []byte, resultErr error) {
 	// Local file arguments may name symlinks. After resolving the user-selected
 	// path, constrain the final open to its directory even if the entry changes.
-	file, err := os.OpenInRoot(filepath.Dir(path), filepath.Base(path))
+	file, err := openResolvedSource(path)
 	if err != nil {
 		return nil, fmt.Errorf("cannot read configuration file: %w", err)
 	}
