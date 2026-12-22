@@ -24,7 +24,7 @@ require (
 	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
 	golang.zx2c4.com/wireguard/windows v1.1.1
-	google.golang.org/grpc v1.85.1
+	google.golang.org/grpc v1.86.0
 	trusttunnel-go v0.0.0-00010101000000-000000000000
 )
 
@@ -56,7 +56,7 @@ require (
 	golang.org/x/time v0.15.0 // indirect
 	golang.org/x/tools v0.53.0 // indirect
 	golang.zx2c4.com/wireguard v0.0.0-20250521234502-f333402bd9cb // indirect
-	google.golang.org/genproto/googleapis/rpc v0.0.0-20260817212433-ac3dfec99bb1 // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20260921155816-b14227669459 // indirect
 	gopkg.in/yaml.v2 v2.4.0 // indirect
 	gvisor.dev/gvisor v0.0.0-20260831225305-3eeb02c3689d
 	lukechampine.com/blake3 v1.4.1 // indirect
