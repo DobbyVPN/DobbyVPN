@@ -93,6 +93,10 @@ func WindowsUnderlayForDestination(destination netip.Addr, preferredLUID uint64)
 		if scopeIndex != 0 && uint64(row.InterfaceIndex) != scopeIndex {
 			continue
 		}
+		// Reject unrelated routes before the per-row interface lookup.
+		if !prefix.Contains(matchDestination) {
+			continue
+		}
 		iface, err := net.InterfaceByIndex(int(row.InterfaceIndex))
 		if err != nil {
 			continue
