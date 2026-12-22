@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "DobbyVPNIOSLifecycleCore",
-    platforms: [.macOS(.v12)],
+    platforms: [.macOS(.v13)],
     products: [
         .library(name: "DobbyNativeUI", targets: ["DobbyNativeUI"]),
         .executable(name: "DobbyVPNMacApp", targets: ["DobbyVPNMacApp"]),
