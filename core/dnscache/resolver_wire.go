@@ -21,6 +21,7 @@ import (
 // Available record families share the caller's deadline. Racing configured servers
 // leaves failover inside that budget without an earlier per-server cutoff.
 func resolveCapturedDNSServers(ctx context.Context, host string, servers []string, dialer *net.Dialer, network string, queryTypes []uint16) ([]net.IPAddr, error) {
+	markResolutionSource(ctx, "captured_dns")
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

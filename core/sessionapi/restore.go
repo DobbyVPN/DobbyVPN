@@ -38,6 +38,11 @@ func (s FileSourceStore) SaveActivation(ctx context.Context, raw []byte) error {
 	return s.Save(ctx, raw)
 }
 
+func (s FileSourceStore) ClearActivation(ctx context.Context) error {
+	s.Path += activationSuffix
+	return s.Clear(ctx)
+}
+
 func decodeActivation(raw []byte) (savedActivation, error) {
 	var saved savedActivation
 	if len(raw) == 0 {
