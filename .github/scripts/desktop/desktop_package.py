@@ -881,7 +881,7 @@ def _describe(args: argparse.Namespace) -> int:
         with tempfile.TemporaryDirectory(prefix="dobbyvpn-desktop-package-check-") as temporary:
             work = Path(temporary)
             _verify_pkg(package, version, work)
-            _verify_macos_package_source(package, source_sha, architecture, work, debug=getattr(args, "debug", False))
+            _verify_macos_package_source(package, source_sha, architecture, work, expected_version=version, debug=getattr(args, "debug", False))
 
     package_record = {
         "file_name": package.name,
@@ -905,7 +905,8 @@ def _describe(args: argparse.Namespace) -> int:
 
 
 def _verify_macos_package_source(
-    package: Path, source_sha: str, architecture: str, work: Path, *, debug: bool = False,
+    package: Path, source_sha: str, architecture: str, work: Path, *,
+    expected_version: str, fresh: bool = False, debug: bool = False,
 ) -> None:
     expanded = work / "expanded-pkg"
     if not expanded.is_dir():
@@ -924,7 +925,16 @@ def _verify_macos_package_source(
         "arm64" if architecture == "arm64" else "x86_64"
     }
     binaries = ["MacOS/DobbyVPNMacApp", "Resources/dobbyvpn-backend", "Resources/dobby-cli"]
-    version = tuple(map(int, info["CFBundleShortVersionString"].split(".")))
+    if info.get("CFBundleShortVersionString") != expected_version:
+        _fail("macOS app version differs from the verified package version")
+    version = tuple(map(int, expected_version.split(".")))
+    # Downloads through 1.6.0 may be original releases or rebuilds with the current toolchain.
+    # Only historical packages may omit the plist target. All slices must agree with it.
+    minimum = MACOS_MINIMUM_SYSTEM_VERSION
+    if not fresh and version <= (1, 6, 0) and info.get("LSMinimumSystemVersion", "12.0") == "12.0":
+        minimum = "12.0"
+    if info.get("LSMinimumSystemVersion", "12.0") != minimum:
+        _fail(f"Info.plist does not declare macOS {minimum}")
     if version >= (1, 5, 17) or (contents / "Library/SystemExtensions").is_dir():
         for suffix, executable in (("PacketTunnel", "DobbyPacketTunnel"), ("Protection", "DobbyProtection")):
             binaries.append(f"Library/SystemExtensions/vpn.dobby.desktop.{suffix}.systemextension/Contents/MacOS/{executable}")
@@ -935,8 +945,8 @@ def _verify_macos_package_source(
             _fail(f"{rel} does not contain exactly {sorted(expected)}")
         for arch in sorted(expected):
             metadata = _run("read macOS deployment target", ["xcrun", "vtool", "-arch", arch, "-show-build", str(binary)], capture=True)
-            if not re.search(rb"(?m)^\s*minos\s+" + re.escape(MACOS_MINIMUM_SYSTEM_VERSION.encode("ascii")) + rb"\s*$", metadata.stdout or b""):
-                _fail(f"{rel} {arch} does not declare macOS {MACOS_MINIMUM_SYSTEM_VERSION}")
+            if not re.search(rb"(?m)^\s*minos\s+" + re.escape(minimum.encode("ascii")) + rb"\s*$", metadata.stdout or b""):
+                _fail(f"{rel} {arch} does not declare macOS {minimum}")
         if debug:
             symbols = contents / "Resources" / "DebugSymbols" / f"{binary.name}.dSYM"
             ids = _macos_uuids(binary)
@@ -1194,7 +1204,7 @@ def _build_macos_pkg(
     _run("macOS installer package build", ["/bin/bash", "build.sh", architecture], cwd=installer, env=env)
     package = installer / "bin" / label / f"dobbyVPN-macos-{label}.pkg"
     _verify_pkg(package, version, work)
-    _verify_macos_package_source(package, source_sha, architecture, work)
+    _verify_macos_package_source(package, source_sha, architecture, work, expected_version=version, fresh=True)
     return package
 
 
