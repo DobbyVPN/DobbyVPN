@@ -112,31 +112,45 @@ func listenEndpointPair(ctx context.Context, listener endpointPairListener) (net
 		if windowsFallback && attempt == ordinaryAttempts {
 			lastAutomaticAddress = candidate
 		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			closeErr := tcp.Close()
-			log.Warnf("trusttunnel", "endpoint pair attempt=%d candidate=%s network=tcp4 canceled=%v close=%v", attempt, candidate, ctxErr, closeErr)
-			return nil, nil, errors.Join(last, ctxErr, closeErr)
-		}
-		udp, err := listener.ListenPacket(ctx, "udp4", candidate)
+		udp, retry, err := bindEndpointPairUDP(ctx, listener, tcp, candidate, attempt, last)
 		if err == nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				tcpErr, udpErr := tcp.Close(), udp.Close()
-				log.Warnf("trusttunnel", "endpoint pair attempt=%d candidate=%s canceled=%v tcp_close=%v udp_close=%v", attempt, candidate, ctxErr, tcpErr, udpErr)
-				return nil, nil, errors.Join(last, ctxErr, tcpErr, udpErr)
-			}
-			if attempt > 1 {
-				log.Infof("trusttunnel", "endpoint pair recovered attempt=%d candidate=%s", attempt, candidate)
-			}
 			return tcp, udp, nil
 		}
-		closeErr := tcp.Close()
-		log.Warnf("trusttunnel", "endpoint pair attempt=%d candidate=%s network=udp4 bind failed=%v tcp_close=%v", attempt, candidate, err, closeErr)
-		last = errors.Join(last, fmt.Errorf("endpoint pair attempt %d candidate %s udp4: %w", attempt, candidate, err))
-		if closeErr != nil || ctx.Err() != nil || !retryEndpointPairBind(err) {
-			return nil, nil, errors.Join(last, ctx.Err(), closeErr)
+		if !retry {
+			return nil, nil, err
 		}
+		last = err
 	}
 	return nil, nil, fmt.Errorf("endpoint pair exhausted %d candidates: %w", maxAttempts, last)
+}
+
+// bindEndpointPairUDP closes the reserved TCP listener on failure and reports
+// whether the caller can try another port.
+func bindEndpointPairUDP(ctx context.Context, listener endpointPairListener, tcp net.Listener, candidate string, attempt int, last error) (net.PacketConn, bool, error) {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		closeErr := tcp.Close()
+		log.Warnf("trusttunnel", "endpoint pair attempt=%d candidate=%s network=tcp4 canceled=%v close=%v", attempt, candidate, ctxErr, closeErr)
+		return nil, false, errors.Join(last, ctxErr, closeErr)
+	}
+	udp, err := listener.ListenPacket(ctx, "udp4", candidate)
+	if err == nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			tcpErr, udpErr := tcp.Close(), udp.Close()
+			log.Warnf("trusttunnel", "endpoint pair attempt=%d candidate=%s canceled=%v tcp_close=%v udp_close=%v", attempt, candidate, ctxErr, tcpErr, udpErr)
+			return nil, false, errors.Join(last, ctxErr, tcpErr, udpErr)
+		}
+		if attempt > 1 {
+			log.Infof("trusttunnel", "endpoint pair recovered attempt=%d candidate=%s", attempt, candidate)
+		}
+		return udp, false, nil
+	}
+	closeErr := tcp.Close()
+	log.Warnf("trusttunnel", "endpoint pair attempt=%d candidate=%s network=udp4 bind failed=%v tcp_close=%v", attempt, candidate, err, closeErr)
+	last = errors.Join(last, fmt.Errorf("endpoint pair attempt %d candidate %s udp4: %w", attempt, candidate, err))
+	if closeErr != nil || ctx.Err() != nil || !retryEndpointPairBind(err) {
+		return nil, false, errors.Join(last, ctx.Err(), closeErr)
+	}
+	return nil, true, last
 }
 
 func spreadEndpointPairAddress(automaticAddress string, hop int) (string, error) {
