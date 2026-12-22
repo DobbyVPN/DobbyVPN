@@ -256,7 +256,7 @@ func (d *protectedSystemDialer) dialPacket(ctx context.Context, source xraynet.A
 	if err != nil {
 		return nil, err
 	}
-	return &internet.PacketConnWrapper{PacketConn: &ownedUDPConn{UDPConn: packetConn.(*net.UDPConn), socket: socket}, Dest: destinationAddr}, nil
+	return &xraynet.PacketConnWrapper{PacketConn: &ownedUDPConn{UDPConn: packetConn.(*net.UDPConn), socket: socket}, Dest: destinationAddr}, nil
 }
 
 func sourceAddr(network xraynet.Network, source xraynet.Address) net.Addr {
