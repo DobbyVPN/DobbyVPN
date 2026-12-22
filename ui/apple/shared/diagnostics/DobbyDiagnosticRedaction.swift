@@ -8,18 +8,16 @@ public enum DobbyDiagnosticRedaction {
     private static let redacted = "[redacted]"
     private static let errorSuffix: [UInt8] = Array("Error".utf8)
     private static let exceptionSuffix: [UInt8] = Array("Exception".utf8)
-    private static let url = expression(#"[A-Za-z][A-Za-z0-9+.\-]*:(?:\\?/){2}(?:\\[^\r\n]|[^\s"\\])+"#)
     private static let envelopeKeys: Set<String> = ["schema", "event", "category", "build"]
-    private static let bracketIPv6 = expression(#"\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?\]"#)
     private static let macAddress = expression(#"\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b"#)
     private static let dottedIPv4 = expression(#"\b[0-9]{1,3}(?:\.[0-9]{1,3}){3}\b"#)
 
     public static func redact(_ text: String) -> String {
         var result = text
         if text.contains(":/") || text.contains(":\\/") {
-            result = replacing(url, in: text) { _, _ in redacted }
+            result = replaceURLs(text)
         }
-        result = replacing(bracketIPv6, in: result) { _, _ in redacted }
+        result = replaceBracketedAddresses(result)
         result = replaceAddressTokens(result)
         result = replacing(macAddress, in: result) { _, _ in redacted }
         result = replacing(dottedIPv4, in: result) { _, _ in redacted }
@@ -277,6 +275,137 @@ public enum DobbyDiagnosticRedaction {
             !octet.isEmpty && octet.utf16.count <= 3 && octet.utf16.allSatisfy({ (48...57).contains($0) })
                 && (octet.count == 1 || octet.first != "0") && (Int(octet) ?? 256) <= 255
         }
+    }
+}
+
+extension DobbyDiagnosticRedaction {
+    private static func replaceBracketedAddresses(_ text: String) -> String {
+        let bytes = text.utf8
+        var output: String?
+        var last = bytes.startIndex
+        var index = bytes.startIndex
+        while index < bytes.endIndex {
+            if bytes[index] != 0x5B {
+                index = bytes.index(after: index)
+                continue
+            }
+            let start = index
+            var candidateEnd = bytes.index(after: index)
+            var colons = 0
+            while candidateEnd < bytes.endIndex && isIPv6CandidateByte(bytes[candidateEnd]) {
+                if bytes[candidateEnd] == 0x3A { colons += 1 }
+                candidateEnd = bytes.index(after: candidateEnd)
+            }
+            var valid = colons > 0
+            if valid && candidateEnd < bytes.endIndex && bytes[candidateEnd] == 0x25 {
+                var zoneEnd = bytes.index(after: candidateEnd)
+                let zoneStart = zoneEnd
+                while zoneEnd < bytes.endIndex {
+                    let byte = bytes[zoneEnd]
+                    if byte == 0x3A || !isAddressByte(UInt16(byte)) { break }
+                    zoneEnd = bytes.index(after: zoneEnd)
+                }
+                if zoneEnd > zoneStart {
+                    candidateEnd = zoneEnd
+                } else {
+                    valid = false
+                }
+            }
+            if valid && candidateEnd < bytes.endIndex && bytes[candidateEnd] == 0x5D {
+                let end = bytes.index(after: candidateEnd)
+                if output == nil {
+                    output = String()
+                    output?.reserveCapacity(text.utf8.count)
+                }
+                output?.append(contentsOf: text[last..<start])
+                output?.append(redacted)
+                last = end
+                index = end
+                continue
+            }
+            index = candidateEnd
+        }
+        output?.append(contentsOf: text[last...])
+        return output ?? text
+    }
+
+    private static func replaceURLs(_ text: String) -> String {
+        let scalars = text.unicodeScalars
+        var output: String?
+        var last = scalars.startIndex
+        var index = scalars.startIndex
+        while index < scalars.endIndex {
+            if !isURLSchemeScalar(scalars[index]) {
+                index = scalars.index(after: index)
+                continue
+            }
+            var firstLetter = scalars.startIndex
+            var hasLetter = false
+            while index < scalars.endIndex && isURLSchemeScalar(scalars[index]) {
+                if !hasLetter {
+                    let value = scalars[index].value
+                    if (value >= 0x41 && value <= 0x5A) || (value >= 0x61 && value <= 0x7A) {
+                        firstLetter = index
+                        hasLetter = true
+                    }
+                }
+                index = scalars.index(after: index)
+            }
+            let runEnd = index
+            guard hasLetter, runEnd < scalars.endIndex, scalars[runEnd].value == 0x3A else { continue }
+            var bodyStart = scalars.index(after: runEnd)
+            var valid = true
+            for _ in 0..<2 {
+                if valid && bodyStart < scalars.endIndex && scalars[bodyStart].value == 0x5C {
+                    bodyStart = scalars.index(after: bodyStart)
+                }
+                if valid && bodyStart < scalars.endIndex && scalars[bodyStart].value == 0x2F {
+                    bodyStart = scalars.index(after: bodyStart)
+                } else {
+                    valid = false
+                }
+            }
+            let afterColon = scalars.index(after: runEnd)
+            guard valid else {
+                index = afterColon
+                continue
+            }
+            var bodyEnd = bodyStart
+            while bodyEnd < scalars.endIndex {
+                let scalar = scalars[bodyEnd]
+                let value = scalar.value
+                if value == 0x5C {
+                    let next = scalars.index(after: bodyEnd)
+                    if next >= scalars.endIndex { break }
+                    let nextValue = scalars[next].value
+                    if nextValue == 0x0D || nextValue == 0x0A { break }
+                    bodyEnd = scalars.index(after: next)
+                    continue
+                }
+                if value == 0x22 || scalar.properties.isWhitespace { break }
+                bodyEnd = scalars.index(after: bodyEnd)
+            }
+            if bodyEnd == bodyStart {
+                index = afterColon
+                continue
+            }
+            if output == nil {
+                output = String()
+                output?.reserveCapacity(text.utf8.count)
+            }
+            output?.append(String(String.UnicodeScalarView(scalars[last..<firstLetter])))
+            output?.append(redacted)
+            last = bodyEnd
+            index = bodyEnd
+        }
+        output?.append(String(String.UnicodeScalarView(scalars[last..<scalars.endIndex])))
+        return output ?? text
+    }
+
+    private static func isURLSchemeScalar(_ scalar: Unicode.Scalar) -> Bool {
+        let value = scalar.value
+        return (value >= 0x41 && value <= 0x5A) || (value >= 0x61 && value <= 0x7A)
+            || (value >= 0x30 && value <= 0x39) || value == 0x2B || value == 0x2E || value == 0x2D
     }
 }
 

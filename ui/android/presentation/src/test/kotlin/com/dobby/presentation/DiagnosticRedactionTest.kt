@@ -61,6 +61,22 @@ class DiagnosticRedactionTest {
                 """{"message":"[redacted]""",
             """{"message":"https:\/\/example.test\/sub?token=SYNTHETIC_SECRET""" to
                 """{"message":"[redacted]""",
+            "123+https://x" to "123+[redacted]",
+            "a:/https://x" to "a:/[redacted]",
+            "https://" to "https://",
+            "🧦 до https://user:pass@unicode.invalid/path?secret=1 после dns.invalid。" to
+                "🧦 до [redacted] после [redacted]。",
+            "https://x\u00A0tail" to "[redacted]",
+            "https://x tail" to "[redacted] tail",
+            "https://x\\ tail" to "[redacted]",
+            "https://x\ntail" to "[redacted]\ntail",
+            "https://x\r\ntail" to "[redacted]\r\ntail",
+            "https://x\"tail" to "[redacted]\"tail",
+            "https://x\\" to "[redacted]\\",
+            "[:]" to "[redacted]",
+            "[:::]" to "[redacted]",
+            "[[fe80::1]]" to "[[redacted]]",
+            "[abcd]" to "[abcd]",
         )
         for ((input, expected) in cases) {
             assertEquals(input, expected, DiagnosticRedaction.redact(input))
@@ -178,6 +194,65 @@ class DiagnosticRedactionTest {
         assertArrayEquals(nearJsonExpected.toByteArray(), redactRecord(nearJson.toByteArray()))
     }
 
+    @Test(timeout = 5_000)
+    fun `long bracketed candidates stay bounded and preserve neighboring addresses`() {
+        val bracket = "[" + ":".repeat(32_000) + "END"
+        assertEquals(bracket, DiagnosticRedaction.redact(bracket))
+        assertArrayEquals(bracket.toByteArray(), redactRecord(bracket.toByteArray()))
+        assertArrayEquals(jsonMessage(bracket).toByteArray(), redactRecord(jsonMessage(bracket).toByteArray()))
+
+        val near = "$bracket peer=[fe80::1%eth0]:443"
+        val nearExpected = "$bracket peer=[redacted]:443"
+        assertEquals(nearExpected, DiagnosticRedaction.redact(near))
+        assertArrayEquals(nearExpected.toByteArray(), redactRecord(near.toByteArray()))
+        assertArrayEquals(jsonMessage(nearExpected).toByteArray(), redactRecord(jsonMessage(near).toByteArray()))
+
+        val closed = "[" + ":".repeat(32_000) + "]"
+        assertEquals("[redacted]", DiagnosticRedaction.redact(closed))
+        assertArrayEquals("[redacted]".toByteArray(), redactRecord(closed.toByteArray()))
+        assertArrayEquals(jsonMessage("[redacted]").toByteArray(), redactRecord(jsonMessage(closed).toByteArray()))
+
+        val longZone = "[fe80::1%" + "z".repeat(32_000) + "]:443"
+        assertEquals("[redacted]:443", DiagnosticRedaction.redact(longZone))
+        assertArrayEquals("[redacted]:443".toByteArray(), redactRecord(longZone.toByteArray()))
+        assertArrayEquals(jsonMessage("[redacted]:443").toByteArray(), redactRecord(jsonMessage(longZone).toByteArray()))
+
+        val smallCases = listOf(
+            "[:]" to "[redacted]",
+            "[:::]" to "[redacted]",
+            "[[fe80::1]]" to "[[redacted]]",
+            "[abcd]" to "[abcd]",
+        )
+        for ((input, expected) in smallCases) {
+            assertEquals(input, expected, DiagnosticRedaction.redact(input))
+            assertArrayEquals(expected.toByteArray(), redactRecord(input.toByteArray()))
+        }
+    }
+
+    @Test(timeout = 5_000)
+    fun `failing URL schemes stay bounded and successful controls redact`() {
+        val failed = "a".repeat(32_000) + ":/"
+        assertEquals(failed, DiagnosticRedaction.redact(failed))
+        assertArrayEquals(failed.toByteArray(), redactRecord(failed.toByteArray()))
+        assertArrayEquals(jsonMessage(failed).toByteArray(), redactRecord(jsonMessage(failed).toByteArray()))
+
+        val near = "$failed peer=fe80::1."
+        val nearExpected = "$failed peer=[redacted]."
+        assertEquals(nearExpected, DiagnosticRedaction.redact(near))
+        assertArrayEquals(nearExpected.toByteArray(), redactRecord(near.toByteArray()))
+        assertArrayEquals(jsonMessage(nearExpected).toByteArray(), redactRecord(jsonMessage(near).toByteArray()))
+
+        val successful = "a".repeat(32_000) + "://x"
+        assertEquals("[redacted]", DiagnosticRedaction.redact(successful))
+        assertArrayEquals("[redacted]".toByteArray(), redactRecord(successful.toByteArray()))
+        assertArrayEquals(jsonMessage("[redacted]").toByteArray(), redactRecord(jsonMessage(successful).toByteArray()))
+
+        val escapedSlash = "a".repeat(32_000) + ":\\/\\/x"
+        assertEquals("[redacted]", DiagnosticRedaction.redact(escapedSlash))
+        assertArrayEquals("[redacted]".toByteArray(), redactRecord(escapedSlash.toByteArray()))
+        assertArrayEquals(jsonMessage("[redacted]").toByteArray(), redactRecord(jsonMessage(escapedSlash).toByteArray()))
+    }
+
     @Test
     fun `record framing keeps complete large records across the read boundary`() {
         val prefix = "{\"message\":\""
@@ -206,6 +281,11 @@ class DiagnosticRedactionTest {
         val output = ByteArrayOutputStream()
         DiagnosticExportRedaction.writeRecord(bytes, 0, bytes.size, output)
         return output.toByteArray()
+    }
+
+    private fun jsonMessage(value: String): String {
+        val escaped = value.replace("\\", "\\\\").replace("\"", "\\\"")
+        return """{"message":"$escaped"}"""
     }
 
     @Test
