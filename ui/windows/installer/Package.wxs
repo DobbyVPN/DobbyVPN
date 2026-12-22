@@ -3,9 +3,13 @@
 	<?ifdef DOBBYVPN_DEBUG?>
 		<?define ProductName="DobbyVPN Debug"?>
 		<?define UpgradeCode="5C16B3D0-831C-4024-AB10-A76DA27D14FB"?>
+		<?define OtherProductName="DobbyVPN"?>
+		<?define OtherUpgradeCode="AC1AE299-9E08-57FF-A64E-70B0AC9ADB9B"?>
 	<?else?>
 		<?define ProductName="DobbyVPN"?>
 		<?define UpgradeCode="AC1AE299-9E08-57FF-A64E-70B0AC9ADB9B"?>
+		<?define OtherProductName="DobbyVPN Debug"?>
+		<?define OtherUpgradeCode="5C16B3D0-831C-4024-AB10-A76DA27D14FB"?>
 	<?endif?>
 	<Package
 		Id="DobbyVPN"
@@ -14,6 +18,19 @@
 		Manufacturer="DobbyVPN team"
 		Language="1033"
 		Version="$(var.DOBBYVPN_VERSION)">
+
+		<Upgrade Id="$(var.OtherUpgradeCode)">
+			<UpgradeVersion Minimum="0.0.0" IncludeMinimum="yes" OnlyDetect="yes"
+				Property="DOBBYVPN_OTHER_FLAVOR_INSTALLED" />
+		</Upgrade>
+		<Launch Condition="Installed OR NOT DOBBYVPN_OTHER_FLAVOR_INSTALLED"
+			Message="$(var.OtherProductName) is already installed. Uninstall it before installing [ProductName]." />
+
+		<!-- This package has no authored UI. Restrict Windows Installer to Basic
+		     UI so InstallUISequence is skipped and FindRelatedProducts always
+		     re-detects the opposite flavor in InstallExecuteSequence after
+		     acquiring the _MSIExecute mutex, before InstallValidate. -->
+		<Property Id="LIMITUI" Value="1" />
 
 		<CustomAction Id="ReleaseDobbyProtection" FileRef="DobbyBackendFile" ExeCommand="-mode=release-protection"
 			Execute="deferred" Impersonate="no" Return="check" />

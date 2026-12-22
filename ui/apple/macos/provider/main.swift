@@ -175,11 +175,19 @@ final class PacketTunnel: NEPacketTunnelProvider {
     private func writePackets(mtu: Int) {
         var family: UInt8 = 0
         var bytes = [UInt8](repeating: 0, count: mtu)
-        while true {
-            let count = bytes.withUnsafeMutableBufferPointer { DobbyProviderRead($0.baseAddress, $0.count, &family) }
-            guard count > 0 else { return }
-            if !packetFlow.writePackets([Data(bytes.prefix(Int(count)))], withProtocols: [NSNumber(value: family == 4 ? AF_INET : AF_INET6)]) {
-                logger.error("System rejected a packet from the tunnel")
+        // Drain temporary Objective-C objects during long sessions instead of
+        // releasing them all when Stop joins the output queue. Writes stay immediate.
+        var finished = false
+        while !finished {
+            finished = autoreleasepool {
+                for _ in 0..<256 {
+                    let count = bytes.withUnsafeMutableBufferPointer { DobbyProviderRead($0.baseAddress, $0.count, &family) }
+                    guard count > 0 else { return true }
+                    if !packetFlow.writePackets([Data(bytes.prefix(Int(count)))], withProtocols: [NSNumber(value: family == 4 ? AF_INET : AF_INET6)]) {
+                        logger.error("System rejected a packet from the tunnel")
+                    }
+                }
+                return false
             }
         }
     }
