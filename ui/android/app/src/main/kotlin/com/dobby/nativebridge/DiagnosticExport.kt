@@ -1,6 +1,8 @@
 package com.dobby.nativebridge
 
 import android.os.Build
+import com.dobby.presentation.DiagnosticRecordRedactor
+import com.dobby.presentation.DiagnosticRedaction
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
@@ -17,17 +19,20 @@ internal fun writeDiagnosticArchive(destination: OutputStream, paths: List<File>
     val inputs = mutableListOf<DiagnosticFiles.Input>()
     val errors = mutableListOf<String>()
     var original: Throwable? = null
+    fun collectionError(file: File, failure: Throwable): String =
+        "${DiagnosticRedaction.redact(file.path)}: ${DiagnosticRedaction.redactFailure(failure)}"
     try {
         for (file in paths) {
             checkCancellation()
             try { inputs.addAll(DiagnosticFiles.capture(file)) }
-            catch (failure: Exception) { errors.add("${file.path}: ${failure.stackTraceToString()}") }
+            catch (failure: Exception) { errors.add(collectionError(file, failure)) }
         }
         GZIPOutputStream(destination, 65_536).use { output ->
             output.write(header.toByteArray(Charsets.UTF_8))
             val buffer = ByteArray(65_536)
             for ((file, input, length) in inputs) {
                 output.write("\n--- ${file.name} ---\n".toByteArray(Charsets.UTF_8))
+                val redactor = DiagnosticRecordRedactor(output, checkCancellation)
                 var remaining = length
                 while (remaining > 0) {
                     checkCancellation()
@@ -36,20 +41,22 @@ internal fun writeDiagnosticArchive(destination: OutputStream, paths: List<File>
                             if (it < 0) throw IOException("Log shortened during export: ${file.path}")
                         }
                     } catch (failure: IOException) {
-                        errors.add("${file.path}: ${failure.stackTraceToString()}")
+                        errors.add(collectionError(file, failure))
                         break
                     }
-                    output.write(buffer, 0, count)
+                    redactor.write(buffer, 0, count)
                     remaining -= count
                 }
+                redactor.finish()
             }
             for ((file, input) in inputs) {
-                try { input.close() } catch (failure: Exception) { errors.add("${file.path}: ${failure.stackTraceToString()}") }
+                try { input.close() } catch (failure: Exception) { errors.add(collectionError(file, failure)) }
             }
             inputs.clear()
-            if (requireComplete && errors.isNotEmpty()) throw IOException("Diagnostic collection failed: " + errors.joinToString("\n"))
+            val sanitized = errors.joinToString("\n")
+            if (requireComplete && errors.isNotEmpty()) throw IOException("Diagnostic collection failed: " + sanitized)
             if (errors.isNotEmpty()) {
-                output.write("\nCollection errors\n${errors.joinToString("\n")}\n".toByteArray(Charsets.UTF_8))
+                output.write("\nCollection errors\n$sanitized\n".toByteArray(Charsets.UTF_8))
             }
         }
     } catch (failure: Throwable) {

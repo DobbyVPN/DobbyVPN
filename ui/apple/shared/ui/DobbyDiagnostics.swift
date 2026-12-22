@@ -33,11 +33,11 @@ func exportDiagnostics(paths: [URL], to url: URL, header: String, checkCancellat
 func exportLocalDiagnostics(client: DobbySessionClient, to url: URL, writeError: String) throws -> String {
     var header = "DobbyVPN \(client.version)\nSource commit: \(client.sourceCommit)\n" +
         "Platform: \(ProcessInfo.processInfo.operatingSystemVersionString)\nCaptured: \(ISO8601DateFormatter().string(from: Date()))\n\n" +
-        writeError
+        DobbyDiagnosticRedaction.redact(writeError)
     do {
         try client.flushDiagnostics()
     } catch {
-        header += "Backend diagnostic flush failed: \(String(reflecting: error))\n"
+        header += "Backend diagnostic flush failed: \(DobbyDiagnosticRedaction.redact(String(reflecting: error)))\n"
     }
     return try exportDiagnostics(paths: client.diagnosticPaths, to: url, header: header)
 }

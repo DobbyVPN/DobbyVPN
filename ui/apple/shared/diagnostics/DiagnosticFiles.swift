@@ -218,16 +218,20 @@ public enum DiagnosticFiles {
                                 inputs.append(Input(path: name, file: file, length: length))
                             } catch {
                                 let original = error
-                                do { try file.close() } catch { issues.append("\(name.path): \(String(reflecting: error))") }
+                                do { try file.close() } catch { issues.append(issue(name, error)) }
                                 throw original
                             }
                         } catch let error as POSIXError where error.code == .ENOENT { continue }
-                        catch { issues.append("\(name.path): \(String(reflecting: error))") }
+                        catch { issues.append(issue(name, error)) }
                     }
                 }
-            } catch { issues.append("\(path.path): \(String(reflecting: error))") }
+            } catch { issues.append(issue(path, error)) }
         }
         return inputs
+    }
+
+    private static func issue(_ path: URL, _ error: Error) -> String {
+        DobbyDiagnosticRedaction.redact("\(path.path): \(String(reflecting: error))")
     }
 
     public struct Entry: Identifiable, Equatable, Sendable {
@@ -419,6 +423,7 @@ public enum DiagnosticFiles {
             for input in inputs {
                 try checkCancellation()
                 try writeGzip(Data("\n--- \(input.path.lastPathComponent) ---\n".utf8), to: compressor)
+                var redactor = DiagnosticRecordRedactor { try writeGzip($0, to: compressor) }
                 var remaining = input.length
                 while remaining > 0 {
                     try checkCancellation()
@@ -426,25 +431,29 @@ public enum DiagnosticFiles {
                     do {
                         data = try input.file.read(upToCount: Int(min(65_536, remaining))) ?? Data()
                         guard !data.isEmpty else { throw Failure("Log shortened during export") }
-                    } catch { issues.append("\(input.path.path): \(String(reflecting: error))"); break }
-                    try writeGzip(data, to: compressor)
+                    } catch {
+                        issues.append(issue(input.path, error))
+                        break
+                    }
+                    try redactor.write(data, checkCancellation: checkCancellation)
                     remaining -= UInt64(data.count)
                 }
+                try redactor.finish(checkCancellation: checkCancellation)
             }
-        } catch { failed = true; issues.insert(String(reflecting: error), at: 0) }
+        } catch { failed = true; issues.insert(DobbyDiagnosticRedaction.redact(String(reflecting: error)), at: 0) }
         for input in inputs {
-            do { try input.file.close() } catch { issues.append("\(input.path.path): \(String(reflecting: error))") }
+            do { try input.file.close() } catch { issues.append(issue(input.path, error)) }
         }
         if let compressor {
             if !failed && !issues.isEmpty {
                 do { try writeGzip(Data("\nCollection errors\n\(issues.joined(separator: "\n"))\n".utf8), to: compressor) }
-                catch { failed = true; issues.append(String(reflecting: error)) }
+                catch { failed = true; issues.append(DobbyDiagnosticRedaction.redact(String(reflecting: error))) }
             }
             let result = gzclose(compressor)
             if result != Z_OK { failed = true; issues.append("Close gzip failed: zlib=\(result), errno=\(errno)") }
         }
         if failed {
-            if created { do { try remove(path) } catch { issues.append("Remove partial export: \(String(reflecting: error))") } }
+            if created { do { try remove(path) } catch { issues.append(issue(path, error)) } }
             throw Failure(issues.joined(separator: "\n"))
         }
         return issues.joined(separator: "\n")
@@ -464,6 +473,55 @@ public enum DiagnosticFiles {
                 offset += count
             }
         }
+    }
+}
+
+private struct DiagnosticRecordRedactor {
+    private static let lf = Data([0x0A])
+    private static let crlf = Data([0x0D, 0x0A])
+
+    private var pending = Data()
+    private let output: (Data) throws -> Void
+
+    init(write output: @escaping (Data) throws -> Void) {
+        self.output = output
+    }
+
+    mutating func write(_ data: Data, checkCancellation: () throws -> Void) throws {
+        var start = data.startIndex
+        var index = data.startIndex
+        while index < data.endIndex {
+            if data[index] == 0x0A {
+                try checkCancellation()
+                if pending.isEmpty {
+                    try emit(data[start..<index])
+                } else {
+                    pending.append(contentsOf: data[start..<index])
+                    let record = pending
+                    pending = Data()
+                    try emit(record)
+                }
+                start = data.index(after: index)
+            }
+            index = data.index(after: index)
+        }
+        if start < data.endIndex { pending.append(contentsOf: data[start..<data.endIndex]) }
+    }
+
+    mutating func finish(checkCancellation: () throws -> Void) throws {
+        guard !pending.isEmpty else { return }
+        let record = pending
+        pending = Data()
+        try checkCancellation()
+        try output(DobbyDiagnosticRedaction.redactRecord(record))
+    }
+
+    private func emit(_ record: Data) throws {
+        let crlf = record.last == 0x0D
+        var content = record
+        if crlf { content.removeLast() }
+        try output(DobbyDiagnosticRedaction.redactRecord(content))
+        try output(crlf ? Self.crlf : Self.lf)
     }
 }
 
