@@ -26,6 +26,15 @@
 		<Launch Condition="Installed OR NOT DOBBYVPN_OTHER_FLAVOR_INSTALLED"
 			Message="$(var.OtherProductName) is already installed. Uninstall it before installing [ProductName]." />
 
+		<!-- Windows Installer skips FindRelatedProducts in InstallExecuteSequence
+		     when it already ran in InstallUISequence. Suppress both UI-sequence
+		     actions so the execute sequence always re-detects the opposite flavor
+		     after acquiring the _MSIExecute mutex, before InstallValidate. -->
+		<InstallUISequence>
+			<FindRelatedProducts Suppress="yes" />
+			<LaunchConditions Suppress="yes" />
+		</InstallUISequence>
+
 		<CustomAction Id="ReleaseDobbyProtection" FileRef="DobbyBackendFile" ExeCommand="-mode=release-protection"
 			Execute="deferred" Impersonate="no" Return="check" />
 		<InstallExecuteSequence>
