@@ -11,7 +11,6 @@ public enum DobbyDiagnosticRedaction {
     private static let url = expression(#"[A-Za-z][A-Za-z0-9+.\-]*:(?:\\?/){2}(?:\\[^\r\n]|[^\s"\\])+"#)
     private static let envelopeKeys: Set<String> = ["schema", "event", "category", "build"]
     private static let bracketIPv6 = expression(#"\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?\]"#)
-    private static let ipv6Token = expression(#"[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?"#)
     private static let macAddress = expression(#"\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b"#)
     private static let dottedIPv4 = expression(#"\b[0-9]{1,3}(?:\.[0-9]{1,3}){3}\b"#)
 
@@ -21,16 +20,7 @@ public enum DobbyDiagnosticRedaction {
             result = replacing(url, in: text) { _, _ in redacted }
         }
         result = replacing(bracketIPv6, in: result) { _, _ in redacted }
-        result = replacing(ipv6Token, in: result) { token, range in
-            let units = result.utf16
-            let start = units.index(units.startIndex, offsetBy: range.location)
-            let end = units.index(start, offsetBy: range.length)
-            if start != units.startIndex && isAddressByte(units[units.index(before: start)])
-                || end != units.endIndex && isAddressByte(units[end]) { return nil }
-            let address = token.dropLast(token.reversed().prefix(while: { $0 == "." }).count)
-            guard isIPv6Address(address) else { return nil }
-            return redacted + token.suffix(token.count - address.count)
-        }
+        result = replaceAddressTokens(result)
         result = replacing(macAddress, in: result) { _, _ in redacted }
         result = replacing(dottedIPv4, in: result) { _, _ in redacted }
         return replaceDottedNames(result)
@@ -187,6 +177,63 @@ public enum DobbyDiagnosticRedaction {
     private static func isAddressByte(_ value: UInt16) -> Bool {
         (48...57).contains(value) || (65...90).contains(value) || (97...122).contains(value)
             || value == 58 || value == 46 || value == 95 || value == 45
+    }
+
+    private static func replaceAddressTokens(_ text: String) -> String {
+        let bytes = text.utf8
+        var output: String?
+        var last = bytes.startIndex
+        var index = bytes.startIndex
+        while index < bytes.endIndex {
+            if !isIPv6CandidateByte(bytes[index]) {
+                index = bytes.index(after: index)
+                continue
+            }
+            let start = index
+            var colons = 0
+            while index < bytes.endIndex && isIPv6CandidateByte(bytes[index]) {
+                if bytes[index] == 0x3A { colons += 1 }
+                index = bytes.index(after: index)
+            }
+            if colons < 2 { continue }
+            var end = index
+            if end < bytes.endIndex && bytes[end] == 0x25 {
+                var zoneEnd = bytes.index(after: end)
+                let zoneStart = zoneEnd
+                while zoneEnd < bytes.endIndex {
+                    let byte = bytes[zoneEnd]
+                    if byte == 0x3A || !isAddressByte(UInt16(byte)) { break }
+                    zoneEnd = bytes.index(after: zoneEnd)
+                }
+                if zoneEnd > zoneStart {
+                    end = zoneEnd
+                    index = zoneEnd
+                }
+            }
+            if (start != bytes.startIndex && isAddressByte(UInt16(bytes[bytes.index(before: start)])))
+                || (end != bytes.endIndex && isAddressByte(UInt16(bytes[end]))) { continue }
+            var addressEnd = end
+            while addressEnd > start && bytes[bytes.index(before: addressEnd)] == 0x2E {
+                addressEnd = bytes.index(before: addressEnd)
+            }
+            let address = text[start..<addressEnd]
+            guard isIPv6Address(address) else { continue }
+            if output == nil {
+                output = String()
+                output?.reserveCapacity(text.utf8.count)
+            }
+            output?.append(contentsOf: text[last..<start])
+            output?.append(redacted)
+            output?.append(contentsOf: text[addressEnd..<end])
+            last = end
+        }
+        output?.append(contentsOf: text[last...])
+        return output ?? text
+    }
+
+    private static func isIPv6CandidateByte(_ value: UInt8) -> Bool {
+        (value >= 0x30 && value <= 0x39) || (value >= 0x41 && value <= 0x46)
+            || (value >= 0x61 && value <= 0x66) || value == 0x3A || value == 0x2E
     }
 
     private static func isIPv6Address(_ token: Substring) -> Bool {
