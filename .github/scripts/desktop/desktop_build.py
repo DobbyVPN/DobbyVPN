@@ -114,7 +114,7 @@ CLI_NAMES = {
     "macos": "dobby-cli",
     "windows": "dobby-cli.exe",
 }
-MACOS_MINIMUM_SYSTEM_VERSION = "12.0"
+MACOS_MINIMUM_SYSTEM_VERSION = "13.0"
 PROBE_TIMEOUT_SECONDS = 30
 WINDOWS_GO_SCHEDULER = "asyncpreemptoff=1"
 GOOS_BY_PLATFORM = {
@@ -1056,7 +1056,7 @@ def build_service(
             ldflags += windows_go_runtime_ldflags(go, "./clientserver/", env, build_tags)
         if target_platform == "macos":
             configure_macos_compiler(env, target_arch)
-            # Keep the package's declared macOS 12 floor valid for both
+            # Keep the package's declared macOS 13 floor valid for both
             # the Go backend and the native operator CLI.
             # CGO_LDFLAGS is repeated for every cgo package, so add libc++
             # only to the final external link.

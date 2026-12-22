@@ -167,7 +167,7 @@ def package_macos(version: str, output: Path, *, arch: str, source: Path, debug:
             "CFBundleShortVersionString": version,
             "CFBundleVersion": build_version,
             "DobbySourceCommit": os.environ.get("GITHUB_SHA", "N/A"),
-            "LSMinimumSystemVersion": "12.0",
+            "LSMinimumSystemVersion": "13.0",
         }
         with (contents / "Info.plist").open("wb") as handle:
             plistlib.dump(info, handle, sort_keys=True)

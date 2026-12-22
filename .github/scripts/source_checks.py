@@ -41,9 +41,9 @@ from dependency_fetch import download_file, run_dependency_command
 # are pinned here because their former setup floated with the hosted runner.
 TOOL_ASSETS = {
     "golangci-lint": {
-        "version": "2.13.2",
-        "url": "https://github.com/golangci/golangci-lint/releases/download/v2.13.2/golangci-lint-2.13.2-linux-amd64.tar.gz",
-        "sha256": "2277d43b98ec0054280f2ac26b53268bae97682444678a59a657dd565da021d6",
+        "version": "2.16.0",
+        "url": "https://github.com/golangci/golangci-lint/releases/download/v2.16.0/golangci-lint-2.16.0-linux-amd64.tar.gz",
+        "sha256": "9bb2f6f4a1d527a30f4dbf185efcb6435e86578f3bef62eb0a476467ca15e758",
         "archive": "tar.gz",
         "member": "golangci-lint",
         "platform": "linux",
