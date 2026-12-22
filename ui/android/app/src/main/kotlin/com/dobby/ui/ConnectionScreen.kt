@@ -753,6 +753,7 @@ private fun LogButtons(
     modifier: Modifier = Modifier,
     upload: LogUploadPresentation = controller.state.logUpload,
     onUpload: () -> Unit = controller::uploadLogs,
+    onShare: () -> Unit = controller::exportLogs,
 ) {
     val state = controller.state
     BoxWithConstraints(modifier.fillMaxWidth()) {
@@ -764,11 +765,11 @@ private fun LogButtons(
             LogButton(
                 "Share", "Share logs", "$prefix.export", !state.exportingLogs,
                 Modifier.weight(1f), ShareIcon.takeIf { showIcons },
-                onClick = controller::exportLogs,
+                onClick = onShare,
             )
             if (upload.visible) {
                 LogButton(
-                    upload.title, upload.accessibleName, "$prefix.upload", upload.canStart,
+                    upload.title, upload.accessibleName, "$prefix.upload", upload.canStart && !state.uploadingLogs,
                     Modifier.weight(1.7f), UploadIcon.takeIf { showIcons }, primary = true,
                     uploading = upload.uploading, onClick = onUpload,
                 )
@@ -891,9 +892,10 @@ private fun InlineConnectionFailure(controller: SessionController) {
 
 @Composable
 private fun AutoConnectFailureDialog(controller: SessionController) {
+    val owner = controller.autoFailureLogOwner ?: return
     val focus = LocalFocusManager.current
-    LaunchedEffect(Unit) { focus.clearFocus() }
-    val close = controller::dismissAutoConnectFailure
+    LaunchedEffect(owner) { focus.clearFocus() }
+    val close = { if (owner == controller.autoFailureLogOwner) controller.dismissAutoConnectFailure() }
     Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
             Column(
@@ -927,10 +929,10 @@ private fun AutoConnectFailureDialog(controller: SessionController) {
                         "Please send logs to your provider for troubleshooting.",
                         color = Muted, fontSize = 15.sp, lineHeight = 21.sp,
                     )
-                    val state = controller.state
+                    val state = controller.state.forLogDialog(owner)
                     if (state.uploadedReference.isNotEmpty() || state.uploadError.isNotEmpty()) {
                         BoxWithConstraints(Modifier.fillMaxWidth()) {
-                            UploadNotices(controller, 224.dp, state.noticeHeight(maxWidth), inConnectionDialog = true)
+                            UploadNotices(controller, 224.dp, state.noticeHeight(maxWidth), dialogOwner = owner)
                         }
                     }
                     LogExportFeedback(state.logExportError)
@@ -939,6 +941,7 @@ private fun AutoConnectFailureDialog(controller: SessionController) {
                         controller, prefix = "connection.failure.auto",
                         upload = LogUploadPresentation(target != null, target != null && state.uploadingLogs),
                         onUpload = { target?.let(controller::uploadAutoFailureLogs) },
+                        onShare = { controller.exportAutoFailureLogs(owner) },
                     )
                 }
             }
