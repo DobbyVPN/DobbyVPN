@@ -47,7 +47,10 @@ func isServerEndpoint(ctx context.Context) bool {
 }
 
 type SocketScope struct {
-	mu          sync.Mutex
+	// gate serializes admission, Authorize and Retire. Active platform calls
+	// finish synchronously inside the caller's descriptor lifetime.
+	gate        chan struct{}
+	active      sync.WaitGroup
 	ctx         context.Context
 	cancel      context.CancelFunc
 	generation  uint64
@@ -61,17 +64,24 @@ func NewSocketScope(parent context.Context, generation uint64, protect func(cont
 	destinationOwner.Lock()
 	permissions := destinationOwner.permissions
 	destinationOwner.Unlock()
-	scope := &SocketScope{ctx: ctx, cancel: cancel, generation: generation, protect: protect, permissions: permissions}
+	scope := &SocketScope{
+		gate: make(chan struct{}, 1), ctx: ctx, cancel: cancel,
+		generation: generation, protect: protect, permissions: permissions,
+	}
 	return context.WithValue(ctx, scopeKey{}, scope), scope
 }
 
 func (s *SocketScope) Close(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	// Wake queued dials even if another authorization is still running.
 	s.cancel()
+	s.gate <- struct{}{}
+	defer func() { <-s.gate }()
 	if s.closed {
 		return nil
 	}
+	// Add and Wait are ordered by gate. A failed Retire leaves admission
+	// canceled but lets a later Close retry the same generation.
+	s.active.Wait()
 	if s.permissions != nil {
 		if err := s.permissions.Retire(ctx, s.generation); err != nil {
 			return err
@@ -97,18 +107,32 @@ func (s *SocketScope) protectFD(ctx context.Context, fd uintptr, network, addres
 }
 
 func (s *SocketScope) protectDestinations(ctx context.Context, fd uintptr, network string, addresses []string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	case s.gate <- struct{}{}:
+	}
+	parallel := false
+	defer func() {
+		if parallel {
+			s.active.Done()
+		} else {
+			<-s.gate
+		}
+	}()
 	if s.closed {
 		return errors.New("socket attempt is retired")
-	}
-	if err := errors.Join(ctx.Err(), s.ctx.Err()); err != nil {
-		return err
 	}
 	var peers []string
 	for _, address := range addresses {
 		if isLoopback(address) {
 			continue
+		}
+		// Cancellation can race with admission or any permission in a batch.
+		if err := errors.Join(ctx.Err(), s.ctx.Err()); err != nil {
+			return err
 		}
 		if s.permissions != nil {
 			if err := s.permissions.Authorize(ctx, s.generation, network, address); err != nil {
@@ -117,8 +141,8 @@ func (s *SocketScope) protectDestinations(ctx context.Context, fd uintptr, netwo
 		}
 		peers = append(peers, address)
 	}
-	if len(peers) == 0 {
-		return nil
+	if err := errors.Join(ctx.Err(), s.ctx.Err()); err != nil || len(peers) == 0 {
+		return err
 	}
 	if s.protect != nil {
 		if fd > uintptr(^uint(0)>>1) {
@@ -126,7 +150,17 @@ func (s *SocketScope) protectDestinations(ctx context.Context, fd uintptr, netwo
 		}
 		return s.protect(ctx, int(fd))
 	}
-	return protectPlatformDestinations(fd, network, peers)
+	if s.permissions != nil {
+		// Windows selects and validates an underlay per socket. Do not
+		// queue other dials behind this lookup or detach work from Control.
+		s.active.Add(1)
+		parallel = true
+		<-s.gate
+	}
+	if err := protectPlatformDestinations(fd, network, peers); err != nil {
+		return err
+	}
+	return errors.Join(ctx.Err(), s.ctx.Err())
 }
 
 func protectPlatformDestinations(fd uintptr, network string, addresses []string) error {
