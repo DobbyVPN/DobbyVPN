@@ -17,26 +17,116 @@ import java.util.IdentityHashMap
 object DiagnosticRedaction {
     const val REDACTED = "[redacted]"
 
-    private val urlPattern = Regex("""[A-Za-z][A-Za-z0-9+.\-]*://(?:\\[^\r\n]|[^\s"\\])+""")
-    private val bracketIPv6 = Regex("""\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?\]""")
-    private val ipv6Token = Regex("""[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9_.\-]+)?""")
     private val macAddress = Regex("""\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b""")
     private val dottedIpv4 = Regex("""\b\d{1,3}(?:\.\d{1,3}){3}\b""")
-    private val dottedName = Regex("""[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+""")
-    private val typeConvention = Regex("""^(?:[A-Z][A-Za-z]*)?(?:Error|Exception)$""")
-    private val lettersOnly = Regex("""^(?:[A-Za-z]{2,}|[Xx][Nn]--[A-Za-z0-9-]+)$""")
 
     fun redact(text: String): String {
-        var result = urlPattern.replace(text, REDACTED)
-        result = bracketIPv6.replace(result, REDACTED)
+        var result = if (text.contains(":/") || text.contains(":\\/")) {
+            replaceURLs(text)
+        } else {
+            text
+        }
+        result = replaceBracketedAddresses(result)
         result = replaceAddressTokens(result)
         result = macAddress.replace(result, REDACTED)
         result = dottedIpv4.replace(result, REDACTED)
-        return dottedName.replace(result) { match ->
-            val token = match.value
-            val label = token.substringAfterLast('.')
-            if (lettersOnly.matches(label) && !typeConvention.matches(label)) REDACTED else token
+        return replaceDottedNames(result)
+    }
+
+    private fun replaceURLs(text: String): String {
+        var output: StringBuilder? = null
+        var last = 0
+        var index = 0
+        while (index < text.length) {
+            if (!isUrlSchemeChar(text[index])) {
+                index++
+                continue
+            }
+            var firstLetter = -1
+            while (index < text.length && isUrlSchemeChar(text[index])) {
+                val value = text[index]
+                if (firstLetter < 0 && (value in 'A'..'Z' || value in 'a'..'z')) firstLetter = index
+                index++
+            }
+            val runEnd = index
+            if (firstLetter < 0 || runEnd >= text.length || text[runEnd] != ':') continue
+            var bodyStart = runEnd + 1
+            var valid = true
+            repeat(2) {
+                if (valid && bodyStart < text.length && text[bodyStart] == '\\') bodyStart++
+                if (valid && bodyStart < text.length && text[bodyStart] == '/') {
+                    bodyStart++
+                } else {
+                    valid = false
+                }
+            }
+            if (!valid) {
+                index = runEnd + 1
+                continue
+            }
+            var bodyEnd = bodyStart
+            while (bodyEnd < text.length) {
+                val value = text[bodyEnd]
+                if (value == '\\') {
+                    if (bodyEnd + 1 >= text.length) break
+                    val escaped = text[bodyEnd + 1]
+                    if (escaped == '\r' || escaped == '\n') break
+                    bodyEnd += 2
+                    continue
+                }
+                if (isUrlBodyWhitespace(value) || value == '"') break
+                bodyEnd++
+            }
+            if (bodyEnd == bodyStart) {
+                index = runEnd + 1
+                continue
+            }
+            val builder = output ?: StringBuilder(text.length).also { output = it }
+            builder.append(text, last, firstLetter)
+                .append(REDACTED)
+            last = bodyEnd
+            index = bodyEnd
         }
+        return output?.append(text, last, text.length)?.toString() ?: text
+    }
+
+    private fun replaceBracketedAddresses(text: String): String {
+        var output: StringBuilder? = null
+        var last = 0
+        var index = 0
+        while (index < text.length) {
+            if (text[index] != '[') {
+                index++
+                continue
+            }
+            val start = index
+            var candidateEnd = index + 1
+            var colons = 0
+            while (candidateEnd < text.length && isIpv6CandidateChar(text[candidateEnd])) {
+                if (text[candidateEnd] == ':') colons++
+                candidateEnd++
+            }
+            var valid = colons > 0
+            if (valid && candidateEnd < text.length && text[candidateEnd] == '%') {
+                var zoneEnd = candidateEnd + 1
+                while (zoneEnd < text.length && isAddressByte(text[zoneEnd]) && text[zoneEnd] != ':') zoneEnd++
+                if (zoneEnd > candidateEnd + 1) {
+                    candidateEnd = zoneEnd
+                } else {
+                    valid = false
+                }
+            }
+            if (valid && candidateEnd < text.length && text[candidateEnd] == ']') {
+                val end = candidateEnd + 1
+                val builder = output ?: StringBuilder(text.length).also { output = it }
+                builder.append(text, last, start).append(REDACTED)
+                last = end
+                index = end
+                continue
+            }
+            index = candidateEnd
+        }
+        return output?.append(text, last, text.length)?.toString() ?: text
     }
 
     /**
@@ -72,29 +162,124 @@ object DiagnosticRedaction {
             if (sanitizedMessage.isNullOrEmpty()) type else "$type: $sanitizedMessage"
     }
 
-    private fun replaceAddressTokens(text: String): String {
-        var last = 0
-        var changed = false
+    private fun replaceDottedNames(text: String): String {
+        if (!text.contains('.')) return text
         val output = StringBuilder(text.length)
-        for (match in ipv6Token.findAll(text)) {
-            val start = match.range.first
-            val end = match.range.last + 1
-            if (start > 0 && isAddressByte(text[start - 1]) || end < text.length && isAddressByte(text[end])) continue
-            val token = match.value
+        var index = 0
+        while (index < text.length) {
+            if (!isLabelChar(text[index])) {
+                output.append(text[index])
+                index++
+                continue
+            }
+            val start = index
+            while (index < text.length && isLabelChar(text[index])) index++
+            var matchedDot = false
+            var lastLabelStart = start
+            while (index + 1 < text.length && text[index] == '.' && isLabelChar(text[index + 1])) {
+                matchedDot = true
+                index++
+                lastLabelStart = index
+                while (index < text.length && isLabelChar(text[index])) index++
+            }
+            if (!matchedDot) {
+                output.append(text, start, index)
+                continue
+            }
+            if (isLettersOnly(text, lastLabelStart, index) && !isTypeConvention(text, lastLabelStart, index)) {
+                output.append(REDACTED)
+            } else {
+                output.append(text, start, index)
+            }
+        }
+        return output.toString()
+    }
+
+    private fun isLabelChar(value: Char): Boolean =
+        value in 'A'..'Z' || value in 'a'..'z' || value in '0'..'9' || value == '-'
+
+    private fun isUrlSchemeChar(value: Char): Boolean =
+        isLabelChar(value) || value == '+' || value == '.'
+
+    private fun isUrlBodyWhitespace(value: Char): Boolean =
+        value == ' ' || value == '\t' || value == '\n' || value == '\r' ||
+            value == '\u000B' || value == '\u000C'
+
+    private fun isLettersOnly(text: String, start: Int, end: Int): Boolean {
+        val length = end - start
+        if (length >= 2 && (start until end).all { text[it] in 'A'..'Z' || text[it] in 'a'..'z' }) return true
+        if (length >= 5 &&
+            (text[start] == 'X' || text[start] == 'x') &&
+            (text[start + 1] == 'N' || text[start + 1] == 'n') &&
+            text[start + 2] == '-' && text[start + 3] == '-') {
+            return (start + 4 until end).all {
+                text[it] in 'A'..'Z' || text[it] in 'a'..'z' || text[it] in '0'..'9' || text[it] == '-'
+            }
+        }
+        return false
+    }
+
+    private fun isTypeConvention(text: String, start: Int, end: Int): Boolean {
+        val length = end - start
+        val suffix = when {
+            length >= 5 && text.regionMatches(end - 5, "Error", 0, 5) -> 5
+            length >= 9 && text.regionMatches(end - 9, "Exception", 0, 9) -> 9
+            else -> return false
+        }
+        val prefixEnd = end - suffix
+        if (prefixEnd == start) return true
+        if (text[start] !in 'A'..'Z') return false
+        for (index in start + 1 until prefixEnd) {
+            if (text[index] !in 'A'..'Z' && text[index] !in 'a'..'z') return false
+        }
+        return true
+    }
+
+    private fun replaceAddressTokens(text: String): String {
+        var output: StringBuilder? = null
+        var last = 0
+        var index = 0
+        while (index < text.length) {
+            if (!isIpv6CandidateChar(text[index])) {
+                index++
+                continue
+            }
+            val start = index
+            var colons = 0
+            while (index < text.length && isIpv6CandidateChar(text[index])) {
+                if (text[index] == ':') colons++
+                index++
+            }
+            if (colons < 2) continue
+            var end = index
+            if (end < text.length && text[end] == '%') {
+                var zoneEnd = end + 1
+                while (zoneEnd < text.length && isAddressByte(text[zoneEnd]) && text[zoneEnd] != ':') zoneEnd++
+                if (zoneEnd > end + 1) {
+                    end = zoneEnd
+                    index = zoneEnd
+                }
+            }
+            if (start > 0 && isAddressByte(text[start - 1]) ||
+                end < text.length && isAddressByte(text[end])) continue
+            val token = text.substring(start, end)
             val address = token.trimEnd('.')
             if (!isIpv6Address(address)) continue
-            output.append(text, last, start)
+            val builder = output ?: StringBuilder(text.length).also { output = it }
+            builder.append(text, last, start)
                 .append(REDACTED)
                 .append(token, address.length, token.length)
             last = end
-            changed = true
         }
-        return if (!changed) text else output.append(text, last, text.length).toString()
+        return output?.append(text, last, text.length)?.toString() ?: text
     }
 
     private fun isAddressByte(value: Char): Boolean =
         value in '0'..'9' || value in 'a'..'z' || value in 'A'..'Z' ||
             value == ':' || value == '.' || value == '_' || value == '-'
+
+    private fun isIpv6CandidateChar(value: Char): Boolean =
+        value.isHexDigit() || value == ':' || value == '.'
 
     // A syntactic IPv6 check keeps the logger independent of name resolution;
     // InetAddress would block on a network lookup for invalid tokens.
