@@ -98,7 +98,7 @@ build_package() {
              --version "$APP_VERSION" \
              --install-location / \
              --compression latest \
-             --min-os-version 12.0 \
+             --min-os-version 13.0 \
              "dobbyVPN-macos-$payload_arch.pkg"
   )
 }

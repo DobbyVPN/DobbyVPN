@@ -1,3 +1,4 @@
+import java.security.MessageDigest
 import java.io.File
 import java.util.Properties
 import org.gradle.api.file.DirectoryProperty
@@ -184,6 +185,67 @@ val downloadGoModules by tasks.registering(Exec::class) {
     environment("GOFLAGS", "-trimpath -buildvcs=false")
 }
 
+// Go 1.27 rejects even empty LLVM linker-option sections. These two v1.0.2
+// archives have 154 such sections each, all zero-length. Only transform those
+// exact inputs, in a private module copy. Go still validates the resulting ELF.
+fun prepareAndroidBridge(go: String, module: File, work: File, tools: File, abi: String): File {
+    val hashes = when (abi) {
+        "arm64-v8a" -> "7199faf53994b7c0e80859eb1684c988c1ae0c8400a447b2dfce3e8474549774" to
+            "bb6d27b0caefb97e555eaa8f785af56f0b21e78e33960ff8bfbfba9a43993ced"
+        "x86_64" -> "2cb3aef3d6ea6da8193048b6ce5bf3f94c707daac16da3d935d3b3a2e356001f" to
+            "9899f6997f0a296e9661a1a0457174dded6b3a9a749b05aa2d10e049902a7acf"
+        else -> error("Unsupported bridge ABI: $abi")
+    }
+    fun runTool(vararg args: String): String {
+        val process = ProcessBuilder(*args).directory(module).apply {
+            environment()["GOTOOLCHAIN"] = "local"
+            environment()["GOENV"] = "off"
+            environment()["GOWORK"] = "off"
+            environment()["GOFLAGS"] = ""
+            redirectError(ProcessBuilder.Redirect.INHERIT)
+        }.start()
+        val output = process.inputStream.bufferedReader().use { it.readText().trim() }
+        check(process.waitFor() == 0) { "Android bridge preparation failed: ${args.first()}" }
+        return output
+    }
+    fun verify(file: File, expected: String) {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().buffered().use { input ->
+            val buffer = ByteArray(65536)
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                digest.update(buffer, 0, n)
+            }
+        }
+        check(digest.digest().joinToString("") { "%02x".format(it) } == expected) {
+            "Unexpected $abi bridge archive. Review the pinned dependency before updating the build."
+        }
+    }
+
+    val source = File(runTool(go, "list", "-mod=readonly", "-m", "-f", "{{.Dir}}", "trusttunnel-go"))
+    check(source.isAbsolute && source.isDirectory)
+    val archive = "lib/android/$abi/libdobby_bridge.a"
+    val input = source.resolve(archive)
+    verify(input, hashes.first)
+    val bridge = work.resolve("bridge")
+    if (bridge.exists()) check(bridge.deleteRecursively())
+    for (name in listOf("manager", "log", "dobby_bridge", "go.mod", "go.sum")) {
+        check(source.resolve(name).copyRecursively(bridge.resolve(name)))
+    }
+    val output = bridge.resolve(archive)
+    output.parentFile.mkdirs()
+    runTool(tools.resolve("bin/llvm-objcopy").absolutePath, "--remove-section=.linker-options",
+        input.absolutePath, output.absolutePath)
+    verify(output, hashes.second)
+    val mod = module.resolve("go.mod").copyTo(work.resolve("android.mod"), overwrite = true)
+    module.resolve("go.sum").copyTo(work.resolve("android.sum"), overwrite = true)
+    // Go records replacements in binary metadata even with -trimpath.
+    val relativeBridge = bridge.relativeTo(module).invariantSeparatorsPath
+    runTool(go, "mod", "edit", "-modfile=$mod", "-replace=trusttunnel-go=$relativeBridge")
+    return mod
+}
+
 val api = providers.gradleProperty("android.ndk.api").orElse("26")
 val abis = mapOf(
     "arm64-v8a" to ("arm64" to "aarch64-linux-android"),
@@ -241,6 +303,10 @@ val backendTasks = listOf("release", "debug").flatMap { variant ->
                 goCache.mkdirs()
                 goTemp.mkdirs()
                 val goBuild = mutableListOf(goBinary.get(), "build", "-buildmode=c-shared")
+                val mod = prepareAndroidBridge(goBinary.get(), goModule,
+                    reproducibleBuildRoot.resolve(androidAbi), toolchain, androidAbi)
+                goBuild.add("-modfile=$mod")
+                goBuild.add("-mod=readonly")
                 goBuild.add("-tags=android,accessibility,static")
                 goBuild.add("-trimpath")
                 if (variant == "debug") {

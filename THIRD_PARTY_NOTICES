@@ -43,3 +43,6 @@ Mieru-dbby — https://github.com/DobbyVPN/mieru-dbby
 Version v0.2.1, commit 1f42c92cf116786efc9f41047375349cf62fa347.
 Licensed under the Apache License, Version 2.0; see LICENSES/Apache-2.0.txt.
 This component retains its own license; DobbyVPN's PolyForm Perimeter terms do not replace it.
+
+Additional transitive dependencies introduced with Xray-core v26.11.9 are
+listed with their upstream license texts in LICENSES/Xray-dependencies.txt.
