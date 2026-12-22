@@ -239,10 +239,10 @@ def failure_reason(stream) -> str:
     )
     return next((code for signature, code in signatures if signature in data), "COMMAND_EXECUTION")
 
-DIAGNOSTICS_VERSION = 3
+DIAGNOSTICS_VERSION = 4
 CORE_LABELS = frozenset(LABELS[:10])
 CI_SECRET_NAMES = frozenset({
-    "HETZNER_API_TOKEN", "HETZNER_SSH_KEY", "TORTURER_READ_KEY",
+    "HETZNER_API_TOKEN", "HETZNER_SSH_KEY", "TORTURER_READ_KEY", "FIREBASE_TESTLAB_SA_KEY",
     "GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE_TOKEN",
     "DOBBYVPN_TEMP_ANDROID_KEYSTORE_PASSWORD", "DOBBYVPN_TEMP_ANDROID_KEY_PASSWORD",
     "KEYSTORE_FILE", "KEYSTORE_PASSWORD", "KEY_PASSWORD", "CERT_P12_BASE64", "CERT_P12_PASSWORD",
@@ -255,12 +255,23 @@ CI_SECRET_NAMES = frozenset({
 def private_environment_key(key, label):
     upper = key.upper()
     if upper.startswith(("GIT_", "SSH_", "TORTURER_", "ACTIONS_")) or upper in CI_SECRET_NAMES:
-        return not (label.startswith("hetzner-") and upper in {"HETZNER_API_TOKEN", "HETZNER_SSH_KEY"})
+        return not ((label.startswith("hetzner-") and upper in {"HETZNER_API_TOKEN", "HETZNER_SSH_KEY"})
+                    or (label == "candidate" and upper == "FIREBASE_TESTLAB_SA_KEY"))
     return label in CORE_LABELS and upper.startswith("HETZNER_")
 
 
 def ci_secret_values(environment):
-    return [value for key, value in environment.items() if key in CI_SECRET_NAMES and value]
+    values = [value for key, value in environment.items() if key in CI_SECRET_NAMES and value]
+    # Tools may print individual service-account fields or reformat the JSON.
+    # Redact credential values as well as the original complete secret.
+    try:
+        account = json.loads(environment.get("FIREBASE_TESTLAB_SA_KEY", "{}"))
+        if isinstance(account, dict):
+            values.extend(account[key] for key in ("private_key", "private_key_id", "client_email", "client_id")
+                          if isinstance(account.get(key), str) and account[key])
+    except (ValueError, TypeError):
+        pass  # The complete malformed value above still receives redaction.
+    return values
 
 
 # These are fields in the VPN profile, never patterns applied to diagnostic text.
@@ -384,6 +395,7 @@ def collect_diagnostics(runner_temp: Path, destination: Path, environment) -> No
             "tests", "source", "torturer", "cli-diagnostics", "core-diagnostics",
             "torturer-go-cache", "torturer-tool-cache", "pinned-tool-archives",
             "hosted-tools", "screenshot-python", ".local-tools", ".gradle", "__pycache__",
+            "private", "gcloud",
         } and not name.startswith("torturer-product-source-"))
 
     def walk_error(error):
@@ -422,7 +434,10 @@ def collect_diagnostics(runner_temp: Path, destination: Path, environment) -> No
     for path in sorted(set(paths)):
         try:
             if (not path.is_file() or any(parent.is_symlink() for parent in (path, *path.parents))
-                    or path.name in {"profile", "profile.toml", "connection-url.txt", "accepted-configuration.json"}):
+                    or path.suffix.casefold() in {".apk", ".aab", ".ipa", ".zip", ".jks", ".keystore", ".p12", ".pfx"}
+                    or path.name in {"profile", "profile.toml", "torturer-profile.toml", "connection-url.txt",
+                                     "accepted-configuration.json", "account.json", "application_default_credentials.json",
+                                     "firebase-test-lab-key.json"}):
                 continue
             target = destination / path.relative_to(runner_temp)
             target.parent.mkdir(parents=True, exist_ok=True)

@@ -3,6 +3,15 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      include_firebase_android:
+        description: Run standalone UI tests and a live VPN probe on physical Android phones
+        type: boolean
+        default: false
+      include_firebase_ios:
+        description: Run standalone UI and renderer tests on a physical iPhone
+        type: boolean
+        default: false
   schedule:
     - cron: '17 3 * * *'
 permissions:
@@ -53,12 +62,12 @@ jobs:
           candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
           approved = {
               'ci_scope.py': 'f4654303e468ad06f1a57fd4d769866eed49c96f42f65d63e5e8d7b34fe80808',
-              'run_private_torturer.py': 'c03a92160afb29e461656e27a74dfd5322b2bfce1614ed04e265856483d82851',
+              'run_private_torturer.py': 'b8ef3c79018eca75c3212c86aa163dee73fadb4af47fb45b0e38714bf1d2ed5c',
           }
           for name, digest in approved.items():
               target = trusted / name
               # Main always wins when it contains the compatible helper.
-              marker = 'TORTURER_CORE_SCOPE_VERSION = 5' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 3'
+              marker = 'TORTURER_CORE_SCOPE_VERSION = 5' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 4'
               compatible = target.is_file() and marker in target.read_text()
               if compatible:
                   continue
@@ -106,7 +115,7 @@ jobs:
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: c03a92160afb29e461656e27a74dfd5322b2bfce1614ed04e265856483d82851
+          launcher-sha256: b8ef3c79018eca75c3212c86aa163dee73fadb4af47fb45b0e38714bf1d2ed5c
       - name: Reap expired fixtures
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
@@ -138,7 +147,7 @@ jobs:
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: c03a92160afb29e461656e27a74dfd5322b2bfce1614ed04e265856483d82851
+          launcher-sha256: b8ef3c79018eca75c3212c86aa163dee73fadb4af47fb45b0e38714bf1d2ed5c
       - name: Start the shared fixture
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
@@ -192,7 +201,7 @@ jobs:
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: c03a92160afb29e461656e27a74dfd5322b2bfce1614ed04e265856483d82851
+          launcher-sha256: b8ef3c79018eca75c3212c86aa163dee73fadb4af47fb45b0e38714bf1d2ed5c
       - name: Set shared candidate and test deadline
         run: |
           python=python3
@@ -350,8 +359,148 @@ jobs:
           else
             rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
           fi
+  firebase_android:
+    if: github.event_name == 'workflow_dispatch' && inputs.include_firebase_android
+    needs: [scope, start_vpn]
+    environment: release-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/private-torturer
+        with:
+          read-key: ${{ secrets.TORTURER_READ_KEY }}
+          launcher-sha256: b8ef3c79018eca75c3212c86aa163dee73fadb4af47fb45b0e38714bf1d2ed5c
+      - name: Restore dependency archives
+        uses: ./.github/actions/dependency-cache
+        with:
+          gradle: 'true'
+          pinned-tools: 'true'
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: .go-version
+          cache: false
+      - name: Read Android pins
+        id: pins
+        run: |
+          for pin in java_major android_sdk_platform android_build_tools android_ndk; do
+            echo "$pin=$(python3 .github/scripts/android/android_dependency_provenance.py --print-pin "$pin")" >> "$GITHUB_OUTPUT"
+          done
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: ${{ steps.pins.outputs.java_major }}
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
+        with:
+          cmdline-tools-version: '15859902'
+          packages: platforms;${{ steps.pins.outputs.android_sdk_platform }} build-tools;${{ steps.pins.outputs.android_build_tools }} ndk;${{ steps.pins.outputs.android_ndk }} platform-tools
+      - name: Select pinned Android NDK
+        run: echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT:-$ANDROID_HOME}/ndk/${{ steps.pins.outputs.android_ndk }}" >> "$GITHUB_ENV"
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
+      - name: Fetch the shared profile over pinned SSH
+        env:
+          HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
+          HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
+          FIXTURE_RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-fetch -- python3 -m disposable_vpn_server.hetzner fetch-profile --run-id "$FIXTURE_RUN_ID" --output "$RUNNER_TEMP/torturer-profile.toml"
+      - name: Run physical Android tests
+        env:
+          FIREBASE_TESTLAB_SA_KEY: ${{ secrets.FIREBASE_TESTLAB_SA_KEY }}
+        run: |
+          umask 077
+          python3 .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate --timeout-seconds 5400 -- python3 -m torturer_runner.firebase_test_lab android --product-root "$GITHUB_WORKSPACE" --work-dir "$RUNNER_TEMP/torturer-firebase" --profile "$RUNNER_TEMP/torturer-profile.toml"
+      - name: Collect firebase diagnostics
+        if: always()
+        env:
+          FIREBASE_TESTLAB_SA_KEY: ${{ secrets.FIREBASE_TESTLAB_SA_KEY }}
+          HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
+          HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
+          TORTURER_READ_KEY: ${{ secrets.TORTURER_READ_KEY }}
+        run: |
+          python3 -I - <<'PYTHON'
+          import os, runpy
+          from pathlib import Path
+          launcher = runpy.run_path(".github/scripts/run_private_torturer.py")
+          temporary = Path(os.environ["RUNNER_TEMP"])
+          launcher["collect_diagnostics"](temporary, temporary / "firebase-diagnostics", os.environ)
+          PYTHON
+      - name: Upload firebase diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: firebase-android-diagnostics-${{ github.run_attempt }}
+          retention-days: ${{ job.status == 'success' && 1 || 7 }}
+          if-no-files-found: warn
+          include-hidden-files: true
+          path: ${{ runner.temp }}/firebase-diagnostics
+      - name: Remove private checkout and scratch
+        if: always()
+        run: rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
+  firebase_ios:
+    if: github.event_name == 'workflow_dispatch' && inputs.include_firebase_ios
+    needs: [scope]
+    environment: release-tests
+    runs-on: macos-15
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/private-torturer
+        with:
+          read-key: ${{ secrets.TORTURER_READ_KEY }}
+          launcher-sha256: b8ef3c79018eca75c3212c86aa163dee73fadb4af47fb45b0e38714bf1d2ed5c
+      - name: Restore Go module download archives
+        uses: ./.github/actions/dependency-cache
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: .go-version
+          cache: false
+      - name: Select Xcode 26.3
+        run: |
+          sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
+          test "$(xcodebuild -version | tee /dev/stderr | tr '\n' ' ')" = "Xcode 26.3 Build version 17C529 "
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
+      - name: Run physical iPhone tests
+        env:
+          FIREBASE_TESTLAB_SA_KEY: ${{ secrets.FIREBASE_TESTLAB_SA_KEY }}
+        run: |
+          umask 077
+          python3 .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate --timeout-seconds 5400 -- python3 -m torturer_runner.firebase_test_lab ios --product-root "$GITHUB_WORKSPACE" --work-dir "$RUNNER_TEMP/torturer-firebase"
+      - name: Collect firebase diagnostics
+        if: always()
+        env:
+          FIREBASE_TESTLAB_SA_KEY: ${{ secrets.FIREBASE_TESTLAB_SA_KEY }}
+          HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
+          HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
+          TORTURER_READ_KEY: ${{ secrets.TORTURER_READ_KEY }}
+        run: |
+          python3 -I - <<'PYTHON'
+          import os, runpy
+          from pathlib import Path
+          launcher = runpy.run_path(".github/scripts/run_private_torturer.py")
+          temporary = Path(os.environ["RUNNER_TEMP"])
+          launcher["collect_diagnostics"](temporary, temporary / "firebase-diagnostics", os.environ)
+          PYTHON
+      - name: Upload firebase diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: firebase-ios-diagnostics-${{ github.run_attempt }}
+          retention-days: ${{ job.status == 'success' && 1 || 7 }}
+          if-no-files-found: warn
+          include-hidden-files: true
+          path: ${{ runner.temp }}/firebase-diagnostics
+      - name: Remove private checkout and scratch
+        if: always()
+        run: rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
   stop_vpn:
-    needs: [start_vpn, cli]
+    needs: [start_vpn, cli, firebase_android]
     if: always() && needs.start_vpn.result != 'skipped'
     environment: release-tests
     runs-on: ubuntu-24.04
@@ -364,7 +513,7 @@ jobs:
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: c03a92160afb29e461656e27a74dfd5322b2bfce1614ed04e265856483d82851
+          launcher-sha256: b8ef3c79018eca75c3212c86aa163dee73fadb4af47fb45b0e38714bf1d2ed5c
       - name: Delete the shared fixture and verify no resources remain
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
@@ -385,7 +534,7 @@ jobs:
   required:
     name: Live CLI behavioral tests
     if: always()
-    needs: [scope, start_vpn, cli, stop_vpn]
+    needs: [scope, start_vpn, cli, firebase_android, firebase_ios, stop_vpn]
     runs-on: ubuntu-24.04
     steps:
       - name: Require all selected CLI jobs
@@ -397,9 +546,23 @@ jobs:
           START_RESULT: ${{ needs.start_vpn.result }}
           CLI_RESULT: ${{ needs.cli.result }}
           STOP_RESULT: ${{ needs.stop_vpn.result }}
+          INCLUDE_FIREBASE_ANDROID: ${{ github.event_name == 'workflow_dispatch' && inputs.include_firebase_android && 'true' || 'false' }}
+          INCLUDE_FIREBASE_IOS: ${{ github.event_name == 'workflow_dispatch' && inputs.include_firebase_ios && 'true' || 'false' }}
+          FIREBASE_ANDROID_RESULT: ${{ needs.firebase_android.result }}
+          FIREBASE_IOS_RESULT: ${{ needs.firebase_ios.result }}
         run: |
           set -euo pipefail
           test "$SCOPE_RESULT" = success
+          case "$INCLUDE_FIREBASE_ANDROID" in
+            true) test "$FIREBASE_ANDROID_RESULT" = success ;;
+            false) test "$FIREBASE_ANDROID_RESULT" = skipped ;;
+            *) exit 1 ;;
+          esac
+          case "$INCLUDE_FIREBASE_IOS" in
+            true) test "$FIREBASE_IOS_RESULT" = success ;;
+            false) test "$FIREBASE_IOS_RESULT" = skipped ;;
+            *) exit 1 ;;
+          esac
           case "$SELECTED" in
             false)
               case "$CI_SCOPE:$CI_SCOPE_REASON" in

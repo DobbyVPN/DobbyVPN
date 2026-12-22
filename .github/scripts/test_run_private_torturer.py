@@ -494,8 +494,75 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
         for relative in ('.github/workflows/ci.yml','.github/workflows/torturer_core.yml','.github/workflows/torturer_cli.yml','.github/actions/private-torturer/action.yml'):
             text=(root/relative).read_text()
             pins+=re.findall(r"(?:'run_private_torturer\.py': '|launcher-sha256: |TORTURER_BOOTSTRAP_SHA256: )([0-9a-f]{64})",text)
-        self.assertEqual(len(pins),9)
+        self.assertEqual(len(pins),11)
         self.assertEqual(set(pins),{digest})
+
+
+class FirebaseDiagnosticTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.runner = Path(self.temporary.name)
+        self.account = {'project_id': 'test-project', 'private_key_id': 'synthetic-key-id-73',
+                        'private_key': SYNTHETIC + '\n' + SYNTHETIC + '-second-line',
+                        'client_email': SYNTHETIC + '-account', 'client_id': 'synthetic-client-id-73'}
+        self.environment = dict(FIREBASE_TESTLAB_SA_KEY=json.dumps(self.account),
+                                HETZNER_API_TOKEN=SYNTHETIC + '-api', HETZNER_SSH_KEY=SYNTHETIC + '-ssh',
+                                TORTURER_READ_KEY=SYNTHETIC + '-checkout')
+
+    def test_collection_keeps_full_diagnostics_and_redacts_complete_and_individual_secrets(self):
+        (self.runner/'torturer-profile.toml').write_text('[[Outline]]\nPassword=' + json.dumps(SYNTHETIC + '-vpn') + '\n')
+        logs = self.runner/'torturer-firebase/logs'
+        logs.mkdir(parents=True)
+        values = [*self.environment.values(), self.account['private_key_id'], self.account['private_key'],
+                  self.account['client_email'], self.account['client_id'], SYNTHETIC + '-vpn']
+        forms = [form for value in values for form in (value, json.dumps(value)[1:-1],
+                 urllib.parse.quote(value, safe=''), base64.b64encode(value.encode()).decode())]
+        payload = 'FULL-BUILD-START\n' + '\n'.join(forms) + '\n' + 'x'*300000 + '\nFULL-TEST-END\x00\xff'
+        (logs / 'compiler.stderr').write_bytes(payload.encode('utf-8'))
+        for name in ('firebase-android-diagnostics', 'firebase-ios-diagnostics'):
+            with self.subTest(bundle=name):
+                destination = self.runner/name
+                launcher.collect_diagnostics(self.runner, destination, self.environment)
+                data = (destination/'torturer-firebase'/'logs'/'compiler.stderr').read_text()
+                self.assertIn('FULL-BUILD-START', data)
+                self.assertIn('FULL-TEST-END\x00\xff', data)
+                self.assertIn('x'*300000, data)
+                for value in forms:
+                    self.assertNotIn(value, data)
+                self.assertFalse((destination/'torturer-profile.toml').exists())
+
+    def test_collector_prunes_interrupted_secret_workspaces_and_excludes_loose_credentials(self):
+        excluded = ('torturer-firebase/private/firebase-interrupted/auth/account.json',
+                    'torturer-firebase/private/firebase-interrupted/test.apk',
+                    'torturer-firebase/gcloud/application_default_credentials.json',
+                    'torturer-firebase/logs/account.json', 'torturer-firebase/logs/torturer-profile.toml',
+                    'torturer-firebase/logs/firebase-test-lab-key.json',
+                    'torturer-firebase/logs/application_default_credentials.json',
+                    'torturer-firebase/logs/test.apk', 'torturer-firebase/output/tests.zip')
+        for name in excluded:
+            path = self.runner/name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('raw secret bytes')
+        evidence = self.runner/'torturer-firebase/logs/device-result.xml'
+        evidence.write_text('<testsuite failures="1">full assertion detail</testsuite>')
+        original = os.scandir
+        def scandir(path):
+            if Path(path).name in {'private', 'gcloud'}:
+                raise AssertionError('collector descended into secret workspace')
+            return original(path)
+        with patch.object(os, 'scandir', side_effect=scandir):
+            destination = self.runner/'bundle'
+            launcher.collect_diagnostics(self.runner, destination, self.environment)
+        self.assertEqual({p.relative_to(destination).as_posix() for p in destination.rglob('*') if p.is_file()},
+                         {'run.json', 'torturer-firebase/logs/device-result.xml'})
+
+    def test_firebase_credential_is_only_forwarded_to_candidate_and_malformed_json_is_redacted(self):
+        for label in launcher.LABELS:
+            child = launcher.child_environment(self.environment, label, self.runner)
+            self.assertEqual('FIREBASE_TESTLAB_SA_KEY' in child, label == 'candidate')
+        values = launcher.ci_secret_values({'FIREBASE_TESTLAB_SA_KEY': 'malformed-synthetic-key'})
+        self.assertEqual(launcher.redact_text('tool error malformed-synthetic-key', values), 'tool error [redacted]')
 
 
 class TemporaryRootAliasTests(unittest.TestCase):
