@@ -67,7 +67,15 @@ public enum DobbyProfileStatus: String {
 
 @MainActor
 public final class DobbySessionViewModel: ObservableObject {
-    @Published public internal(set) var snapshot = DobbySessionSnapshot.empty { didSet { reconnect.observe(snapshot, busy: busy) } }
+    @Published public internal(set) var snapshot = DobbySessionSnapshot.empty {
+        didSet {
+            reconnect.observe(snapshot, busy: busy)
+            if let switchConflict, !switchConflict.belongs(to: snapshot) { self.switchConflict = nil }
+            observeAutoFailure()
+        }
+    }
+    @Published var autoFailureNotice = DobbyAutoFailureNotice()
+    @Published private(set) var switchConflict: DobbySwitchConflict?
     @Published public internal(set) var savedInventory: DobbySavedInventory?
     @Published public internal(set) var networkAvailable: Bool?
     @Published var savedInventoryLoading = false
@@ -91,9 +99,11 @@ public final class DobbySessionViewModel: ObservableObject {
     var lastLoggedLogSizeBuckets: String?
     @Published var clearRevision = 0
     @Published public private(set) var logsError = ""
+    @Published private var logsShareFeedback: DobbyLogsShareFeedback?
     @Published public private(set) var exportingLogs = false
     /// While true the Upload button reads "Uploading…" and is disabled.
     @Published private(set) var uploading = false
+    @Published var autoUploadOutcome: DobbyAutoUploadFeedback?
     @Published var logEventQueue: DobbyLogEventQueue?
     var logEvents: [DobbyLogEvent] { logEventQueue?.events ?? [] }
     @Published var uploadError = "" {
@@ -108,7 +118,7 @@ public final class DobbySessionViewModel: ObservableObject {
     var subscriptionExpiry: (any DobbySessionScheduledWork)?
     var subscriptionPreflightNoticeSnapshot: DobbySessionSnapshot?
     var announcedUploadReference = ""
-    private var uploadTask: Task<Void, Never>?
+    private var activeLogUpload: DobbyLogUploadOperation?
     private static var cleanedUploadDirectories = false
 
     @Published public var sourceText = "" {
@@ -364,13 +374,15 @@ public final class DobbySessionViewModel: ObservableObject {
 
     func performCommand(index: Int?, stopping: Bool, retrying: Bool = false) {
         reconnect.userActed()
+        autoFailureNotice = DobbyAutoFailureNotice()
+        switchConflict = nil
         if stopping { acknowledgeDisplayedTransportFailure() } else { resetClosedFailures() }
         busy = true
         setError("", origin: .other)
         let current = snapshot
         let client = client
         worker.async { [weak self, client] in
-            let outcome = Result {
+            let outcome = Result<UInt64?, Error> {
                 if stopping {
                     var parameters: [String: Any] = ["session_id": current.sessionID, "generation": current.generation]
                     if let activationID = current.activationID, activationID > 0 { parameters["activation_id"] = activationID }
@@ -382,26 +394,44 @@ public final class DobbySessionViewModel: ObservableObject {
                           latest.activeMode == current.activeMode, latest.activeIndex == current.activeIndex else {
                         throw NSError(domain: "DobbyVPN.Session", code: 1, userInfo: [NSLocalizedDescriptionKey: "Connection changed before Retry. Refresh and try again."])
                     }
-                    try DobbyResponse.check(client.call("Start", parameters: [
+                    let reply = client.call("Start", parameters: [
                         "session_id": current.sessionID, "expected_sequence": latest.sequence,
                         "mode": current.activeMode, "index": current.activeIndex,
                         "digest": current.activeDigest,
-                    ]))
+                    ])
+                    try DobbyResponse.check(reply)
+                    if current.activeMode == "AUTO_SELECT", let activation = DobbyAutoStartReceipt.activation(in: reply),
+                       activation > (latest.activationID ?? 0) { return activation }
                 } else {
-                    try DobbyResponse.check(client.call("Start", parameters: [
+                    let reply = client.call("Start", parameters: [
                         "session_id": current.sessionID, "expected_sequence": current.sequence,
                         "mode": index == nil ? "AUTO_SELECT" : "PROFILE_INDEX", "index": index ?? 0,
                         "digest": current.digest, "replace_current": true,
-                    ]))
+                    ])
+                    try DobbyResponse.check(reply)
+                    if index == nil { return DobbyAutoStartReceipt.activation(in: reply) }
                 }
+                return nil
             }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.busy = false
-                if case let .failure(failure) = outcome, DobbyVPNSetupFlow.report(failure, client: client) == nil {
-                    let message = failure.localizedDescription
-                    self.dismissedFailures.remove(message)
-                    self.setError(message, origin: .other)
+                switch outcome {
+                case let .success(activation?):
+                    let digest = retrying ? current.activeDigest : current.digest
+                    self.autoFailureNotice = DobbyAutoFailureNotice(sessionID: current.sessionID, activation: activation,
+                                                                   providerDigest: digest)
+                    self.observeAutoFailure()
+                case .success(nil): break
+                case let .failure(failure):
+                    if index != nil, let conflict = DobbySwitchConflict(failure, from: current) {
+                        if conflict.belongs(to: self.snapshot) { self.switchConflict = conflict }
+                        self.recordError(conflict.message)
+                    } else if DobbyVPNSetupFlow.report(failure, client: client) == nil {
+                        let message = failure.localizedDescription
+                        self.dismissedFailures.remove(message)
+                        self.setError(message, origin: .other)
+                    }
                 }
                 self.refreshSnapshot()
             }
@@ -517,10 +547,6 @@ public final class DobbySessionViewModel: ObservableObject {
 }
 
 extension DobbySessionViewModel {
-    func fitLogEvents(_ heights: [UUID: CGFloat]) {
-        if let fitted = logEventQueue?.fitted(to: heights) { logEventQueue = fitted }
-    }
-
     func closeLogEvent(_ event: DobbyLogEvent) {
         guard logEvents.contains(where: { $0.id == event.id }) else { return }
         if event.content == .storage {
@@ -536,9 +562,6 @@ extension DobbySessionViewModel {
         if event.id == logEventQueue?.currentErrorID { uploadError = "" }
         if event.id == logEventQueue?.currentResultID { uploadResult = nil }
     }
-
-    func removeCurrentErrorNotice() { logEventQueue?.removeCurrentError() }
-    func removeCurrentResultNotice() { logEventQueue?.removeCurrentResult() }
 
     var showsDiagnosticStorageWarning: Bool {
         if let logEventQueue, !logEventQueue.events.contains(where: { $0.content == .storage }) { return false }
@@ -565,21 +588,47 @@ extension DobbySessionViewModel {
 }
 
 extension DobbySessionViewModel {
-    var showsLogUploadButton: Bool { uploading || snapshot.logsUploadAvailable }
+    private var autoUploadInventory: DobbySessionSnapshot { liveSubscriptionInventory ?? snapshot }
 
-    func startLogsUpload() {
-        guard uploadTask == nil, snapshot.logsUploadAvailable else { return }
+    private var autoCardUploadTarget: DobbyAutoUploadTarget? {
+        guard showsAutoFailureDialog, hasLiveSnapshot, !inventoryIsOffline, let target = autoFailureNotice.uploadTarget,
+              target.matches(autoUploadInventory) else { return nil }
+        return target
+    }
+
+    func logUploadAction(inDialog: Bool) -> DobbyLogUploadAction {
+        guard inDialog else {
+            return DobbyLogUploadAction(available: showsLogUploadButton, sending: uploading, perform: startLogsUpload)
+        }
+        let target = autoCardUploadTarget
+        let sending = target != nil && activeLogUpload?.card == target?.owner
+        return DobbyLogUploadAction(available: target != nil && (!uploading || sending), sending: sending) { [weak self] in
+            if let target { self?.startLogsUpload(from: target) }
+        }
+    }
+
+    func startLogsUpload() { startLogsUpload(from: nil) }
+
+    private func startLogsUpload(from target: DobbyAutoUploadTarget?) {
+        guard activeLogUpload == nil else { return }
+        if let target {
+            guard autoCardUploadTarget == target else { return }
+        } else if !snapshot.logsUploadAvailable { return }
         let client = client
-        let sessionID = snapshot.sessionID
-        let digest = snapshot.digest
+        let sessionID = target?.owner.sessionID ?? snapshot.sessionID
+        let digest = target?.digest ?? snapshot.digest
         let writeError = diagnosticWriteError
+        let operation = DobbyLogUploadOperation(card: target?.owner)
+        activeLogUpload = operation
         logEventQueue?.beginUpload()
         uploadError = ""
         uploadResult = nil
+        autoUploadOutcome = nil
         uploading = true
-        uploadTask = Task { [weak self] in
+        Task { [weak self] in
             guard let self else { return }
             var directory: DobbyUploadDirectory?
+            var result: DobbyUploadReference?
             var failure = ""
             defer {
                 if let directory {
@@ -590,9 +639,7 @@ extension DobbySessionViewModel {
                         self.recordError(cleanup)
                     }
                 }
-                if !failure.isEmpty { self.uploadError = failure }
-                self.uploadTask = nil
-                self.uploading = false
+                self.completeLogUpload(operation, result: result, failure: failure)
             }
             do {
                 let dir = try DobbyUploadDirectory()
@@ -609,58 +656,128 @@ extension DobbySessionViewModel {
                 guard issues.isEmpty else { throw DobbyClientError.diagnostics(issues) }
                 let size = try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber
                 let archiveBytes = size?.int64Value ?? 0
-                let preparation = try await Task.detached { () throws -> DobbyUploadPreparation in
-                    do {
-                        return try DobbyResponse.result(from: client.call("PrepareLogUpload", parameters: [
-                            "session_id": sessionID, "digest": digest, "archive_bytes": archiveBytes,
-                        ]), as: DobbyUploadPreparation.self)
-                    } catch let DobbyClientError.command(code, message) where code == "CONFLICT" || code == "NOT_CONFIGURED" {
-                        // The backend words these refusals for the user.
-                        throw DobbyUploadRefusal(code: code, message: message)
-                    }
-                }.value
+                let preparation = try await self.prepareLogUpload(client: client, sessionID: sessionID, digest: digest,
+                                                                  archiveBytes: archiveBytes, target: target)
                 try await uploadDiagnostics(preparation, file: file)
-                let result = DobbyUploadReference(reference: preparation.reference, completed: Date(), provider: preparation.provider)
-                self.finishUpload(result)
+                guard self.activeLogUpload == operation else { return }
+                let confirmed = DobbyUploadReference(reference: preparation.reference, completed: Date(), provider: preparation.provider)
+                result = confirmed
                 #if os(macOS)
                 // dobby-cli shows the latest upload from this file. The upload already
                 // succeeded; failing to save the reference must not be reported as a failed upload.
-                do { try DobbyLatestUploadFile.write(result, forLog: client.uiDiagnosticPath) }
+                do { try DobbyLatestUploadFile.write(confirmed, forLog: client.uiDiagnosticPath) }
                 catch { self.recordError("Could not save latest upload reference: \(String(reflecting: error))") }
                 #endif
             } catch {
                 // Codes and technical details go to diagnostics only. "Didn't finish":
                 // after a lost response the logs may already be on the server.
                 self.recordError("Log upload failed: \(error.localizedDescription)")
-                failure = (error as? DobbyUploadRefusal)?.appleMessage
-                    ?? "Log upload didn't finish. Try again, or use Send over… to share them."
+                if let refusal = error as? DobbyUploadRefusal {
+                    failure = target == nil ? refusal.appleMessage : refusal.autoMessage
+                } else {
+                    failure = "Log upload didn't finish. Try again, or use Share."
+                }
             }
         }
     }
 
+    func completeLogUpload(_ operation: DobbyLogUploadOperation, result: DobbyUploadReference?, failure: String) {
+        guard activeLogUpload == operation else { return }
+        defer {
+            activeLogUpload = nil
+            uploading = false
+        }
+        if let card = operation.card {
+            if let result { recordUploadResult(result) }
+            guard card == autoFailureNotice.owner else { return }
+            autoUploadOutcome = DobbyAutoUploadFeedback(operation: operation, result: result, error: failure)
+        } else {
+            if let result { finishUpload(result) }
+            if !failure.isEmpty { uploadError = failure }
+        }
+    }
+
+    private func prepareLogUpload(client: DobbySessionClient, sessionID: String, digest: String,
+                                  archiveBytes: Int64, target: DobbyAutoUploadTarget?) async throws -> DobbyUploadPreparation {
+        do {
+            if let target { try await revalidateAutoUpload(target, client: client) }
+            let prepared = try await Task.detached { () throws -> DobbyUploadPreparation in
+                // The backend checks the same digest against the loaded inventory under its lock.
+                let parameters: [String: Any] = ["session_id": sessionID, "digest": digest, "archive_bytes": archiveBytes]
+                let reply = target == nil ? client.call("PrepareLogUpload", parameters: parameters)
+                    : client.callOnRunningProvider("PrepareLogUpload", parameters: parameters)
+                do {
+                    return try DobbyResponse.result(from: reply, as: DobbyUploadPreparation.self)
+                } catch let DobbyClientError.command(code, message) {
+                    throw DobbyUploadRefusal(code: code, message: message)
+                }
+            }.value
+            if let target, autoCardUploadTarget != target { throw DobbyUploadRefusal.unconfirmedAutoRecipient }
+            return prepared
+        } catch {
+            guard let target else { throw error }
+            autoFailureNotice.revokeUpload(for: target)
+            throw (error as? DobbyUploadRefusal) ?? DobbyUploadRefusal.unconfirmedAutoRecipient
+        }
+    }
+
+    private func revalidateAutoUpload(_ target: DobbyAutoUploadTarget, client: DobbySessionClient) async throws {
+        guard autoCardUploadTarget == target else { throw DobbyUploadRefusal.unconfirmedAutoRecipient }
+        let fresh = try await Task.detached {
+            let reply = client.callOnRunningProvider("Snapshot", parameters: ["session_id": target.owner.sessionID])
+            return try DobbyResponse.result(from: reply, as: DobbySessionSnapshot.self)
+        }.value
+        guard autoCardUploadTarget == target, fresh.sequence >= autoUploadInventory.sequence,
+              target.matches(fresh) else { throw DobbyUploadRefusal.unconfirmedAutoRecipient }
+    }
+
+    var logsShareError: String { logsShareError(inDialog: false) }
+
+    func logsShareError(inDialog: Bool) -> String {
+        guard let feedback = logsShareFeedback, feedback.belongs(to: autoFailureNotice) else { return "" }
+        if inDialog && (feedback.card == nil || !autoFailureNotice.isOpen) { return "" }
+        return feedback.error
+    }
+
     public func prepareLogsExport(completion: @escaping @MainActor (URL) -> Void) {
+        prepareLogsExport(fromCard: nil) { completion($0.url) }
+    }
+
+    func prepareLogsExport(fromCard card: DobbyAutoFailureNotice.Owner?, completion: @escaping @MainActor (DobbyLogsExport) -> Void) {
         guard !exportingLogs else { return }
+        if let card, !autoFailureNotice.isOpen || card != autoFailureNotice.owner { return }
+        let feedback = DobbyLogsShareFeedback(card: card)
         exportingLogs = true
+        logsShareFeedback = feedback
         let client = client
         let writeError = diagnosticWriteError
+        let reportError: @MainActor (String) -> Void = { [weak self] message in
+            self?.setLogsShareError(message, exportID: feedback.id)
+            if !message.isEmpty { self?.recordError(message) }
+        }
         logWorker.async { [weak self, client] in
             let url = FileManager.default.temporaryDirectory
-                .appendingPathComponent("DobbyVPN-logs-\(UUID().uuidString).gz")
+                .appendingPathComponent("DobbyVPN-logs-\(feedback.id.uuidString).gz")
             do {
                 let issues = try exportLocalDiagnostics(client: client, to: url, writeError: writeError)
                 Task { @MainActor [weak self] in
                     self?.exportingLogs = false
-                    self?.logsError = issues
-                    completion(url)
+                    self?.setLogsShareError(issues, exportID: feedback.id)
+                    completion(DobbyLogsExport(url: url, reportError: reportError))
                 }
             } catch {
                 let message = String(reflecting: error)
                 Task { @MainActor [weak self] in
                     self?.exportingLogs = false
-                    self?.reportLogsError(message)
+                    reportError(message)
                 }
             }
         }
+    }
+
+    private func setLogsShareError(_ message: String, exportID: UUID) {
+        guard let feedback = logsShareFeedback, feedback.id == exportID, feedback.belongs(to: autoFailureNotice) else { return }
+        logsShareFeedback?.error = message
     }
 }
 
@@ -745,16 +862,18 @@ extension DobbySessionViewModel {
                 orphan ? "not in subscription" : nil]
     }
 
-    private var failures: [String] {
+    private func failures(includingSelectionFailure: Bool = true) -> [String] {
         var seen = Set<String>()
-        return [importError, loadErrorInline ? "" : loadError, disconnectFailure, error, snapshot.lastFailure.map { "\($0.message) (\($0.code))" } ?? "", logsError]
+        let snapshotFailure = includingSelectionFailure || !snapshot.isSelectionFailure
+            ? snapshot.lastFailure.map { "\($0.message) (\($0.code))" } ?? "" : ""
+        return [importError, loadErrorInline ? "" : loadError, disconnectFailure, error, snapshotFailure, logsError]
             .filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 
-    public var failureDetail: String { failures.first ?? "" }
+    public var failureDetail: String { failures().first ?? "" }
 
     public var visibleFailure: String {
-        failures.first { !dismissedFailures.contains($0) } ?? ""
+        failures(includingSelectionFailure: false).first { !dismissedFailures.contains($0) } ?? ""
     }
 
     /// Import guidance is cleared; other failures stay set while their cause persists, so polling cannot reopen them.
@@ -775,7 +894,7 @@ extension DobbySessionViewModel {
             }
         }
         recordDiagnostic("phase=completed branch=\(branch) scalar_count=\(scalarCount) " +
-                         "same_failure_retained=\(!shown.isEmpty && failures.contains(shown)) " +
+                         "same_failure_retained=\(!shown.isEmpty && failures().contains(shown)) " +
                          "same_failure_visible=\(!shown.isEmpty && visibleFailure == shown) visible_after=\(!visibleFailure.isEmpty)",
                          event: "ui.error_close", level: "DEBUG")
     }
@@ -792,7 +911,7 @@ extension DobbySessionViewModel {
     }
 
     func pruneClosedFailures() {
-        let current = Set(failures)
+        let current = Set(failures())
         if !dismissedFailures.isSubset(of: current) { dismissedFailures.formIntersection(current) }
     }
 }

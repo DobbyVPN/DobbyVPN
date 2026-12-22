@@ -4,6 +4,7 @@ import Foundation
 /// The Go session manager owns all connection state and configuration rules.
 public protocol DobbySessionClient: AnyObject, Sendable {
     func call(_ method: String, parameters: [String: Any]) -> String
+    func callOnRunningProvider(_ method: String, parameters: [String: Any]) -> String
     var subscriptionRefreshProviderReady: Bool { get }
     func callForSubscriptionRefresh(_ method: String, parameters: [String: Any]) -> String
     func flushDiagnostics() throws
@@ -14,6 +15,10 @@ public protocol DobbySessionClient: AnyObject, Sendable {
 }
 
 public extension DobbySessionClient {
+    func callOnRunningProvider(_ method: String, parameters: [String: Any]) -> String {
+        call(method, parameters: parameters)
+    }
+
     var subscriptionRefreshProviderReady: Bool { true }
 
     func callForSubscriptionRefresh(_ method: String, parameters: [String: Any]) -> String {
@@ -621,5 +626,125 @@ extension DobbySessionViewModel {
             return "Reconnecting…"
         }
         return nil
+    }
+}
+
+/// Local presentation authority comes from this window's accepted explicit Auto Start.
+struct DobbyAutoFailureNotice: Equatable {
+    struct Owner: Equatable, Sendable {
+        let sessionID: String
+        let activation: UInt64
+    }
+
+    private(set) var owner: Owner?
+    private var providerDigest = ""
+    private var presented = false
+    private(set) var isOpen = false
+
+    init() {}
+
+    init(sessionID: String, activation: UInt64, providerDigest: String) {
+        owner = Owner(sessionID: sessionID, activation: activation)
+        self.providerDigest = providerDigest
+    }
+
+    var uploadTarget: DobbyAutoUploadTarget? {
+        guard isOpen, let owner, !providerDigest.isEmpty else { return nil }
+        return DobbyAutoUploadTarget(owner: owner, digest: providerDigest)
+    }
+
+    mutating func revokeUpload(for target: DobbyAutoUploadTarget) {
+        if owner == target.owner && providerDigest == target.digest { providerDigest = "" }
+    }
+
+    mutating func dismiss() { isOpen = false }
+
+    mutating func observe(_ snapshot: DobbySessionSnapshot) {
+        guard let owner, !snapshot.sessionID.isEmpty else { return }
+        if snapshot.sessionID != owner.sessionID || (snapshot.activationID ?? 0) > owner.activation {
+            self = Self()
+            return
+        }
+        // Polls may still return the state preceding the Start acknowledgement.
+        guard snapshot.activationID == owner.activation else { return }
+        if snapshot.pendingTarget != nil || snapshot.recovering || snapshot.serviceRestorePending {
+            dismiss()
+            return
+        }
+        if snapshot.failureAcknowledged || ["CONNECTED", "STOPPING", "IDLE", "CONFIGURED"].contains(snapshot.state)
+            || snapshot.state == "FAILED" && !snapshot.isAutoExhaustion {
+            self = Self()
+            return
+        }
+        // PROBE_FAILED ends a sweep even when another sweep is scheduled.
+        if snapshot.state == "FAILED", !presented {
+            presented = true
+            isOpen = true
+        }
+    }
+}
+
+struct DobbyAutoStartReceipt: Decodable {
+    let activationID: UInt64
+
+    private enum CodingKeys: String, CodingKey {
+        case activationID = "activation_id"
+    }
+
+    static func activation(in response: String) -> UInt64? {
+        guard let receipt = try? DobbyResponse.result(from: response, as: Self.self), receipt.activationID > 0 else { return nil }
+        return receipt.activationID
+    }
+}
+
+/// A manual Switch refusal belongs to the connection from which it was requested.
+struct DobbySwitchConflict {
+    let message: String
+    private let sessionID: String
+    private let activationID: UInt64?
+    private let generation: Int64
+
+    init?(_ error: Error, from snapshot: DobbySessionSnapshot) {
+        guard case DobbyClientError.command(code: "CONFLICT", message: _) = error,
+              snapshot.canSwitch, snapshot.isStableConnection else { return nil }
+        message = error.localizedDescription
+        sessionID = snapshot.sessionID
+        activationID = snapshot.activationID
+        generation = snapshot.generation
+    }
+
+    func belongs(to snapshot: DobbySessionSnapshot) -> Bool {
+        snapshot.isStableConnection && snapshot.sessionID == sessionID &&
+            snapshot.activationID == activationID && snapshot.generation == generation
+    }
+}
+
+extension DobbySessionSnapshot {
+    fileprivate var isStableConnection: Bool {
+        state == "CONNECTED" && pendingTarget == nil && !recovering && !serviceRestorePending
+    }
+
+    var isAutoExhaustion: Bool {
+        activeMode == "AUTO_SELECT" && lastFailure?.code == "PROBE_FAILED"
+    }
+
+    var isSelectionFailure: Bool {
+        if isAutoExhaustion { return true }
+        guard lastFailure?.code == "RUNTIME_FAILED" else { return false }
+        return activeMode == "PROFILE_INDEX" || activeMode == "AUTO_SELECT" && ["PREPARING", "PROBING"].contains(state)
+    }
+}
+
+extension DobbySessionViewModel {
+    func observeAutoFailure() {
+        var notice = autoFailureNotice
+        notice.observe(snapshot)
+        if notice != autoFailureNotice { autoFailureNotice = notice }
+    }
+
+    var connectionFailureStatus: String? {
+        if let switchConflict { return switchConflict.message }
+        guard ["FAILED", "IDLE"].contains(snapshot.state), snapshot.isSelectionFailure else { return nil }
+        return rowFailureReason
     }
 }

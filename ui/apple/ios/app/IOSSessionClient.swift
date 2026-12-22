@@ -106,8 +106,12 @@ final class IOSSessionClient: DobbyDisconnectObserving, DobbySavedInventoryProvi
         IOSAppCompositionRoot.vpnManager.subscriptionRefreshProviderReady
     }
 
-    func callForSubscriptionRefresh(_ method: String, parameters: [String: Any]) -> String {
+    func callOnRunningProvider(_ method: String, parameters: [String: Any]) -> String {
         call(method, parameters: parameters, runningProviderOnly: true)
+    }
+
+    func callForSubscriptionRefresh(_ method: String, parameters: [String: Any]) -> String {
+        callOnRunningProvider(method, parameters: parameters)
     }
 
     func prepareEditedSubscription(cancellation: DobbySubscriptionCancellation) -> DobbyPreparedSubscriptionRefresh {

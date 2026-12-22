@@ -30,6 +30,21 @@ func exportDiagnostics(paths: [URL], to url: URL, header: String, checkCancellat
     try DiagnosticFiles.export(paths: paths, to: url, header: header, checkCancellation: checkCancellation)
 }
 
+struct DobbyLogsExport {
+    let url: URL
+    let reportError: @MainActor (String) -> Void
+}
+
+struct DobbyLogsShareFeedback {
+    let id = UUID()
+    let card: DobbyAutoFailureNotice.Owner?
+    var error = ""
+
+    func belongs(to notice: DobbyAutoFailureNotice) -> Bool {
+        card == nil || card == notice.owner
+    }
+}
+
 func exportLocalDiagnostics(client: DobbySessionClient, to url: URL, writeError: String) throws -> String {
     var header = "DobbyVPN \(client.version)\nSource commit: \(client.sourceCommit)\n" +
         "Platform: \(ProcessInfo.processInfo.operatingSystemVersionString)\nCaptured: \(ISO8601DateFormatter().string(from: Date()))\n\n" +
@@ -74,6 +89,36 @@ func logViewSignature(paths: [URL], boundary: URL) -> String {
 }
 func clearDiagnosticView(paths: [URL], boundary: URL) throws { try DiagnosticFiles.clearView(paths: paths, boundary: boundary) }
 
+struct DobbyAutoUploadTarget: Equatable, Sendable {
+    let owner: DobbyAutoFailureNotice.Owner
+    let digest: String
+
+    func matches(_ snapshot: DobbySessionSnapshot) -> Bool {
+        snapshot.sessionID == owner.sessionID && snapshot.activationID == owner.activation &&
+            snapshot.configured && snapshot.activeMode == "AUTO_SELECT" && snapshot.activeDigest == digest &&
+            snapshot.digest == digest && snapshot.logsUploadAvailable &&
+            snapshot.pendingTarget == nil && !snapshot.recovering && !snapshot.serviceRestorePending && !snapshot.failureAcknowledged &&
+            (snapshot.state == "FAILED" && snapshot.isAutoExhaustion || ["PROBING", "PREPARING"].contains(snapshot.state))
+    }
+}
+
+struct DobbyLogUploadAction {
+    let available: Bool
+    let sending: Bool
+    let perform: @MainActor () -> Void
+}
+
+struct DobbyLogUploadOperation: Equatable {
+    let id = UUID()
+    let card: DobbyAutoFailureNotice.Owner?
+}
+
+struct DobbyAutoUploadFeedback {
+    let operation: DobbyLogUploadOperation
+    var result: DobbyUploadReference?
+    var error: String
+}
+
 struct DobbyUploadPreparation: Decodable, Sendable {
     let reference: String
     let destination: URL
@@ -96,10 +141,47 @@ struct DobbyUploadReference: Codable, Sendable {
 }
 
 extension DobbySessionViewModel {
-    /// A confirmed upload: shown once in the line above the logs (never again after a
-    /// restart) and logged with its upload address.
+    var showsLogUploadButton: Bool { uploading || snapshot.logsUploadAvailable }
+
+    var showsAutoFailureDialog: Bool {
+        autoFailureNotice.isOpen && visibleFailure.isEmpty && !vpnSetupExplanationVisible && pendingImport == nil
+    }
+
+    func fitLogEvents(_ heights: [UUID: CGFloat]) {
+        if let fitted = logEventQueue?.fitted(to: heights) { logEventQueue = fitted }
+    }
+
+    func removeCurrentErrorNotice() { logEventQueue?.removeCurrentError() }
+    func removeCurrentResultNotice() { logEventQueue?.removeCurrentResult() }
+
+    var hasFooterUploadFeedback: Bool {
+        uploadResult != nil || !uploadError.isEmpty || autoUploadFeedback(inDialog: false) != nil
+    }
+
+    var visibleUploadReference: String? {
+        let inDialog = showsAutoFailureDialog
+        return autoUploadFeedback(inDialog: inDialog)?.result?.reference ?? (inDialog ? nil : uploadResult?.reference)
+    }
+
+    func autoUploadFeedback(inDialog: Bool) -> DobbyAutoUploadFeedback? {
+        guard inDialog == showsAutoFailureDialog, let feedback = autoUploadOutcome,
+              feedback.operation.card == autoFailureNotice.owner,
+              feedback.result != nil || !feedback.error.isEmpty else { return nil }
+        return feedback
+    }
+
+    func closeAutoUploadFeedback(for operation: DobbyLogUploadOperation, result: Bool) {
+        guard autoUploadOutcome?.operation == operation else { return }
+        if result { autoUploadOutcome?.result = nil } else { autoUploadOutcome?.error = "" }
+    }
+
+    /// A confirmed ordinary upload is shown above the logs and recorded once.
     func finishUpload(_ result: DobbyUploadReference) {
         uploadResult = result
+        recordUploadResult(result)
+    }
+
+    func recordUploadResult(_ result: DobbyUploadReference) {
         recordDiagnostic("reference=\(result.reference) address=\(result.provider) " +
                          "completed=\(ISO8601DateFormatter().string(from: result.completed))",
                          event: "ui.logs_upload", level: "INFO")
@@ -115,7 +197,7 @@ extension DobbySessionViewModel {
     /// setup explanation hides the window. Otherwise it waits and is posted when they close.
     func announceUpload(audible: Bool, post: (String) -> Void) {
         let hidden = !visibleFailure.isEmpty || pendingImport != nil || vpnSetupExplanationVisible
-        guard audible, !hidden, let reference = uploadResult?.reference, reference != announcedUploadReference else { return }
+        guard audible, !hidden, let reference = visibleUploadReference, reference != announcedUploadReference else { return }
         announcedUploadReference = reference
         post("Logs uploaded \(reference)")
     }
@@ -329,22 +411,52 @@ extension DobbySessionViewModel {
     }
 }
 
-/// An upload preparation the backend refused with a message meant for the user.
+/// The backend protocol currently identifies preparation reasons by code and
+/// message. Only known pairs may influence the guidance or UI diagnostics.
 struct DobbyUploadRefusal: LocalizedError, Sendable {
-    let code: String
-    let message: String
-    var errorDescription: String? { "\(message) (\(code))" }
+    static let unconfirmedAutoRecipient = Self(
+        safeCode: "AUTO_RECIPIENT_UNCONFIRMED", guidance: "Couldn't confirm the original provider. Use Share."
+    )
+    private static let configurationChanged = "The configuration changed while logs were being prepared."
 
-    var appleMessage: String {
-        // The shared refusal has no reason field. Match these two complete
-        // messages so another CONFLICT keeps its own guidance.
+    let code: String
+    let appleMessage: String
+    var errorDescription: String? { "\(appleMessage) (\(code))" }
+
+    private init(safeCode: String, guidance: String) {
+        code = safeCode
+        appleMessage = guidance
+    }
+
+    init(code: String, message: String) {
+        let unconfigured = "The VPN service hasn't loaded the configuration yet, so logs weren't uploaded. Try again later"
+        let noEndpoint = "Log upload isn't available for this configuration."
         switch (code, message) {
-        case ("NOT_CONFIGURED", "The VPN service hasn't loaded the configuration yet, so logs weren't uploaded. Try again later, or export logs to share them."):
-            return "The VPN service hasn't loaded the configuration yet, so logs weren't uploaded. Try again later, or use Send over… to share them."
-        case ("CONFLICT", "Log upload isn't available for this configuration. Export logs to share them."):
-            return "Log upload isn't available for this configuration. Use Send over… to share them."
+        case ("NOT_CONFIGURED", unconfigured + ", or export logs to share them."):
+            self.init(safeCode: code, guidance: unconfigured + ", or use Share.")
+        case ("CONFLICT", noEndpoint + " Export logs to share them."):
+            self.init(safeCode: code, guidance: noEndpoint + " Use Share.")
+        case ("CONFLICT", Self.configurationChanged + " Try again."):
+            self.init(safeCode: code, guidance: Self.configurationChanged + " Try again.")
+        case ("INVALID_ARGUMENT", "diagnostics archive exceeds upload size limit"):
+            self.init(safeCode: code, guidance: "The diagnostics archive exceeds the upload size limit. Use Share.")
+        case ("INVALID_ARGUMENT", "diagnostics archive is empty"):
+            self.init(safeCode: code, guidance: "The diagnostics archive is empty. Use Share.")
+        case ("INTERNAL", "accepted log endpoint is invalid"):
+            self.init(safeCode: code, guidance: "The configured log upload endpoint is invalid. Use Share.")
+        case ("PROVIDER_INACTIVE", _):
+            self.init(safeCode: code, guidance: "The VPN service isn't available to prepare the upload. Use Share.")
+        case ("NO_NETWORK", _):
+            self.init(safeCode: code, guidance: "No network is available for log upload. Use Share.")
         default:
-            return message
+            self.init(safeCode: "PREPARE_FAILED", guidance: "Couldn't prepare the logs for upload. Use Share.")
         }
+    }
+
+    var autoMessage: String {
+        if code == "CONFLICT" && appleMessage == Self.configurationChanged + " Try again." {
+            return Self.configurationChanged + " Use Share."
+        }
+        return appleMessage
     }
 }

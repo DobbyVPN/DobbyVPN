@@ -78,11 +78,16 @@
         <Setter Property="FontWeight" Value="SemiBold" />
         <Setter Property="CornerRadius" Value="6" />
       </Style>
-      <!-- The log buttons: outlined, 36 epx; a disabled button gets the muted text and the light Rule border in code. -->
+      <!-- Share remains the secondary diagnostics action. -->
       <Style x:Key="LogButton" TargetType="Button" BasedOn="{StaticResource OutlinedButton}">
         <Setter Property="Background" Value="{StaticResource Surface}" />
         <Setter Property="MinHeight" Value="36" />
         <Setter Property="FontWeight" Value="Normal" />
+        <Setter Property="Padding" Value="6,3" />
+        <Setter Property="VerticalAlignment" Value="Stretch" />
+      </Style>
+      <Style x:Key="ProviderLogButton" TargetType="Button" BasedOn="{StaticResource FilledButton}">
+        <Setter Property="MinHeight" Value="36" />
         <Setter Property="Padding" Value="6,3" />
         <Setter Property="VerticalAlignment" Value="Stretch" />
       </Style>
@@ -99,7 +104,7 @@
                     HorizontalAlignment="Left" VerticalAlignment="Top" AutomationProperties.AccessibilityView="Raw" />
 
     <Grid x:Name="Column" MaxWidth="480">
-      <UserControl IsTabStop="False" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
+      <UserControl x:Name="MainContent" IsTabStop="False" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
                    AutomationProperties.AutomationId="Connection controls" AutomationProperties.Name="Connection controls">
       <Grid>
       <Grid.RowDefinitions>
@@ -303,18 +308,18 @@
         </Grid>
       </StackPanel>
 
-      <Grid Grid.Row="5" Background="{StaticResource Surface}" Padding="9,3,9,3" ColumnDefinitions="*,*" ColumnSpacing="6">
+      <Grid x:Name="LogActions" Grid.Row="5" Background="{StaticResource Surface}" Padding="9,3,9,3" ColumnDefinitions="*,*" ColumnSpacing="6">
         <Button x:Name="SendLogsButton" Grid.ColumnSpan="2" Style="{StaticResource LogButton}" Click="SendLogs_Click"
-                AutomationProperties.Name="Send logs over…" AutomationProperties.AutomationId="logs.export">
+                AutomationProperties.Name="Share logs" AutomationProperties.AutomationId="logs.export">
           <Viewbox Stretch="Uniform" StretchDirection="DownOnly" MaxHeight="23" AutomationProperties.AccessibilityView="Raw">
             <StackPanel Orientation="Horizontal" Spacing="6">
               <FontIcon Glyph="&#xE72D;" FontSize="15" AutomationProperties.AccessibilityView="Raw" />
-              <TextBlock Text="Send over…" AutomationProperties.AccessibilityView="Raw" />
+              <TextBlock Text="Share" AutomationProperties.AccessibilityView="Raw" />
             </StackPanel>
           </Viewbox>
         </Button>
-        <Button x:Name="UploadLogsButton" Grid.Column="1" Style="{StaticResource LogButton}" Click="UploadLogs_Click" Visibility="Collapsed"
-                AutomationProperties.Name="Upload logs" AutomationProperties.AutomationId="logs.upload">
+        <Button x:Name="UploadLogsButton" Grid.Column="1" Style="{StaticResource ProviderLogButton}" Click="UploadLogs_Click" Visibility="Collapsed"
+                AutomationProperties.Name="Send logs to the provider" AutomationProperties.AutomationId="logs.upload">
           <Viewbox Stretch="Uniform" StretchDirection="DownOnly" MaxHeight="23" AutomationProperties.AccessibilityView="Raw">
             <StackPanel Orientation="Horizontal" Spacing="6">
               <Grid Width="17" Height="17" VerticalAlignment="Center">
@@ -324,7 +329,7 @@
                 <ProgressRing x:Name="UploadSpinner" IsActive="False" Width="16" Height="16" MinWidth="0" MinHeight="0"
                               Foreground="{StaticResource Muted}" AutomationProperties.AccessibilityView="Raw" />
               </Grid>
-              <TextBlock x:Name="UploadLogsLabel" Text="Upload" AutomationProperties.AccessibilityView="Raw" />
+              <TextBlock x:Name="UploadLogsLabel" Text="Send to the provider" AutomationProperties.AccessibilityView="Raw" />
             </StackPanel>
           </Viewbox>
         </Button>
@@ -342,7 +347,8 @@
       <UserControl x:Name="ErrorCard" MaxWidth="420" Margin="18" VerticalAlignment="Center" IsTabStop="False"
                    TabFocusNavigation="Cycle" Tapped="ErrorCard_Tapped" AutomationProperties.AutomationId="error.dialog" AutomationProperties.IsDialog="True">
       <Border Padding="12,12,12,9" CornerRadius="7.5" BorderThickness="1.5" BorderBrush="{StaticResource Ink}" Background="{StaticResource Surface}">
-        <Grid RowDefinitions="Auto,Auto,*,Auto" RowSpacing="0">
+        <Grid>
+        <Grid x:Name="GeneralErrorContent" RowDefinitions="Auto,Auto,*,Auto" RowSpacing="0">
           <Grid ColumnDefinitions="Auto,*" ColumnSpacing="7.5">
             <local:HoleySockIcon Width="19.5" Height="24.4" VerticalAlignment="Center" AutomationProperties.AccessibilityView="Raw" />
             <TextBlock x:Name="ErrorTitle" Grid.Column="1" FontSize="15.3" FontWeight="SemiBold" TextWrapping="Wrap"
@@ -373,6 +379,52 @@
             <Button x:Name="RetryErrorButton" Grid.Column="1" Content="Retry" Style="{StaticResource FilledButton}" MinHeight="33"
                     Click="RetryError_Click" AutomationProperties.AutomationId="subscription.retry" />
           </Grid>
+        </Grid>
+        <Grid x:Name="AutoFailureContent" Visibility="Collapsed" RowDefinitions="Auto,*,Auto" RowSpacing="6">
+          <Button x:Name="CloseAutoFailureButton" HorizontalAlignment="Right" Style="{StaticResource IconButton}"
+                  Click="CloseError_Click" KeyboardAcceleratorPlacementMode="Hidden"
+                  AutomationProperties.Name="Dismiss connection help" AutomationProperties.AutomationId="auto.failure.dismiss">
+            <Button.KeyboardAccelerators><KeyboardAccelerator Key="Escape" /></Button.KeyboardAccelerators>
+            <TextBlock Text="×" FontSize="20" AutomationProperties.AccessibilityView="Raw" />
+          </Button>
+          <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel Spacing="8">
+              <TextBlock x:Name="AutoFailureTitle" Text="Couldn't connect." FontSize="18" FontWeight="SemiBold"
+                         TextWrapping="Wrap" Foreground="{StaticResource Ink}" AutomationProperties.HeadingLevel="Level1" />
+              <TextBlock Text="Please send logs to your provider for troubleshooting." TextWrapping="Wrap"
+                         FontSize="13" Foreground="{StaticResource Muted}" />
+              <TextBlock x:Name="AutoFailureFeedback" FontSize="12" TextWrapping="Wrap" Visibility="Collapsed"
+                         Foreground="{StaticResource Ink}" AutomationProperties.AutomationId="auto.failure.feedback" />
+            </StackPanel>
+          </ScrollViewer>
+          <Grid x:Name="AutoFailureActions" Grid.Row="2" Margin="0,6,0,0" ColumnDefinitions="2*,3*" ColumnSpacing="6">
+            <Button x:Name="AutoFailureShareButton" Grid.ColumnSpan="2" Style="{StaticResource LogButton}" Click="SendLogs_Click"
+                    AutomationProperties.Name="Share logs" AutomationProperties.AutomationId="auto.failure.share">
+              <Viewbox Stretch="Uniform" StretchDirection="DownOnly" MaxHeight="23" AutomationProperties.AccessibilityView="Raw">
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                  <FontIcon Glyph="&#xE72D;" FontSize="15" AutomationProperties.AccessibilityView="Raw" />
+                  <TextBlock Text="Share" AutomationProperties.AccessibilityView="Raw" />
+                </StackPanel>
+              </Viewbox>
+            </Button>
+            <Button x:Name="AutoFailureSendButton" Grid.Column="1" Style="{StaticResource ProviderLogButton}" Click="UploadLogs_Click"
+                    Visibility="Collapsed" AutomationProperties.Name="Send logs to the provider"
+                    AutomationProperties.AutomationId="auto.failure.send">
+              <Viewbox Stretch="Uniform" StretchDirection="DownOnly" MaxHeight="23" AutomationProperties.AccessibilityView="Raw">
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                  <Grid Width="17" Height="17" VerticalAlignment="Center">
+                    <Path x:Name="AutoFailureUploadIcon" StrokeThickness="1.2"
+                          Data="M5,13 H4 C0,13 0,7 4,7 C5,1 13,1 14,7 C17,7 17,13 13,13 H12 M8.5,16 V7 M5.5,10 L8.5,7 L11.5,10"
+                          AutomationProperties.AccessibilityView="Raw" />
+                    <ProgressRing x:Name="AutoFailureUploadSpinner" IsActive="False" Width="16" Height="16" MinWidth="0" MinHeight="0"
+                                  AutomationProperties.AccessibilityView="Raw" />
+                  </Grid>
+                  <TextBlock x:Name="AutoFailureSendLabel" Text="Send to the provider" AutomationProperties.AccessibilityView="Raw" />
+                </StackPanel>
+              </Viewbox>
+            </Button>
+          </Grid>
+        </Grid>
         </Grid>
       </Border>
       </UserControl>

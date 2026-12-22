@@ -43,6 +43,8 @@ public sealed partial class MainWindow : Window
     private string _trayKey = "";
     private string _status = "";
     private readonly WindowErrorState _errors = new();
+    private readonly AutoConnectFailureNotice _autoFailure = new();
+    private string _autoFailureShareError = "";
     private string _importError = "";
     // An import link waits here until the user confirms that it may replace the saved subscription.
     private string? _pendingImport;
@@ -56,8 +58,6 @@ public sealed partial class MainWindow : Window
     private string? _renderedErrorDetail;
     private int _errorDetailParagraphCount;
     private string _errorDetailOriginal = "";
-    private string? _activeFailureMessage;
-    private string? _activeFailureCode;
     private string _activeFailureOriginal = "";
     private readonly global::Windows.UI.ViewManagement.UISettings _uiSettings = new();
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _failureLayoutTimer;
@@ -390,6 +390,7 @@ public sealed partial class MainWindow : Window
                 _acceptedSequence = 0;
                 if (sessionReplaced)
                 {
+                    _errors.ClearConnectionAction();
                     _subscriptionLoad.InvalidateSessionFeedback();
                     if (_loadErrorInline) _loadError = "";
                     _loadErrorInline = false;
@@ -419,19 +420,17 @@ public sealed partial class MainWindow : Window
             {
                 // Preserve the accepted inventory while the URL editor is dirty, but keep
                 // active-selection and recovery fields from this fresh backend snapshot.
-                result.Configured = previous.Configured;
-                result.SourceUrl = previous.SourceUrl;
-                result.Digest = previous.Digest;
-                result.Profiles = previous.Profiles;
+                result.RetainDisplayedInventory(previous);
             }
             _snapshot = result;
+            _errors.ObserveConnection(result);
             _feedbackSessionId = result.SessionId;
             if (rearmRejected && _subscriptionLoad.RearmSettledRejection() && rearmInline)
             {
                 _loadError = "The service session changed. Retry the subscription link to load it in this session.";
                 _loadErrorInline = true;
             }
-            SetUploadAvailable(result.LogsUploadAvailable);
+            SetUploadAvailable(result.CanUploadDisplayedInventory);
             _diagnostics.Record(result.LastFailure is null ? "" : $"{result.LastFailure.Message} ({result.LastFailure.Code})", "backend.failure");
             if (!_subscriptionLoad.SourceDirty && SourceEditor.FocusState == FocusState.Unfocused &&
                 (!_sourceInitialized || string.Equals(NormalizeSource(_sourceText), _renderedSource, StringComparison.Ordinal)))
@@ -555,9 +554,9 @@ public sealed partial class MainWindow : Window
         snapshot?.PrimaryAction == "STOP" || HasUnfinishedActiveVpn(snapshot) ||
         snapshot?.HasUnacknowledgedTerminalFailure == true;
 
-    private bool ShowActiveFailure => (HasUnfinishedActiveVpn(_snapshot) &&
-        (_snapshot?.State == "FAILED" || _snapshot?.LastFailure is not null)) ||
-        _snapshot?.HasUnacknowledgedTerminalFailure == true;
+    private bool ShowActiveFailure => _errors.ConnectionAction.Length > 0 ||
+        _snapshot is { LastFailure: not null, FailureAcknowledged: false } ||
+        HasUnfinishedActiveVpn(_snapshot) && _snapshot?.State == "FAILED";
 
     private bool ShowSeparateStop => (HasUnfinishedActiveVpn(_snapshot) ||
         _snapshot?.HasUnacknowledgedTerminalFailure == true) && _snapshot?.PrimaryAction != "STOP";
@@ -573,7 +572,7 @@ public sealed partial class MainWindow : Window
     {
         get
         {
-            if (_errors.Operation.Length > 0 || _errors.SnapshotFailed) return "Error";
+            if (_errors.ConnectionAction.Length > 0 || _errors.Operation.Length > 0 || _errors.SnapshotFailed) return "Error";
             if (_snapshot is not { } s) return "Disconnected";
             if (s.Recovering) return "Reconnecting";
             return s.State switch
@@ -693,15 +692,12 @@ public sealed partial class MainWindow : Window
 
         ActiveFailurePanel.Visibility = ShowActiveFailure ? Visibility.Visible : Visibility.Collapsed;
         var failure = _snapshot?.LastFailure;
-        if (_activeFailureOriginal.Length == 0 || _activeFailureMessage != failure?.Message ||
-            _activeFailureCode != failure?.Code)
+        var activeFailure = _errors.ConnectionAction.Length > 0 ? _errors.ConnectionAction :
+            failure is not null ? $"{failure.Message} ({failure.Code})" : "Connection failed.";
+        if (_activeFailureOriginal != activeFailure)
         {
-            _activeFailureMessage = failure?.Message;
-            _activeFailureCode = failure?.Code;
-            _activeFailureOriginal = failure is not null
-                ? $"{failure.Message} ({failure.Code})"
-                : "Connection failed.";
-            ActiveFailureText.Text = _activeFailureOriginal;
+            _activeFailureOriginal = activeFailure;
+            ActiveFailureText.Text = activeFailure;
             ActiveFailureViewport.ChangeView(null, 0, null, disableAnimation: true);
         }
         StopActiveButton.Visibility = ShowSeparateStop ? Visibility.Visible : Visibility.Collapsed;
@@ -960,8 +956,7 @@ public sealed partial class MainWindow : Window
     {
         get
         {
-            var failure = !ShowActiveFailure && _snapshot?.LastFailure is { } value ? $"{value.Message} ({value.Code})" : "";
-            return new[] { _importError, _loadErrorInline ? "" : _loadError, _errors.Operation, _errors.Snapshot, failure, _logsError, _clearLogsError, _exportError }
+            return new[] { _importError, _loadErrorInline ? "" : _loadError, _errors.Operation, _errors.Snapshot, _logsError, _clearLogsError, _exportError }
                 .Where(text => text.Length > 0).Distinct().ToList();
         }
     }
@@ -969,14 +964,42 @@ public sealed partial class MainWindow : Window
     private string ShownError => Errors.FirstOrDefault(text => !_dismissedErrors.Contains(text)) ?? "";
 
     private bool ErrorShown => ErrorOverlay.Visibility == Visibility.Visible;
+    private bool AutoFailureShown => AutoFailureContent.Visibility == Visibility.Visible && ErrorShown;
+
+    private void ReconcileShareError()
+    {
+        if (_shareErrorOwner is not { } owner) return;
+        if (!_autoFailure.RetainsLogFeedback(owner, _snapshot))
+            ClearAutoFailureShareError();
+        else if (_autoFailure.OpenUploadOwner is null && _autoFailure.OwnsUploadFeedback(owner, _snapshot))
+        {
+            _exportError = _autoFailureShareError;
+            ClearAutoFailureShareError();
+        }
+    }
 
     /// <summary>Renders the current error, bounding detail text while keeping the original for Copy.</summary>
     private void RenderError()
     {
-        var currentErrors = Errors;
-        if (_snapshot?.LastFailure is { } retainedFailure)
-            currentErrors.Add($"{retainedFailure.Message} ({retainedFailure.Code})");
-        _dismissedErrors.IntersectWith(currentErrors);
+        _dismissedErrors.IntersectWith(Errors);
+        var showAuto = _autoFailure.Update(_snapshot, !_lifetime.IsClosing && _pendingImport is null);
+        AutoFailureContent.Visibility = showAuto ? Visibility.Visible : Visibility.Collapsed;
+        GeneralErrorContent.Visibility = showAuto ? Visibility.Collapsed : Visibility.Visible;
+        MainContent.IsEnabled = !showAuto;
+        DiscardStaleAutoUploadFeedback();
+        ReconcileShareError();
+        AutomationProperties.SetAutomationId(ErrorCard, showAuto ? "auto.failure.dialog" : "error.dialog");
+        if (showAuto)
+        {
+            AutomationProperties.SetName(ErrorCard, AutoFailureTitle.Text);
+            ErrorOverlay.Visibility = Visibility.Visible;
+            RenderAutoFailureLogUpload();
+            RenderUploadFeedback();
+            AnnouncePendingUpload();
+            KeepFocusInError();
+            return;
+        }
+
         var detail = ShownError;
         var visible = detail.Length > 0;
         var observeDetail = visible && detail != _lastObservedErrorDetail;
@@ -1018,26 +1041,38 @@ public sealed partial class MainWindow : Window
         _errorDetailOriginal = detail;
         var shown = ErrorShown;
         ErrorOverlay.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+        RenderUploadFeedback();
         if (visible) KeepFocusInError();
-        else if (shown)
+        else
         {
-            ClearFocus();
+            if (shown) ClearFocus();
             AnnouncePendingUpload();
-            AnnounceSubscriptionNotice();
+            if (shown) AnnounceSubscriptionNotice();
         }
     }
 
     private void KeepFocusInError()
     {
         if (Root.XamlRoot is null) return;
+        var auto = AutoFailureShown;
+        var content = auto ? AutoFailureContent : GeneralErrorContent;
         for (var element = FocusManager.GetFocusedElement(Root.XamlRoot) as DependencyObject; element is not null; element = VisualTreeHelper.GetParent(element))
-            if (element == ErrorCard) return;
-        var target = RetryErrorButton.Visibility == Visibility.Visible ? RetryErrorButton : CloseErrorButton;
+            if (element == content) return;
+        var target = auto ? CloseAutoFailureButton :
+            RetryErrorButton.Visibility == Visibility.Visible ? RetryErrorButton : CloseErrorButton;
         target.Focus(FocusState.Programmatic);
     }
 
     private void CloseError()
     {
+        if (AutoFailureShown)
+        {
+            _autoFailure.Dismiss();
+            ClearAutoFailureShareError();
+            Render();
+            return;
+        }
+
         var detail = ShownError;
         if (detail.Length == 0) return;
         if (detail == _importError)
@@ -1116,10 +1151,8 @@ public sealed partial class MainWindow : Window
         {
             if (_stopInFlight || !CanStopActive(current)) return;
             _stopInFlight = true;
-            var acknowledgedFailure = current.LastFailure is { } failure
-                ? $"{failure.Message} ({failure.Code})" : "";
-            if (acknowledgedFailure.Length > 0 && (ShowActiveFailure || ShownError == acknowledgedFailure))
-                _dismissedErrors.Add(acknowledgedFailure);
+            _autoFailure.Reset();
+            _errors.ClearConnectionAction();
             _errors.Operation = "";
             Render();
             try
@@ -1143,8 +1176,11 @@ public sealed partial class MainWindow : Window
             return;
         }
         if (_busy || !CanAct(index)) return;
+        _autoFailure.Reset();
+        ClearAutoFailureShareError();
         var sourceRevision = _subscriptionLoad.Revision;
         _busy = true;
+        _errors.ClearConnectionAction();
         _errors.Operation = "";
         Render();
         try
@@ -1154,13 +1190,18 @@ public sealed partial class MainWindow : Window
             var latest = await ReadSnapshotAsync(cancellationToken);
             if (_lifetime.IsClosing || sourceRevision != _subscriptionLoad.Revision || !_subscriptionLoad.CanUseAcceptedInventory) return;
             current.RequireUnchangedConnection(latest);
-            await _control.CallAsync<JsonElement>("Start", new {
+            var accepted = await _control.CallAsync<JsonElement>("Start", new {
                 session_id = current.SessionId, expected_sequence = latest.Sequence,
                 mode = index is null ? "AUTO_SELECT" : "PROFILE_INDEX", index = index ?? 0,
                 digest = current.Digest, replace_current = true
             }, cancellationToken);
+            TrackAcceptedAuto(current, actionMode, accepted);
         }
-        catch (Exception error) when (!_lifetime.IsClosing) { SetError(error.ToString(), error.Message); }
+        catch (Exception error) when (!_lifetime.IsClosing)
+        {
+            RecordError(error.ToString());
+            _errors.FailConnectionAction(error.Message);
+        }
         finally
         {
             _busy = false;
@@ -1177,15 +1218,18 @@ public sealed partial class MainWindow : Window
     {
         if (_lifetime.IsClosing || _busy || !CanRetryActive(_snapshot)) return;
         _busy = true;
+        _errors.ClearConnectionAction();
         _errors.Operation = "";
         Render();
+        Snapshot? requested = null;
         try
         {
             // Read a current sequence without changing the URL inventory. A dirty editor or a
             // locally fenced older snapshot must not turn Retry into Configure or a replacement.
             var current = await ReadSnapshotAsync(cancellationToken);
             if (_lifetime.IsClosing || !CanRetryActive(current)) return;
-            await _control.CallAsync<JsonElement>("Start", new
+            requested = current;
+            var accepted = await _control.CallAsync<JsonElement>("Start", new
             {
                 session_id = current.SessionId,
                 expected_sequence = current.Sequence,
@@ -1193,8 +1237,15 @@ public sealed partial class MainWindow : Window
                 index = current.ActiveIndex,
                 digest = current.ActiveDigest,
             }, cancellationToken);
+            TrackAcceptedAuto(current, current.ActiveMode, accepted);
         }
-        catch (Exception error) when (!_lifetime.IsClosing) { SetError(error.ToString(), error.Message); }
+        catch (Exception error) when (!_lifetime.IsClosing)
+        {
+            RecordError(error.ToString());
+            _errors.FailConnectionAction(error.Message,
+                error is BackendCommandException { Code: "CONFLICT" } ? requested : null);
+            _errors.ObserveConnection(_snapshot);
+        }
         finally
         {
             _busy = false;
@@ -1205,6 +1256,14 @@ public sealed partial class MainWindow : Window
                 Render();
             }
         }
+    }
+
+    private void TrackAcceptedAuto(Snapshot origin, string mode, JsonElement accepted)
+    {
+        if (mode == "AUTO_SELECT" && accepted.ValueKind == JsonValueKind.Object &&
+            accepted.TryGetProperty("activation_id", out var field) && field.ValueKind == JsonValueKind.Number &&
+            field.TryGetUInt64(out var activation) && activation > (origin.ActivationId ?? 0))
+            _autoFailure.Track(origin.SessionId, activation);
     }
 
     private static bool ValidSubscription(string source) => Uri.TryCreate(source, UriKind.Absolute, out var uri) && uri.Scheme == "https" && uri.Host.Length > 0;
@@ -1438,6 +1497,7 @@ public sealed partial class MainWindow : Window
             _pendingImport = null;
             if (result == ContentDialogResult.Primary && source is not null && !_lifetime.IsClosing)
                 ImportSubscription(source, SubscriptionInputKind.Import);
+            RenderError();
             AnnouncePendingUpload();
             AnnounceSubscriptionNotice();
         }
@@ -1773,9 +1833,29 @@ public sealed partial class MainWindow : Window
         catch (Exception error) { _diagnostics.Record(error.ToString(), "logs.upload.restore"); }
     }
 
-    private void UploadLogs_Click(object sender, RoutedEventArgs e) => StartWindowWork(UploadLogsAsync);
+    private void UploadLogs_Click(object sender, RoutedEventArgs e)
+    {
+        if (_snapshot is not { CanUploadDisplayedInventory: true } snapshot) return;
+        string? digest;
+        AutoConnectFailureNotice.UploadOwner? owner = null;
+        if (sender == AutoFailureSendButton && AutoFailureShown)
+        {
+            owner = _autoFailure.OpenUploadOwner;
+            if (owner is null) return;
+            digest = _autoFailure.UploadDigest(snapshot);
+        }
+        else if (sender == UploadLogsButton && !AutoFailureShown)
+            digest = snapshot.BackendDigest;
+        else
+            return;
+        if (string.IsNullOrEmpty(digest)) return;
 
-    private bool CanAnnounceUpload => _windowActive && !_lifetime.IsClosing && !ErrorShown && _pendingImport is null;
+        var sessionId = snapshot.SessionId;
+        StartWindowWork(token => UploadLogsAsync(sessionId, digest, owner, token));
+    }
+
+    private bool CanAnnounceUpload => _windowActive && !_lifetime.IsClosing &&
+        (!ErrorShown || AutoFailureShown) && _pendingImport is null;
 
     private static void AnnounceUpload(FrameworkElement element, string text) =>
         FrameworkElementAutomationPeer.CreatePeerForElement(element)?.RaiseNotificationEvent(
@@ -1797,9 +1877,10 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async Task UploadLogsAsync(CancellationToken cancellationToken)
+    private async Task UploadLogsAsync(string sessionId, string digest,
+        AutoConnectFailureNotice.UploadOwner? owner, CancellationToken cancellationToken)
     {
-        if (!_logUploadPresentation.CanStart || _logUploadCancellation is not null || _snapshot is not { } snapshot) return;
+        if (!_logUploadPresentation.CanStart || _logUploadCancellation is not null) return;
         using var upload = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _logUploadCancellation = upload;
         SetUploading(true);
@@ -1834,7 +1915,7 @@ public sealed partial class MainWindow : Window
             try
             {
                 prepared = await _control.CallAsync<LogUploadPreparation>("PrepareLogUpload",
-                    new { session_id = snapshot.SessionId, digest = snapshot.Digest, archive_bytes = archiveBytes }, upload.Token);
+                    new { session_id = sessionId, digest, archive_bytes = archiveBytes }, upload.Token);
             }
             catch (BackendCommandException refusal)
             {
@@ -1858,7 +1939,7 @@ public sealed partial class MainWindow : Window
         catch (Exception error) when (!_lifetime.IsClosing)
         {
             RecordError(error.ToString());
-            if (confirmed is null) failure = "Log upload didn't finish. Try again, or use Send over… to share them.";
+            if (confirmed is null) failure = "Log upload didn't finish. Try again, or use Share to export them.";
         }
         finally
         {
@@ -1877,20 +1958,26 @@ public sealed partial class MainWindow : Window
             if (!_lifetime.IsClosing)
             {
                 SetUploading(false);
-                if (confirmed is not null) ShowUploadResult(confirmed);
-                if (failure is not null) ShowUploadError(failure);
+                CompleteUploadFeedback(owner, confirmed, failure);
             }
         }
     }
 
-    private void SendLogs_Click(object sender, RoutedEventArgs e) => StartWindowWork(SendLogsAsync);
+    private void SendLogs_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender == AutoFailureShareButton && AutoFailureShown && _autoFailure.OpenUploadOwner is { } owner)
+            StartWindowWork(token => SendLogsAsync(owner, token));
+        else if (sender == SendLogsButton && !AutoFailureShown)
+            StartWindowWork(token => SendLogsAsync(null, token));
+    }
 
-    private async Task SendLogsAsync(CancellationToken cancellationToken)
+    private async Task SendLogsAsync(AutoConnectFailureNotice.UploadOwner? owner, CancellationToken cancellationToken)
     {
         if (_lifetime.IsClosing || cancellationToken.IsCancellationRequested) return;
         if (_exportingLogs) return;
         _exportingLogs = true;
-        SetLogButtonEnabled(SendLogsButton, false);
+        ClearAutoFailureShareError();
+        RenderLogShare();
         global::Windows.Foundation.IAsyncInfo? pickerOperation = null;
         try
         {
@@ -1933,14 +2020,28 @@ public sealed partial class MainWindow : Window
                 });
             }
         }
-        catch (Exception error) when (!_lifetime.IsClosing) { RecordError(error.ToString()); _exportError = "Logs could not be saved. Try another location."; RenderError(); }
+        catch (Exception error) when (!_lifetime.IsClosing)
+        {
+            RecordError(error.ToString());
+            const string message = "Logs could not be saved. Try another location.";
+            if (owner is { } card)
+            {
+                if (!_autoFailure.RetainsLogFeedback(card, _snapshot)) return;
+                _shareErrorOwner = card;
+                _autoFailureShareError = message;
+                _shareAnnouncementPending = true;
+            }
+            else
+                _exportError = message;
+            RenderError();
+        }
         finally
         {
             if (pickerOperation is not null)
                 RecordSavePickerOperationState("await-finally", pickerOperation);
             _savePickerOperation = null;
             _exportingLogs = false;
-            if (!_lifetime.IsClosing) SetLogButtonEnabled(SendLogsButton, true);
+            if (!_lifetime.IsClosing) RenderLogShare();
         }
     }
 }

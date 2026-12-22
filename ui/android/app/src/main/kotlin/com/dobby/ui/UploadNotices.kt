@@ -118,6 +118,7 @@ internal fun ScreenState.noticeHeight(width: Dp): NoticeHeight {
 @Composable
 internal fun UploadNotices(
     controller: SessionController, available: Dp, notices: NoticeHeight,
+    inConnectionDialog: Boolean = false,
     copy: (String) -> Boolean = controller::copyUploadText,
 ) {
     val state = controller.state
@@ -125,9 +126,11 @@ internal fun UploadNotices(
     val reference = state.uploadedReference
     val error = state.uploadError
     val view = LocalView.current
-    val unobscured = state.pendingImport == null && shownError(controller.errors, controller.dismissedErrors) == null
+    val unobscured = state.pendingImport == null &&
+        (inConnectionDialog || shownError(controller.errors, controller.dismissedErrors) == null)
     val announcements = controller.uploadAnnouncements
-    LaunchedEffect(announcements, reference, error.isNotEmpty(), unobscured) {
+    LaunchedEffect(announcements, reference, error.isNotEmpty(), unobscured, inConnectionDialog) {
+        if (controller.showAutoConnectFailure != inConnectionDialog) return@LaunchedEffect
         val message = controller.takeUploadAnnouncement(unobscured) ?: return@LaunchedEffect
         @Suppress("DEPRECATION")
         view.announceForAccessibility(message)

@@ -32,6 +32,7 @@ import com.dobby.nativebridge.LogUploader
 import com.dobby.nativebridge.NativeGoSession
 import com.dobby.nativebridge.NativeVpnBridge
 import com.dobby.presentation.AppInUse
+import com.dobby.presentation.AutoConnectFailureNotice
 import com.dobby.presentation.ConsentRecovery
 import com.dobby.presentation.DiagnosticRedaction
 import com.dobby.presentation.LoadTrigger
@@ -52,7 +53,6 @@ import com.dobby.presentation.SubscriptionRequest
 import com.dobby.presentation.UiOperationDiagnostics
 import com.dobby.presentation.forgetClearedDismissals
 import com.dobby.presentation.sessionFailureVisible
-import com.dobby.presentation.shownError
 import com.dobby.presentation.subscriptionLoadError
 import com.dobby.vpn.BuildConfig
 import com.dobby.vpn.R
@@ -719,12 +719,26 @@ internal data class SessionData(
     val failureAcknowledged: Boolean = false,
     val failureProfile: ProfileData? = null,
 ) {
+    // A user Retry can be accepted for the saved active selection after the loaded inventory changes.
+    fun exhaustedAuto(retryDigest: String?): Boolean =
+        state == "FAILED" && activeMode == "AUTO_SELECT" && failureCode == "PROBE_FAILED" &&
+            activeDigest.isNotEmpty() && activeDigest == (retryDigest ?: digest) && !failureAcknowledged &&
+            pendingTarget == null && !recovering && !serviceRestorePending
+
     val protectedFailure: Boolean
         get() = state == "FAILED" && vpnActive && canRetry && primaryAction == "RETRY" && !cleanupComplete
 
     val hasUnacknowledgedTerminalFailure: Boolean
         get() = generation > 0 && failure.isNotEmpty() && !failureAcknowledged &&
             cleanupComplete && !vpnActive && (state == "IDLE" || state == "FAILED")
+}
+
+internal data class AutoFailureUploadTarget(val sessionId: String, val activationId: ULong, val digest: String) {
+    fun matches(snapshot: SessionData): Boolean =
+        digest.isNotEmpty() && snapshot.sessionId == sessionId && snapshot.activationId == activationId &&
+            snapshot.activeMode == "AUTO_SELECT" && (snapshot.state == "FAILED" || snapshot.state == "PROBING") &&
+            snapshot.activeDigest == digest && snapshot.digest == digest && snapshot.logsUploadAvailable &&
+            !snapshot.failureAcknowledged && !snapshot.serviceRestorePending && snapshot.pendingTarget == null
 }
 
 private fun SessionData.permissionSnapshot(
@@ -757,9 +771,11 @@ internal data class ScreenState(
     val waitingForVpnPermission: Boolean = false,
     val error: String = "",
     val sourceErrorSessionId: String? = null,
+    val connectionError: String = "",
     val logs: List<LogEntry> = emptyList(),
     val clearRevision: Int = 0,
     val logsError: String = "",
+    val logExportError: String = "",
     val uploadError: String = "",
     val exportingLogs: Boolean = false,
     val uploadingLogs: Boolean = false,
@@ -807,11 +823,36 @@ internal class SessionController(
 
     val rawErrors: List<String> get() = errorsWith(state.session.failure)
 
-    /** The session failure is hidden while a new attempt starts, including one restored after Activity recreation. */
-    val errors: List<String> get() = errorsWith(
-        state.session.failure.takeIf { sessionFailureVisible(state.session.state, state.busy || permissionTarget != null || consentRecovery.pending != null) }.orEmpty(),
-        inline = false,
-    )
+    val errors: List<String> get() = errorsWith("", inline = false)
+
+    private var autoFailure by mutableStateOf(AutoConnectFailureNotice())
+
+    val showAutoConnectFailure: Boolean
+        get() = !state.busy && state.pendingImport == null &&
+            autoFailure.matches(state.session.sessionId, state.session.activationId)
+
+    val autoFailureUploadTarget: AutoFailureUploadTarget?
+        get() {
+            if (!showAutoConnectFailure || !backendAvailable) return null
+            val digest = autoFailure.failureDigest ?: return null
+            val target = AutoFailureUploadTarget(autoFailure.sessionId, autoFailure.activationId, digest)
+            return target.takeIf { it.matches(latest) }
+        }
+
+    val inlineConnectionFailure: String?
+        get() {
+            if (state.busy || permissionTarget != null || consentRecovery.pending != null) return null
+            return state.connectionError.ifEmpty {
+                state.session.failure.takeIf {
+                    sessionFailureVisible(state.session.state, attemptStarting = false) && !state.session.failureAcknowledged
+                }.orEmpty()
+            }.takeIf(String::isNotEmpty)
+        }
+
+    fun dismissAutoConnectFailure() {
+        val session = state.session
+        autoFailure = AutoConnectFailureStore.finish(activity, session.sessionId, session.activationId)
+    }
 
     /** Messages the user closed; they stay hidden until they clear from the snapshot or the user makes a new attempt. */
     var dismissedErrors by mutableStateOf(restoredDismissedErrors.let { dismissed ->
@@ -1265,6 +1306,7 @@ internal class SessionController(
             session.recovering -> "Reconnecting"
             state.error.isNotEmpty() -> "Error"
             session.state == "CONNECTED" -> "Connected"
+            state.connectionError.isNotEmpty() -> "Error"
             session.state == "PROBING" || session.state == "PREPARING" -> "Connecting"
             session.state == "STOPPING" -> "Stopping"
             session.state == "FAILED" -> "Failed"
@@ -1375,7 +1417,7 @@ internal class SessionController(
         // Submit the inventory the user saw, never an unseen backend replacement.
         // Permission preparation rechecks this identity against the backend.
         val current = state.session
-        state = state.copy(busy = true, error = "", sourceErrorSessionId = null)
+        state = state.copy(busy = true, error = "", connectionError = "", sourceErrorSessionId = null)
         permissionTarget = PendingPermissionAction(
             current,
             SelectionData(
@@ -1400,7 +1442,7 @@ internal class SessionController(
             return
         }
         dismissedErrors = emptySet()
-        state = state.copy(busy = true, error = "", sourceErrorSessionId = null)
+        state = state.copy(busy = true, error = "", connectionError = "", sourceErrorSessionId = null)
         permissionTarget = PendingPermissionAction(
             session = current,
             selection = SelectionData(current.activeDigest, current.activeMode, current.activeIndex),
@@ -1415,19 +1457,17 @@ internal class SessionController(
             report(backendUnavailableMessage.ifBlank { "Go backend is unavailable" })
             return
         }
-        // Read before cancelling: cancelling un-hides the session failure the user has not seen.
-        val displayed = shownError(errors, dismissedErrors)
         val current = state.session
         selectionAdmission.invalidate()
         cancelPreparation()
         permissionTarget = null
         if (state.busy || (current.primaryAction != "STOP" && !current.vpnActive &&
                 !current.hasUnacknowledgedTerminalFailure)) return
-        // Preserve closed errors and acknowledge only the displayed transport failure.
-        if (!displayed.isNullOrEmpty() && displayed == state.session.failure) dismissError(displayed)
-        state = state.copy(busy = true, error = "", sourceErrorSessionId = null)
+        dismissAutoConnectFailure()
+        val activation = current.activationId?.takeIf { it > 0uL }?.toString()
+        state = state.copy(busy = true, error = "", connectionError = "", sourceErrorSessionId = null)
         worker.execute {
-            runCatching { NativeGoSession.stop(current.sessionId, current.generation, current.activationId?.takeIf { it > 0uL }?.toString()) }
+            runCatching { NativeVpnBridge.stopSelection(activity.applicationContext, current.sessionId, current.generation, activation) }
                 .onSuccess { consumeSnapshotCommand(it, "Stop failed") }
                 .onFailure { report(it.message ?: "Stop failed", it) }
         }
@@ -1606,6 +1646,7 @@ internal class SessionController(
                         target.selection.digest,
                         !target.retry,
                         checkNotNull(startPreparation),
+                        retry = target.retry,
                     )
                 }
             }
@@ -1621,9 +1662,9 @@ internal class SessionController(
             }
             command.onSuccess { encoded ->
                 if (encoded == null) refreshSnapshot(clearBusy = true)
-                else consumeSnapshotCommand(encoded, "Connect failed")
+                else consumeSnapshotCommand(encoded, "Connect failed", connection = true)
             }
-                .onFailure { report(it.message ?: "Connect failed", it) }
+                .onFailure { reportConnectionFailure(it.message ?: "Connect failed", it) }
         }
         try {
             worker.execute(submitted)
@@ -1724,6 +1765,7 @@ internal class SessionController(
             }
             val result = response.getJSONObject("result")
             if (result.getString("kind") == "import") {
+                dismissAutoConnectFailure()
                 state = state.copy(pendingImport = result.getString("source"))
             }
         } catch (failure: LinkageError) {
@@ -1836,7 +1878,7 @@ internal class SessionController(
     }
 
     fun setExportingLogs(exporting: Boolean, error: String = "") {
-        state = state.copy(exportingLogs = exporting, logsError = error)
+        state = state.copy(exportingLogs = exporting, logExportError = error)
     }
 
     fun uploadLogs() {
@@ -1848,13 +1890,32 @@ internal class SessionController(
         }
         val selected = latest
         if (!selected.logsUploadAvailable) return
+        uploadLogsTo(selected.sessionId, selected.digest)
+    }
+
+    fun uploadAutoFailureLogs(target: AutoFailureUploadTarget) {
+        if (state.uploadingLogs || target != autoFailureUploadTarget) return
+        uploadLogsTo(target.sessionId, target.digest) {
+            val current = readUploadSnapshot(target.sessionId)
+            check(target.matches(current)) { "The provider could not be confirmed. Share logs instead." }
+        }
+    }
+
+    private fun readUploadSnapshot(sessionId: String): SessionData {
+        val envelope = NativeGoSession.snapshot(sessionId)
+        val response = JSONObject(envelope)
+        requireOK(response)
+        return decodeSessionSnapshot(response, envelope)
+    }
+
+    private fun uploadLogsTo(sessionId: String, digest: String, beforePrepare: (() -> Unit)? = null) {
         val attempt = LogUploader(activity.applicationContext)
         uploader = attempt
         forgetUploadResult()
         uploadAnnouncements = UploadAnnouncements()
         state = state.copy(uploadingLogs = true, uploadError = "", uploadedReference = "")
         uploadWorker.execute {
-            val outcome = runCatching { attempt.upload(selected.sessionId, selected.digest) }
+            val outcome = runCatching { attempt.upload(sessionId, digest, beforePrepare) }
             NativeVpnBridge.recordDiagnostic(activity.applicationContext, "logs.upload_completed",
                 if (outcome.isSuccess) "Diagnostic upload completed" else "Diagnostic upload failed",
                 outcome.exceptionOrNull())
@@ -1939,7 +2000,10 @@ internal class SessionController(
         } catch (failure: Exception) {
             val message = commandError(failure)
             NativeVpnBridge.recordDiagnostic(activity, "ui.snapshot_failed", message, failure)
-            post { latest = SessionData(); state = state.copy(session = SessionData(), busy = false, error = message, sourceErrorSessionId = null) }
+            post {
+                latest = SessionData()
+                state = state.copy(session = SessionData(), busy = false, error = message, sourceErrorSessionId = null)
+            }
         }
     }
 
@@ -1951,6 +2015,7 @@ internal class SessionController(
     ) {
         if (current.sessionId == state.session.sessionId && current.sequence < maxOf(state.session.sequence, acceptedSequence)) return
         latest = current
+        autoFailure = AutoConnectFailureStore.observe(activity, current)
         if (current.sessionId != state.session.sessionId) acceptedSequence = 0
         sourceLoads.snapshotObserved()
         val reconciledManual = !sourceLoads.inFlight && SubscriptionRefresh.confirmsEditorSource(
@@ -1978,6 +2043,11 @@ internal class SessionController(
         val previousNotice = state.subscriptionNotice
         state = state.copy(
             session = displayedSession,
+            connectionError = state.connectionError.takeIf {
+                // A rejected Switch leaves the previous connection and its generation intact.
+                current.sessionId == state.session.sessionId && current.activationId == state.session.activationId &&
+                    current.generation == state.session.generation && current.state == state.session.state
+            }.orEmpty(),
             confirmedManualRejection = state.confirmedManualRejection?.takeIf {
                 it.stillAcceptedBy(current.refreshOwner())
             },
@@ -2032,15 +2102,21 @@ internal class SessionController(
         }
     }
 
-    private fun consumeSnapshotCommand(encoded: String, fallback: String) {
+    private fun consumeSnapshotCommand(encoded: String, fallback: String, connection: Boolean = false) {
         try {
             val response = JSONObject(encoded)
             requireOK(response)
             response.getJSONObject("result")
             refreshSnapshot(clearBusy = true)
         } catch (failure: Exception) {
-            report(commandError(failure, fallback), failure)
+            if (connection) reportConnectionFailure(commandError(failure, fallback), failure)
+            else report(commandError(failure, fallback), failure)
         }
+    }
+
+    private fun reportConnectionFailure(message: String, failure: Throwable) {
+        NativeVpnBridge.recordDiagnostic(activity, "ui.failure", message, failure)
+        post { state = state.copy(busy = false, waitingForVpnPermission = false, connectionError = message) }
     }
 
     private fun requireOK(response: JSONObject) {

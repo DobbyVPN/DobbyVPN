@@ -46,7 +46,7 @@ internal class LogUploader(
     }
     private fun checkCancelled() { if (cancelled.get()) throw IOException("Log upload cancelled") }
 
-    fun upload(sessionId: String, digest: String): LogUploadResult {
+    fun upload(sessionId: String, digest: String, beforePrepare: (() -> Unit)? = null): LogUploadResult {
         checkCancelled()
         val dir = File(context.cacheDir, "log-uploads").also { if (!it.exists() && !it.mkdirs()) throw IOException("Cannot create upload directory") }
         // The local identity only protects abandoned-temp cleanup; the backend
@@ -72,6 +72,10 @@ internal class LogUploader(
             val paths = NativeVpnBridge.diagnosticPaths(context).lineSequence().filter(String::isNotBlank).map(::File).toList()
             archive.outputStream().use { writeDiagnosticArchive(it, paths, header, ::checkCancelled, requireComplete = true) }
             checkCancelled()
+            if (beforePrepare != null) {
+                beforePrepare()
+                checkCancelled()
+            }
             val response = JSONObject(NativeGoSession.prepareLogUpload(sessionId, digest, archive.length()))
             if (!response.optBoolean("ok")) throw IOException(response.optJSONObject("error")?.optString("message") ?: "Upload unavailable")
             val prepared = response.getJSONObject("result")
