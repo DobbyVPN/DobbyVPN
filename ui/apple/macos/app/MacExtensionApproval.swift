@@ -84,7 +84,7 @@ struct MacExtensionApproval {
     }
 
     /// Opens the pane where the extension is allowed. macOS 15 lists system
-    /// extensions in Login Items & Extensions (`SMAppService`); macOS 12-14 in
+    /// extensions in Login Items & Extensions (`SMAppService`); macOS 13-14 in
     /// Privacy & Security. If that pane does not open, System Settings itself.
     static func openSettings() {
         if #available(macOS 15.0, *) {

@@ -1,6 +1,6 @@
 module core
 
-go 1.26.10
+go 1.27.5
 
 replace trusttunnel-go => github.com/DobbyVPN/go-go-tunnel v1.0.2
 
