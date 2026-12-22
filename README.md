@@ -274,7 +274,9 @@ workflow path, run ID and attempt. It is null if no such run exists. The compani
 is independent of `test-result.json` and release provenance; its job allows errors, so companion
 generation or upload failures cannot fail the overall `Test` workflow.
 
-Desktop Debug installers replace the regular installation. Android Debug uses
+Windows Release and Debug installers cannot be installed together; uninstall
+the installed flavor before switching. Other desktop Debug installers replace
+the regular installation. Android Debug uses
 a separate app named **DobbyVPN Debug** and a development certificate; a later
 Debug APK may require uninstalling the previous Debug app first. The iOS archive
 includes dSYMs and requires your own development signing and provisioning
