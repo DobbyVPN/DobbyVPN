@@ -75,11 +75,8 @@ internal sealed class AutoConnectFailureNotice
             Reset();
             return false;
         }
-        if (!canPresent)
-        {
-            _open = false;
-            return false;
-        }
+        // Keep the open notice while the import confirmation owns presentation.
+        if (!canPresent) return false;
         // PROBE_FAILED ends the observed batch even when another batch is scheduled.
         // A later probe can keep the current dialog visible but cannot open one.
         if (snapshot.State != "FAILED") return _open;
