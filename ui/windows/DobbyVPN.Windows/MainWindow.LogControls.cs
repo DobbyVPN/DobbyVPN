@@ -65,7 +65,7 @@ public sealed partial class MainWindow
     {
         var state = _logUploadPresentation with
         {
-            Available = _logUploadPresentation.Available && _autoFailure.UploadDigest(_snapshot) is not null,
+            Available = _autoFailure.UploadDigest(_snapshot) is not null,
         };
         Grid.SetColumnSpan(AutoFailureShareButton, state.SendColumnSpan);
         RenderProviderAction(AutoFailureSendButton, AutoFailureSendLabel, AutoFailureUploadIcon, AutoFailureUploadSpinner, state);

@@ -31,7 +31,7 @@ internal sealed class AutoConnectFailureNotice
     internal void Dismiss() => _open = false;
 
     internal string? UploadDigest(Snapshot? snapshot) =>
-        _open && _uploadDigest is { Length: > 0 } digest && snapshot is not null &&
+        _open && _uploadDigest is { Length: > 0 } digest && snapshot is { LogsUploadAvailable: true } &&
         snapshot.SessionId == _sessionId && snapshot.ActivationId == _activationId && snapshot.BackendDigest == digest
             ? digest : null;
 

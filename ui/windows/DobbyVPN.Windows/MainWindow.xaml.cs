@@ -1862,21 +1862,25 @@ public sealed partial class MainWindow : Window
         catch (Exception error) { _diagnostics.Record(error.ToString(), "logs.upload.restore"); }
     }
 
+    private string? UploadDigestFor(Snapshot snapshot, AutoConnectFailureNotice.UploadOwner? owner)
+    {
+        if (owner is { } card)
+            return AutoFailureShown && _autoFailure.OpenUploadOwner == card ? _autoFailure.UploadDigest(snapshot) : null;
+        return !AutoFailureShown && snapshot.CanUploadDisplayedInventory ? snapshot.BackendDigest : null;
+    }
+
     private void UploadLogs_Click(object sender, RoutedEventArgs e)
     {
-        if (_snapshot is not { CanUploadDisplayedInventory: true } snapshot) return;
-        string? digest;
+        if (_snapshot is not { } snapshot) return;
         AutoConnectFailureNotice.UploadOwner? owner = null;
-        if (sender == AutoFailureSendButton && AutoFailureShown)
+        if (sender == AutoFailureSendButton)
         {
             owner = _autoFailure.OpenUploadOwner;
             if (owner is null) return;
-            digest = _autoFailure.UploadDigest(snapshot);
         }
-        else if (sender == UploadLogsButton && !AutoFailureShown)
-            digest = snapshot.BackendDigest;
-        else
-            return;
+        else if (sender != UploadLogsButton) return;
+
+        var digest = UploadDigestFor(snapshot, owner);
         if (string.IsNullOrEmpty(digest)) return;
 
         var sessionId = snapshot.SessionId;
@@ -1909,7 +1913,8 @@ public sealed partial class MainWindow : Window
     private async Task UploadLogsAsync(string sessionId, string digest,
         AutoConnectFailureNotice.UploadOwner? owner, CancellationToken cancellationToken)
     {
-        if (!_logUploadPresentation.CanStart || _logUploadCancellation is not null) return;
+        if (_logUploadPresentation.Uploading || _logUploadCancellation is not null || _snapshot is not { } snapshot ||
+            snapshot.SessionId != sessionId || UploadDigestFor(snapshot, owner) != digest) return;
         using var upload = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _logUploadCancellation = upload;
         SetUploading(true);
