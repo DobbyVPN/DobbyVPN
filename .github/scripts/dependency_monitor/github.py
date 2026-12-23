@@ -29,8 +29,12 @@ class Inconclusive(ValueError):
 
 
 class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
+    def http_error_302(self, req, fp, code, msg, headers):
+        # Leave the response to the default error handler without parsing
+        # Location. The artifact reader validates the raw header itself.
         return None
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 def get(url, headers):

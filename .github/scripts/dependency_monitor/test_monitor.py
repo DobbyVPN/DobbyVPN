@@ -1,12 +1,16 @@
 """Offline behavior checks at the REST transport and report boundary."""
 
 import base64
+from email.message import Message
+from http import HTTPStatus
 import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
 from urllib.parse import parse_qs, urlsplit
+from urllib.request import HTTPSHandler
+from urllib.response import addinfourl
 from unittest.mock import patch
 import zipfile
 
@@ -649,6 +653,32 @@ class MonitorBehavior(unittest.TestCase):
                     headers={"Location": location})
 
         current = fixture.report(102)
+        self.assertEqual(outline_x(current)["notification"], "repeat")
+        self.assertEqual(current["history"], {"status": "partial", "reason": "invalid Actions artifact redirect"})
+        self.assertNotIn(location, json.dumps(current))
+        self.assertNotIn(location, markdown(current))
+
+    def test_real_opener_keeps_malformed_artifact_redirect_in_history_error_path(self):
+        fixture = Fixture()
+        older = fixture.history(fixture.report(100), updated_at="2026-12-21T12:00:00Z")
+        newest = fixture.history(fixture.report(101), updated_at="2026-12-22T12:00:00Z")
+        fixture.put(fixture.history_path, {"workflow_runs": [newest, older]})
+        location = "https://["
+        fixture.put(f"/repos/{PRODUCT_REPO}/actions/artifacts/10101/zip", {}, status=302,
+                    headers={"Location": location})
+
+        def https_open(handler, request):
+            auth = request.get_header("Authorization")
+            status, headers, body = fixture.transport(request.full_url, {"Authorization": auth} if auth else {})
+            message = Message()
+            for key, value in headers.items():
+                message[key] = value
+            response = addinfourl(io.BytesIO(body), message, request.full_url, status)
+            response.msg = HTTPStatus(status).phrase
+            return response
+
+        with patch.object(HTTPSHandler, "https_open", https_open):
+            current = report(GitHub("fixture-token"), PRODUCT_REPO, PRODUCT_SHA, 102, 1, fixture.modules)
         self.assertEqual(outline_x(current)["notification"], "repeat")
         self.assertEqual(current["history"], {"status": "partial", "reason": "invalid Actions artifact redirect"})
         self.assertNotIn(location, json.dumps(current))
