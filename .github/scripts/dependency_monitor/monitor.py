@@ -308,13 +308,13 @@ def report(api, product_repo, product_sha, run_id, run_attempt, go_mod):
         rows = []
     for row in rows:
         if row["status"] in ("update", "diverged", "review"):
-            key = "|".join((row["module"], row["channel"], row["pinned"]["sha"], row["candidate"]["sha"]))
+            key = "|".join((row["module"], row["candidate"]["sha"]))
             row["finding_key"] = key
             if key in seen:
                 row["notification"] = "repeat"
             else:
                 row["notification"] = {"available": "new", "first_run": "first_observation",
-                                       "unavailable": "history_unknown"}[history]
+                                       "partial": "history_unknown", "unavailable": "history_unknown"}[history]
                 seen.add(key)
     return {
         "schema": SCHEMA, "product_repository": product_repo, "product_sha": product_sha,

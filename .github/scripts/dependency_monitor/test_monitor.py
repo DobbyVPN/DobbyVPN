@@ -296,6 +296,74 @@ class MonitorBehavior(unittest.TestCase):
         fixture.compare(FORK, X_PIN, X_NEXT, "ahead")
         self.assertEqual(outline_x(fixture.report(102))["notification"], "repeat")
 
+    def test_candidate_remains_repeat_after_pin_changes(self):
+        fixture = Fixture()
+        fixture.tag(FORK, "x/v0.3.0-dbby.2", NEWER)
+        fixture.compare(FORK, NEWER, X_NEXT, "ahead")
+        fixture.compare(OUTLINE_REPO, NEWER, X_UPSTREAM, "diverged", pin_repo=FORK)
+        fixture.modules = PRODUCT_GO_MOD.replace("v0.3.0-dbby.3", "v0.3.0-dbby.2")
+        first = fixture.report()
+        self.assertEqual(outline_x(first)["pinned"]["sha"], NEWER)
+        self.assertEqual(outline_x(first)["notification"], "first_observation")
+
+        fixture.history(first)
+        fixture.modules = PRODUCT_GO_MOD
+        after_pin_change = outline_x(fixture.report(101))
+        self.assertEqual(after_pin_change["pinned"]["sha"], X_PIN)
+        self.assertEqual(after_pin_change["candidate"]["sha"], X_NEXT)
+        self.assertEqual(after_pin_change["notification"], "repeat")
+        self.assertEqual(after_pin_change["finding_key"], outline_x(first)["finding_key"])
+
+    def test_candidate_remains_repeat_when_it_moves_from_fork_to_upstream(self):
+        fixture = Fixture()
+        first = fixture.report()
+        self.assertEqual(outline_x(first)["notification"], "first_observation")
+
+        fixture.history(first)
+        fixture.modules = PRODUCT_GO_MOD.replace(f"replace {OUTLINE}/x => github.com/{FORK}/x v0.3.0-dbby.3", "")
+        fixture.tag(OUTLINE_REPO, "x/v0.3.0", X_PIN)
+        fixture.tag(OUTLINE_REPO, "x/v0.5.0", X_NEXT)
+        fixture.compare(OUTLINE_REPO, X_PIN, X_NEXT, "ahead")
+        fixture.mod(OUTLINE_REPO, X_NEXT, f"{OUTLINE}/x", path="x/go.mod")
+        second = fixture.report(101)
+        after_channel_change = row(second, f"{OUTLINE}/x", "upstream")
+        self.assertFalse(any(item["module"] == f"{OUTLINE}/x" and item["channel"] == "fork"
+                             for item in second["dependencies"]))
+        self.assertEqual(after_channel_change["candidate"]["sha"], X_NEXT)
+        self.assertEqual(after_channel_change["notification"], "repeat")
+        self.assertEqual(after_channel_change["finding_key"], outline_x(first)["finding_key"])
+
+    def test_reads_legacy_seen_as_module_and_candidate_without_duplicate_keys(self):
+        fixture = Fixture()
+        previous = fixture.report()
+        previous["seen"] = [f"{OUTLINE}/x|fork|{X_PIN}|{X_NEXT}",
+                            f"{OUTLINE}/x|upstream|{NEWER}|{X_NEXT}"]
+        fixture.history(previous)
+        migrated = fixture.report(101)
+        result = outline_x(migrated)
+        self.assertEqual(result["notification"], "repeat")
+        self.assertEqual(result["finding_key"], f"{OUTLINE}/x|{X_NEXT}")
+        self.assertEqual(sum(key.endswith(f"|{X_NEXT}") for key in migrated["seen"]), 1)
+
+    def test_history_and_compare_outage_cannot_turn_a_known_candidate_into_new(self):
+        fixture = Fixture()
+        first = fixture.report()
+        self.assertEqual(outline_x(first)["notification"], "first_observation")
+        fixture.history(first, expired=True)
+        compare_path = fixture.compare(FORK, X_PIN, X_NEXT, "ahead")
+        fixture.put(compare_path, {}, status=503)
+        second = fixture.report(101)
+        self.assertEqual(second["history"]["status"], "unavailable")
+        self.assertEqual(outline_x(second)["status"], "inconclusive")
+        self.assertNotIn(outline_x(first)["finding_key"], second["seen"])
+
+        fixture.history(second)
+        fixture.compare(FORK, X_PIN, X_NEXT, "ahead")
+        third = fixture.report(102)
+        self.assertEqual(outline_x(third)["notification"], "history_unknown")
+        self.assertEqual(third["history"]["status"], "partial")
+        self.assertEqual(row(third, OUTLINE, "upstream")["notification"], "repeat")
+
     def test_incomplete_pagination_rate_limit_timeout_and_invalid_compare_are_inconclusive(self):
         for failure in ("pagination", "rate_limit", "timeout", "bad_compare", "missing_tag"):
             with self.subTest(failure=failure):

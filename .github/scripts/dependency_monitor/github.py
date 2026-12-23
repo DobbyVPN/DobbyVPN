@@ -14,6 +14,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 API = "https://api.github.com"
 SHA = r"[0-9a-f]{40}"
+# Accept both module|candidate and the original module|channel|pin|candidate.
+SEEN_KEY = re.compile(r"([^|]+)\|(?:[^|]+\|" + SHA + r"\|)?(" + SHA + r")")
 WORKFLOW = "dependency_monitor.yml"
 ARTIFACT = "dependency-monitor-report"
 SCHEMA = 1
@@ -153,12 +155,20 @@ def read_history(api, repo, run_id):
                 or report["run_id"] != previous_id or report["run_attempt"] != attempt
                 or report["product_sha"] != previous["head_sha"]):
             raise Inconclusive("previous Actions report identity mismatch")
-        if not isinstance(report["seen"], list) or not all(
-            isinstance(key, str) and re.fullmatch(r"[^|]+\|[^|]+\|" + SHA + r"\|" + SHA, key)
-            for key in report["seen"]
-        ):
+        if not isinstance(report["seen"], list):
             raise Inconclusive("invalid Actions report dedup data")
-        return "available", set(report["seen"]), None
+        seen = set()
+        for key in report["seen"]:
+            match = SEEN_KEY.fullmatch(key) if isinstance(key, str) else None
+            if not match:
+                raise Inconclusive("invalid Actions report dedup key")
+            seen.add("|".join(match.groups()))
+        status = report["history"]["status"]
+        if status in ("unavailable", "partial"):
+            return "partial", seen, "previous Actions report has incomplete dedup history"
+        if status not in ("available", "first_run"):
+            raise Inconclusive("invalid Actions report history status")
+        return "available", seen, None
     except (Inconclusive, KeyError, TypeError, AttributeError) as error:
         return "unavailable", set(), reason(error)
 
