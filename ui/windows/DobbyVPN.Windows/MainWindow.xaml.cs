@@ -1242,7 +1242,9 @@ public sealed partial class MainWindow : Window
             // Read a current sequence without changing the URL inventory. A dirty editor or a
             // locally fenced older snapshot must not turn Retry into Configure or a replacement.
             var current = await ReadSnapshotAsync(cancellationToken);
-            if (_lifetime.IsClosing || !CanRetryActive(current)) return;
+            // Snapshot can reattach to another service or race a poll on this window.
+            if (_lifetime.IsClosing || !CanRetryActive(current) || !origin.MatchesRetryTarget(current) ||
+                !origin.MatchesRetryTarget(_snapshot)) return;
             requested = current;
             var accepted = await _control.CallAsync<JsonElement>("Start", new
             {

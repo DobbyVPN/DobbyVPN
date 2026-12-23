@@ -83,6 +83,11 @@ internal sealed class Snapshot : IJsonOnDeserialized
             throw new InvalidOperationException("Connection changed before Start. Refresh and try again.");
     }
 
+    internal bool MatchesRetryTarget(Snapshot? other) =>
+        other is not null && other.SessionId == SessionId && other.ActivationId == ActivationId &&
+        other.ActiveDigest == ActiveDigest && other.ActiveMode == ActiveMode &&
+        (ActiveMode != "PROFILE_INDEX" || other.ActiveIndex == ActiveIndex);
+
     internal bool HasUnacknowledgedTerminalFailure => Generation > 0 && LastFailure is not null &&
         !FailureAcknowledged && CleanupComplete && !VpnActive && State is "IDLE" or "FAILED";
 
