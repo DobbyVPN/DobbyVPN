@@ -716,8 +716,11 @@ extension DobbySessionViewModel {
             return prepared
         } catch {
             guard let target else { throw error }
-            autoFailureNotice.revokeUpload(for: target)
-            throw (error as? DobbyUploadRefusal) ?? DobbyUploadRefusal.unconfirmedAutoRecipient
+            let refusal = (error as? DobbyUploadRefusal) ?? DobbyUploadRefusal.unconfirmedAutoRecipient
+            if !refusal.allowsAutoSendRetry || autoCardUploadTarget != target {
+                autoFailureNotice.revokeUpload(for: target)
+            }
+            throw refusal
         }
     }
 

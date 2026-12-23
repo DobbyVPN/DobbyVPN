@@ -421,11 +421,13 @@ struct DobbyUploadRefusal: LocalizedError, Sendable {
 
     let code: String
     let appleMessage: String
+    let allowsAutoSendRetry: Bool
     var errorDescription: String? { "\(appleMessage) (\(code))" }
 
-    private init(safeCode: String, guidance: String) {
+    private init(safeCode: String, guidance: String, allowsAutoSendRetry: Bool = false) {
         code = safeCode
         appleMessage = guidance
+        self.allowsAutoSendRetry = allowsAutoSendRetry
     }
 
     init(code: String, message: String) {
@@ -439,9 +441,10 @@ struct DobbyUploadRefusal: LocalizedError, Sendable {
         case ("CONFLICT", Self.configurationChanged + " Try again."):
             self.init(safeCode: code, guidance: Self.configurationChanged + " Try again.")
         case ("INVALID_ARGUMENT", "diagnostics archive exceeds upload size limit"):
-            self.init(safeCode: code, guidance: "The diagnostics archive exceeds the upload size limit. Use Share.")
+            self.init(safeCode: code, guidance: "The diagnostics archive exceeds the upload size limit. Use Share.",
+                      allowsAutoSendRetry: true)
         case ("INVALID_ARGUMENT", "diagnostics archive is empty"):
-            self.init(safeCode: code, guidance: "The diagnostics archive is empty. Use Share.")
+            self.init(safeCode: code, guidance: "The diagnostics archive is empty. Use Share.", allowsAutoSendRetry: true)
         case ("INTERNAL", "accepted log endpoint is invalid"):
             self.init(safeCode: code, guidance: "The configured log upload endpoint is invalid. Use Share.")
         case ("PROVIDER_INACTIVE", _):
