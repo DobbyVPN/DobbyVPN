@@ -107,6 +107,7 @@ class MainActivity : ComponentActivity() {
         private const val DISMISSED_ERRORS = "com.dobby.ui.DISMISSED_ERRORS"
         private const val PENDING_CONSENT = "com.dobby.ui.PENDING_CONSENT"
         private const val PENDING_IMPORT = "com.dobby.ui.PENDING_IMPORT"
+        private const val AUTO_FAILURE_DIALOG_OWNER = "com.dobby.ui.AUTO_FAILURE_DIALOG_OWNER"
         private const val UPLOADED_REFERENCE = "com.dobby.ui.UPLOADED_REFERENCE"
         private const val UPLOAD_IN_FLIGHT = "com.dobby.ui.UPLOAD_IN_FLIGHT"
         private const val UPLOAD_DIALOG_OWNER = "com.dobby.ui.UPLOAD_DIALOG_OWNER"
@@ -317,6 +318,7 @@ class MainActivity : ComponentActivity() {
                     ViewModelProvider(this)[RetainedSubscriptionRefresh::class.java],
                     savedInstanceState?.getStringArrayList(DISMISSED_ERRORS).orEmpty().toSet(),
                     restoredConsent = savedInstanceState?.getBundle(PENDING_CONSENT)?.toPendingConsent(),
+                    restoredAutoFailureOwner = LogDialogOwner.restore(savedInstanceState?.getBundle(AUTO_FAILURE_DIALOG_OWNER)),
                     backendAvailable = backendFailure == null,
                     backendUnavailableMessage = backendFailure?.message.orEmpty(),
                 )
@@ -364,6 +366,7 @@ class MainActivity : ComponentActivity() {
             controller.state.uploadedReference.takeIf(String::isNotEmpty)?.let { outState.putString(UPLOADED_REFERENCE, it) }
                 ?: outState.remove(UPLOADED_REFERENCE)
             outState.putBoolean(UPLOAD_IN_FLIGHT, controller.state.uploadingLogs)
+            outState.putBundle(AUTO_FAILURE_DIALOG_OWNER, controller.savedAutoFailureOwner?.toBundle())
             outState.putBundle(UPLOAD_DIALOG_OWNER, controller.state.uploadDialogOwner?.toBundle())
         }
     }
@@ -831,6 +834,7 @@ internal class SessionController(
     backendAvailable: Boolean = true,
     backendUnavailableMessage: String = "",
     restoredConsent: PendingConsent? = null,
+    restoredAutoFailureOwner: LogDialogOwner? = null,
 ) {
     private val consentRecovery = ConsentRecovery(
         restoredConsent,
@@ -860,10 +864,15 @@ internal class SessionController(
     val errors: List<String> get() = errorsWith("", inline = false)
 
     private var autoFailure by mutableStateOf(AutoConnectFailureNotice())
+    private var retainedAutoFailureOwner = restoredAutoFailureOwner
+
+    // Only the owner of the last open dialog can carry its presentation across a Snapshot outage.
+    // Send still needs an independently confirmed recipient from latest.
+    val savedAutoFailureOwner: LogDialogOwner?
+        get() = retainedAutoFailureOwner
 
     val showAutoConnectFailure: Boolean
-        get() = !state.busy && state.pendingImport == null &&
-            autoFailure.matches(state.session.sessionId, state.session.activationId)
+        get() = !state.busy && state.pendingImport == null && autoFailure.open
 
     val autoFailureLogOwner: LogDialogOwner?
         get() = if (showAutoConnectFailure) LogDialogOwner(autoFailure.sessionId, autoFailure.activationId) else null
@@ -887,8 +896,14 @@ internal class SessionController(
         }
 
     fun dismissAutoConnectFailure() {
-        val session = state.session
-        autoFailure = AutoConnectFailureStore.finish(activity, session.sessionId, session.activationId)
+        val owner = retainedAutoFailureOwner ?: return
+        finishAutoConnectFailure(owner.sessionId, owner.activationId)
+    }
+
+    private fun finishAutoConnectFailure(sessionId: String, activationId: ULong?) {
+        AutoConnectFailureStore.finish(activity, sessionId, activationId)
+        retainedAutoFailureOwner = null
+        autoFailure = AutoConnectFailureNotice()
     }
 
     /** Messages the user closed; they stay hidden until they clear from the snapshot or the user makes a new attempt. */
@@ -944,6 +959,9 @@ internal class SessionController(
     )
     private var restoredLoad = ""
     private var acceptedSequence = 0L
+    private var observedSessionId = ""
+    private var observedSequence = 0L
+    private var snapshotReadError: String? = null
     private var localManualRequest: SubscriptionRequest? = null
     private var renderedManual: SubscriptionRefresh.Retained.Attempt? = null
     private var renderedManualNotice: SubscriptionRefresh.Notice? = null
@@ -1500,7 +1518,7 @@ internal class SessionController(
         permissionTarget = null
         if (state.busy || (current.primaryAction != "STOP" && !current.vpnActive &&
                 !current.hasUnacknowledgedTerminalFailure)) return
-        dismissAutoConnectFailure()
+        finishAutoConnectFailure(current.sessionId, current.activationId)
         val activation = current.activationId?.takeIf { it > 0uL }?.toString()
         state = state.copy(busy = true, error = "", connectionError = "", sourceErrorSessionId = null)
         worker.execute {
@@ -1802,7 +1820,6 @@ internal class SessionController(
             }
             val result = response.getJSONObject("result")
             if (result.getString("kind") == "import") {
-                dismissAutoConnectFailure()
                 state = state.copy(pendingImport = result.getString("source"))
             }
         } catch (failure: LinkageError) {
@@ -2050,6 +2067,10 @@ internal class SessionController(
             NativeVpnBridge.recordDiagnostic(activity, "ui.snapshot_failed", message, failure)
             post {
                 latest = SessionData()
+                snapshotReadError = message
+                autoFailure = retainedAutoFailureOwner?.let { AutoConnectFailureStore.openFor(activity, it) }
+                    ?: AutoConnectFailureNotice()
+                if (!autoFailure.open) retainedAutoFailureOwner = null
                 state = state.copy(session = SessionData(), busy = false, error = message, sourceErrorSessionId = null)
             }
         }
@@ -2061,10 +2082,23 @@ internal class SessionController(
         clearBusy: Boolean = false,
         manualRead: SubscriptionRefresh.Retained.Attempt? = retainedSubscription.delivery.awaitingReadBack(),
     ) {
-        if (current.sessionId == state.session.sessionId && current.sequence < maxOf(state.session.sequence, acceptedSequence)) return
+        val sameObservation = current.sessionId == observedSessionId
+        val sameDisplaySession = current.sessionId == state.session.sessionId
+        val minimumSequence = maxOf(
+            if (sameObservation) observedSequence else 0L,
+            if (sameDisplaySession) state.session.sequence else 0L,
+            if (sameObservation || sameDisplaySession) acceptedSequence else 0L,
+        )
+        if (current.sequence < minimumSequence) return
+        if (!sameObservation && !sameDisplaySession) acceptedSequence = 0
+        observedSessionId = current.sessionId
+        observedSequence = current.sequence
         latest = current
         autoFailure = AutoConnectFailureStore.observe(activity, current)
-        if (current.sessionId != state.session.sessionId) acceptedSequence = 0
+            .takeIf { it.matches(current.sessionId, current.activationId) } ?: AutoConnectFailureNotice()
+        retainedAutoFailureOwner = if (autoFailure.open) LogDialogOwner(autoFailure.sessionId, autoFailure.activationId) else null
+        val recoveredSnapshotError = snapshotReadError
+        snapshotReadError = null
         sourceLoads.snapshotObserved()
         val reconciledManual = !sourceLoads.inFlight && SubscriptionRefresh.confirmsEditorSource(
             manualSnapshotSource, state.source.trim(), current.refreshOwner(),
@@ -2108,6 +2142,7 @@ internal class SessionController(
             sourceDirty = sourceDirty,
             error = when {
                 current.sourceError.isNotEmpty() -> current.sourceError
+                state.error == recoveredSnapshotError -> ""
                 reattached || (state.session.sessionId.isNotEmpty() && current.sessionId != state.session.sessionId) ||
                     (state.sourceErrorSessionId != null && state.sourceErrorSessionId != current.sessionId) -> ""
                 else -> state.error
@@ -2146,6 +2181,8 @@ internal class SessionController(
             backendUnavailableMessage = message
             backendAvailable = false
             latest = SessionData()
+            retainedAutoFailureOwner = null
+            autoFailure = AutoConnectFailureNotice()
             state = state.copy(session = SessionData(), busy = false, error = message, sourceErrorSessionId = null)
         }
     }

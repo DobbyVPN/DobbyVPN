@@ -21,11 +21,18 @@ internal object AutoConnectFailureStore {
         update(context) { it.admit(owner, activation, retryDigest) }
     }
 
+    fun openFor(context: Context, owner: LogDialogOwner) =
+        update(context) { it }.takeIf { it.matches(owner.sessionId, owner.activationId) }
+
     fun observe(context: Context, snapshot: SessionData) = update(context) { notice ->
+        // Configure can replace a cleaned-up inventory without advancing the activation.
+        val inventoryReplaced = notice.matches(snapshot.sessionId, snapshot.activationId) &&
+            snapshot.state == "CONFIGURED" && snapshot.configured && snapshot.activeDigest.isEmpty() &&
+            snapshot.digest.isNotEmpty() && snapshot.digest != notice.failureDigest
         notice.observe(
             snapshot.sessionId, snapshot.activationId,
             exhaustedDigest = snapshot.activeDigest.takeIf { snapshot.exhaustedAuto(notice.retryDigest) },
-            ended = ended(snapshot),
+            ended = ended(snapshot) || inventoryReplaced,
         )
     }
 
