@@ -295,7 +295,7 @@ class Monitor:
 
 
 def report(api, product_repo, product_sha, run_id, run_attempt, go_mod):
-    history, seen, detail = read_history(api, product_repo, run_id)
+    history, seen, detail = read_history(api, product_repo, run_id, run_attempt)
     input_problem = None
     try:
         product = parse(go_mod)

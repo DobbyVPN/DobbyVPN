@@ -1,11 +1,33 @@
 """Read the Go directives this monitor needs without loading the Go module."""
 
-import json
 import re
 
 from github import Inconclusive
 
 TOKEN = re.compile(r'//.*$|"(?:[^"\\]|\\.)*"|`[^`]*`|=>|[()]|[^\s()"]+')
+ESCAPE = re.compile(rb"\\(?:x[0-9a-fA-F]{2}|[0-7]{3}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)")
+SIMPLE_ESCAPES = {
+    b"a": b"\a", b"b": b"\b", b"f": b"\f", b"n": b"\n", b"r": b"\r",
+    b"t": b"\t", b"v": b"\v", b'"': b'"', b"\\": b"\\",
+}
+
+
+def unquote(token):
+    def decode_escape(match):
+        escape = match[0][1:]
+        if len(escape) == 1:
+            return SIMPLE_ESCAPES[escape]
+        if escape.startswith(b"x"):
+            return bytes([int(escape[1:], 16)])
+        if escape.startswith((b"u", b"U")):
+            return chr(int(escape[1:], 16)).encode()
+        return bytes([int(escape, 8)])
+
+    try:
+        # Go hex and octal escapes emit bytes. Decode only after joining them.
+        return ESCAPE.sub(decode_escape, token[1:-1].encode()).decode(errors="surrogateescape")
+    except (KeyError, ValueError):
+        raise Inconclusive("unsupported go.mod quoted token") from None
 
 
 def parse(text):
@@ -22,10 +44,7 @@ def parse(text):
             if token.startswith("//"):
                 break
             if token.startswith('"'):
-                try:
-                    token = json.loads(token)
-                except ValueError:
-                    raise Inconclusive("unsupported go.mod quoted token") from None
+                token = unquote(token)
             words.append(token)
         if not words:
             continue

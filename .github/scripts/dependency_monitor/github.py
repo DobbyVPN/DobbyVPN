@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import io
 from http.client import HTTPException
 import json
@@ -123,23 +124,43 @@ class GitHub:
             raise Inconclusive("invalid Actions report archive") from None
 
 
-def read_history(api, repo, run_id):
-    """Use the last completed main run of this workflow as the dedup baseline."""
+def completion_time(run):
+    try:
+        timestamp = datetime.fromisoformat(run["updated_at"].replace("Z", "+00:00"))
+    except (AttributeError, KeyError, ValueError):
+        raise Inconclusive("missing or invalid Actions completion timestamp") from None
+    if timestamp.tzinfo is None:
+        raise Inconclusive("Actions completion timestamp is missing a time zone")
+    return timestamp
+
+
+def read_history(api, repo, run_id, run_attempt):
+    """Use the latest completed main execution of this workflow as the baseline."""
     try:
         query = urlencode({"branch": "main", "status": "completed", "per_page": 100})
         path = f"/repos/{repo}/actions/workflows/{WORKFLOW}/runs?{query}"
-        # The first page is newest-first. If it contains only this run, there
-        # can be no older run omitted by a page of 100 distinct runs.
-        runs = api.json(path)["workflow_runs"]
-        if not isinstance(runs, list):
-            raise Inconclusive("invalid Actions run history")
-        previous = next((run for run in runs if run["id"] != run_id
-                         and run["head_branch"] == "main"
-                         and run["event"] in ("schedule", "workflow_dispatch")), None)
-        if previous is None:
-            if len(runs) >= 100:
-                raise Inconclusive("previous main run could not be established")
+        # A recently retried old run can be on a later page ordered by creation.
+        runs = api.pages(path, "workflow_runs")
+        if len(runs) >= 1000:
+            raise Inconclusive("Actions run listing reached the filtered result limit")
+        candidates = [run for run in runs if run["id"] != run_id
+                      and run["head_branch"] == "main"
+                      and run["event"] in ("schedule", "workflow_dispatch")]
+        if run_attempt > 1:
+            prior = api.json(f"/repos/{repo}/actions/runs/{run_id}/attempts/{run_attempt - 1}")
+            if (prior["id"] != run_id or prior["run_attempt"] != run_attempt - 1
+                    or prior["status"] != "completed" or prior["head_branch"] != "main"
+                    or prior["event"] not in ("schedule", "workflow_dispatch")):
+                raise Inconclusive("invalid previous attempt identity")
+            candidates.append(prior)
+        if not candidates:
             return "first_run", set(), None
+        # For a completed attempt, updated_at reflects its final update. A tie
+        # cannot establish which report contains the latest observations.
+        newest = sorted(candidates, key=completion_time, reverse=True)[:2]
+        if len(newest) == 2 and completion_time(newest[0]) == completion_time(newest[1]):
+            raise Inconclusive("ambiguous Actions completion order")
+        previous = newest[0]
         previous_id, attempt = previous["id"], previous["run_attempt"]
         if any(type(value) is not int or value < 1 for value in (previous_id, attempt)):
             raise Inconclusive("invalid Actions run identity")

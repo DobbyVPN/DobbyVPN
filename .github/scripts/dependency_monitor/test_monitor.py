@@ -39,6 +39,7 @@ class Fixture:
     def __init__(self):
         self.payloads = {}
         self.calls = []
+        self.archives = {}
         self.put(self.history_path, {"workflow_runs": []})
         self.modules = PRODUCT_GO_MOD
 
@@ -116,27 +117,30 @@ class Fixture:
         self.put("/search/issues", {"total_count": len(items), "items": items},
                  query=f'repo:{PRODUCT_REPO} in:title,body "{tag}"')
 
-    def history(self, previous, *, expired=False):
-        run_id = previous["run_id"]
-        self.put(self.history_path, {"workflow_runs": [
-            {"id": run_id, "head_branch": "main", "event": "schedule",
-             "run_attempt": 1, "head_sha": previous["product_sha"]},
-        ]})
+    def history(self, previous, *, expired=False, updated_at="2026-12-23T12:00:00Z"):
+        run_id, attempt = previous["run_id"], previous["run_attempt"]
+        record = {"id": run_id, "head_branch": "main", "event": "schedule", "status": "completed",
+                  "run_attempt": attempt, "head_sha": previous["product_sha"], "updated_at": updated_at}
+        self.put(self.history_path, {"workflow_runs": [record]})
+        self.put(f"/repos/{PRODUCT_REPO}/actions/runs/{run_id}/attempts/{attempt}", record)
+        artifact_id = run_id * 100 + attempt
         self.put(f"/repos/{PRODUCT_REPO}/actions/runs/{run_id}/artifacts",
-                 {"total_count": 1, "artifacts": [{"id": 777, "expired": expired}]}, query=f"{ARTIFACT}-1")
-        self.data_url = "https://artifacts.example.invalid/archive"
-        self.put(f"/repos/{PRODUCT_REPO}/actions/artifacts/777/zip", {}, status=302,
-                 headers={"Location": self.data_url})
+                 {"total_count": 1, "artifacts": [{"id": artifact_id, "expired": expired}]},
+                 query=f"{ARTIFACT}-{attempt}")
+        data_url = f"https://artifacts.example.invalid/archive/{artifact_id}"
+        self.put(f"/repos/{PRODUCT_REPO}/actions/artifacts/{artifact_id}/zip", {}, status=302,
+                 headers={"Location": data_url})
         output = io.BytesIO()
         with zipfile.ZipFile(output, "w") as archive:
             archive.writestr("dependency-monitor.json", json.dumps(previous))
-        self.archive = output.getvalue()
+        self.archives[data_url] = output.getvalue()
+        return record
 
     def transport(self, url, headers):
-        if url == getattr(self, "data_url", None):
+        if url in self.archives:
             if headers:
                 raise AssertionError("artifact redirect received GitHub headers")
-            return 200, {}, self.archive
+            return 200, {}, self.archives[url]
         if not url.startswith(API + "/"):
             raise AssertionError(f"unexpected API host: {url}")
         route = urlsplit(url)
@@ -153,9 +157,9 @@ class Fixture:
             return 200, {}, b"[]"
         raise AssertionError(f"unmodeled request: {route.path}")
 
-    def report(self, run_id=100):
+    def report(self, run_id=100, run_attempt=1):
         return report(GitHub("fixture-token", self.transport), PRODUCT_REPO, PRODUCT_SHA,
-                      run_id, 1, self.modules)
+                      run_id, run_attempt, self.modules)
 
     def xray_pin(self, sha, date, relation):
         version = f"v1.260327.1-0.{date}-{sha[:12]}"
@@ -253,6 +257,21 @@ class MonitorBehavior(unittest.TestCase):
         self.assertEqual(result["status"], "review")
         self.assertEqual(result["ancestry"]["relation"], "ahead")
         self.assertEqual(len(result["compatibility"]["notes"]), 2)
+
+    def test_go_replace_paths_accept_hex_and_octal_string_escapes(self):
+        for escaped in (r'\x64', r'\144'):
+            with self.subTest(escape=escaped):
+                fixture = Fixture()
+                path = f"github.com/{FORK}/x"
+                fixture.modules = fixture.modules.replace(
+                    path, f'"{path.replace("-dbby", "-" + escaped + "bby")}"',
+                )
+                data = fixture.report()
+                self.assertIsNone(data["input_problem"])
+                result = outline_x(data)
+                self.assertEqual(result["pinned"]["path"], path)
+                self.assertEqual(result["candidate"]["sha"], X_NEXT)
+                self.assertEqual(result["status"], "update")
 
     def test_repeated_finding_alias_release_and_history_gap(self):
         fixture = Fixture()
@@ -363,6 +382,40 @@ class MonitorBehavior(unittest.TestCase):
         self.assertEqual(outline_x(third)["notification"], "history_unknown")
         self.assertEqual(third["history"]["status"], "partial")
         self.assertEqual(row(third, OUTLINE, "upstream")["notification"], "repeat")
+
+    def test_rerun_of_old_run_is_newest_history_for_next_run(self):
+        fixture = Fixture()
+        first = fixture.report(100)
+        fixture.history(first, updated_at="2026-12-21T12:00:00Z")
+        second = fixture.report(101)
+        record_b = fixture.history(second, updated_at="2026-12-22T12:00:00Z")
+        fixture.tag(FORK, "x/v0.3.0-dbby.5", NEWER)
+        fixture.compare(FORK, X_PIN, NEWER, "ahead")
+        fixture.mod(FORK, NEWER, f"{OUTLINE}/x", path="x/go.mod")
+        rerun = fixture.report(100, 2)
+        self.assertEqual(outline_x(rerun)["notification"], "new")
+        for expired, same_time, expected_notice in (
+            (False, False, "repeat"), (True, False, "history_unknown"), (False, True, "history_unknown"),
+        ):
+            with self.subTest(rerun_artifact_expired=expired, ambiguous_order=same_time):
+                timestamp = record_b["updated_at"] if same_time else "2026-12-23T12:00:00Z"
+                record_a2 = fixture.history(rerun, expired=expired, updated_at=timestamp)
+                # The API lists B first because B was created later, even though A finished later.
+                next_page = f"{API}{fixture.history_path}?page=2"
+                fixture.put(fixture.history_path, {"total_count": 2, "workflow_runs": [record_b]},
+                            headers={"Link": f'<{next_page}>; rel="next"'})
+                fixture.put(fixture.history_path, {"total_count": 2, "workflow_runs": [record_a2]}, query="2")
+                current = fixture.report(102)
+                self.assertEqual(outline_x(current)["candidate"]["sha"], NEWER)
+                self.assertEqual(outline_x(current)["notification"], expected_notice)
+
+    def test_adjacent_rerun_can_read_its_own_previous_attempt(self):
+        fixture = Fixture()
+        first = fixture.report()
+        fixture.history(first)
+        # A re-running workflow is absent from the completed-run listing.
+        fixture.put(fixture.history_path, {"workflow_runs": []})
+        self.assertEqual(outline_x(fixture.report(100, 2))["notification"], "repeat")
 
     def test_incomplete_pagination_rate_limit_timeout_and_invalid_compare_are_inconclusive(self):
         for failure in ("pagination", "rate_limit", "timeout", "bad_compare", "missing_tag"):
