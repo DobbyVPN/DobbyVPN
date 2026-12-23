@@ -11,6 +11,7 @@ import android.util.Log
 import com.dobby.presentation.ForegroundOwnership
 import com.dobby.presentation.PartialTunnelCleanup
 import com.dobby.vpn.R
+import com.dobby.ui.AutoConnectFailureStore
 import com.dobby.ui.decodeSessionSnapshot
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -709,6 +710,7 @@ class DobbyVpnService : VpnService() {
         val envelope = NativeGoSession.snapshot("")
         val snapshot = JSONObject(envelope)
         val session = decodeSessionSnapshot(snapshot, envelope)
+        AutoConnectFailureStore.finishIfEnded(applicationContext, session)
         val retryAt = snapshot.getJSONObject("result").optLong("next_retry_at_unix_ms")
         synchronized(this) {
             if (!foregroundReady || retiring) return
@@ -751,13 +753,14 @@ class DobbyVpnService : VpnService() {
         val outcome = runCatching {
             if (!retry) {
                 if (owner == null) "disconnect skipped: notification has no captured owner"
-                else NativeGoSession.stop(owner.sessionId, owner.generation, owner.activationId)
+                else NativeVpnBridge.stopSelection(applicationContext, owner.sessionId, owner.generation, owner.activationId)
             } else {
                 val envelope = NativeGoSession.snapshot("")
                 val session = decodeSessionSnapshot(JSONObject(envelope), envelope)
                 when {
                     session.protectedFailure && prepare(this) == null -> NativeVpnBridge.startSelection(
                         session.sessionId, session.sequence, session.activeMode, session.activeIndex, session.activeDigest, false,
+                        retry = true,
                     )
                     else -> {
                         skippedRetry = true

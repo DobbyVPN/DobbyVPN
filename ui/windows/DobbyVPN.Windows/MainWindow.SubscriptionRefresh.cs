@@ -76,7 +76,7 @@ public sealed partial class MainWindow
                 // Do not allow a poll already on the pipe to overwrite the reconciled snapshot.
                 _refreshVersion++;
                 _snapshot = current;
-                SetUploadAvailable(current.LogsUploadAvailable);
+                SetUploadAvailable(current.CanUploadDisplayedInventory);
                 if (current.Configured && current.SourceUrl == source && _subscriptionLoad.MarkAccepted(request))
                 {
                     _acceptedSequence = current.Sequence;

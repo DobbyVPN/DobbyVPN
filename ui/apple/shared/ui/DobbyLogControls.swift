@@ -9,9 +9,25 @@ struct DobbyUploadNotices: View {
     let announce: (String) -> Void
     var showNoticeStartsFirst = false
     var scrollsErrorText = true
+    var uploadsOnly = false
 
     var body: some View {
         VStack(spacing: 0) {
+            if !uploadsOnly { footerNotices }
+            if let feedback = model.autoUploadFeedback(inDialog: uploadsOnly) {
+                if !feedback.error.isEmpty {
+                    failureNotice(feedback.error) { model.closeAutoUploadFeedback(for: feedback.operation, result: false) }
+                }
+                if let result = feedback.result {
+                    successNotice(result.reference) { model.closeAutoUploadFeedback(for: feedback.operation, result: true) }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private var footerNotices: some View {
 #if os(iOS)
             if sizeCategory == .large {
                 ForEach(model.logEvents) { event in
@@ -30,8 +46,6 @@ struct DobbyUploadNotices: View {
                 notice(event)
             }
 #endif
-        }
-        .frame(maxWidth: .infinity)
     }
 
     @ViewBuilder
@@ -265,11 +279,46 @@ struct DobbyLogNoticeCopyButton: View {
     }
 }
 
-struct DobbyLogButton: View {
+struct DobbyLogActions: View {
+    let canSend: Bool
+    var sending = false
+    var sharing = false
+    var inDialog = false
+    var shareError = ""
+    let share: () -> Void
+    let send: () -> Void
+
+    var body: some View {
+        VStack(spacing: pt(6)) {
+            HStack(spacing: pt(8)) {
+                DobbyLogButton(title: "Share", symbol: "square.and.arrow.up", label: "Share logs",
+                               id: inDialog ? "auto-failure.share" : "logs.share", action: share)
+                    .disabled(sharing)
+                if canSend || sending {
+                    DobbyLogButton(title: sending ? "Sending…" : "Send to the provider", symbol: "icloud.and.arrow.up",
+                                   label: sending ? "Sending logs to the provider" : "Send logs to the provider",
+                                   id: inDialog ? "auto-failure.send" : "logs.upload",
+                                   primary: true, uploading: sending, action: send)
+                }
+            }
+            if !shareError.isEmpty {
+                DobbyLogNotice(style: .failure, content: {
+                    Text(errorDisplayText(shareError))
+                        .dobbyFont(13)
+                        .lineLimit(inDialog ? nil : 3)
+                        .accessibilityIdentifier(inDialog ? "auto-failure.share-error" : "logs.share.error")
+                }, actions: { EmptyView() })
+            }
+        }
+    }
+}
+
+private struct DobbyLogButton: View {
     let title: String
     let symbol: String
     let label: String
     let id: String
+    var primary = false
     var uploading = false
     let action: () -> Void
 
@@ -281,24 +330,24 @@ struct DobbyLogButton: View {
                         ProgressView()
                             .progressViewStyle(.circular)
                             .controlSize(.small)
-                            .tint(.muted)
+                            .tint(.surface)
                     } else {
                         Image(systemName: symbol)
-                            .font(.system(size: pt(18), weight: .medium))
+                            .font(.system(size: pt(16), weight: .medium))
                     }
                 }
-                .frame(width: pt(20))
                 .accessibilityHidden(true)
                 Text(title)
-                    .dobbyFont(16, .semibold)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.6)
+                    .dobbyFont(15, .semibold)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .foregroundColor(uploading ? .muted : .ink)
-            .padding(.horizontal, pt(4))
-            .frame(maxWidth: .infinity, minHeight: pt(46))
-            .background(Color.surface, in: buttonShape)
-            .overlay(buttonShape.stroke(uploading ? Color.rule : .ink, lineWidth: 1.5))
+            .foregroundColor(primary ? .surface : .ink)
+            .padding(.horizontal, pt(8))
+            .padding(.vertical, pt(5))
+            .frame(maxWidth: .infinity, minHeight: max(pt(46), 32))
+            .background(primary ? Color.ink : Color.surface, in: buttonShape)
+            .overlay(buttonShape.stroke(Color.ink, lineWidth: 1.5))
             .contentShape(buttonShape)
         }
         .buttonStyle(.plain)
@@ -308,14 +357,85 @@ struct DobbyLogButton: View {
     }
 }
 
+struct DobbyAutoFailureDialog<Actions: View, Notices: View>: View {
+    let dismiss: () -> Void
+    @ViewBuilder let actions: () -> Actions
+    @ViewBuilder let notices: () -> Notices
+    @AccessibilityFocusState private var titleFocused: Bool
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.32).ignoresSafeArea().accessibilityHidden(true)
+            dialogContent
+                .frame(maxWidth: 390)
+                .padding(.horizontal, pt(20))
+                .padding(.vertical, pt(12))
+        }
+        .onAppear { titleFocused = true }
+    }
+
+    @ViewBuilder
+    private var dialogContent: some View {
+        if #available(iOS 16, macOS 13, *) {
+            ViewThatFits(in: .vertical) {
+                card.fixedSize(horizontal: false, vertical: true)
+                ScrollView { card }
+            }
+        } else {
+            GeometryReader { viewport in
+                ScrollView { card.frame(minHeight: viewport.size.height) }
+            }
+        }
+    }
+
+    private var card: some View {
+        VStack(spacing: pt(14)) {
+            Button(action: dismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: pt(15), weight: .semibold))
+                    .foregroundColor(.ink)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.cancelAction)
+            .accessibilityLabel("Close")
+            .accessibilityIdentifier("auto-failure.close")
+            .frame(maxWidth: .infinity, alignment: .trailing)
+
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.system(size: pt(40)))
+                .foregroundColor(Color(red: 0.63, green: 0.23, blue: 0.20))
+                .accessibilityHidden(true)
+            Text("Couldn't connect.")
+                .dobbyFont(21, .semibold)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityFocused($titleFocused)
+            Text("Please send logs to your provider for troubleshooting.")
+                .dobbyFont(16)
+            actions().padding(.top, pt(4))
+            notices()
+        }
+        .multilineTextAlignment(.center)
+        .foregroundColor(.ink)
+        .padding(.horizontal, pt(16))
+        .padding(.top, pt(4))
+        .padding(.bottom, pt(16))
+        .background(Color.paper, in: RoundedRectangle(cornerRadius: pt(18)))
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(.isModal)
+        .accessibilityAction(.escape, dismiss)
+        .accessibilityIdentifier("auto-failure.dialog")
+    }
+}
+
 enum DobbyLogAreaHeight {
     static let minimumJournal = pt(60)
 
     @MainActor
     static func hasNotices(for model: DobbySessionViewModel, usesQueue: Bool) -> Bool {
-        if usesQueue { return !model.logEvents.isEmpty }
-        return model.showsDiagnosticStorageWarning || model.uploadResult != nil || !model.uploadError.isEmpty
-            || model.subscriptionNotice != nil
+        if usesQueue { return !model.logEvents.isEmpty || model.autoUploadFeedback(inDialog: false) != nil }
+        return model.showsDiagnosticStorageWarning || model.hasFooterUploadFeedback || model.subscriptionNotice != nil
     }
 
     @MainActor

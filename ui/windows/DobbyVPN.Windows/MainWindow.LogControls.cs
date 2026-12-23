@@ -18,6 +18,9 @@ public sealed partial class MainWindow
     }
 
     private LogUploadPresentation _logUploadPresentation;
+    private AutoConnectFailureNotice.UploadOwner? _uploadFeedbackOwner;
+    private AutoConnectFailureNotice.UploadOwner? _shareErrorOwner;
+    private bool _shareAnnouncementPending;
 
     private void SetUploadAvailable(bool available)
     {
@@ -26,17 +29,23 @@ public sealed partial class MainWindow
         RenderLogUpload();
     }
 
-    private void SetLogButtonEnabled(Button button, bool enabled)
+    private void RenderLogShare()
     {
-        button.IsEnabled = enabled;
-        button.Foreground = (Brush)Root.Resources[enabled ? "Ink" : "Muted"];
-        button.BorderBrush = (Brush)Root.Resources[enabled ? "Ink" : "Rule"];
+        foreach (var button in new[] { SendLogsButton, AutoFailureShareButton })
+        {
+            button.IsEnabled = !_exportingLogs;
+            button.Foreground = Palette(_exportingLogs ? "Muted" : "Ink");
+            button.BorderBrush = Palette(_exportingLogs ? "Rule" : "Ink");
+        }
+        RenderAutoFailureUploadFeedback();
     }
 
     private void SetUploading(bool uploading)
     {
         if (uploading)
         {
+            ClearAutoFailureShareError();
+            _uploadFeedbackOwner = null;
             CloseUploadResult();
             CloseUploadError();
         }
@@ -46,13 +55,91 @@ public sealed partial class MainWindow
 
     private void RenderLogUpload()
     {
-        UploadLogsButton.Visibility = _logUploadPresentation.Visible ? Visibility.Visible : Visibility.Collapsed;
         Grid.SetColumnSpan(SendLogsButton, _logUploadPresentation.SendColumnSpan);
-        UploadLogsLabel.Text = _logUploadPresentation.Title;
-        UploadSpinner.IsActive = _logUploadPresentation.Uploading;
-        UploadIcon.Visibility = _logUploadPresentation.Uploading ? Visibility.Collapsed : Visibility.Visible;
-        AutomationProperties.SetName(UploadLogsButton, _logUploadPresentation.AccessibleName);
-        SetLogButtonEnabled(UploadLogsButton, _logUploadPresentation.CanStart);
+        RenderProviderAction(UploadLogsButton, UploadLogsLabel, UploadIcon, UploadSpinner, _logUploadPresentation);
+        RenderAutoFailureLogUpload();
+        RenderUploadFeedback();
+    }
+
+    private void RenderAutoFailureLogUpload()
+    {
+        var state = _logUploadPresentation with
+        {
+            Available = _autoFailure.UploadDigest(_snapshot) is not null,
+        };
+        Grid.SetColumnSpan(AutoFailureShareButton, state.SendColumnSpan);
+        RenderProviderAction(AutoFailureSendButton, AutoFailureSendLabel, AutoFailureUploadIcon, AutoFailureUploadSpinner, state);
+    }
+
+    private void RenderProviderAction(Button button, TextBlock label, Microsoft.UI.Xaml.Shapes.Path icon,
+        ProgressRing spinner, LogUploadPresentation state)
+    {
+        button.Visibility = state.Visible ? Visibility.Visible : Visibility.Collapsed;
+        button.IsEnabled = state.CanStart;
+        button.Background = Palette(state.CanStart ? "Ink" : "Rule");
+        button.Foreground = Palette(state.CanStart ? "Surface" : "Muted");
+        label.Text = state.Title;
+        icon.Stroke = button.Foreground;
+        icon.Visibility = state.Uploading ? Visibility.Collapsed : Visibility.Visible;
+        spinner.Foreground = button.Foreground;
+        spinner.IsActive = state.Uploading;
+        AutomationProperties.SetName(button, state.AccessibleName);
+    }
+
+    private bool RetainsUploadFeedback(AutoConnectFailureNotice.UploadOwner owner) =>
+        _autoFailure.RetainsLogFeedback(owner, _snapshot) || _autoFailure.RetainsConnectedFeedback(owner, _snapshot);
+
+    private bool CanPresentUploadFeedback => _uploadFeedbackOwner is not { } owner ||
+        _snapshot is not null && RetainsUploadFeedback(owner);
+
+    private void RenderUploadFeedback()
+    {
+        UploadStatusPanel.Visibility = CanPresentUploadFeedback && UploadStatusText.Text.Length > 0
+            ? Visibility.Visible : Visibility.Collapsed;
+        UploadErrorPanel.Visibility = CanPresentUploadFeedback && UploadErrorText.Text.Length > 0
+            ? Visibility.Visible : Visibility.Collapsed;
+        RenderAutoFailureUploadFeedback();
+    }
+
+    private bool ShareErrorBelongsToOpenCard() =>
+        AutoFailureShown && _shareErrorOwner is { } owner &&
+        _autoFailure.OpenUploadOwner == owner && _autoFailure.OwnsUploadFeedback(owner, _snapshot);
+
+    private void ClearAutoFailureShareError()
+    {
+        _shareErrorOwner = null;
+        _shareAnnouncementPending = false;
+        _autoFailureShareError = "";
+    }
+
+    private void RenderAutoFailureUploadFeedback()
+    {
+        var feedback = ShareErrorBelongsToOpenCard() ? _autoFailureShareError : "";
+        if (feedback.Length == 0 && UploadFeedbackBelongsToOpenCard())
+            feedback = UploadErrorText.Text.Length > 0 ? UploadErrorText.Text :
+                UploadStatusText.Text.Length > 0 ? "Logs uploaded " + UploadStatusText.Text : "";
+        if (AutoFailureFeedback.Text != feedback) AutoFailureFeedback.Text = feedback;
+        AutoFailureFeedback.Visibility = feedback.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void CompleteUploadFeedback(AutoConnectFailureNotice.UploadOwner? owner, string? reference, string? error)
+    {
+        if (owner is { } card && !RetainsUploadFeedback(card)) return;
+        _uploadFeedbackOwner = owner;
+        if (reference is not null) ShowUploadResult(reference);
+        if (error is not null) ShowUploadError(error);
+    }
+
+    private bool UploadFeedbackBelongsToOpenCard() =>
+        AutoFailureShown && _uploadFeedbackOwner is { } owner &&
+        _autoFailure.OpenUploadOwner == owner && _autoFailure.OwnsUploadFeedback(owner, _snapshot);
+
+    private void DiscardStaleAutoUploadFeedback()
+    {
+        if (_uploadFeedbackOwner is not { } owner || RetainsUploadFeedback(owner)) return;
+        _uploadFeedbackOwner = null;
+        CloseUploadResult();
+        CloseUploadError();
     }
 
     private void ShowUploadResult(string reference)
@@ -62,8 +149,8 @@ public sealed partial class MainWindow
         UploadStatusText.Text = reference;
         var spoken = "Logs uploaded " + reference;
         AutomationProperties.SetName(UploadStatusText, spoken);
-        UploadStatusPanel.Visibility = Visibility.Visible;
         _resultAnnouncementPending = true;
+        RenderUploadFeedback();
         AnnouncePendingUpload();
     }
 
@@ -72,9 +159,9 @@ public sealed partial class MainWindow
         if (message.Length == 0 || UploadErrorText.Text == message) return;
         ResetCopy(UploadErrorCopy);
         UploadErrorText.Text = message;
-        UploadErrorPanel.Visibility = Visibility.Visible;
-        UploadErrorViewport.ChangeView(null, 0, null, disableAnimation: true);
         _errorAnnouncementPending = true;
+        RenderUploadFeedback();
+        UploadErrorViewport.ChangeView(null, 0, null, disableAnimation: true);
         AnnouncePendingUpload();
     }
 
@@ -84,15 +171,24 @@ public sealed partial class MainWindow
     private void AnnouncePendingUpload()
     {
         if (!CanAnnounceUpload) return;
-        if (_resultAnnouncementPending)
+        DiscardStaleAutoUploadFeedback();
+        if (_shareAnnouncementPending && ShareErrorBelongsToOpenCard())
+        {
+            _shareAnnouncementPending = false;
+            AnnounceUpload(AutoFailureFeedback, _autoFailureShareError);
+        }
+        var forCard = UploadFeedbackBelongsToOpenCard();
+        // Footer feedback waits until the modal surface closes.
+        if (AutoFailureShown && !forCard) return;
+        if (_resultAnnouncementPending && CanPresentUploadFeedback)
         {
             _resultAnnouncementPending = false;
-            AnnounceUpload(UploadStatusText, AutomationProperties.GetName(UploadStatusText));
+            AnnounceUpload(forCard ? AutoFailureFeedback : UploadStatusText, AutomationProperties.GetName(UploadStatusText));
         }
-        if (_errorAnnouncementPending)
+        if (_errorAnnouncementPending && CanPresentUploadFeedback)
         {
             _errorAnnouncementPending = false;
-            AnnounceUpload(UploadErrorText, UploadErrorText.Text);
+            AnnounceUpload(forCard ? AutoFailureFeedback : UploadErrorText, UploadErrorText.Text);
         }
     }
 
@@ -103,6 +199,7 @@ public sealed partial class MainWindow
         UploadStatusPanel.Visibility = Visibility.Collapsed;
         UploadStatusText.Text = "";
         AutomationProperties.SetName(UploadStatusText, "");
+        RenderAutoFailureUploadFeedback();
     }
 
     private void CloseUploadError()
@@ -111,6 +208,7 @@ public sealed partial class MainWindow
         _errorAnnouncementPending = false;
         UploadErrorPanel.Visibility = Visibility.Collapsed;
         UploadErrorText.Text = "";
+        RenderAutoFailureUploadFeedback();
     }
 
     private void DismissUpload_Click(object sender, RoutedEventArgs e) => CloseUploadResult();

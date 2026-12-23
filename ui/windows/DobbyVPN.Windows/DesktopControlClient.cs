@@ -25,6 +25,7 @@ internal sealed class DesktopControlClient(NativeDiagnostics diagnostics, string
             elapsed_ms = Stopwatch.GetElapsedTime(started).TotalMilliseconds, error,
         };
         if (operation.Sampled) diagnostics.RecordInfo("control.command.begin", "Started desktop control command", fields());
+        var startWritten = false;
         try
         {
             await using var pipe = new NamedPipeClientStream(".", pipeName, DesktopControlServer.ClientAccess,
@@ -41,6 +42,7 @@ internal sealed class DesktopControlClient(NativeDiagnostics diagnostics, string
             using var reader = new StreamReader(pipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
             var request = operation.Encode();
             await writer.WriteLineAsync(request.AsMemory(), timeout.Token);
+            startWritten = method == "Start";
             if (method == "Configure") diagnostics.RecordInfo("subscription.configure-pipe-request-written", "Wrote the Configure request to the Go backend", new { method, identity = operation.Identity });
             var line = await reader.ReadLineAsync(timeout.Token);
             if (method == "Configure") diagnostics.RecordInfo("subscription.configure-pipe-response-read", "Read the Configure response from the Go backend", new { method, identity = operation.Identity, succeeded = line is not null });
@@ -66,6 +68,8 @@ internal sealed class DesktopControlClient(NativeDiagnostics diagnostics, string
         catch (Exception error)
         {
             diagnostics.RecordError("control.command.failure", "Desktop control command failed", fields(error.ToString()));
+            if (startWritten && !cancellationToken.IsCancellationRequested && error is (IOException or OperationCanceledException))
+                throw new StartResponseLostException(error);
             throw;
         }
     }

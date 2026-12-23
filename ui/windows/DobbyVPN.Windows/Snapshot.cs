@@ -29,6 +29,7 @@ internal sealed class Snapshot : IJsonOnDeserialized
     [JsonRequired, JsonPropertyName("cleanup_complete")] public bool CleanupComplete { get; init; }
     [JsonRequired, JsonPropertyName("recovering")] public bool Recovering { get; init; }
     [JsonPropertyName("service_restore_pending")] public bool ServiceRestorePending { get; init; }
+    [JsonPropertyName("next_retry_at_unix_ms")] public long NextRetryAtUnixMs { get; init; }
     [JsonRequired, JsonPropertyName("digest")] public string Digest { get; set; } = "";
     [JsonRequired, JsonPropertyName("profiles")] public Profile[] Profiles { get; set; } = [];
     [JsonRequired, JsonPropertyName("active_digest")] public string ActiveDigest { get; init; } = "";
@@ -37,6 +38,22 @@ internal sealed class Snapshot : IJsonOnDeserialized
     [JsonPropertyName("pending_target")] public Selection? PendingTarget { get; init; }
     [JsonRequired, JsonPropertyName("can_switch")] public bool CanSwitch { get; init; }
     [JsonPropertyName("public_ip")] public PublicIP? PublicIP { get; init; }
+
+    private string? _backendDigest;
+
+    internal string BackendDigest => _backendDigest ?? Digest;
+
+    internal bool CanUploadDisplayedInventory =>
+        LogsUploadAvailable && Digest.Length > 0 && Digest == BackendDigest;
+
+    internal void RetainDisplayedInventory(Snapshot previous)
+    {
+        _backendDigest ??= Digest;
+        Configured = previous.Configured;
+        SourceUrl = previous.SourceUrl;
+        Digest = previous.Digest;
+        Profiles = previous.Profiles;
+    }
 
     void IJsonOnDeserialized.OnDeserialized()
     {
@@ -65,6 +82,11 @@ internal sealed class Snapshot : IJsonOnDeserialized
             !SameTarget(PendingTarget, latest.PendingTarget))
             throw new InvalidOperationException("Connection changed before Start. Refresh and try again.");
     }
+
+    internal bool MatchesRetryTarget(Snapshot? other) =>
+        other is not null && other.SessionId == SessionId && other.ActivationId == ActivationId &&
+        other.ActiveDigest == ActiveDigest && other.ActiveMode == ActiveMode &&
+        (ActiveMode != "PROFILE_INDEX" || other.ActiveIndex == ActiveIndex);
 
     internal bool HasUnacknowledgedTerminalFailure => Generation > 0 && LastFailure is not null &&
         !FailureAcknowledged && CleanupComplete && !VpnActive && State is "IDLE" or "FAILED";

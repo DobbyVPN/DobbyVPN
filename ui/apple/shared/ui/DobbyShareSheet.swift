@@ -25,12 +25,12 @@ final class DobbyMacSharePresenter: NSObject, @preconcurrency NSSharingServicePi
 
     let url: URL?
     private let item: Any
-    private let reportError: (String) -> Void
+    private let reportError: @MainActor (String) -> Void
     private var picker: NSSharingServicePicker?
     private var service: NSSharingService?
     private var done = false
 
-    init(url: URL, reportError: @escaping (String) -> Void) {
+    init(url: URL, reportError: @escaping @MainActor (String) -> Void) {
         self.url = url
         self.item = url
         self.reportError = reportError
@@ -38,7 +38,7 @@ final class DobbyMacSharePresenter: NSObject, @preconcurrency NSSharingServicePi
         Self.live[ObjectIdentifier(self)] = self
     }
 
-    static func present(url: URL, reportError: @escaping (String) -> Void) {
+    static func present(url: URL, reportError: @escaping @MainActor (String) -> Void) {
         let presenter = DobbyMacSharePresenter(url: url, reportError: reportError)
         presenter.present(in: (NSApp.keyWindow ?? NSApp.mainWindow)?.contentView)
     }
@@ -139,7 +139,7 @@ final class DobbyLogTextView: UITextView, UIGestureRecognizerDelegate {
         doubleTap.numberOfTapsRequired = 2
         doubleTap.delegate = self
         addGestureRecognizer(doubleTap)
-        // Send over… and Upload are buttons under the log, so VoiceOver keeps only the log's own actions.
+        // Share and Send to the provider are buttons under the log, so VoiceOver keeps only the log's own actions.
         accessibilityCustomActions = [
             UIAccessibilityCustomAction(name: "Show log actions") { [weak self] _ in self?.onShowMenu(); return true },
             UIAccessibilityCustomAction(name: "Clear") { [weak self] _ in self?.onClear(); return true },
@@ -914,13 +914,13 @@ private let logTimeFormat: DateFormatter = {
 
 let logDisplayEntryLimit = 200
 let logDisplayScalarLimit = 32_768
-let logDisplayTruncationMarker = "\n[Display truncated; the complete record stays in the log files and in Send over….]"
+let logDisplayTruncationMarker = "\n[Display truncated; the complete record stays in the log files and in the Share export.]"
 
 /// The records the log view draws: at most `logDisplayEntryLimit` records and
 /// `logDisplayScalarLimit` message scalars. A newest record longer than the whole
 /// budget is cut on a Character boundary inside the budget and marked. The stored
 /// record and the files are untouched; the full history stays in the log files
-/// and in the `Send over…` export.
+/// and in the Share export.
 func logDisplayEntries(_ entries: [DobbyLogEntry]) -> [DobbyLogEntry] {
     var kept = Array(entries.suffix(logDisplayEntryLimit))
     var scalars = kept.reduce(0) { $0 + $1.message.unicodeScalars.count }

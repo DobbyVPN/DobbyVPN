@@ -31,7 +31,7 @@ private fun JSONObject.profile() = ProfileData(index(), field("description"), fi
 
 // JSONObject converts unsigned integers above Long.MAX_VALUE to Double.
 // Recover the original integer token rather than narrowing an ownership fence.
-private fun unsignedInteger(snapshot: JSONObject, envelope: String, name: String): ULong {
+internal fun unsignedInteger(snapshot: JSONObject, envelope: String, name: String): ULong {
     if (snapshot.get(name) !is Double) {
         return snapshot.integer(name).takeIf { it >= 0 }?.toULong()
             ?: throw JSONException("Invalid $name")
