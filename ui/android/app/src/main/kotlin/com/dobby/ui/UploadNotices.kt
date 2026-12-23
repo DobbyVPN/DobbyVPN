@@ -118,17 +118,19 @@ internal fun ScreenState.noticeHeight(width: Dp): NoticeHeight {
 @Composable
 internal fun UploadNotices(
     controller: SessionController, available: Dp, notices: NoticeHeight,
+    dialogOwner: LogDialogOwner? = null,
     copy: (String) -> Boolean = controller::copyUploadText,
 ) {
-    val state = controller.state
+    val state = dialogOwner?.let(controller.state::forLogDialog) ?: controller.state
     if (state.uploadingLogs) return
     val reference = state.uploadedReference
     val error = state.uploadError
     val view = LocalView.current
-    val unobscured = state.pendingImport == null && shownError(controller.errors, controller.dismissedErrors) == null
+    val unobscured = state.pendingImport == null &&
+        (dialogOwner != null || shownError(controller.errors, controller.dismissedErrors) == null)
     val announcements = controller.uploadAnnouncements
-    LaunchedEffect(announcements, reference, error.isNotEmpty(), unobscured) {
-        val message = controller.takeUploadAnnouncement(unobscured) ?: return@LaunchedEffect
+    LaunchedEffect(announcements, reference, error.isNotEmpty(), unobscured, dialogOwner) {
+        val message = controller.takeUploadAnnouncement(unobscured, dialogOwner) ?: return@LaunchedEffect
         @Suppress("DEPRECATION")
         view.announceForAccessibility(message)
     }
@@ -141,12 +143,13 @@ internal fun UploadNotices(
         val scroll = key(reference, error) { rememberScrollState() }
         viewport.testTag("logs.upload.notices").verticalScroll(scroll).heightIn(max = notices.minimum)
     } else viewport
+    val scopedCopy: (String) -> Boolean = { controller.canUseUploadNotices(dialogOwner) && copy(it) }
     Column(layout) {
         if (reference.isNotEmpty()) {
-            UploadNotice(reference, true, copy, controller::dismissUploadSuccess)
+            UploadNotice(reference, true, scopedCopy) { controller.dismissUploadSuccess(dialogOwner) }
         }
         if (error.isNotEmpty()) {
-            UploadNotice(error, false, copy, controller::dismissUploadError)
+            UploadNotice(error, false, scopedCopy) { controller.dismissUploadError(dialogOwner) }
         }
     }
 }

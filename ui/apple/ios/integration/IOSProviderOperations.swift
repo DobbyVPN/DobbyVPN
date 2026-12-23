@@ -25,6 +25,7 @@ public enum IOSSessionExchange {
     ) -> (response: String, isGoResult: Bool) {
         let started = ProcessInfo.processInfo.systemUptime
         let manualSubscription = isManualSubscription(method: method, params: params)
+        let logsResponseDetails = method != "PrepareLogUpload"
         let responseFailureCode = manualSubscription ? "RESPONSE_UNCONFIRMED" : "INTERNAL"
         var stage = "encode"
         do {
@@ -39,9 +40,10 @@ public enum IOSSessionExchange {
             do {
                 response = try IOSProviderPayload.decode(providerResponse.payload)
             } catch let error as IOSProviderPayloadError {
+                let details = logsResponseDetails
+                    ? "; reversible_payload=\(reversibleDiagnosticText(providerResponse.payload))\n\(diagnosticErrorDescription(error))" : ""
                 log("ERROR", "iOS session provider payload decoding failed request_id=\(requestID) method=\(method) "
-                    + "stage=\(stage) elapsed=\(ProcessInfo.processInfo.systemUptime - started); "
-                    + "reversible_payload=\(reversibleDiagnosticText(providerResponse.payload))\n\(diagnosticErrorDescription(error))")
+                    + "stage=\(stage) elapsed=\(ProcessInfo.processInfo.systemUptime - started)\(details)")
                 return (failure(responseFailureCode,
                                 "iOS session provider response was not valid UTF-8"), false)
             }
@@ -54,14 +56,18 @@ public enum IOSSessionExchange {
             }
             // Readiness records Snapshot failures. Export records flush failures in the archive.
             if providerResponse.kind != .go && method != "Snapshot" && method != "FlushDiagnostics" {
-                log("ERROR", "[session] command transport failure \(command.diagnosticIdentity) stage=\(stage) elapsed=\(ProcessInfo.processInfo.systemUptime - started) response=\(response)")
+                let details = logsResponseDetails ? " response=\(response)" : ""
+                log("ERROR", "[session] command transport failure \(command.diagnosticIdentity) stage=\(stage)"
+                    + " elapsed=\(ProcessInfo.processInfo.systemUptime - started)\(details)")
             } else if trace {
                 log("INFO", "[session] command end \(command.diagnosticIdentity) kind=\(providerResponse.kind) elapsed=\(ProcessInfo.processInfo.systemUptime - started)")
             }
             observedResponse?(providerResponse)
             return (response, providerResponse.kind == .go)
         } catch {
-            log("ERROR", "iOS session bridge failed request_id=\(requestID) method=\(method) stage=\(stage) elapsed=\(ProcessInfo.processInfo.systemUptime - started):\n\(diagnosticErrorDescription(error))")
+            let details = logsResponseDetails ? ":\n\(diagnosticErrorDescription(error))" : ""
+            log("ERROR", "iOS session bridge failed request_id=\(requestID) method=\(method) stage=\(stage)"
+                + " elapsed=\(ProcessInfo.processInfo.systemUptime - started)\(details)")
             return (failure(stage == "encode" ? "INTERNAL" : responseFailureCode,
                             "iOS session provider request failed"), false)
         }
@@ -141,8 +147,10 @@ public enum IOSProviderCommandHandler {
                 return try IOSProviderResponse(requestID: command.requestID, kind: kind, payload: payload,
                                                subscriptionRequestID: reservedID).encoded()
             } catch {
-                log("ERROR", "[tunnel:\(tunnelID)] provider response encoding failed request_id=\(command.requestID): \(String(reflecting: error))")
-                return failure("PLATFORM_FAILED", String(reflecting: error))
+                let detail = command.method == "PrepareLogUpload" ? "Could not encode the upload preparation response."
+                    : String(reflecting: error)
+                log("ERROR", "[tunnel:\(tunnelID)] provider response encoding failed request_id=\(command.requestID): \(detail)")
+                return failure("PLATFORM_FAILED", detail)
             }
         }
         if command.method == IOSProviderCommand.cancelSubscriptionConfigure, let subscription {
@@ -194,7 +202,9 @@ public enum IOSProviderCommandHandler {
         let outcome = ((try? JSONSerialization.jsonObject(with: result)) as? [String: Any])?["ok"] as? Bool
         goSucceeded = outcome == true
         if outcome != true {
-            log("ERROR", "[tunnel:\(tunnelID)] Go dispatch failed \(identity) stage=\(stage) elapsed=\(ProcessInfo.processInfo.systemUptime - started) response=\(reversibleDiagnosticText(result))")
+            let details = command.method == "PrepareLogUpload" ? "" : " response=\(reversibleDiagnosticText(result))"
+            log("ERROR", "[tunnel:\(tunnelID)] Go dispatch failed \(identity) stage=\(stage)"
+                + " elapsed=\(ProcessInfo.processInfo.systemUptime - started)\(details)")
         } else if trace {
             log("INFO", "[tunnel:\(tunnelID)] Go dispatch end \(identity) ok=true elapsed=\(ProcessInfo.processInfo.systemUptime - started)")
         }

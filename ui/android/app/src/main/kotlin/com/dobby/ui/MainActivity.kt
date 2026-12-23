@@ -32,6 +32,7 @@ import com.dobby.nativebridge.LogUploader
 import com.dobby.nativebridge.NativeGoSession
 import com.dobby.nativebridge.NativeVpnBridge
 import com.dobby.presentation.AppInUse
+import com.dobby.presentation.AutoConnectFailureNotice
 import com.dobby.presentation.ConsentRecovery
 import com.dobby.presentation.DiagnosticRedaction
 import com.dobby.presentation.LoadTrigger
@@ -52,7 +53,6 @@ import com.dobby.presentation.SubscriptionRequest
 import com.dobby.presentation.UiOperationDiagnostics
 import com.dobby.presentation.forgetClearedDismissals
 import com.dobby.presentation.sessionFailureVisible
-import com.dobby.presentation.shownError
 import com.dobby.presentation.subscriptionLoadError
 import com.dobby.vpn.BuildConfig
 import com.dobby.vpn.R
@@ -79,6 +79,9 @@ internal class RetainedLogViewModel : ViewModel() {
     var frozenView: FrozenLogViewState? = null
     val exportWorker = Executors.newSingleThreadExecutor()
     var exportPreparing = false
+    var exportFeedbackRestored = false
+    var exportDialogOwner: LogDialogOwner? = null
+    var exportError = ""
     var exportFile: File? = null
     var exportLaunched = false
     var exportReturned = false
@@ -104,8 +107,12 @@ class MainActivity : ComponentActivity() {
         private const val DISMISSED_ERRORS = "com.dobby.ui.DISMISSED_ERRORS"
         private const val PENDING_CONSENT = "com.dobby.ui.PENDING_CONSENT"
         private const val PENDING_IMPORT = "com.dobby.ui.PENDING_IMPORT"
+        private const val AUTO_FAILURE_DIALOG_OWNER = "com.dobby.ui.AUTO_FAILURE_DIALOG_OWNER"
         private const val UPLOADED_REFERENCE = "com.dobby.ui.UPLOADED_REFERENCE"
         private const val UPLOAD_IN_FLIGHT = "com.dobby.ui.UPLOAD_IN_FLIGHT"
+        private const val UPLOAD_DIALOG_OWNER = "com.dobby.ui.UPLOAD_DIALOG_OWNER"
+        private const val EXPORT_DIALOG_OWNER = "com.dobby.ui.EXPORT_DIALOG_OWNER"
+        private const val EXPORT_ERROR = "com.dobby.ui.EXPORT_ERROR"
         private const val EXPORT_NAME = "com.dobby.ui.EXPORT_NAME"
         private const val EXPORT_LAUNCHED = "com.dobby.ui.EXPORT_LAUNCHED"
         private const val EXPORT_RETURNED = "com.dobby.ui.EXPORT_RETURNED"
@@ -282,6 +289,11 @@ class MainActivity : ComponentActivity() {
             }
             retainedLogViewModel = ViewModelProvider(this)[RetainedLogViewModel::class.java]
             retainedLogViewModel.exportContext = applicationContext
+            if (!retainedLogViewModel.exportFeedbackRestored) {
+                retainedLogViewModel.exportFeedbackRestored = true
+                retainedLogViewModel.exportDialogOwner = LogDialogOwner.restore(savedInstanceState?.getBundle(EXPORT_DIALOG_OWNER))
+                retainedLogViewModel.exportError = savedInstanceState?.getString(EXPORT_ERROR).orEmpty()
+            }
             if (retainedLogViewModel.exportFile == null && !retainedLogViewModel.exportPreparing) {
                 savedInstanceState?.getString(EXPORT_NAME)?.let { name ->
                     val restored = NativeVpnBridge.ownedLogExport(this, name)
@@ -306,10 +318,11 @@ class MainActivity : ComponentActivity() {
                     ViewModelProvider(this)[RetainedSubscriptionRefresh::class.java],
                     savedInstanceState?.getStringArrayList(DISMISSED_ERRORS).orEmpty().toSet(),
                     restoredConsent = savedInstanceState?.getBundle(PENDING_CONSENT)?.toPendingConsent(),
+                    restoredAutoFailureOwner = LogDialogOwner.restore(savedInstanceState?.getBundle(AUTO_FAILURE_DIALOG_OWNER)),
                     backendAvailable = backendFailure == null,
                     backendUnavailableMessage = backendFailure?.message.orEmpty(),
                 )
-                controller.setExportingLogs(retainedLogViewModel.exportPreparing || retainedLogViewModel.exportFile != null)
+                updateLogExportPresentation()
                 if (savedInstanceState == null && intent?.action == Intent.ACTION_VIEW) {
                     controller.importLink(intent.dataString.orEmpty())
                 }
@@ -319,9 +332,10 @@ class MainActivity : ComponentActivity() {
                 if (savedInstanceState == null) controller.forgetUploadResult()
                 // An upload that finished after the state was saved (app in the background) wins.
                 else if (!controller.restoreUploadResult()) {
-                    savedInstanceState.getString(UPLOADED_REFERENCE)?.let(controller::restoreUploadedReference)
+                    val owner = LogDialogOwner.restore(savedInstanceState.getBundle(UPLOAD_DIALOG_OWNER))
+                    savedInstanceState.getString(UPLOADED_REFERENCE)?.let { controller.restoreUploadedReference(it, owner) }
                     // The recreation cancelled a running upload; say so instead of dropping the line.
-                    if (savedInstanceState.getBoolean(UPLOAD_IN_FLIGHT)) controller.reportInterruptedUpload()
+                    if (savedInstanceState.getBoolean(UPLOAD_IN_FLIGHT)) controller.reportInterruptedUpload(owner)
                 }
             }
             startupDiagnostics.observe("MainActivity.onCreate.setContent") {
@@ -338,6 +352,8 @@ class MainActivity : ComponentActivity() {
             outState.putBoolean(EXPORT_LAUNCHED, retainedLogViewModel.exportLaunched)
             outState.putBoolean(EXPORT_RETURNED, retainedLogViewModel.exportReturned)
             outState.putBoolean(EXPORT_DEPARTED, retainedLogViewModel.exportDeparted)
+            outState.putBundle(EXPORT_DIALOG_OWNER, retainedLogViewModel.exportDialogOwner?.toBundle())
+            outState.putString(EXPORT_ERROR, retainedLogViewModel.exportError)
         }
         if (::controller.isInitialized) {
             controller.saveLogViewState()?.let { outState.putBundle(LOG_VIEW_STATE, it) }
@@ -350,6 +366,8 @@ class MainActivity : ComponentActivity() {
             controller.state.uploadedReference.takeIf(String::isNotEmpty)?.let { outState.putString(UPLOADED_REFERENCE, it) }
                 ?: outState.remove(UPLOADED_REFERENCE)
             outState.putBoolean(UPLOAD_IN_FLIGHT, controller.state.uploadingLogs)
+            outState.putBundle(AUTO_FAILURE_DIALOG_OWNER, controller.savedAutoFailureOwner?.toBundle())
+            outState.putBundle(UPLOAD_DIALOG_OWNER, controller.state.uploadDialogOwner?.toBundle())
         }
     }
 
@@ -386,11 +404,13 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
-    internal fun beginLogExport() {
+    internal fun beginLogExport(dialogOwner: LogDialogOwner? = null) {
         val owner = retainedLogViewModel
         if (owner.exportPreparing || owner.exportFile != null) return
+        owner.exportDialogOwner = dialogOwner
+        owner.exportError = ""
         owner.exportPreparing = true
-        controller.setExportingLogs(true)
+        updateLogExportPresentation()
         val app = applicationContext
         try { owner.exportWorker.execute {
             val result = runCatching { NativeVpnBridge.prepareLogExport(app) }
@@ -406,13 +426,15 @@ class MainActivity : ComponentActivity() {
                 val activity = current?.takeIf { it.retainedLogViewModel === owner }
                 if (result.isFailure) {
                     NativeVpnBridge.recordDiagnostic(app, "logs.export_failed", "Diagnostic archive preparation failed", result.exceptionOrNull())
-                    activity?.controller?.setExportingLogs(false, "Android could not export diagnostics. See logs for details.")
+                    owner.exportError = "Android could not export diagnostics. See logs for details."
+                    activity?.updateLogExportPresentation()
                 } else activity?.advanceLogExport()
             }
         } } catch (failure: java.util.concurrent.RejectedExecutionException) {
             owner.exportPreparing = false
             NativeVpnBridge.recordDiagnostic(app, "logs.export_failed", "Diagnostic archive preparation could not start", failure)
-            controller.setExportingLogs(false, "Android could not export diagnostics. See logs for details.")
+            owner.exportError = "Android could not export diagnostics. See logs for details."
+            updateLogExportPresentation()
         }
     }
 
@@ -445,7 +467,13 @@ class MainActivity : ComponentActivity() {
         retainedLogViewModel.exportLaunched = false
         retainedLogViewModel.exportReturned = false
         retainedLogViewModel.exportDeparted = false
-        controller.setExportingLogs(false, message)
+        retainedLogViewModel.exportError = message
+        updateLogExportPresentation()
+    }
+
+    private fun updateLogExportPresentation() {
+        val owner = retainedLogViewModel
+        controller.setExportingLogs(owner.exportPreparing || owner.exportFile != null, owner.exportError, owner.exportDialogOwner)
     }
 
     internal fun launchVpnConsent(permission: Intent) {
@@ -719,12 +747,26 @@ internal data class SessionData(
     val failureAcknowledged: Boolean = false,
     val failureProfile: ProfileData? = null,
 ) {
+    // A user Retry can be accepted for the saved active selection after the loaded inventory changes.
+    fun exhaustedAuto(retryDigest: String?): Boolean =
+        state == "FAILED" && activeMode == "AUTO_SELECT" && failureCode == "PROBE_FAILED" &&
+            activeDigest.isNotEmpty() && activeDigest == (retryDigest ?: digest) && !failureAcknowledged &&
+            pendingTarget == null && !recovering && !serviceRestorePending
+
     val protectedFailure: Boolean
         get() = state == "FAILED" && vpnActive && canRetry && primaryAction == "RETRY" && !cleanupComplete
 
     val hasUnacknowledgedTerminalFailure: Boolean
         get() = generation > 0 && failure.isNotEmpty() && !failureAcknowledged &&
             cleanupComplete && !vpnActive && (state == "IDLE" || state == "FAILED")
+}
+
+internal data class AutoFailureUploadTarget(val sessionId: String, val activationId: ULong, val digest: String) {
+    fun matches(snapshot: SessionData): Boolean =
+        digest.isNotEmpty() && snapshot.sessionId == sessionId && snapshot.activationId == activationId &&
+            snapshot.activeMode == "AUTO_SELECT" && (snapshot.state == "FAILED" || snapshot.state == "PROBING") &&
+            snapshot.activeDigest == digest && snapshot.digest == digest && snapshot.logsUploadAvailable &&
+            !snapshot.failureAcknowledged && !snapshot.serviceRestorePending && snapshot.pendingTarget == null
 }
 
 private fun SessionData.permissionSnapshot(
@@ -757,9 +799,13 @@ internal data class ScreenState(
     val waitingForVpnPermission: Boolean = false,
     val error: String = "",
     val sourceErrorSessionId: String? = null,
+    val connectionError: String = "",
     val logs: List<LogEntry> = emptyList(),
     val clearRevision: Int = 0,
     val logsError: String = "",
+    val logExportError: String = "",
+    val exportDialogOwner: LogDialogOwner? = null,
+    val uploadDialogOwner: LogDialogOwner? = null,
     val uploadError: String = "",
     val exportingLogs: Boolean = false,
     val uploadingLogs: Boolean = false,
@@ -769,6 +815,13 @@ internal data class ScreenState(
 ) {
     val sourceBlocksInventory get() = loading || (sourceDirty && loadError.isEmpty() && confirmedManualRejection == null)
     val logUpload get() = LogUploadPresentation(session.logsUploadAvailable, uploadingLogs)
+
+    fun forLogDialog(owner: LogDialogOwner): ScreenState = copy(
+        logExportError = logExportError.takeIf { exportDialogOwner == owner }.orEmpty(),
+        uploadedReference = uploadedReference.takeIf { uploadDialogOwner == owner }.orEmpty(),
+        uploadError = uploadError.takeIf { uploadDialogOwner == owner }.orEmpty(),
+        uploadingLogs = uploadingLogs && uploadDialogOwner == owner,
+    )
 }
 
 internal class SessionController(
@@ -781,6 +834,7 @@ internal class SessionController(
     backendAvailable: Boolean = true,
     backendUnavailableMessage: String = "",
     restoredConsent: PendingConsent? = null,
+    restoredAutoFailureOwner: LogDialogOwner? = null,
 ) {
     private val consentRecovery = ConsentRecovery(
         restoredConsent,
@@ -807,11 +861,50 @@ internal class SessionController(
 
     val rawErrors: List<String> get() = errorsWith(state.session.failure)
 
-    /** The session failure is hidden while a new attempt starts, including one restored after Activity recreation. */
-    val errors: List<String> get() = errorsWith(
-        state.session.failure.takeIf { sessionFailureVisible(state.session.state, state.busy || permissionTarget != null || consentRecovery.pending != null) }.orEmpty(),
-        inline = false,
-    )
+    val errors: List<String> get() = errorsWith("", inline = false)
+
+    private var autoFailure by mutableStateOf(AutoConnectFailureNotice())
+    private var retainedAutoFailureOwner = restoredAutoFailureOwner
+
+    // Only the owner of the last open dialog can carry its presentation across a Snapshot outage.
+    // Send still needs an independently confirmed recipient from latest.
+    val savedAutoFailureOwner: LogDialogOwner?
+        get() = retainedAutoFailureOwner
+
+    val showAutoConnectFailure: Boolean
+        get() = !state.busy && state.pendingImport == null && autoFailure.open
+
+    val autoFailureLogOwner: LogDialogOwner?
+        get() = if (showAutoConnectFailure) LogDialogOwner(autoFailure.sessionId, autoFailure.activationId) else null
+
+    val autoFailureUploadTarget: AutoFailureUploadTarget?
+        get() {
+            if (!showAutoConnectFailure || !backendAvailable) return null
+            val digest = autoFailure.failureDigest ?: return null
+            val target = AutoFailureUploadTarget(autoFailure.sessionId, autoFailure.activationId, digest)
+            return target.takeIf { it.matches(latest) }
+        }
+
+    val inlineConnectionFailure: String?
+        get() {
+            if (state.busy || permissionTarget != null || consentRecovery.pending != null) return null
+            return state.connectionError.ifEmpty {
+                state.session.failure.takeIf {
+                    sessionFailureVisible(state.session.state, attemptStarting = false) && !state.session.failureAcknowledged
+                }.orEmpty()
+            }.takeIf(String::isNotEmpty)
+        }
+
+    fun dismissAutoConnectFailure() {
+        val owner = retainedAutoFailureOwner ?: return
+        finishAutoConnectFailure(owner.sessionId, owner.activationId)
+    }
+
+    private fun finishAutoConnectFailure(sessionId: String, activationId: ULong?) {
+        AutoConnectFailureStore.finish(activity, sessionId, activationId)
+        retainedAutoFailureOwner = null
+        autoFailure = AutoConnectFailureNotice()
+    }
 
     /** Messages the user closed; they stay hidden until they clear from the snapshot or the user makes a new attempt. */
     var dismissedErrors by mutableStateOf(restoredDismissedErrors.let { dismissed ->
@@ -866,6 +959,9 @@ internal class SessionController(
     )
     private var restoredLoad = ""
     private var acceptedSequence = 0L
+    private var observedSessionId = ""
+    private var observedSequence = 0L
+    private var snapshotReadError: String? = null
     private var localManualRequest: SubscriptionRequest? = null
     private var renderedManual: SubscriptionRefresh.Retained.Attempt? = null
     private var renderedManualNotice: SubscriptionRefresh.Notice? = null
@@ -1265,6 +1361,7 @@ internal class SessionController(
             session.recovering -> "Reconnecting"
             state.error.isNotEmpty() -> "Error"
             session.state == "CONNECTED" -> "Connected"
+            state.connectionError.isNotEmpty() -> "Error"
             session.state == "PROBING" || session.state == "PREPARING" -> "Connecting"
             session.state == "STOPPING" -> "Stopping"
             session.state == "FAILED" -> "Failed"
@@ -1375,7 +1472,7 @@ internal class SessionController(
         // Submit the inventory the user saw, never an unseen backend replacement.
         // Permission preparation rechecks this identity against the backend.
         val current = state.session
-        state = state.copy(busy = true, error = "", sourceErrorSessionId = null)
+        state = state.copy(busy = true, error = "", connectionError = "", sourceErrorSessionId = null)
         permissionTarget = PendingPermissionAction(
             current,
             SelectionData(
@@ -1400,7 +1497,7 @@ internal class SessionController(
             return
         }
         dismissedErrors = emptySet()
-        state = state.copy(busy = true, error = "", sourceErrorSessionId = null)
+        state = state.copy(busy = true, error = "", connectionError = "", sourceErrorSessionId = null)
         permissionTarget = PendingPermissionAction(
             session = current,
             selection = SelectionData(current.activeDigest, current.activeMode, current.activeIndex),
@@ -1415,19 +1512,17 @@ internal class SessionController(
             report(backendUnavailableMessage.ifBlank { "Go backend is unavailable" })
             return
         }
-        // Read before cancelling: cancelling un-hides the session failure the user has not seen.
-        val displayed = shownError(errors, dismissedErrors)
         val current = state.session
         selectionAdmission.invalidate()
         cancelPreparation()
         permissionTarget = null
         if (state.busy || (current.primaryAction != "STOP" && !current.vpnActive &&
                 !current.hasUnacknowledgedTerminalFailure)) return
-        // Preserve closed errors and acknowledge only the displayed transport failure.
-        if (!displayed.isNullOrEmpty() && displayed == state.session.failure) dismissError(displayed)
-        state = state.copy(busy = true, error = "", sourceErrorSessionId = null)
+        finishAutoConnectFailure(current.sessionId, current.activationId)
+        val activation = current.activationId?.takeIf { it > 0uL }?.toString()
+        state = state.copy(busy = true, error = "", connectionError = "", sourceErrorSessionId = null)
         worker.execute {
-            runCatching { NativeGoSession.stop(current.sessionId, current.generation, current.activationId?.takeIf { it > 0uL }?.toString()) }
+            runCatching { NativeVpnBridge.stopSelection(activity.applicationContext, current.sessionId, current.generation, activation) }
                 .onSuccess { consumeSnapshotCommand(it, "Stop failed") }
                 .onFailure { report(it.message ?: "Stop failed", it) }
         }
@@ -1606,6 +1701,7 @@ internal class SessionController(
                         target.selection.digest,
                         !target.retry,
                         checkNotNull(startPreparation),
+                        retry = target.retry,
                     )
                 }
             }
@@ -1621,9 +1717,9 @@ internal class SessionController(
             }
             command.onSuccess { encoded ->
                 if (encoded == null) refreshSnapshot(clearBusy = true)
-                else consumeSnapshotCommand(encoded, "Connect failed")
+                else consumeSnapshotCommand(encoded, "Connect failed", connection = true)
             }
-                .onFailure { report(it.message ?: "Connect failed", it) }
+                .onFailure { reportConnectionFailure(it.message ?: "Connect failed", it) }
         }
         try {
             worker.execute(submitted)
@@ -1745,9 +1841,9 @@ internal class SessionController(
     var uploadAnnouncements by mutableStateOf(UploadAnnouncements())
         private set
 
-    fun restoreUploadedReference(reference: String) {
+    fun restoreUploadedReference(reference: String, owner: LogDialogOwner? = null) {
         uploadAnnouncements = UploadAnnouncements(reference)
-        state = state.copy(uploadedReference = reference)
+        state = state.copy(uploadedReference = reference, uploadDialogOwner = owner)
     }
 
     /**
@@ -1767,11 +1863,16 @@ internal class SessionController(
         uploadAnnouncements = UploadAnnouncements(
             reference, errorAnnounced, restoredCleanupError = reference.isNotEmpty() && error.isNotEmpty(),
         )
-        state = state.copy(uploadedReference = reference, uploadError = error)
+        val owner = LogDialogOwner.restore(uploadResult.getString("owner_session", null), uploadResult.getString("owner_activation", null))
+        state = state.copy(uploadedReference = reference, uploadError = error, uploadDialogOwner = owner)
         return true
     }
 
-    fun takeUploadAnnouncement(unobscured: Boolean): String? {
+    fun canUseUploadNotices(owner: LogDialogOwner?): Boolean =
+        if (owner == null) !showAutoConnectFailure else owner == autoFailureLogOwner && owner == state.uploadDialogOwner
+
+    fun takeUploadAnnouncement(unobscured: Boolean, owner: LogDialogOwner? = null): String? {
+        if (!canUseUploadNotices(owner)) return null
         val reference = state.uploadedReference
         val error = state.uploadError
         val announcesError = error.isNotEmpty() && !uploadAnnouncements.errorAnnounced
@@ -1785,7 +1886,7 @@ internal class SessionController(
         return message
     }
 
-    private fun finishUpload(reference: String, error: String) {
+    private fun finishUpload(reference: String, error: String, owner: LogDialogOwner?) {
         // A cleanup error and the confirmed reference can coexist. Closing one
         // must preserve the other across Activity recreation.
         if (reference.isEmpty() && error.isEmpty()) {
@@ -1793,13 +1894,14 @@ internal class SessionController(
             uploadAnnouncements = UploadAnnouncements()
         } else {
             uploadResult.edit().putString("reference", reference).putString("error", error)
+                .putString("owner_session", owner?.sessionId).putString("owner_activation", owner?.activationId?.toString())
                 .putBoolean("error_announced", error.isNotEmpty() && uploadAnnouncements.errorAnnounced).commit()
         }
-        state = state.copy(uploadingLogs = false, uploadedReference = reference, uploadError = error)
+        state = state.copy(uploadingLogs = false, uploadedReference = reference, uploadError = error, uploadDialogOwner = owner)
     }
 
-    fun reportInterruptedUpload() {
-        finishUpload(state.uploadedReference, "Log upload was interrupted. Upload logs again.")
+    fun reportInterruptedUpload(owner: LogDialogOwner?) {
+        finishUpload(state.uploadedReference, "Log upload was interrupted. Upload logs again.", owner)
     }
 
 
@@ -1835,26 +1937,50 @@ internal class SessionController(
         activity.beginLogExport()
     }
 
-    fun setExportingLogs(exporting: Boolean, error: String = "") {
-        state = state.copy(exportingLogs = exporting, logsError = error)
+    fun exportAutoFailureLogs(owner: LogDialogOwner) {
+        if (owner == autoFailureLogOwner) activity.beginLogExport(owner)
+    }
+
+    fun setExportingLogs(exporting: Boolean, error: String = "", owner: LogDialogOwner? = null) {
+        state = state.copy(exportingLogs = exporting, logExportError = error, exportDialogOwner = owner)
     }
 
     fun uploadLogs() {
         if (state.uploadingLogs) return
         if (!backendAvailable) {
             uploadAnnouncements = UploadAnnouncements(state.uploadedReference)
-            state = state.copy(uploadError = backendUnavailableMessage.ifBlank { "Go backend is unavailable" })
+            state = state.copy(uploadError = backendUnavailableMessage.ifBlank { "Go backend is unavailable" }, uploadDialogOwner = null)
             return
         }
         val selected = latest
         if (!selected.logsUploadAvailable) return
+        uploadLogsTo(selected.sessionId, selected.digest)
+    }
+
+    fun uploadAutoFailureLogs(target: AutoFailureUploadTarget) {
+        if (state.uploadingLogs || target != autoFailureUploadTarget) return
+        val owner = LogDialogOwner(target.sessionId, target.activationId)
+        uploadLogsTo(target.sessionId, target.digest, owner) {
+            val current = readUploadSnapshot(target.sessionId)
+            check(target.matches(current)) { "The provider could not be confirmed. Share logs instead." }
+        }
+    }
+
+    private fun readUploadSnapshot(sessionId: String): SessionData {
+        val envelope = NativeGoSession.snapshot(sessionId)
+        val response = JSONObject(envelope)
+        requireOK(response)
+        return decodeSessionSnapshot(response, envelope)
+    }
+
+    private fun uploadLogsTo(sessionId: String, digest: String, owner: LogDialogOwner? = null, beforePrepare: (() -> Unit)? = null) {
         val attempt = LogUploader(activity.applicationContext)
         uploader = attempt
         forgetUploadResult()
         uploadAnnouncements = UploadAnnouncements()
-        state = state.copy(uploadingLogs = true, uploadError = "", uploadedReference = "")
+        state = state.copy(uploadingLogs = true, uploadError = "", uploadedReference = "", uploadDialogOwner = owner)
         uploadWorker.execute {
-            val outcome = runCatching { attempt.upload(selected.sessionId, selected.digest) }
+            val outcome = runCatching { attempt.upload(sessionId, digest, beforePrepare) }
             NativeVpnBridge.recordDiagnostic(activity.applicationContext, "logs.upload_completed",
                 if (outcome.isSuccess) "Diagnostic upload completed" else "Diagnostic upload failed",
                 outcome.exceptionOrNull())
@@ -1862,20 +1988,20 @@ internal class SessionController(
                 if (uploader === attempt) {
                     uploader = null
                     outcome.fold(
-                        onSuccess = { finishUpload(it.reference, it.cleanupError) },
-                        onFailure = { finishUpload("", it.message?.takeIf(String::isNotBlank) ?: it.toString()) },
+                        onSuccess = { finishUpload(it.reference, it.cleanupError, owner) },
+                        onFailure = { finishUpload("", it.message?.takeIf(String::isNotBlank) ?: it.toString(), owner) },
                     )
                 }
             }
         }
     }
 
-    fun dismissUploadSuccess() {
-        if (!state.uploadingLogs) finishUpload("", state.uploadError)
+    fun dismissUploadSuccess(owner: LogDialogOwner? = null) {
+        if (!state.uploadingLogs && canUseUploadNotices(owner)) finishUpload("", state.uploadError, state.uploadDialogOwner)
     }
 
-    fun dismissUploadError() {
-        if (!state.uploadingLogs) finishUpload(state.uploadedReference, "")
+    fun dismissUploadError(owner: LogDialogOwner? = null) {
+        if (!state.uploadingLogs && canUseUploadNotices(owner)) finishUpload(state.uploadedReference, "", state.uploadDialogOwner)
     }
 
     fun copyUploadText(text: String): Boolean {
@@ -1939,7 +2065,14 @@ internal class SessionController(
         } catch (failure: Exception) {
             val message = commandError(failure)
             NativeVpnBridge.recordDiagnostic(activity, "ui.snapshot_failed", message, failure)
-            post { latest = SessionData(); state = state.copy(session = SessionData(), busy = false, error = message, sourceErrorSessionId = null) }
+            post {
+                latest = SessionData()
+                snapshotReadError = message
+                autoFailure = retainedAutoFailureOwner?.let { AutoConnectFailureStore.openFor(activity, it) }
+                    ?: AutoConnectFailureNotice()
+                if (!autoFailure.open) retainedAutoFailureOwner = null
+                state = state.copy(session = SessionData(), busy = false, error = message, sourceErrorSessionId = null)
+            }
         }
     }
 
@@ -1949,9 +2082,23 @@ internal class SessionController(
         clearBusy: Boolean = false,
         manualRead: SubscriptionRefresh.Retained.Attempt? = retainedSubscription.delivery.awaitingReadBack(),
     ) {
-        if (current.sessionId == state.session.sessionId && current.sequence < maxOf(state.session.sequence, acceptedSequence)) return
+        val sameObservation = current.sessionId == observedSessionId
+        val sameDisplaySession = current.sessionId == state.session.sessionId
+        val minimumSequence = maxOf(
+            if (sameObservation) observedSequence else 0L,
+            if (sameDisplaySession) state.session.sequence else 0L,
+            if (sameObservation || sameDisplaySession) acceptedSequence else 0L,
+        )
+        if (current.sequence < minimumSequence) return
+        if (!sameObservation && !sameDisplaySession) acceptedSequence = 0
+        observedSessionId = current.sessionId
+        observedSequence = current.sequence
         latest = current
-        if (current.sessionId != state.session.sessionId) acceptedSequence = 0
+        autoFailure = AutoConnectFailureStore.observe(activity, current)
+            .takeIf { it.matches(current.sessionId, current.activationId) } ?: AutoConnectFailureNotice()
+        retainedAutoFailureOwner = if (autoFailure.open) LogDialogOwner(autoFailure.sessionId, autoFailure.activationId) else null
+        val recoveredSnapshotError = snapshotReadError
+        snapshotReadError = null
         sourceLoads.snapshotObserved()
         val reconciledManual = !sourceLoads.inFlight && SubscriptionRefresh.confirmsEditorSource(
             manualSnapshotSource, state.source.trim(), current.refreshOwner(),
@@ -1978,6 +2125,11 @@ internal class SessionController(
         val previousNotice = state.subscriptionNotice
         state = state.copy(
             session = displayedSession,
+            connectionError = state.connectionError.takeIf {
+                // A rejected Switch leaves the previous connection and its generation intact.
+                current.sessionId == state.session.sessionId && current.activationId == state.session.activationId &&
+                    current.generation == state.session.generation && current.state == state.session.state
+            }.orEmpty(),
             confirmedManualRejection = state.confirmedManualRejection?.takeIf {
                 it.stillAcceptedBy(current.refreshOwner())
             },
@@ -1990,6 +2142,7 @@ internal class SessionController(
             sourceDirty = sourceDirty,
             error = when {
                 current.sourceError.isNotEmpty() -> current.sourceError
+                state.error == recoveredSnapshotError -> ""
                 reattached || (state.session.sessionId.isNotEmpty() && current.sessionId != state.session.sessionId) ||
                     (state.sourceErrorSessionId != null && state.sourceErrorSessionId != current.sessionId) -> ""
                 else -> state.error
@@ -2028,19 +2181,27 @@ internal class SessionController(
             backendUnavailableMessage = message
             backendAvailable = false
             latest = SessionData()
+            retainedAutoFailureOwner = null
+            autoFailure = AutoConnectFailureNotice()
             state = state.copy(session = SessionData(), busy = false, error = message, sourceErrorSessionId = null)
         }
     }
 
-    private fun consumeSnapshotCommand(encoded: String, fallback: String) {
+    private fun consumeSnapshotCommand(encoded: String, fallback: String, connection: Boolean = false) {
         try {
             val response = JSONObject(encoded)
             requireOK(response)
             response.getJSONObject("result")
             refreshSnapshot(clearBusy = true)
         } catch (failure: Exception) {
-            report(commandError(failure, fallback), failure)
+            if (connection) reportConnectionFailure(commandError(failure, fallback), failure)
+            else report(commandError(failure, fallback), failure)
         }
+    }
+
+    private fun reportConnectionFailure(message: String, failure: Throwable) {
+        NativeVpnBridge.recordDiagnostic(activity, "ui.failure", message, failure)
+        post { state = state.copy(busy = false, waitingForVpnPermission = false, connectionError = message) }
     }
 
     private fun requireOK(response: JSONObject) {

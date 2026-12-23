@@ -8,6 +8,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import android.util.Log
+import com.dobby.ui.AutoConnectFailureStore
 import com.dobby.ui.MainActivity
 import com.dobby.presentation.ConsentLaunchQueue
 import com.dobby.presentation.versionLine
@@ -232,23 +233,40 @@ object NativeVpnBridge {
         digest: String,
         replaceCurrent: Boolean,
         preparation: Preparation? = null,
+        retry: Boolean = false,
     ): String {
         val (owner, submission) = checkNotNull(
             if (preparation != null) preparation.submitStart()
             else service?.let { current -> current.submitStart(null)?.let { current to it } },
         ) { "VPN service unavailable for Start" }
         var accepted: ForegroundOwnership.Accepted? = null
-        try {
-            val raw = NativeGoSession.startSelection(sessionId, expectedSequence, mode, index, digest, replaceCurrent)
-            val reply = JSONObject(raw)
-            if (reply.getBoolean("ok")) {
-                val result = reply.getJSONObject("result")
+        val response: JSONObject
+        val raw = try {
+            val reply = NativeGoSession.startSelection(sessionId, expectedSequence, mode, index, digest, replaceCurrent)
+            response = JSONObject(reply)
+            if (response.getBoolean("ok")) {
+                val result = response.getJSONObject("result")
                 accepted = ForegroundOwnership.Accepted(sessionId, result.getLong("generation"), result.getLong("sequence"))
             }
-            return raw
+            reply
         } finally {
             owner.finishStart(submission, accepted)
         }
+        if (accepted != null) {
+            AutoConnectFailureStore.recordStartReply(
+                owner.applicationContext, sessionId, mode, response, raw,
+                retryDigest = digest.takeIf { retry && !replaceCurrent && it.isNotEmpty() },
+            )
+        }
+        return raw
+    }
+
+    internal fun stopSelection(context: Context, sessionId: String, generation: Long, activation: String?): String {
+        val reply = NativeGoSession.stop(sessionId, generation, activation)
+        if (runCatching { JSONObject(reply).optBoolean("ok") }.getOrDefault(false)) {
+            AutoConnectFailureStore.end(context, sessionId, activation?.toULongOrNull())
+        }
+        return reply
     }
 
     private fun tracePreparation(request: Preparation, phase: String, failure: Throwable? = null) {
