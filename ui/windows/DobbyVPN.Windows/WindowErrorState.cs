@@ -89,6 +89,8 @@ internal sealed class WindowErrorState
         if (snapshot.SessionId != start.Origin.SessionId ||
             snapshot.ActivationId is { } newer && newer > previous && newer - previous != 1)
         {
+            if (_startReplyLost && snapshot.SessionId == start.Origin.SessionId)
+                ConnectionAction = "";
             FinishStart();
             return null;
         }
