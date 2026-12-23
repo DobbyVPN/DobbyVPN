@@ -134,64 +134,120 @@ def completion_time(run):
     return timestamp
 
 
+HISTORY_ERRORS = (Inconclusive, KeyError, TypeError, AttributeError)
+
+
+def execution_identity(run):
+    run_id, attempt = run["id"], run["run_attempt"]
+    if any(type(value) is not int or value < 1 for value in (run_id, attempt)):
+        raise Inconclusive("invalid Actions run identity")
+    return run_id, attempt
+
+
+def previous_attempt(api, repo, run_id, attempt):
+    prior = api.json(f"/repos/{repo}/actions/runs/{run_id}/attempts/{attempt - 1}")
+    if (execution_identity(prior) != (run_id, attempt - 1)
+            or prior["status"] != "completed" or prior["head_branch"] != "main"
+            or prior["event"] not in ("schedule", "workflow_dispatch")):
+        raise Inconclusive("invalid previous attempt identity")
+    return completion_time(prior), prior
+
+
+def load_seen(api, repo, execution):
+    run_id, attempt = execution_identity(execution)
+    query = urlencode({"name": f"{ARTIFACT}-{attempt}", "per_page": 100})
+    artifacts = api.pages(f"/repos/{repo}/actions/runs/{run_id}/artifacts?{query}", "artifacts")
+    if len(artifacts) != 1 or artifacts[0].get("expired") is not False:
+        raise Inconclusive("previous Actions report is missing or expired")
+    artifact_id = artifacts[0]["id"]
+    if type(artifact_id) is not int or artifact_id < 1:
+        raise Inconclusive("invalid Actions artifact ID")
+    report = api.history_zip(repo, artifact_id)
+    if (report["schema"] != SCHEMA or report["product_repository"] != repo
+            or report["run_id"] != run_id or report["run_attempt"] != attempt
+            or report["product_sha"] != execution["head_sha"]):
+        raise Inconclusive("previous Actions report identity mismatch")
+    if not isinstance(report["seen"], list):
+        raise Inconclusive("invalid Actions report dedup data")
+    seen = set()
+    for key in report["seen"]:
+        match = SEEN_KEY.fullmatch(key) if isinstance(key, str) else None
+        if not match:
+            raise Inconclusive("invalid Actions report dedup key")
+        seen.add("|".join(match.groups()))
+    status = report["history"]["status"]
+    if status in ("unavailable", "partial"):
+        return seen, False
+    if status not in ("available", "first_run"):
+        raise Inconclusive("invalid Actions report history status")
+    return seen, True
+
+
 def read_history(api, repo, run_id, run_attempt):
-    """Use the latest completed main execution of this workflow as the baseline."""
+    """Recover known observations while preserving gaps in execution history."""
     try:
-        query = urlencode({"branch": "main", "status": "completed", "per_page": 100})
+        # The completed filter hides old attempts while their run is being retried.
+        query = urlencode({"branch": "main", "per_page": 100})
         path = f"/repos/{repo}/actions/workflows/{WORKFLOW}/runs?{query}"
-        # A recently retried old run can be on a later page ordered by creation.
         runs = api.pages(path, "workflow_runs")
         if len(runs) >= 1000:
             raise Inconclusive("Actions run listing reached the filtered result limit")
-        candidates = [run for run in runs if run["id"] != run_id
-                      and run["head_branch"] == "main"
-                      and run["event"] in ("schedule", "workflow_dispatch")]
-        if run_attempt > 1:
-            prior = api.json(f"/repos/{repo}/actions/runs/{run_id}/attempts/{run_attempt - 1}")
-            if (prior["id"] != run_id or prior["run_attempt"] != run_attempt - 1
-                    or prior["status"] != "completed" or prior["head_branch"] != "main"
-                    or prior["event"] not in ("schedule", "workflow_dispatch")):
-                raise Inconclusive("invalid previous attempt identity")
-            candidates.append(prior)
-        if not candidates:
-            return "first_run", set(), None
+    except HISTORY_ERRORS as error:
+        return "unavailable", set(), reason(error)
+
+    candidates = []
+    gap = None
+    for run in runs:
+        try:
+            if (run["id"] == run_id or run["head_branch"] != "main"
+                    or run["event"] not in ("schedule", "workflow_dispatch")):
+                continue
+            other_id, attempt = execution_identity(run)
+            if run["status"] == "completed":
+                candidates.append((completion_time(run), run))
+            elif attempt > 1:
+                candidates.append(previous_attempt(api, repo, other_id, attempt))
+        except HISTORY_ERRORS as error:
+            gap = gap or reason(error)
+    if run_attempt > 1:
+        try:
+            candidates.append(previous_attempt(api, repo, run_id, run_attempt))
+        except HISTORY_ERRORS as error:
+            gap = gap or reason(error)
+    if not candidates and gap is None:
+        return "first_run", set(), None
+
+    seen = set()
+    found_report = False
+    while candidates:
         # For a completed attempt, updated_at reflects its final update. A tie
         # cannot establish which report contains the latest observations.
-        newest = sorted(candidates, key=completion_time, reverse=True)[:2]
-        if len(newest) == 2 and completion_time(newest[0]) == completion_time(newest[1]):
-            raise Inconclusive("ambiguous Actions completion order")
-        previous = newest[0]
-        previous_id, attempt = previous["id"], previous["run_attempt"]
-        if any(type(value) is not int or value < 1 for value in (previous_id, attempt)):
-            raise Inconclusive("invalid Actions run identity")
-        artifact_query = urlencode({"name": f"{ARTIFACT}-{attempt}", "per_page": 100})
-        artifacts = api.pages(f"/repos/{repo}/actions/runs/{previous_id}/artifacts?{artifact_query}", "artifacts")
-        if len(artifacts) != 1 or artifacts[0].get("expired") is not False:
-            raise Inconclusive("previous Actions report is missing or expired")
-        artifact_id = artifacts[0]["id"]
-        if type(artifact_id) is not int or artifact_id < 1:
-            raise Inconclusive("invalid Actions artifact ID")
-        report = api.history_zip(repo, artifact_id)
-        if (report["schema"] != SCHEMA or report["product_repository"] != repo
-                or report["run_id"] != previous_id or report["run_attempt"] != attempt
-                or report["product_sha"] != previous["head_sha"]):
-            raise Inconclusive("previous Actions report identity mismatch")
-        if not isinstance(report["seen"], list):
-            raise Inconclusive("invalid Actions report dedup data")
-        seen = set()
-        for key in report["seen"]:
-            match = SEEN_KEY.fullmatch(key) if isinstance(key, str) else None
-            if not match:
-                raise Inconclusive("invalid Actions report dedup key")
-            seen.add("|".join(match.groups()))
-        status = report["history"]["status"]
-        if status in ("unavailable", "partial"):
-            return "partial", seen, "previous Actions report has incomplete dedup history"
-        if status not in ("available", "first_run"):
-            raise Inconclusive("invalid Actions report history status")
-        return "available", seen, None
-    except (Inconclusive, KeyError, TypeError, AttributeError) as error:
-        return "unavailable", set(), reason(error)
+        candidates.sort(key=lambda entry: entry[0])
+        if len(candidates) > 1 and candidates[-1][0] == candidates[-2][0]:
+            gap = gap or "ambiguous Actions completion order"
+            break
+        _, execution = candidates.pop()
+        try:
+            recovered, complete = load_seen(api, repo, execution)
+            seen.update(recovered)
+            found_report = True
+            if complete:
+                break
+            gap = gap or "previous Actions report has incomplete dedup history"
+        except HISTORY_ERRORS as error:
+            gap = gap or reason(error)
+        # A missing or partial rerun artifact may still have an older attempt
+        # with observations. Merge it into the same completion order.
+        previous_id, attempt = execution_identity(execution)
+        if attempt > 1:
+            try:
+                candidates.append(previous_attempt(api, repo, previous_id, attempt))
+            except HISTORY_ERRORS as error:
+                gap = gap or reason(error)
+
+    if not found_report:
+        return "unavailable", set(), gap
+    return ("partial" if gap else "available"), seen, gap
 
 
 def reason(error):

@@ -146,7 +146,7 @@ class Fixture:
         route = urlsplit(url)
         self.calls.append(route.path)
         query = parse_qs(route.query)
-        key = next((query[k][0] for k in ("ref", "q", "name", "page") if k in query), None)
+        key = next((query[k][0] for k in ("ref", "q", "name", "page", "status") if k in query), None)
         if (route.path, key) in self.payloads:
             return self.payloads[route.path, key]
         if (route.path, None) in self.payloads:
@@ -347,6 +347,17 @@ class MonitorBehavior(unittest.TestCase):
                 self.assertEqual(result["candidate"]["sha"], X_NEXT)
                 self.assertEqual(result["status"], "update")
 
+    def test_candidate_go_mod_rejects_unmatched_quote_but_accepts_comments_and_space(self):
+        fixture = Fixture()
+        for suffix, expected in (('"', "inconclusive"), ("  \t", "current"),
+                                 (' // a literal " belongs to the comment', "current")):
+            with self.subTest(suffix=suffix):
+                fixture.mod(XRAY_REPO, NOVEMBER, XRAY, go=f"1.26.0{suffix}")
+                result = xray(fixture.report())
+                self.assertEqual(result["status"], expected)
+                if expected == "inconclusive":
+                    self.assertEqual(result["reason"], "unsupported go.mod syntax")
+
     def test_repeated_finding_alias_release_and_history_gap(self):
         fixture = Fixture()
         first = fixture.report()
@@ -490,6 +501,54 @@ class MonitorBehavior(unittest.TestCase):
         # A re-running workflow is absent from the completed-run listing.
         fixture.put(fixture.history_path, {"workflow_runs": []})
         self.assertEqual(outline_x(fixture.report(100, 2))["notification"], "repeat")
+
+    def test_other_active_rerun_keeps_its_completed_attempt_in_history(self):
+        fixture = Fixture()
+        compare_path = fixture.compare(FORK, X_PIN, X_NEXT, "ahead")
+        fixture.put(compare_path, {}, status=503)
+        earlier = fixture.report(101)
+        self.assertEqual(outline_x(earlier)["status"], "inconclusive")
+        fixture.history(earlier, updated_at="2026-12-21T12:00:00Z")
+        fixture.compare(FORK, X_PIN, X_NEXT, "ahead")
+        completed = fixture.history(fixture.report(100), updated_at="2026-12-22T12:00:00Z")
+        for status in ("queued", "in_progress"):
+            with self.subTest(status=status):
+                active = dict(completed, status=status, run_attempt=2, updated_at="2026-12-23T12:00:00Z")
+                fixture.put(fixture.history_path, {"workflow_runs": [active]})
+                fixture.put(fixture.history_path, {"workflow_runs": []}, query="completed")
+                for current in (fixture.report(102), fixture.report(101, 2)):
+                    self.assertEqual(outline_x(current)["notification"], "repeat")
+                    self.assertEqual(current["history"]["status"], "available")
+
+    def test_expired_latest_report_falls_back_to_older_seen_without_promoting_unknowns(self):
+        fixture = Fixture()
+        previous = fixture.report(100)
+        older = fixture.history(previous, updated_at="2026-12-21T12:00:00Z")
+        fixture.tag(OUTLINE_REPO, "v0.1.2", JULY)
+        fixture.compare(OUTLINE_REPO, ROOT_PIN, JULY, "diverged", pin_repo=FORK)
+        fixture.mod(OUTLINE_REPO, JULY, OUTLINE)
+        latest = fixture.report(101)
+        self.assertEqual(row(latest, OUTLINE, "upstream")["notification"], "new")
+        expired = fixture.history(latest, expired=True, updated_at="2026-12-22T12:00:00Z")
+        fixture.put(fixture.history_path, {"workflow_runs": [expired, older]})
+
+        current = fixture.report(102)
+        known = outline_x(current)
+        self.assertEqual(known["notification"], "repeat")
+        self.assertEqual(row(current, OUTLINE, "upstream")["notification"], "history_unknown")
+        self.assertEqual(current["history"]["status"], "partial")
+        self.assertIn(known["finding_key"], current["seen"])
+        self.assertIn("missing or expired", current["history"]["reason"])
+
+    def test_expired_rerun_report_can_fall_back_to_its_own_older_attempt(self):
+        fixture = Fixture()
+        fixture.history(fixture.report(100), updated_at="2026-12-21T12:00:00Z")
+        rerun = fixture.report(100, 2)
+        fixture.history(rerun, expired=True, updated_at="2026-12-22T12:00:00Z")
+
+        current = fixture.report(101)
+        self.assertEqual(outline_x(current)["notification"], "repeat")
+        self.assertEqual(current["history"]["status"], "partial")
 
     def test_incomplete_pagination_rate_limit_timeout_and_invalid_compare_are_inconclusive(self):
         for failure in ("pagination", "rate_limit", "timeout", "bad_compare", "missing_tag"):

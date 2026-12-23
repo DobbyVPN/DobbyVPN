@@ -46,6 +46,8 @@ def parse(text):
             if token.startswith('"'):
                 token = unquote(token)
             words.append(token)
+        if line[offset:].strip():
+            raise Inconclusive("unsupported go.mod syntax")
         if not words:
             continue
         if block:
