@@ -1,0 +1,168 @@
+"""Read-only GitHub REST transport and workflow report history."""
+
+from __future__ import annotations
+
+import io
+from http.client import HTTPException
+import json
+import re
+import zipfile
+import zlib
+from urllib.error import URLError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+API = "https://api.github.com"
+SHA = r"[0-9a-f]{40}"
+WORKFLOW = "dependency_monitor.yml"
+ARTIFACT = "dependency-monitor-report"
+SCHEMA = 1
+MAX_BYTES = 16 * 1024 * 1024
+
+
+class Inconclusive(ValueError):
+    """The available evidence cannot establish a result."""
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def get(url, headers):
+    try:
+        # HTTPError is also a response. Read it without following redirects.
+        try:
+            response = build_opener(NoRedirect()).open(Request(url, headers=headers), timeout=15)
+        except URLError as error:
+            if not hasattr(error, "code"):
+                raise
+            response = error
+        with response:
+            data = response.read(MAX_BYTES + 1)
+            if len(data) > MAX_BYTES:
+                raise Inconclusive("API response exceeds size limit")
+            return response.code, response.headers, data
+    except (OSError, HTTPException):
+        raise Inconclusive("API transport error or timeout") from None
+
+
+def decode(data):
+    try:
+        return json.loads(data)
+    except (ValueError, UnicodeError):
+        raise Inconclusive("invalid API or history JSON") from None
+
+
+class GitHub:
+    def __init__(self, token="", transport=get):
+        self.headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+        if token:
+            self.headers["Authorization"] = f"Bearer {token}"
+        self.transport = transport
+        self.cache = {}
+
+    def request(self, url, *, expected=200):
+        if not url.startswith(API + "/"):
+            raise Inconclusive("invalid GitHub API URL")
+        status, headers, data = self.transport(url, self.headers)
+        if status != expected:
+            raise Inconclusive(f"GitHub API HTTP {status}")
+        return headers, data
+
+    def json(self, path, *, fresh=False):
+        if fresh or path not in self.cache:
+            _, data = self.request(API + path)
+            self.cache[path] = decode(data)
+        return self.cache[path]
+
+    def pages(self, path, field=None):
+        items = []
+        url = API + path
+        visited = set()
+        while url:
+            if url in visited or len(visited) >= 50:
+                raise Inconclusive("incomplete GitHub API pagination")
+            visited.add(url)
+            headers, data = self.request(url)
+            payload = decode(data)
+            page = payload if field is None else payload[field]
+            if not isinstance(page, list) or not all(isinstance(item, dict) for item in page):
+                raise Inconclusive("invalid GitHub API page")
+            items.extend(page)
+            if isinstance(payload, dict) and payload.get("incomplete_results"):
+                raise Inconclusive("incomplete GitHub search results")
+            link = headers.get("Link", "")
+            next_links = re.findall(r'<([^>]+)>;\s*rel="next"', link)
+            if 'rel="next"' in link and len(next_links) != 1:
+                raise Inconclusive("invalid GitHub pagination link")
+            url = next_links[0] if next_links else None
+            if (not url and isinstance(payload, dict)
+                    and payload.get("total_count", 0) > len(items)):
+                raise Inconclusive("incomplete GitHub API result count")
+        return items
+
+    def history_zip(self, repo, artifact_id):
+        headers, _ = self.request(f"{API}/repos/{repo}/actions/artifacts/{artifact_id}/zip", expected=302)
+        url = headers.get("Location", "")
+        location = urlsplit(url)
+        if location.scheme != "https" or not location.hostname or location.username or location.password:
+            raise Inconclusive("invalid Actions artifact redirect")
+        status, _, data = self.transport(url, {})
+        if status != 200:
+            raise Inconclusive(f"Actions history download HTTP {status}")
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                entry = archive.getinfo("dependency-monitor.json")
+                if archive.namelist() != [entry.filename] or entry.file_size > MAX_BYTES:
+                    raise Inconclusive("invalid Actions report archive")
+                return decode(archive.read(entry))
+        except (KeyError, OSError, RuntimeError, NotImplementedError, zipfile.BadZipFile, zlib.error):
+            raise Inconclusive("invalid Actions report archive") from None
+
+
+def read_history(api, repo, run_id):
+    """Use the last completed main run of this workflow as the dedup baseline."""
+    try:
+        query = urlencode({"branch": "main", "status": "completed", "per_page": 100})
+        path = f"/repos/{repo}/actions/workflows/{WORKFLOW}/runs?{query}"
+        # The first page is newest-first. If it contains only this run, there
+        # can be no older run omitted by a page of 100 distinct runs.
+        runs = api.json(path)["workflow_runs"]
+        if not isinstance(runs, list):
+            raise Inconclusive("invalid Actions run history")
+        previous = next((run for run in runs if run["id"] != run_id
+                         and run["head_branch"] == "main"
+                         and run["event"] in ("schedule", "workflow_dispatch")), None)
+        if previous is None:
+            if len(runs) >= 100:
+                raise Inconclusive("previous main run could not be established")
+            return "first_run", set(), None
+        previous_id, attempt = previous["id"], previous["run_attempt"]
+        if any(type(value) is not int or value < 1 for value in (previous_id, attempt)):
+            raise Inconclusive("invalid Actions run identity")
+        artifact_query = urlencode({"name": f"{ARTIFACT}-{attempt}", "per_page": 100})
+        artifacts = api.pages(f"/repos/{repo}/actions/runs/{previous_id}/artifacts?{artifact_query}", "artifacts")
+        if len(artifacts) != 1 or artifacts[0].get("expired") is not False:
+            raise Inconclusive("previous Actions report is missing or expired")
+        artifact_id = artifacts[0]["id"]
+        if type(artifact_id) is not int or artifact_id < 1:
+            raise Inconclusive("invalid Actions artifact ID")
+        report = api.history_zip(repo, artifact_id)
+        if (report["schema"] != SCHEMA or report["product_repository"] != repo
+                or report["run_id"] != previous_id or report["run_attempt"] != attempt
+                or report["product_sha"] != previous["head_sha"]):
+            raise Inconclusive("previous Actions report identity mismatch")
+        if not isinstance(report["seen"], list) or not all(
+            isinstance(key, str) and re.fullmatch(r"[^|]+\|[^|]+\|" + SHA + r"\|" + SHA, key)
+            for key in report["seen"]
+        ):
+            raise Inconclusive("invalid Actions report dedup data")
+        return "available", set(report["seen"]), None
+    except (Inconclusive, KeyError, TypeError, AttributeError) as error:
+        return "unavailable", set(), reason(error)
+
+
+def reason(error):
+    # Raw HTTP bodies, redirects and arbitrary JSON fields can contain secrets.
+    return str(error) if isinstance(error, Inconclusive) else "invalid API or history data"

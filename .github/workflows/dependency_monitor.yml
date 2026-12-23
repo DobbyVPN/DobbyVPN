@@ -1,0 +1,44 @@
+name: Weekly Go dependency monitor
+
+on:
+  schedule:
+    - cron: '37 5 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: weekly-go-dependency-monitor-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  report:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: read
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Report dependency revisions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 .github/scripts/dependency_monitor/monitor.py \
+            --repository "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --json "$RUNNER_TEMP/dependency-monitor.json" --summary "$GITHUB_STEP_SUMMARY"
+      - name: Keep JSON report for deduplication
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dependency-monitor-report-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dependency-monitor.json
+          if-no-files-found: error
+          retention-days: 35

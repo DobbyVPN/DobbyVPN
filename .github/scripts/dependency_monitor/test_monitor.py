@@ -1,0 +1,382 @@
+"""Offline behavior checks at the REST transport and report boundary."""
+
+import base64
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from urllib.parse import parse_qs, urlsplit
+from unittest.mock import patch
+import zipfile
+
+from github import API, ARTIFACT, WORKFLOW, GitHub, Inconclusive
+from monitor import OUTLINE, OUTLINE_REPO, XRAY, XRAY_REPO, main, markdown, report
+
+PRODUCT_REPO = "DobbyVPN/DobbyVPN"
+FORK = "DobbyVPN/outline-sdk-dbby"
+PRODUCT_SHA = "9e8e3f02c5d8267d0d7a1d2f04d61222c896b102"
+NOVEMBER = "676eaf66f8f0" + "1" * 28
+JULY = "2" * 40
+NEWER = "3" * 40
+MERGE_BASE = "4" * 40
+ROOT_PIN = "5" * 40
+ROOT_UPSTREAM = "6" * 40
+X_PIN = "7" * 40
+X_NEXT = "106e9602" + "8" * 32
+X_UPSTREAM = "9" * 40
+ANNOTATED = "703c5174" + "a" * 32
+XRAY_TAG = "v26.11.9"
+ROOT_TAG = "v0.1.0-dbby.1"
+X_TAG = "x/v0.3.0-dbby.4"
+NOVEMBER_VERSION = "v1.260327.1-0.20261109052709-676eaf66f8f0"
+PRODUCT_GO_MOD = (Path(__file__).resolve().parents[3] / "core/go.mod").read_text()
+
+
+class Fixture:
+    """The real product pins with illustrative, not live, upstream Git objects."""
+
+    def __init__(self):
+        self.payloads = {}
+        self.calls = []
+        self.put(self.history_path, {"workflow_runs": []})
+        self.modules = PRODUCT_GO_MOD
+
+        self.release(XRAY_REPO, XRAY_TAG)
+        self.release(XRAY_REPO, "v26.12.1", prerelease=True)
+        self.release(XRAY_REPO, "v26.12.2", draft=True)
+        self.tag(XRAY_REPO, XRAY_TAG, NOVEMBER)
+        self.tag(OUTLINE_REPO, "v0.1.1", ROOT_UPSTREAM)
+        self.tag(OUTLINE_REPO, "x/v0.4.0", X_UPSTREAM)
+        self.tag(OUTLINE_REPO, "x/v0.9.0-rc.1", NEWER)
+        self.release(OUTLINE_REPO, "x/v0.8.0", prerelease=True)
+        self.tag(OUTLINE_REPO, "x/v0.8.0", NEWER)
+        self.tag(FORK, ROOT_TAG, ROOT_PIN)
+        self.tag(FORK, "x/v0.3.0-dbby.3", X_PIN)
+        self.tag(FORK, X_TAG, X_NEXT, annotated=ANNOTATED)
+        self.compare(OUTLINE_REPO, ROOT_PIN, ROOT_UPSTREAM, "diverged", pin_repo=FORK)
+        self.compare(OUTLINE_REPO, X_PIN, X_UPSTREAM, "diverged", pin_repo=FORK)
+        self.compare(FORK, X_PIN, X_NEXT, "ahead")
+        self.mod(XRAY_REPO, NOVEMBER, XRAY)
+        self.mod(FORK, ROOT_PIN, OUTLINE)
+        self.mod(FORK, X_NEXT, f"{OUTLINE}/x", path="x/go.mod")
+        self.mod(OUTLINE_REPO, ROOT_UPSTREAM, OUTLINE)
+        self.mod(OUTLINE_REPO, X_UPSTREAM, f"{OUTLINE}/x", path="x/go.mod")
+        self.put(f"/repos/{XRAY_REPO}/commits/{NOVEMBER[:12]}", {"sha": NOVEMBER})
+        self.related(X_TAG, [{"number": 854, "state": "open"}, {
+            "number": 870, "state": "closed", "pull_request": {},
+        }])
+
+    @property
+    def history_path(self):
+        return f"/repos/{PRODUCT_REPO}/actions/workflows/{WORKFLOW}/runs"
+
+    def put(self, path, body, *, status=200, headers=None, query=None):
+        self.payloads[path, query] = (status, headers or {}, json.dumps(body).encode())
+
+    def release(self, repo, name, *, draft=False, prerelease=False):
+        path = f"/repos/{repo}/releases"
+        releases = json.loads(self.payloads.get((path, None), (0, {}, b"[]"))[2])
+        releases.append({"tag_name": name, "draft": draft, "prerelease": prerelease})
+        self.put(path, releases)
+
+    def tag(self, repo, name, sha, *, annotated=None):
+        path = f"/repos/{repo}/tags"
+        tags = json.loads(self.payloads.get((path, None), (0, {}, b"[]"))[2])
+        tags.append({"name": name, "commit": {"sha": sha}})
+        self.put(path, tags)
+        target = {"type": "commit", "sha": sha}
+        if annotated:
+            self.put(f"/repos/{repo}/git/tags/{annotated}", {"sha": annotated, "object": target})
+            target = {"type": "tag", "sha": annotated}
+        self.put(f"/repos/{repo}/git/ref/tags/{name}", {"ref": f"refs/tags/{name}", "object": target})
+
+    def compare(self, repo, pin, candidate, relation, *, pin_repo=None):
+        base, head = pin, candidate
+        if pin_repo:
+            base = f"{pin_repo.split('/')[0]}:{pin}"
+            head = f"{repo.split('/')[0]}:{candidate}"
+        path = f"/repos/{repo}/compare/{base}...{head}"
+        ahead, behind, merge_base = {
+            "ahead": (1, 0, pin), "behind": (0, 1, candidate), "diverged": (3, 2, MERGE_BASE),
+        }[relation]
+        self.put(path, {"status": relation, "ahead_by": ahead, "behind_by": behind,
+                        "base_commit": {"sha": pin}, "merge_base_commit": {"sha": merge_base}})
+        return path
+
+    def mod(self, repo, sha, module, *, path="go.mod", go="1.26.0"):
+        content = f"module {module}\n\ngo {go}\n"
+        if path == "x/go.mod":
+            content += f"\nrequire {OUTLINE} v0.1.0\n"
+        self.put(f"/repos/{repo}/contents/{path}", {
+            "type": "file", "encoding": "base64", "content": base64.b64encode(content.encode()).decode(),
+        }, query=sha)
+
+    def related(self, tag, items):
+        self.put("/search/issues", {"total_count": len(items), "items": items},
+                 query=f'repo:{PRODUCT_REPO} in:title,body "{tag}"')
+
+    def history(self, previous, *, expired=False):
+        run_id = previous["run_id"]
+        self.put(self.history_path, {"workflow_runs": [
+            {"id": run_id, "head_branch": "main", "event": "schedule",
+             "run_attempt": 1, "head_sha": previous["product_sha"]},
+        ]})
+        self.put(f"/repos/{PRODUCT_REPO}/actions/runs/{run_id}/artifacts",
+                 {"total_count": 1, "artifacts": [{"id": 777, "expired": expired}]}, query=f"{ARTIFACT}-1")
+        self.data_url = "https://artifacts.example.invalid/archive"
+        self.put(f"/repos/{PRODUCT_REPO}/actions/artifacts/777/zip", {}, status=302,
+                 headers={"Location": self.data_url})
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, "w") as archive:
+            archive.writestr("dependency-monitor.json", json.dumps(previous))
+        self.archive = output.getvalue()
+
+    def transport(self, url, headers):
+        if url == getattr(self, "data_url", None):
+            if headers:
+                raise AssertionError("artifact redirect received GitHub headers")
+            return 200, {}, self.archive
+        if not url.startswith(API + "/"):
+            raise AssertionError(f"unexpected API host: {url}")
+        route = urlsplit(url)
+        self.calls.append(route.path)
+        query = parse_qs(route.query)
+        key = next((query[k][0] for k in ("ref", "q", "name", "page") if k in query), None)
+        if (route.path, key) in self.payloads:
+            return self.payloads[route.path, key]
+        if (route.path, None) in self.payloads:
+            return self.payloads[route.path, None]
+        if route.path == "/search/issues":
+            return 200, {}, b'{"total_count":0,"items":[]}'
+        if route.path.endswith("/releases"):
+            return 200, {}, b"[]"
+        raise AssertionError(f"unmodeled request: {route.path}")
+
+    def report(self, run_id=100):
+        return report(GitHub("fixture-token", self.transport), PRODUCT_REPO, PRODUCT_SHA,
+                      run_id, 1, self.modules)
+
+    def xray_pin(self, sha, date, relation):
+        version = f"v1.260327.1-0.{date}-{sha[:12]}"
+        self.modules = self.modules.replace(NOVEMBER_VERSION, version)
+        self.put(f"/repos/{XRAY_REPO}/commits/{sha[:12]}", {"sha": sha})
+        self.compare(XRAY_REPO, sha, NOVEMBER, relation)
+
+
+def row(data, module, channel):
+    return next(row for row in data["dependencies"] if row["module"] == module and row["channel"] == channel)
+
+
+def xray(data):
+    return row(data, XRAY, "xray-stable")
+
+
+def outline_x(data):
+    return row(data, f"{OUTLINE}/x", "fork")
+
+
+class MonitorBehavior(unittest.TestCase):
+    def test_july_to_november_uses_ancestry_across_version_schemes(self):
+        fixture = Fixture()
+        fixture.xray_pin(JULY, "20260711012345", "ahead")
+        result = xray(fixture.report())
+        self.assertEqual((result["status"], result["notification"]), ("update", "first_observation"))
+        self.assertEqual((result["pinned"]["sha"], result["candidate"]["sha"]), (JULY, NOVEMBER))
+        self.assertEqual(result["candidate"]["tag"], XRAY_TAG)
+
+    def test_current_november_pin_matches_stable_release_despite_different_names(self):
+        fixture = Fixture()
+        result = xray(fixture.report())
+        self.assertEqual(result["status"], "current")
+        self.assertEqual(result["pinned"]["version"], NOVEMBER_VERSION)
+        self.assertNotIn("notification", result)
+        self.assertFalse(any(f"/{XRAY_REPO}/compare/" in call for call in fixture.calls))
+
+    def test_newer_and_divergent_xray_are_distinct(self):
+        for relation, expected in (("behind", "pin_newer"), ("diverged", "diverged")):
+            with self.subTest(relation=relation):
+                fixture = Fixture()
+                fixture.xray_pin(NEWER, "20261222012345", relation)
+                result = xray(fixture.report())
+                self.assertEqual(result["status"], expected)
+                self.assertEqual(result["ancestry"]["relation"], relation)
+
+    def test_outline_root_and_x_have_independent_fork_and_upstream_tag_spaces(self):
+        data = Fixture().report()
+        self.assertEqual(row(data, OUTLINE, "fork")["candidate"]["tag"], ROOT_TAG)
+        self.assertEqual(row(data, OUTLINE, "upstream")["candidate"]["tag"], "v0.1.1")
+        self.assertEqual(row(data, OUTLINE, "upstream")["status"], "diverged")
+        upstream_x = row(data, f"{OUTLINE}/x", "upstream")
+        self.assertEqual(upstream_x["candidate"]["tag"], "x/v0.4.0")
+        self.assertEqual(upstream_x["status"], "diverged")
+        self.assertEqual(upstream_x["compatibility"]["outline_root_requirement"], "v0.1.0")
+
+    def test_outline_x_annotated_tag_without_release_is_update_with_links(self):
+        result = outline_x(Fixture().report())
+        self.assertEqual(result["candidate"]["publication"], "tag-only")
+        self.assertEqual(result["candidate"]["tag_object_sha"], ANNOTATED)
+        self.assertEqual(result["candidate"]["sha"], X_NEXT)
+        self.assertEqual(result["status"], "update")
+        self.assertEqual(result["ancestry"]["merge_base_sha"], X_PIN)
+        self.assertEqual([(i["number"], i["kind"]) for i in result["related"]["items"]],
+                         [(854, "issue"), (870, "PR")])
+
+    def test_root_only_update_and_numeric_dbby_order(self):
+        fixture = Fixture()
+        fixture.tag(FORK, "v0.1.0-dbby.9", NEWER)
+        fixture.tag(FORK, "v0.1.0-dbby.10", JULY)
+        fixture.compare(FORK, ROOT_PIN, JULY, "ahead")
+        fixture.mod(FORK, JULY, OUTLINE)
+        fixture.modules = fixture.modules.replace("v0.3.0-dbby.3", "v0.3.0-dbby.4")
+        fixture.compare(OUTLINE_REPO, X_NEXT, X_UPSTREAM, "diverged", pin_repo=FORK)
+        data = fixture.report()
+        root = row(data, OUTLINE, "fork")
+        self.assertEqual((root["candidate"]["tag"], root["status"]), ("v0.1.0-dbby.10", "update"))
+        self.assertEqual(outline_x(data)["status"], "current")
+
+    def test_exact_replace_overrides_wildcard_and_local_replacement_is_inconclusive(self):
+        fixture = Fixture()
+        fixture.modules += (f'\nreplace (\n "{OUTLINE}" v0.1.0 => "./local path"\n'
+                            f' {OUTLINE}/x v0.8.0 => ./unselected\n)\n')
+        data = fixture.report()
+        root = row(data, OUTLINE, "upstream")
+        self.assertEqual(root["pinned"], {"required_version": "v0.1.0", "replacement": "local"})
+        self.assertEqual(root["status"], "inconclusive")
+        self.assertEqual(outline_x(data)["pinned"]["version"], "v0.3.0-dbby.3")
+        self.assertNotIn("local path", json.dumps(data))
+
+    def test_compatibility_blocks_unqualified_update(self):
+        fixture = Fixture()
+        fixture.mod(FORK, X_NEXT, "example.invalid/another-module", path="x/go.mod", go="1.28.0")
+        result = outline_x(fixture.report())
+        self.assertEqual(result["status"], "review")
+        self.assertEqual(result["ancestry"]["relation"], "ahead")
+        self.assertEqual(len(result["compatibility"]["notes"]), 2)
+
+    def test_repeated_finding_alias_release_and_history_gap(self):
+        fixture = Fixture()
+        first = fixture.report()
+        self.assertEqual(first["history"]["status"], "first_run")
+        key = outline_x(first)["finding_key"]
+        fixture.history(first)
+        fixture.release(FORK, X_TAG)
+        fixture.tag(FORK, "x/v0.3.0-dbby.5", X_NEXT)
+        fixture.release(FORK, "x/v0.3.0-dbby.5")
+        second = fixture.report(101)
+        repeated = outline_x(second)
+        self.assertEqual(repeated["candidate"]["publication"], "release")
+        self.assertEqual(repeated["notification"], "repeat")
+        self.assertEqual(repeated["finding_key"], key)
+        fixture.tag(FORK, "x/v0.3.0-dbby.6", NEWER)
+        fixture.compare(FORK, X_PIN, NEWER, "ahead")
+        fixture.mod(FORK, NEWER, f"{OUTLINE}/x", path="x/go.mod")
+        fixture.history(second)
+        third = fixture.report(102)
+        self.assertEqual(outline_x(third)["notification"], "new")
+        fixture.history(third, expired=True)
+        fourth = fixture.report(103)
+        self.assertEqual(fourth["history"]["status"], "unavailable")
+        self.assertEqual(outline_x(fourth)["notification"], "history_unknown")
+        fixture.history(fourth)
+        self.assertEqual(outline_x(fixture.report(104))["notification"], "repeat")
+
+    def test_api_outage_does_not_forget_known_finding(self):
+        fixture = Fixture()
+        first = fixture.report()
+        fixture.history(first)
+        compare_path = fixture.compare(FORK, X_PIN, X_NEXT, "ahead")
+        fixture.put(compare_path, {}, status=403)
+        second = fixture.report(101)
+        result = outline_x(second)
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertIn("HTTP 403", result["reason"])
+        self.assertIn(outline_x(first)["finding_key"], second["seen"])
+        fixture.history(second)
+        fixture.compare(FORK, X_PIN, X_NEXT, "ahead")
+        self.assertEqual(outline_x(fixture.report(102))["notification"], "repeat")
+
+    def test_incomplete_pagination_rate_limit_timeout_and_invalid_compare_are_inconclusive(self):
+        for failure in ("pagination", "rate_limit", "timeout", "bad_compare", "missing_tag"):
+            with self.subTest(failure=failure):
+                fixture = Fixture()
+                fixture.xray_pin(JULY, "20260711012345", "ahead")
+                releases = f"/repos/{XRAY_REPO}/releases"
+                path = fixture.compare(XRAY_REPO, JULY, NOVEMBER, "ahead")
+                if failure == "pagination":
+                    fixture.put(releases, [], headers={"Link": f'<{API}{releases}?page=2>; rel="next"'})
+                    fixture.put(releases, {}, status=503, query="2")
+                elif failure == "rate_limit":
+                    fixture.put(releases, {}, status=429)
+                elif failure == "bad_compare":
+                    fixture.put(path, {"status": "ahead", "ahead_by": 1, "behind_by": 1,
+                                       "base_commit": {"sha": JULY}, "merge_base_commit": {"sha": MERGE_BASE}})
+                elif failure == "missing_tag":
+                    fixture.put(f"/repos/{XRAY_REPO}/git/ref/tags/{XRAY_TAG}", {}, status=404)
+                real_transport = fixture.transport
+
+                def transport(url, headers):
+                    if failure == "timeout" and releases in url:
+                        raise Inconclusive("API transport error or timeout")
+                    return real_transport(url, headers)
+
+                fixture.transport = transport
+                result = xray(fixture.report())
+                self.assertEqual(result["status"], "inconclusive")
+                self.assertNotIn("notification", result)
+
+    def test_release_on_next_page_selected_and_moved_tag_detected(self):
+        fixture = Fixture()
+        path = f"/repos/{XRAY_REPO}/releases"
+        fixture.put(path, [], headers={"Link": f'<{API}{path}?page=2>; rel="next"'})
+        fixture.put(path, [{"tag_name": XRAY_TAG, "draft": False, "prerelease": False}], query="2")
+        self.assertEqual(xray(fixture.report())["status"], "current")
+        original = fixture.transport
+        tag_ref = f"/repos/{XRAY_REPO}/git/ref/tags/{XRAY_TAG}"
+        reads = 0
+
+        def moved(url, headers):
+            nonlocal reads
+            if url == API + tag_ref:
+                reads += 1
+                if reads == 2:
+                    return 200, {}, json.dumps({"ref": f"refs/tags/{XRAY_TAG}",
+                                                "object": {"type": "commit", "sha": NEWER}}).encode()
+            return original(url, headers)
+
+        fixture.transport = moved
+        self.assertEqual(xray(fixture.report())["reason"], "candidate tag changed while collecting evidence")
+
+    def test_related_and_history_errors_are_explicit(self):
+        fixture = Fixture()
+        fixture.put(fixture.history_path, {}, status=404)
+        fixture.put("/search/issues", {"incomplete_results": True, "items": []},
+                    query=f'repo:{PRODUCT_REPO} in:title,body "{X_TAG}"')
+        data = fixture.report()
+        self.assertEqual(data["history"]["status"], "unavailable")
+        result = outline_x(data)
+        self.assertEqual(result["notification"], "history_unknown")
+        self.assertEqual(result["related"]["status"], "inconclusive")
+        self.assertIn("incomplete", result["related"]["reason"])
+
+    def test_cli_writes_both_formats_from_the_same_snapshot(self):
+        fixture = Fixture()
+        with tempfile.TemporaryDirectory() as output:
+            json_path = Path(output) / "dependency-monitor.json"
+            md_path = Path(output) / "dependency-monitor.md"
+            with patch("monitor.GitHub", return_value=GitHub(transport=fixture.transport)), patch(
+                "sys.argv", ["monitor", "--repository", PRODUCT_REPO, "--sha", PRODUCT_SHA,
+                             "--run-id", "100", "--run-attempt", "1",
+                             "--go-mod", str(Path(__file__).resolve().parents[3] / "core/go.mod"),
+                             "--json", str(json_path), "--summary", str(md_path)]
+            ):
+                main()
+            data = json.loads(json_path.read_text())
+            self.assertEqual(data["product_sha"], PRODUCT_SHA)
+            self.assertEqual(md_path.read_text(), markdown(data))
+            for expected in (XRAY_TAG, X_TAG, "tag-only", "first_observation", "PR #870", "diverged"):
+                self.assertIn(expected, md_path.read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()
