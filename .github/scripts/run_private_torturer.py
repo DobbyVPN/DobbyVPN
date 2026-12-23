@@ -20,6 +20,20 @@ import traceback
 import tomllib
 import urllib.parse
 
+
+def configure_output() -> None:
+    """Use UTF-8 even under isolated Python on Windows; leave StringIO alone."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+
+
+def print_output(text: str, *, end: str = "\n") -> None:
+    # Helpers are also called directly, without going through main().
+    configure_output()
+    print(text, end=end, flush=True)
+
+
 WINDOWS = os.name == "nt"
 ACL_CONTEXT = r'''$ErrorActionPreference = 'Stop'
 $path = $env:DOBBY_PRIVATE_PATH
@@ -435,7 +449,7 @@ def collect_diagnostics(runner_temp: Path, destination: Path, environment) -> No
     if errors:
         details = redact_text("\n".join(errors), values)
         (destination / "collector-errors.log").write_text(details, encoding="utf-8")
-        print(details, flush=True)
+        print_output(details)
         raise RuntimeError("diagnostic collection failed; see collector-errors.log")
 
 
@@ -455,7 +469,7 @@ def verify_checkout(product: Path, torturer: Path, environment: dict[str, str]) 
                                        ref.replace("refs/heads/", "refs/remotes/origin/", 1)], timeout=15).decode().strip()
     if head != expected:
         raise ValueError("Torturer checkout does not match resolved branch")
-    print(f"[torturer] resolved ref: {ref}; commit: {head}", flush=True)
+    print_output(f"[torturer] resolved ref: {ref}; commit: {head}")
     # Checkout uses persist-credentials:false. Also clear any local credential
     # configuration left by an interrupted checkout before running either tree.
     for root in (product, torturer):
@@ -649,6 +663,7 @@ def execute(command: list[str], cwd: Path, environment: dict[str, str], log, tim
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_output()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--product-root", type=Path, default=Path.cwd())
     parser.add_argument("--torturer-root", type=Path, required=True)
@@ -660,7 +675,7 @@ def main(argv: list[str] | None = None) -> int:
     code = 2
     reason = "CHECKOUT_VERIFICATION"
     token = secrets.token_hex(32)
-    print(f"::stop-commands::{token}", flush=True)
+    print_output(f"::stop-commands::{token}")
     values = ci_secret_values(os.environ)
     log_dir = None
     scenario = stage = None
@@ -737,7 +752,7 @@ def main(argv: list[str] | None = None) -> int:
                 if code and code != 130:
                     log.seek(0)
                     values = diagnostic_values(runner_temp, os.environ)
-                    print(redact_text(log.read().decode("utf-8", errors="replace"), values), end="", flush=True)
+                    print_output(redact_text(log.read().decode("utf-8", errors="replace"), values), end="")
     except (KeyboardInterrupt, InterruptedError):
         code = 130
         reason = "COMMAND_CANCELLED"
@@ -748,7 +763,7 @@ def main(argv: list[str] | None = None) -> int:
         detail = traceback.format_exc()
         if isinstance(error, subprocess.CalledProcessError):
             detail += (error.output or b"").decode("utf-8", errors="replace")
-        print(redact_text(detail, values), flush=True)
+        print_output(redact_text(detail, values))
         if log_dir is not None:
             (log_dir / "launcher-error.log").write_text(detail, encoding="utf-8")
     finally:
@@ -765,8 +780,8 @@ def main(argv: list[str] | None = None) -> int:
                 if key in details:
                     status += f" {key}={details[key]}"
         line = f"[torturer] {args.label}: {status}\n"
-        print(line, end="", flush=True)
-        print(f"::{token}::", flush=True)
+        print_output(line, end="")
+        print_output(f"::{token}::")
     return code if 0 <= code <= 255 else 1
 
 
