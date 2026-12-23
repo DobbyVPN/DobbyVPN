@@ -118,7 +118,9 @@ class Monitor:
         for name in tags:
             match = re.fullmatch(pattern, name)
             release = releases.get(name)
-            if match and (release is None or not (release["draft"] or release["prerelease"])):
+            if release and (release["draft"] or (release["prerelease"] and channel != "fork")):
+                continue
+            if match:
                 candidates.append((tuple(map(int, match.groups())), name))
         if not candidates:
             raise Inconclusive("no eligible stable release or module tag")
@@ -126,16 +128,21 @@ class Monitor:
         object_sha, commit = self.tag(repo, name)
         if channel != "xray-stable" and revision(tags[name]["commit"]["sha"]) != commit:
             raise Inconclusive("tag changed during inventory collection")
-        publication = "release" if name in releases else "tag-only"
+        release = releases.get(name)
+        publication = "tag-only"
+        if release is not None:
+            publication = "prerelease" if release["prerelease"] else "release"
         detail = {
             "repository": repo,
             "tag": name,
             "tag_object_sha": object_sha,
             "sha": commit,
             "publication": publication,
-            "url": link(repo, "releases/tag" if publication == "release" else "tree", name),
+            "url": link(repo, "releases/tag" if release is not None else "tree", name),
             "commit_url": link(repo, "commit", commit),
         }
+        if publication == "prerelease":
+            detail["review_required"] = True
         return detail
 
     def compare(self, pin, candidate):
@@ -352,6 +359,8 @@ def markdown(data):
             c = row["candidate"]
             lines.append(f"- Candidate: [{code(c['tag'])}]({c['url']}) ({c['publication']}), "
                          f"commit [{c['sha']}]({c['commit_url']})")
+            if c.get("review_required"):
+                lines.append("- Human review required: GitHub marks this Outline fork release as a prerelease.")
         if "ancestry" in row:
             a = row["ancestry"]
             relation = f"[{a['relation']}]({a['url']})" if "url" in a else a["relation"]

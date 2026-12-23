@@ -226,6 +226,52 @@ class MonitorBehavior(unittest.TestCase):
         self.assertEqual([(i["number"], i["kind"]) for i in result["related"]["items"]],
                          [(854, "issue"), (870, "PR")])
 
+    def test_outline_dbby_prerelease_keeps_the_update_and_marks_it_for_review(self):
+        fixture = Fixture()
+        fixture.mod(FORK, X_PIN, f"{OUTLINE}/x", path="x/go.mod")
+        tag_only = fixture.report()
+        fixture.history(tag_only)
+        fixture.release(FORK, X_TAG, prerelease=True)
+
+        data = fixture.report(101)
+        result = outline_x(data)
+        self.assertEqual((result["candidate"]["tag"], result["status"]), (X_TAG, "update"))
+        self.assertEqual(result["candidate"]["publication"], "prerelease")
+        self.assertTrue(result["candidate"]["review_required"])
+        self.assertEqual(result["candidate"]["url"], f"https://github.com/{FORK}/releases/tag/{X_TAG}")
+        self.assertEqual(result["ancestry"]["merge_base_sha"], X_PIN)
+        self.assertEqual(result["notification"], "repeat")
+        self.assertEqual(result["finding_key"], outline_x(tag_only)["finding_key"])
+        summary = markdown(data)
+        self.assertIn(f"{X_TAG}</code>]({result['candidate']['url']}) (prerelease)", summary)
+        self.assertIn("Human review required: GitHub marks this Outline fork release as a prerelease.", summary)
+
+    def test_drafts_stable_channels_and_mismatched_fork_tags_still_excluded(self):
+        fixture = Fixture()
+        for name, draft in (("x/v0.3.0-dbby.8", True), ("x/v0.9.0", False)):
+            fixture.tag(FORK, name, NEWER)
+            fixture.release(FORK, name, draft=draft, prerelease=True)
+        # The root tag must be valid in the root module while excluded from x.
+        fixture.tag(FORK, "v0.9.0-dbby.1", NEWER)
+        fixture.release(FORK, "v0.9.0-dbby.1")
+        fixture.compare(FORK, ROOT_PIN, NEWER, "ahead")
+        fixture.mod(FORK, NEWER, OUTLINE)
+        fixture.tag(OUTLINE_REPO, "x/v0.9.0", NEWER)
+        fixture.release(OUTLINE_REPO, "x/v0.9.0", draft=True)
+        fixture.tag(XRAY_REPO, "v26.12.1", NEWER)
+        fixture.tag(XRAY_REPO, "v26.12.2", NEWER)
+
+        data = fixture.report()
+        self.assertEqual(xray(data)["candidate"]["tag"], XRAY_TAG)
+        self.assertEqual(xray(data)["candidate"]["publication"], "release")
+        self.assertEqual(row(data, f"{OUTLINE}/x", "upstream")["candidate"]["tag"], "x/v0.4.0")
+        self.assertEqual(outline_x(data)["candidate"]["tag"], X_TAG)
+        self.assertEqual(outline_x(data)["candidate"]["publication"], "tag-only")
+        self.assertFalse(outline_x(data)["candidate"].get("review_required", False))
+        # Prefix/full-tag matching also keeps the unprefixed dbby tag out of x.
+        root = row(data, OUTLINE, "fork")
+        self.assertEqual(root["candidate"]["tag"], "v0.9.0-dbby.1")
+
     def test_root_only_update_and_numeric_dbby_order(self):
         fixture = Fixture()
         fixture.tag(FORK, "v0.1.0-dbby.9", NEWER)
