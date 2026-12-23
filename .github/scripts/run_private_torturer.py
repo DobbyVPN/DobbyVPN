@@ -373,9 +373,12 @@ def redact_text(text, values):
             continue
         variants = {value, value.replace("\\n", "\n").replace("\r\n", "\n")}
         # PEM bodies can be printed one line at a time by API/SSH tools.
+        # Extract only lines inside the PEM, including when it is embedded in
+        # service-account JSON. Treating every JSON line as key material also
+        # redacts lone braces and destroys unrelated diagnostic JSON/logcat.
         for variant in tuple(variants):
-            if "-----BEGIN" in variant and "PRIVATE KEY-----" in variant:
-                variants.update(line for line in variant.splitlines() if line and not line.startswith("-----"))
+            for pem in re.finditer(r"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----\n(.*?)\n-----END \1-----", variant, re.S):
+                variants.update(line for line in pem[2].splitlines() if line)
         for variant in variants:
             forms.update((variant, json.dumps(variant, ensure_ascii=False)[1:-1],
                           urllib.parse.quote(variant, safe=""), base64.b64encode(variant.encode()).decode()))

@@ -571,6 +571,33 @@ class FirebaseDiagnosticTests(unittest.TestCase):
                                 HETZNER_API_TOKEN=SYNTHETIC + '-api', HETZNER_SSH_KEY=SYNTHETIC + '-ssh',
                                 TORTURER_READ_KEY=SYNTHETIC + '-checkout')
 
+    def test_pem_inside_pretty_account_json_preserves_diagnostics_and_redacts_key_lines(self):
+        body = ['c3ludGhldGljLWtleS1saW5lLTcz', 'c3ludGhldGljLWtleS1saW5lLTc0']
+        for kind in ('PRIVATE KEY', 'RSA PRIVATE KEY', 'OPENSSH PRIVATE KEY'):
+            with self.subTest(kind=kind):
+                key = f'-----BEGIN {kind}-----\n' + '\n'.join(body) + f'\n-----END {kind}-----\n'
+                account = {**self.account, 'private_key': key}
+                raw = json.dumps(account, indent=2)
+                environment = {**self.environment, 'FIREBASE_TESTLAB_SA_KEY': raw}
+                logs = self.runner / 'torturer-firebase/logs'
+                logs.mkdir(parents=True, exist_ok=True)
+                evidence = {'state': 'FINISHED', 'testExecutions': [{'id': 'matrix-test'}],
+                            'credential': account['client_email']}
+                (logs / 'firebase-matrix-test.json').write_text(json.dumps(evidence, indent=2) + '\n')
+                forms = [form for value in (raw, key, *body) for form in (
+                    value, json.dumps(value)[1:-1], urllib.parse.quote(value, safe=''),
+                    base64.b64encode(value.encode()).decode())]
+                (logs / 'compiler.stderr').write_text('\n'.join(forms) + '\nIntent { cmp=app/Activity }\n')
+                destination = self.runner / kind.replace(' ', '-')
+                launcher.collect_diagnostics(self.runner, destination, environment)
+                saved = destination / 'torturer-firebase/logs'
+                self.assertEqual(json.loads((saved / 'firebase-matrix-test.json').read_text()),
+                                 {**evidence, 'credential': '[redacted]'})
+                output = (saved / 'compiler.stderr').read_text()
+                self.assertIn('Intent { cmp=app/Activity }', output)
+                for form in forms:
+                    self.assertNotIn(form, output)
+
     def test_collection_keeps_full_diagnostics_and_redacts_complete_and_individual_secrets(self):
         (self.runner/'torturer-profile.toml').write_text('[[Outline]]\nPassword=' + json.dumps(SYNTHETIC + '-vpn') + '\n')
         logs = self.runner/'torturer-firebase/logs'
