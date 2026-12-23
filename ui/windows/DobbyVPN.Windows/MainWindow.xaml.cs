@@ -957,10 +957,7 @@ public sealed partial class MainWindow : Window
     {
         get
         {
-            var failure = !ShowActiveFailure && _snapshot?.LastFailure is { } retained
-                ? $"{retained.Message} ({retained.Code})"
-                : "";
-            return new[] { _importError, _loadErrorInline ? "" : _loadError, _errors.Operation, _errors.Snapshot, failure, _logsError, _clearLogsError, ShownExportError }
+            return new[] { _importError, _loadErrorInline ? "" : _loadError, _errors.Operation, _errors.Snapshot, _logsError, _clearLogsError, ShownExportError }
                 .Where(text => text.Length > 0).Distinct().ToList();
         }
     }
