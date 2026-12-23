@@ -82,6 +82,13 @@ func canonicalWindowsFilePath(path string) (string, error) {
 	}
 }
 
+func canonicalDesktopControlServerImage(path string, resolvePath func(string) (string, error)) (string, error) {
+	if strings.HasPrefix(path, `\\`) {
+		return "", errors.New("desktop control server process image is not a local path")
+	}
+	return resolvePath(path)
+}
+
 func desktopControlExpectedBackend(clientExecutable string) (string, error) {
 	if strings.TrimSpace(clientExecutable) == "" {
 		return "", errors.New("desktop control client image is unavailable")
@@ -129,7 +136,7 @@ func openDesktopControlServerProcess(pid uint32, backend string) (*desktopContro
 	if err := windows.QueryFullProcessImageName(process, 0, &buf[0], &size); err != nil {
 		return nil, fmt.Errorf("query desktop control server process image: %w", err)
 	}
-	server, err := canonicalWindowsFilePath(syscall.UTF16ToString(buf[:size]))
+	server, err := canonicalDesktopControlServerImage(syscall.UTF16ToString(buf[:size]), canonicalWindowsFilePath)
 	if err != nil {
 		return nil, fmt.Errorf("resolve desktop control server process image: %w", err)
 	}

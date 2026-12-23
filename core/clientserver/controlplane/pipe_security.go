@@ -34,14 +34,28 @@ type desktopControlServerProcess struct {
 // policy. The pipe owner comes from the connected pipe object, and the server
 // process supplies its token SID and expected image path.
 type desktopControlServerProbe struct {
-	callerSID        string
-	pipeOwner        func() (sid string, defaulted bool, err error)
-	pipePID          func() (uint32, error)
+	callerSID         string
+	pipeOwner         func() (sid string, defaulted bool, err error)
+	pipePID           func() (uint32, error)
 	openServerProcess func(uint32) (*desktopControlServerProcess, error)
 }
 
 func desktopControlSIDEqual(left, right string) bool {
 	return left != "" && strings.EqualFold(left, right)
+}
+
+func authenticateDesktopControlServerSID(owner, processSID, callerSID string) error {
+	if processSID == "" {
+		return errors.New("desktop control server process SID is unavailable")
+	}
+	if !desktopControlSIDEqual(owner, processSID) {
+		return errors.New("desktop control pipe owner does not match the server process")
+	}
+	if !desktopControlSIDEqual(processSID, desktopControlSystemSID) &&
+		!desktopControlSIDEqual(processSID, callerSID) {
+		return errors.New("desktop control server process identity is not authorized")
+	}
+	return nil
 }
 
 // authenticateDesktopControlServer verifies the connected named-pipe server
@@ -77,19 +91,12 @@ func authenticateDesktopControlServer(probe desktopControlServerProbe) error {
 	if process.release != nil {
 		defer process.release()
 	}
-	if process.sid == "" {
-		return errors.New("desktop control server process SID is unavailable")
-	}
-	if !desktopControlSIDEqual(owner, process.sid) {
-		return errors.New("desktop control pipe owner does not match the server process")
-	}
-	if !desktopControlSIDEqual(process.sid, desktopControlSystemSID) &&
-		!desktopControlSIDEqual(process.sid, probe.callerSID) {
-		return errors.New("desktop control server process identity is not authorized")
+	if identityErr := authenticateDesktopControlServerSID(owner, process.sid, probe.callerSID); identityErr != nil {
+		return identityErr
 	}
 	if process.checkAlive != nil {
-		if err := process.checkAlive(); err != nil {
-			return fmt.Errorf("desktop control server process is not active: %w", err)
+		if aliveErr := process.checkAlive(); aliveErr != nil {
+			return fmt.Errorf("desktop control server process is not active: %w", aliveErr)
 		}
 	}
 	currentPipePID, err := probe.pipePID()
@@ -100,8 +107,8 @@ func authenticateDesktopControlServer(probe desktopControlServerProbe) error {
 		return errors.New("desktop control pipe server changed during authentication")
 	}
 	if process.checkAlive != nil {
-		if err := process.checkAlive(); err != nil {
-			return fmt.Errorf("desktop control server process exited during authentication: %w", err)
+		if aliveErr := process.checkAlive(); aliveErr != nil {
+			return fmt.Errorf("desktop control server process exited during authentication: %w", aliveErr)
 		}
 	}
 	return nil

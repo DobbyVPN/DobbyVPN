@@ -23,7 +23,8 @@ internal static class DesktopControlServer
 
     internal static void Verify(SafePipeHandle pipe, string clientExecutablePath)
     {
-        var callerSid = WindowsIdentity.GetCurrent().User?.Value
+        using var callerIdentity = WindowsIdentity.GetCurrent();
+        var callerSid = callerIdentity.User?.Value
             ?? throw new IOException("Could not determine the desktop control caller identity.");
         var expectedBackend = ExpectedBackend(clientExecutablePath);
         VerifyIdentity(
@@ -115,7 +116,7 @@ internal static class DesktopControlServer
             var size = (uint)buffer.Capacity;
             if (!QueryFullProcessImageNameW(process, 0, buffer, ref size))
                 throw NativeFailure("query desktop control server process image");
-            var image = CanonicalPath(buffer.ToString(), "resolve desktop control server process image");
+            var image = CanonicalServerImage(buffer.ToString());
             if (!string.Equals(image, expectedBackend, StringComparison.OrdinalIgnoreCase))
                 throw new IOException("Desktop control server process is not the expected backend executable.");
             if (!OpenProcessToken(process, 0x0008 /* TOKEN_QUERY */, out var token))
@@ -144,12 +145,23 @@ internal static class DesktopControlServer
             throw new IOException("Desktop control server process has exited.");
     }
 
+    internal static string CanonicalServerImage(string path, Func<string, string>? resolvePath = null)
+    {
+        if (path.StartsWith(@"\\", StringComparison.Ordinal))
+            throw new IOException("Desktop control server process image is not a local path.");
+        return resolvePath is null
+            ? CanonicalPath(path, "resolve desktop control server process image")
+            : resolvePath(path);
+    }
+
     private static string CanonicalPath(string path, string operation)
     {
         try
         {
-            using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete, FileOptions.None);
+            using var handle = CreateFileW(path, 0x0080 /* FILE_READ_ATTRIBUTES */,
+                FileShare.ReadWrite | FileShare.Delete, IntPtr.Zero, 3 /* OPEN_EXISTING */,
+                0x02000000 /* FILE_FLAG_BACKUP_SEMANTICS */, IntPtr.Zero);
+            if (handle.IsInvalid) throw NativeFailure(operation);
             var buffer = new StringBuilder(1024);
             while (true)
             {
@@ -220,6 +232,9 @@ internal static class DesktopControlServer
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetExitCodeProcess(SafeProcessHandle process, out uint exitCode);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share,
+        IntPtr securityAttributes, uint creationDisposition, uint flagsAndAttributes, IntPtr templateFile);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     private static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder path,
         uint capacity, uint flags);
