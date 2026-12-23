@@ -689,6 +689,8 @@ struct DobbyAutoFailureNotice: Equatable {
             }
             return
         }
+        // A later matching poll cannot restore a recipient invalidated on this card.
+        if let target = uploadTarget, !target.matches(snapshot) { revokeUpload(for: target) }
         // PROBE_FAILED ends a sweep even when another sweep is scheduled.
         if snapshot.state == "FAILED", self.owner != nil, !presented {
             presented = true
@@ -751,7 +753,7 @@ extension DobbySessionSnapshot {
 extension DobbySessionViewModel {
     func observeAutoFailure() {
         var notice = autoFailureNotice
-        notice.observe(snapshot)
+        notice.observe(liveSubscriptionInventory ?? snapshot)
         if notice != autoFailureNotice { autoFailureNotice = notice }
     }
 
