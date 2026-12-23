@@ -43,6 +43,9 @@ func ListenDesktopControlPipe() (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := allowDesktopControlIdentityQueries(userSID); err != nil {
+		return nil, fmt.Errorf("prepare desktop control server identity access: %w", err)
+	}
 	return listenDesktopControlPipe(desktopControlPipeName, userSID)
 }
 
@@ -61,6 +64,17 @@ func listenDesktopControlPipe(name string, userSID *windows.SID) (net.Listener, 
 }
 
 func desktopControlPipeSDDL(creatorSID, installedUserSID string) string {
-	return fmt.Sprintf("O:%sD:P(A;;GA;;;SY)(A;;0x%08x;;;%s)",
-		creatorSID, desktopControlClientAccess, installedUserSID)
+	userAccess := desktopControlClientAccess
+	instanceACE := ""
+	if !desktopControlSIDEqual(creatorSID, desktopControlSystemSID) {
+		if desktopControlSIDEqual(creatorSID, installedUserSID) {
+			// Direct normal mode runs the server as this user; it needs to create
+			// additional pipe instances. Installed service clients never need it.
+			userAccess |= desktopControlPipeInstanceAccess
+		} else {
+			instanceACE = fmt.Sprintf("(A;;0x%08x;;;%s)", desktopControlPipeInstanceAccess, creatorSID)
+		}
+	}
+	return fmt.Sprintf("O:%sD:P(A;;GA;;;SY)(A;;0x%08x;;;%s)%s",
+		creatorSID, userAccess, installedUserSID, instanceACE)
 }

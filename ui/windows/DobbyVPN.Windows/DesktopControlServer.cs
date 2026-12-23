@@ -8,12 +8,17 @@ using Microsoft.Win32.SafeHandles;
 
 namespace DobbyVPN.Windows;
 
+internal interface IDesktopControlServerProcess : IDisposable
+{
+    string Sid { get; }
+    bool IsAlive();
+}
+
 internal static class DesktopControlServer
 {
     // FILE_GENERIC_READ | FILE_GENERIC_WRITE minus FILE_CREATE_PIPE_INSTANCE.
     // Keep this mask aligned with the Go service DACL and CLI dialer.
     internal const PipeAccessRights ClientAccess = (PipeAccessRights)0x0012019b;
-    private const string ServiceName = "DobbyVPN Go backend";
     private const string LocalSystemSid = "S-1-5-18";
 
     internal static void Verify(SafePipeHandle pipe, string clientExecutablePath)
@@ -25,52 +30,39 @@ internal static class DesktopControlServer
             callerSid,
             () => PipeOwner(pipe),
             () => PipePid(pipe),
-            ServicePid,
-            pid => OpenDirectProcess(pid, expectedBackend));
+            pid => OpenServerProcess(pid, expectedBackend));
     }
 
-    // Delegate seams keep the identity decision testable without changing the
-    // production endpoint. Only a missing SCM registration returns null.
+    // Delegate seams keep the identity policy testable without changing the
+    // production endpoint.
     internal static void VerifyIdentity(
         string callerSid,
         Func<(string Sid, bool Defaulted)> pipeOwner,
         Func<uint> pipePid,
-        Func<uint?> servicePid,
-        Func<uint, IDisposable> openDirectProcess)
+        Func<uint, IDesktopControlServerProcess> openServerProcess)
     {
         var (owner, defaulted) = pipeOwner();
         if (string.IsNullOrWhiteSpace(owner) || defaulted)
             throw new IOException("Desktop control pipe owner is unavailable.");
         var pid = pipePid();
         if (pid == 0) throw new IOException("Desktop control pipe server PID is unavailable.");
-
-        var service = servicePid();
-        if (service is uint registeredPid)
-        {
-            if (registeredPid == 0)
-                throw new IOException("Desktop control service is not running in its own process.");
-            if (!string.Equals(owner, LocalSystemSid, StringComparison.OrdinalIgnoreCase))
-                throw new IOException("Desktop control service pipe is not owned by LocalSystem.");
-            if (registeredPid != pid)
-                throw new IOException("Desktop control pipe server does not match the running service.");
-            if (servicePid() != pid)
-                throw new IOException("Desktop control service changed during authentication.");
-            if (pipePid() != pid)
-                throw new IOException("Desktop control pipe server changed during authentication.");
-            return;
-        }
-
-        if (!string.Equals(owner, LocalSystemSid, StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(owner, callerSid, StringComparison.OrdinalIgnoreCase))
-            throw new IOException("Desktop control direct pipe owner is not authorized.");
-        if (openDirectProcess is null)
-            throw new IOException("Desktop control direct process verifier is unavailable.");
-        using var process = openDirectProcess(pid)
-            ?? throw new IOException("Desktop control direct process verifier returned no handle.");
-        if (servicePid() is not null)
-            throw new IOException("Desktop control service appeared during authentication.");
+        if (openServerProcess is null)
+            throw new IOException("Desktop control server process verifier is unavailable.");
+        using var process = openServerProcess(pid)
+            ?? throw new IOException("Desktop control server process identity is unavailable.");
+        if (string.IsNullOrWhiteSpace(process.Sid))
+            throw new IOException("Desktop control server process SID is unavailable.");
+        if (!string.Equals(owner, process.Sid, StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Desktop control pipe owner does not match the server process.");
+        if (!string.Equals(process.Sid, LocalSystemSid, StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(process.Sid, callerSid, StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Desktop control server process identity is not authorized.");
+        if (!process.IsAlive())
+            throw new IOException("Desktop control server process is not active.");
         if (pipePid() != pid)
-            throw new IOException("Desktop control direct pipe server changed during authentication.");
+            throw new IOException("Desktop control pipe server changed during authentication.");
+        if (!process.IsAlive())
+            throw new IOException("Desktop control server process exited during authentication.");
     }
 
     private static (string Sid, bool Defaulted) PipeOwner(SafePipeHandle pipe)
@@ -100,35 +92,6 @@ internal static class DesktopControlServer
         return pid;
     }
 
-    private static uint? ServicePid()
-    {
-        var manager = OpenSCManagerW(null, null, 0x0001 /* SC_MANAGER_CONNECT */);
-        if (manager == IntPtr.Zero) throw NativeFailure("open service manager");
-        try
-        {
-            var service = OpenServiceW(manager, ServiceName, 0x0004 /* SERVICE_QUERY_STATUS */);
-            if (service == IntPtr.Zero)
-            {
-                var error = Marshal.GetLastWin32Error();
-                if (error == 1060 /* ERROR_SERVICE_DOES_NOT_EXIST */) return null;
-                throw NativeFailure("open desktop control service", error);
-            }
-            try
-            {
-                if (!QueryServiceStatusEx(service, 0 /* SC_STATUS_PROCESS_INFO */, out var status,
-                        Marshal.SizeOf<ServiceStatusProcess>(), out _))
-                    throw NativeFailure("query desktop control service status");
-                if (status.CurrentState != 4 /* SERVICE_RUNNING */ ||
-                    status.ServiceType != 0x10 /* SERVICE_WIN32_OWN_PROCESS */ ||
-                    status.ProcessId == 0)
-                    throw new IOException("Desktop control service is not running in its own process.");
-                return status.ProcessId;
-            }
-            finally { _ = CloseServiceHandle(service); }
-        }
-        finally { _ = CloseServiceHandle(manager); }
-    }
-
     private static string ExpectedBackend(string clientExecutablePath)
     {
         if (string.IsNullOrWhiteSpace(clientExecutablePath))
@@ -141,30 +104,44 @@ internal static class DesktopControlServer
             "resolve desktop control backend image");
     }
 
-    private static IDisposable OpenDirectProcess(uint pid, string expectedBackend)
+    private static IDesktopControlServerProcess OpenServerProcess(uint pid, string expectedBackend)
     {
         var process = OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, false, pid);
         try
         {
-            if (process.IsInvalid) throw NativeFailure("open direct desktop control process");
-            if (!GetExitCodeProcess(process, out var exitCode))
-                throw NativeFailure("query direct desktop control process state");
-            if (exitCode != 259 /* STILL_ACTIVE */)
-                throw new IOException("Direct desktop control server process has exited.");
+            if (process.IsInvalid) throw NativeFailure("open desktop control server process");
+            EnsureAlive(process);
             var buffer = new StringBuilder(32768);
             var size = (uint)buffer.Capacity;
             if (!QueryFullProcessImageNameW(process, 0, buffer, ref size))
-                throw NativeFailure("query direct desktop control process image");
-            var image = CanonicalPath(buffer.ToString(), "resolve direct desktop control process image");
+                throw NativeFailure("query desktop control server process image");
+            var image = CanonicalPath(buffer.ToString(), "resolve desktop control server process image");
             if (!string.Equals(image, expectedBackend, StringComparison.OrdinalIgnoreCase))
-                throw new IOException("Direct desktop control process is not the expected backend executable.");
-            return process;
+                throw new IOException("Desktop control server process is not the expected backend executable.");
+            if (!OpenProcessToken(process, 0x0008 /* TOKEN_QUERY */, out var token))
+                throw NativeFailure("query desktop control server token");
+            using (token)
+            using (var identity = new WindowsIdentity(token.DangerousGetHandle()))
+            {
+                var sid = identity.User?.Value;
+                if (string.IsNullOrWhiteSpace(sid))
+                    throw new IOException("Desktop control server user SID is unavailable.");
+                return new ServerProcess(process, sid);
+            }
         }
         catch
         {
             process.Dispose();
             throw;
         }
+    }
+
+    private static void EnsureAlive(SafeProcessHandle process)
+    {
+        if (!GetExitCodeProcess(process, out var exitCode))
+            throw NativeFailure("query desktop control server process state");
+        if (exitCode != 259 /* STILL_ACTIVE */)
+            throw new IOException("Desktop control server process has exited.");
     }
 
     private static string CanonicalPath(string path, string operation)
@@ -195,24 +172,28 @@ internal static class DesktopControlServer
     private static IOException NativeFailure(string operation, int? error = null) =>
         new($"Could not {operation}.", new Win32Exception(error ?? Marshal.GetLastWin32Error()));
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ServiceStatusProcess
+    private sealed class ServerProcess : IDesktopControlServerProcess
     {
-        internal uint ServiceType, CurrentState, ControlsAccepted, Win32ExitCode,
-            ServiceSpecificExitCode, CheckPoint, WaitHint, ProcessId, ServiceFlags;
+        private readonly SafeProcessHandle _process;
+
+        internal ServerProcess(SafeProcessHandle process, string sid)
+        {
+            _process = process;
+            Sid = sid;
+        }
+
+        public string Sid { get; }
+
+        public bool IsAlive()
+        {
+            if (!GetExitCodeProcess(_process, out var exitCode))
+                throw NativeFailure("query desktop control server process state");
+            return exitCode == 259 /* STILL_ACTIVE */;
+        }
+
+        public void Dispose() => _process.Dispose();
     }
 
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
-    private static extern IntPtr OpenSCManagerW(string? machine, string? database, uint access);
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
-    private static extern IntPtr OpenServiceW(IntPtr manager, string name, uint access);
-    [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool CloseServiceHandle(IntPtr handle);
-    [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool QueryServiceStatusEx(IntPtr service, int level,
-        out ServiceStatusProcess status, int size, out int needed);
     [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
     private static extern uint GetSecurityInfo(IntPtr handle, int objectType, uint securityInfo,
         out IntPtr owner, out IntPtr group, out IntPtr dacl, out IntPtr sacl, out IntPtr securityDescriptor);
@@ -229,6 +210,9 @@ internal static class DesktopControlServer
     private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint pid);
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
     private static extern SafeProcessHandle OpenProcess(uint access, [MarshalAs(UnmanagedType.Bool)] bool inherit, uint pid);
+    [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool OpenProcessToken(SafeProcessHandle process, uint access, out SafeAccessTokenHandle token);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool QueryFullProcessImageNameW(SafeProcessHandle process, uint flags,

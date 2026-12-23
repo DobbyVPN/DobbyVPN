@@ -11,32 +11,45 @@ import (
 // FILE_GENERIC_READ | FILE_GENERIC_WRITE, excluding FILE_CREATE_PIPE_INSTANCE
 // (FILE_APPEND_DATA). Both clients must use this exact mask.
 const desktopControlClientAccess uint32 = 0x0012019b
+const desktopControlPipeInstanceAccess uint32 = 0x00000004
 
 const desktopControlSystemSID = "S-1-5-18"
 
-var errDesktopControlServiceNotInstalled = errors.New("desktop control service is not installed")
+// The installed user needs only these rights to verify the service process.
+// Never grant token duplication/impersonation or process modification rights.
+const (
+	desktopControlProcessQueryAccess uint32 = 0x1000 // PROCESS_QUERY_LIMITED_INFORMATION
+	desktopControlTokenQueryAccess   uint32 = 0x0008 // TOKEN_QUERY
+)
 
-// desktopControlServerProbe is the portable boundary for identity policy.
-// servicePID returns errDesktopControlServiceNotInstalled only when OpenService
-// reports ERROR_SERVICE_DOES_NOT_EXIST; all other failures are indeterminate.
+// desktopControlServerProcess is the authenticated server identity pinned by
+// the client while the pipe owner and PID are rechecked.
+type desktopControlServerProcess struct {
+	sid        string
+	checkAlive func() error
+	release    func()
+}
+
+// desktopControlServerProbe is the portable boundary for server identity
+// policy. The pipe owner comes from the connected pipe object, and the server
+// process supplies its token SID and expected image path.
 type desktopControlServerProbe struct {
-	callerSID         string
-	pipeOwner         func() (sid string, defaulted bool, err error)
-	pipePID           func() (uint32, error)
-	servicePID        func() (uint32, error)
-	openDirectProcess func(uint32) (release func(), err error)
+	callerSID        string
+	pipeOwner        func() (sid string, defaulted bool, err error)
+	pipePID          func() (uint32, error)
+	openServerProcess func(uint32) (*desktopControlServerProcess, error)
 }
 
 func desktopControlSIDEqual(left, right string) bool {
 	return left != "" && strings.EqualFold(left, right)
 }
 
-// authenticateDesktopControlServer verifies the connected named-pipe instance
-// before the client may send or receive application bytes. A registered SCM
-// service is authoritative; direct normal mode is allowed only after confirmed
-// absence of the service registration.
+// authenticateDesktopControlServer verifies the connected named-pipe server
+// before the client may send or receive application bytes. The pipe owner must
+// match the server process token, and only LocalSystem (installed service) or
+// the calling user (direct normal mode) is authorized.
 func authenticateDesktopControlServer(probe desktopControlServerProbe) error {
-	if probe.pipeOwner == nil || probe.pipePID == nil || probe.servicePID == nil {
+	if probe.pipeOwner == nil || probe.pipePID == nil || probe.openServerProcess == nil {
 		return errors.New("desktop control server identity probes are unavailable")
 	}
 	owner, defaulted, err := probe.pipeOwner()
@@ -54,73 +67,42 @@ func authenticateDesktopControlServer(probe desktopControlServerProbe) error {
 		return errors.New("desktop control pipe server PID is unavailable")
 	}
 
-	servicePID, serviceErr := probe.servicePID()
-	if serviceErr == nil {
-		return verifyRegisteredDesktopControlServer(probe, owner, pid, servicePID)
-	}
-	if !errors.Is(serviceErr, errDesktopControlServiceNotInstalled) {
-		return fmt.Errorf("query desktop control service: %w", serviceErr)
-	}
-	return verifyDirectDesktopControlServer(probe, owner, pid)
-}
-
-func verifyRegisteredDesktopControlServer(probe desktopControlServerProbe, owner string, pipePID, servicePID uint32) error {
-	if servicePID == 0 {
-		return errors.New("desktop control service is not running in its own process")
-	}
-	if !desktopControlSIDEqual(owner, desktopControlSystemSID) {
-		return errors.New("desktop control service pipe is not owned by LocalSystem")
-	}
-	if servicePID != pipePID {
-		return errors.New("desktop control pipe server does not match the running service")
-	}
-	currentServicePID, err := probe.servicePID()
+	process, err := probe.openServerProcess(pid)
 	if err != nil {
-		if errors.Is(err, errDesktopControlServiceNotInstalled) {
-			return errors.New("desktop control service disappeared during authentication")
-		}
-		return fmt.Errorf("recheck desktop control service: %w", err)
+		return fmt.Errorf("verify desktop control server process: %w", err)
 	}
-	if currentServicePID == 0 || currentServicePID != pipePID {
-		return errors.New("desktop control service changed during authentication")
+	if process == nil {
+		return errors.New("desktop control server process identity is unavailable")
+	}
+	if process.release != nil {
+		defer process.release()
+	}
+	if process.sid == "" {
+		return errors.New("desktop control server process SID is unavailable")
+	}
+	if !desktopControlSIDEqual(owner, process.sid) {
+		return errors.New("desktop control pipe owner does not match the server process")
+	}
+	if !desktopControlSIDEqual(process.sid, desktopControlSystemSID) &&
+		!desktopControlSIDEqual(process.sid, probe.callerSID) {
+		return errors.New("desktop control server process identity is not authorized")
+	}
+	if process.checkAlive != nil {
+		if err := process.checkAlive(); err != nil {
+			return fmt.Errorf("desktop control server process is not active: %w", err)
+		}
 	}
 	currentPipePID, err := probe.pipePID()
 	if err != nil {
 		return fmt.Errorf("recheck desktop control pipe server: %w", err)
 	}
-	if currentPipePID != pipePID {
+	if currentPipePID != pid {
 		return errors.New("desktop control pipe server changed during authentication")
 	}
-	return nil
-}
-
-func verifyDirectDesktopControlServer(probe desktopControlServerProbe, owner string, pipePID uint32) error {
-	if !desktopControlSIDEqual(owner, desktopControlSystemSID) &&
-		!desktopControlSIDEqual(owner, probe.callerSID) {
-		return errors.New("desktop control direct pipe owner is not authorized")
-	}
-	if probe.openDirectProcess == nil {
-		return errors.New("desktop control direct process verifier is unavailable")
-	}
-	release, err := probe.openDirectProcess(pipePID)
-	if err != nil {
-		return fmt.Errorf("verify desktop control direct server process: %w", err)
-	}
-	if release != nil {
-		defer release()
-	}
-	if _, err := probe.servicePID(); !errors.Is(err, errDesktopControlServiceNotInstalled) {
-		if err == nil {
-			return errors.New("desktop control service appeared during authentication")
+	if process.checkAlive != nil {
+		if err := process.checkAlive(); err != nil {
+			return fmt.Errorf("desktop control server process exited during authentication: %w", err)
 		}
-		return fmt.Errorf("recheck desktop control service absence: %w", err)
-	}
-	currentPipePID, err := probe.pipePID()
-	if err != nil {
-		return fmt.Errorf("recheck desktop control direct pipe server: %w", err)
-	}
-	if currentPipePID != pipePID {
-		return errors.New("desktop control direct pipe server changed during authentication")
 	}
 	return nil
 }

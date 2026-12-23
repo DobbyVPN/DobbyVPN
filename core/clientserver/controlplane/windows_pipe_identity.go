@@ -11,13 +11,10 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"unsafe"
 
 	winio "github.com/Microsoft/go-winio"
 	"golang.org/x/sys/windows"
 )
-
-const desktopControlServiceName = "DobbyVPN Go backend"
 
 func desktopControlPipeOwner(handle windows.Handle) (string, bool, error) {
 	sd, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
@@ -58,38 +55,6 @@ func desktopControlCallerSID() (string, error) {
 
 func desktopControlCreatorSID() (string, error) {
 	return desktopControlCallerSID()
-}
-
-// desktopControlServicePID returns the running service's process ID. It
-// returns errDesktopControlServiceNotInstalled only for an exact missing service.
-func desktopControlServicePID() (uint32, error) {
-	manager, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
-	if err != nil {
-		return 0, fmt.Errorf("open desktop control service manager: %w", err)
-	}
-	defer func() { _ = windows.CloseServiceHandle(manager) }()
-	name, err := windows.UTF16PtrFromString(desktopControlServiceName)
-	if err != nil {
-		return 0, err
-	}
-	service, err := windows.OpenService(manager, name, windows.SERVICE_QUERY_STATUS)
-	if err != nil {
-		if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
-			return 0, errDesktopControlServiceNotInstalled
-		}
-		return 0, fmt.Errorf("open desktop control service: %w", err)
-	}
-	defer func() { _ = windows.CloseServiceHandle(service) }()
-	var status windows.SERVICE_STATUS_PROCESS
-	var needed uint32
-	if err := windows.QueryServiceStatusEx(service, windows.SC_STATUS_PROCESS_INFO,
-		(*byte)(unsafe.Pointer(&status)), uint32(unsafe.Sizeof(status)), &needed); err != nil { // #nosec G103 -- fixed-size Win32 status structure.
-		return 0, fmt.Errorf("query desktop control service status: %w", err)
-	}
-	if status.CurrentState != windows.SERVICE_RUNNING || status.ServiceType != windows.SERVICE_WIN32_OWN_PROCESS || status.ProcessId == 0 {
-		return 0, errors.New("desktop control service is not running in its own process")
-	}
-	return status.ProcessId, nil
 }
 
 func canonicalWindowsFilePath(path string) (string, error) {
@@ -133,10 +98,22 @@ func desktopControlExpectedBackend(clientExecutable string) (string, error) {
 	return canonical, nil
 }
 
-func openDesktopControlDirectProcess(pid uint32, backend string) (func(), error) {
+func desktopControlProcessActive(process windows.Handle) error {
+	var exitCode uint32
+	if err := windows.GetExitCodeProcess(process, &exitCode); err != nil {
+		return fmt.Errorf("query desktop control server process state: %w", err)
+	}
+	const stillActive = 259
+	if exitCode != stillActive {
+		return errors.New("desktop control server process has exited")
+	}
+	return nil
+}
+
+func openDesktopControlServerProcess(pid uint32, backend string) (*desktopControlServerProcess, error) {
 	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
-		return nil, fmt.Errorf("open direct desktop control server process: %w", err)
+		return nil, fmt.Errorf("open desktop control server process: %w", err)
 	}
 	keep := false
 	defer func() {
@@ -144,27 +121,42 @@ func openDesktopControlDirectProcess(pid uint32, backend string) (func(), error)
 			_ = windows.CloseHandle(process)
 		}
 	}()
-	var exitCode uint32
-	if err := windows.GetExitCodeProcess(process, &exitCode); err != nil {
-		return nil, fmt.Errorf("query direct desktop control process state: %w", err)
-	}
-	if exitCode != 259 {
-		return nil, errors.New("direct desktop control server process has exited")
+	if err := desktopControlProcessActive(process); err != nil {
+		return nil, err
 	}
 	buf := make([]uint16, 32768)
 	size := uint32(len(buf))
 	if err := windows.QueryFullProcessImageName(process, 0, &buf[0], &size); err != nil {
-		return nil, fmt.Errorf("query direct desktop control process image: %w", err)
+		return nil, fmt.Errorf("query desktop control server process image: %w", err)
 	}
 	server, err := canonicalWindowsFilePath(syscall.UTF16ToString(buf[:size]))
 	if err != nil {
-		return nil, fmt.Errorf("resolve direct desktop control process image: %w", err)
+		return nil, fmt.Errorf("resolve desktop control server process image: %w", err)
 	}
 	if !strings.EqualFold(server, backend) {
-		return nil, errors.New("direct desktop control process is not the expected backend executable")
+		return nil, errors.New("desktop control server process is not the expected backend executable")
+	}
+	var token windows.Token
+	if err := windows.OpenProcessToken(process, windows.TOKEN_QUERY, &token); err != nil {
+		return nil, fmt.Errorf("query desktop control server token: %w", err)
+	}
+	defer func() { _ = token.Close() }()
+	user, err := token.GetTokenUser()
+	if err != nil {
+		return nil, fmt.Errorf("query desktop control server user: %w", err)
+	}
+	if user == nil || user.User.Sid == nil {
+		return nil, errors.New("desktop control server user SID is unavailable")
 	}
 	keep = true
-	return func() { _ = windows.CloseHandle(process) }, nil
+	handle := process
+	return &desktopControlServerProcess{
+		sid: user.User.Sid.String(),
+		checkAlive: func() error {
+			return desktopControlProcessActive(handle)
+		},
+		release: func() { _ = windows.CloseHandle(handle) },
+	}, nil
 }
 
 func verifyDesktopControlPipeServer(conn net.Conn) error {
@@ -193,9 +185,8 @@ func verifyDesktopControlPipeServer(conn net.Conn) error {
 		pipePID: func() (uint32, error) {
 			return desktopControlPipePID(handle)
 		},
-		servicePID: desktopControlServicePID,
-		openDirectProcess: func(pid uint32) (func(), error) {
-			return openDesktopControlDirectProcess(pid, expectedBackend)
+		openServerProcess: func(pid uint32) (*desktopControlServerProcess, error) {
+			return openDesktopControlServerProcess(pid, expectedBackend)
 		},
 	}
 	return authenticateDesktopControlServer(probe)
