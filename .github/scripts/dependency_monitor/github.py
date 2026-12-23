@@ -219,21 +219,23 @@ def read_history(api, repo, run_id, run_attempt):
 
     seen = set()
     found_report = False
+    tied_time = None
     while candidates:
-        # For a completed attempt, updated_at reflects its final update. A tie
-        # cannot establish which report contains the latest observations.
+        # Keep every report at a tied completion time and look for an older
+        # baseline. The tie leaves ordering uncertain even if all are readable.
         candidates.sort(key=lambda entry: entry[0])
         if len(candidates) > 1 and candidates[-1][0] == candidates[-2][0]:
             gap = gap or "ambiguous Actions completion order"
-            break
-        _, execution = candidates.pop()
+            tied_time = candidates[-1][0]
+        completed_at, execution = candidates.pop()
         try:
             recovered, complete = load_seen(api, repo, execution)
             seen.update(recovered)
             found_report = True
-            if complete:
+            if complete and completed_at != tied_time:
                 break
-            gap = gap or "previous Actions report has incomplete dedup history"
+            if not complete:
+                gap = gap or "previous Actions report has incomplete dedup history"
         except HISTORY_ERRORS as error:
             gap = gap or reason(error)
         # A missing or partial rerun artifact may still have an older attempt

@@ -358,6 +358,24 @@ class MonitorBehavior(unittest.TestCase):
                 if expected == "inconclusive":
                     self.assertEqual(result["reason"], "unsupported go.mod syntax")
 
+    def test_go_mod_rejects_backticks_outside_comments_and_double_quotes(self):
+        for line in (
+            'toolchain `go1.26.0`',
+            'toolchain go1.26.0`',
+            'replace example.com/module => ./local`path',
+        ):
+            with self.subTest(line=line):
+                fixture = Fixture()
+                fixture.modules += f"\n{line}\n"
+                data = fixture.report()
+                self.assertEqual(data["input_problem"], "unsupported go.mod syntax")
+                self.assertEqual(data["dependencies"], [])
+        fixture = Fixture()
+        fixture.modules += '\n// toolchain `go1.26.0`\nreplace example.com/module => "./local`path"\n'
+        data = fixture.report()
+        self.assertIsNone(data["input_problem"])
+        self.assertEqual(outline_x(data)["status"], "update")
+
     def test_repeated_finding_alias_release_and_history_gap(self):
         fixture = Fixture()
         first = fixture.report()
@@ -480,7 +498,7 @@ class MonitorBehavior(unittest.TestCase):
         rerun = fixture.report(100, 2)
         self.assertEqual(outline_x(rerun)["notification"], "new")
         for expired, same_time, expected_notice in (
-            (False, False, "repeat"), (True, False, "history_unknown"), (False, True, "history_unknown"),
+            (False, False, "repeat"), (True, False, "history_unknown"), (False, True, "repeat"),
         ):
             with self.subTest(rerun_artifact_expired=expired, ambiguous_order=same_time):
                 timestamp = record_b["updated_at"] if same_time else "2026-12-23T12:00:00Z"
@@ -493,6 +511,33 @@ class MonitorBehavior(unittest.TestCase):
                 current = fixture.report(102)
                 self.assertEqual(outline_x(current)["candidate"]["sha"], NEWER)
                 self.assertEqual(outline_x(current)["notification"], expected_notice)
+                self.assertEqual(current["history"]["status"], "partial" if expired or same_time else "available")
+
+    def test_tied_attempts_merge_both_reports_and_older_keys_with_partial_history(self):
+        fixture = Fixture()
+        reports = []
+        for run_id, module, sha, timestamp in (
+            (100, OUTLINE, ROOT_UPSTREAM, "2026-12-21T12:00:00Z"),
+            (101, f"{OUTLINE}/x", X_NEXT, "2026-12-22T12:00:00Z"),
+            (102, f"{OUTLINE}/x", X_UPSTREAM, "2026-12-22T12:00:00Z"),
+        ):
+            previous = fixture.report(run_id)
+            previous["seen"] = [f"{module}|{sha}"]
+            reports.append(fixture.history(previous, updated_at=timestamp))
+
+        fixture.tag(FORK, "v0.1.0-dbby.2", NEWER)
+        fixture.compare(FORK, ROOT_PIN, NEWER, "ahead")
+        fixture.mod(FORK, NEWER, OUTLINE)
+        for listing in (reports, reports[::-1]):
+            fixture.put(fixture.history_path, {"workflow_runs": listing})
+            current = fixture.report(103)
+            with self.subTest(listing=[item["id"] for item in listing]):
+                for module, channel in ((OUTLINE, "upstream"), (f"{OUTLINE}/x", "fork"),
+                                        (f"{OUTLINE}/x", "upstream")):
+                    self.assertEqual(row(current, module, channel)["notification"], "repeat")
+                self.assertEqual(row(current, OUTLINE, "fork")["notification"], "history_unknown")
+                self.assertEqual(current["history"]["status"], "partial")
+                self.assertIn("ambiguous Actions completion order", current["history"]["reason"])
 
     def test_adjacent_rerun_can_read_its_own_previous_attempt(self):
         fixture = Fixture()
