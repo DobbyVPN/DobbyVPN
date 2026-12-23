@@ -595,6 +595,65 @@ class MonitorBehavior(unittest.TestCase):
         self.assertEqual(outline_x(current)["notification"], "repeat")
         self.assertEqual(current["history"]["status"], "partial")
 
+    def test_unavailable_attempt_metadata_recovers_older_seen_for_current_and_other_reruns(self):
+        for context in ("current", "queued", "in_progress", "completed"):
+            with self.subTest(context=context):
+                fixture = Fixture()
+                first = fixture.report(100)
+                older = fixture.history(first)
+                fixture.put(f"/repos/{PRODUCT_REPO}/actions/runs/100/attempts/2", {}, status=503)
+                fixture.tag(OUTLINE_REPO, "v0.1.2", JULY)
+                fixture.compare(OUTLINE_REPO, ROOT_PIN, JULY, "diverged", pin_repo=FORK)
+                fixture.mod(OUTLINE_REPO, JULY, OUTLINE)
+                if context == "current":
+                    fixture.put(fixture.history_path, {"workflow_runs": []})
+                    current = fixture.report(100, 3)
+                else:
+                    if context == "completed":
+                        fixture.history(dict(first, run_attempt=3), expired=True,
+                                        updated_at="2026-12-24T12:00:00Z")
+                    else:
+                        fixture.put(fixture.history_path, {
+                            "workflow_runs": [dict(older, status=context, run_attempt=3)],
+                        })
+                    current = fixture.report(101)
+                self.assertEqual(outline_x(current)["notification"], "repeat")
+                self.assertEqual(row(current, OUTLINE, "upstream")["notification"], "history_unknown")
+                self.assertEqual(current["history"]["status"], "partial")
+                self.assertIn(f"/repos/{PRODUCT_REPO}/actions/runs/100/attempts/1", fixture.calls)
+
+    def test_unavailable_attempt_metadata_lookup_is_bounded(self):
+        prefix = f"/repos/{PRODUCT_REPO}/actions/runs/100/attempts/"
+        for intermediate_metadata in (False, True):
+            with self.subTest(intermediate_metadata=intermediate_metadata):
+                fixture = Fixture()
+                first = fixture.report(100)
+                fixture.history(first)
+                for attempt in range(2, 7):
+                    fixture.put(f"{prefix}{attempt}", {}, status=503)
+                if intermediate_metadata:
+                    fixture.history(dict(first, run_attempt=5), expired=True)
+                current = fixture.report(100, 7)
+                attempts = [path for path in fixture.calls if path.startswith(prefix)]
+                self.assertEqual(attempts, [f"{prefix}{attempt}" for attempt in range(6, 1, -1)])
+                self.assertEqual(current["history"]["status"], "unavailable")
+                self.assertEqual(outline_x(current)["notification"], "history_unknown")
+
+    def test_malformed_artifact_redirect_recovers_older_history_without_exposing_location(self):
+        fixture = Fixture()
+        older = fixture.history(fixture.report(100), updated_at="2026-12-21T12:00:00Z")
+        newest = fixture.history(fixture.report(101), updated_at="2026-12-22T12:00:00Z")
+        fixture.put(fixture.history_path, {"workflow_runs": [newest, older]})
+        location = "https://["
+        fixture.put(f"/repos/{PRODUCT_REPO}/actions/artifacts/10101/zip", {}, status=302,
+                    headers={"Location": location})
+
+        current = fixture.report(102)
+        self.assertEqual(outline_x(current)["notification"], "repeat")
+        self.assertEqual(current["history"], {"status": "partial", "reason": "invalid Actions artifact redirect"})
+        self.assertNotIn(location, json.dumps(current))
+        self.assertNotIn(location, markdown(current))
+
     def test_incomplete_pagination_rate_limit_timeout_and_invalid_compare_are_inconclusive(self):
         for failure in ("pagination", "rate_limit", "timeout", "bad_compare", "missing_tag"):
             with self.subTest(failure=failure):

@@ -21,6 +21,7 @@ WORKFLOW = "dependency_monitor.yml"
 ARTIFACT = "dependency-monitor-report"
 SCHEMA = 1
 MAX_BYTES = 16 * 1024 * 1024
+MAX_ATTEMPT_LOOKBACK = 5
 
 
 class Inconclusive(ValueError):
@@ -108,7 +109,10 @@ class GitHub:
     def history_zip(self, repo, artifact_id):
         headers, _ = self.request(f"{API}/repos/{repo}/actions/artifacts/{artifact_id}/zip", expected=302)
         url = headers.get("Location", "")
-        location = urlsplit(url)
+        try:
+            location = urlsplit(url)
+        except ValueError:
+            raise Inconclusive("invalid Actions artifact redirect") from None
         if location.scheme != "https" or not location.hostname or location.username or location.password:
             raise Inconclusive("invalid Actions artifact redirect")
         status, _, data = self.transport(url, {})
@@ -144,9 +148,9 @@ def execution_identity(run):
     return run_id, attempt
 
 
-def previous_attempt(api, repo, run_id, attempt):
-    prior = api.json(f"/repos/{repo}/actions/runs/{run_id}/attempts/{attempt - 1}")
-    if (execution_identity(prior) != (run_id, attempt - 1)
+def completed_attempt(api, repo, run_id, attempt):
+    prior = api.json(f"/repos/{repo}/actions/runs/{run_id}/attempts/{attempt}")
+    if (execution_identity(prior) != (run_id, attempt)
             or prior["status"] != "completed" or prior["head_branch"] != "main"
             or prior["event"] not in ("schedule", "workflow_dispatch")):
         raise Inconclusive("invalid previous attempt identity")
@@ -197,6 +201,22 @@ def read_history(api, repo, run_id, run_attempt):
 
     candidates = []
     gap = None
+    attempt_floors = {}
+
+    def queue_previous_attempt(other_id, attempt):
+        nonlocal gap
+        # Keep the same floor when a recovered attempt later needs its own
+        # predecessor. Each run gets one bounded window across the scan.
+        floor = attempt_floors.setdefault(other_id, max(1, attempt - MAX_ATTEMPT_LOOKBACK))
+        for number in range(attempt - 1, floor - 1, -1):
+            try:
+                candidates.append(completed_attempt(api, repo, other_id, number))
+                return
+            except HISTORY_ERRORS as error:
+                gap = gap or reason(error)
+        if floor > 1:
+            gap = gap or "Actions attempt history lookback limit reached"
+
     for run in runs:
         try:
             if (run["id"] == run_id or run["head_branch"] != "main"
@@ -206,14 +226,11 @@ def read_history(api, repo, run_id, run_attempt):
             if run["status"] == "completed":
                 candidates.append((completion_time(run), run))
             elif attempt > 1:
-                candidates.append(previous_attempt(api, repo, other_id, attempt))
+                queue_previous_attempt(other_id, attempt)
         except HISTORY_ERRORS as error:
             gap = gap or reason(error)
     if run_attempt > 1:
-        try:
-            candidates.append(previous_attempt(api, repo, run_id, run_attempt))
-        except HISTORY_ERRORS as error:
-            gap = gap or reason(error)
+        queue_previous_attempt(run_id, run_attempt)
     if not candidates and gap is None:
         return "first_run", set(), None
 
@@ -242,10 +259,7 @@ def read_history(api, repo, run_id, run_attempt):
         # with observations. Merge it into the same completion order.
         previous_id, attempt = execution_identity(execution)
         if attempt > 1:
-            try:
-                candidates.append(previous_attempt(api, repo, previous_id, attempt))
-            except HISTORY_ERRORS as error:
-                gap = gap or reason(error)
+            queue_previous_attempt(previous_id, attempt)
 
     if not found_report:
         return "unavailable", set(), gap
