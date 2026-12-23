@@ -89,9 +89,12 @@ public sealed partial class MainWindow
     private bool CanPresentUploadFeedback =>
         _uploadFeedbackOwner is not { } owner || _autoFailure.OwnsUploadFeedback(owner, _snapshot);
 
+    private bool CanPresentUploadResult => CanPresentUploadFeedback ||
+        _uploadFeedbackOwner is { } owner && _snapshot is not null && _autoFailure.RetainsConnectedFeedback(owner, _snapshot);
+
     private void RenderUploadFeedback()
     {
-        UploadStatusPanel.Visibility = CanPresentUploadFeedback && UploadStatusText.Text.Length > 0
+        UploadStatusPanel.Visibility = CanPresentUploadResult && UploadStatusText.Text.Length > 0
             ? Visibility.Visible : Visibility.Collapsed;
         UploadErrorPanel.Visibility = CanPresentUploadFeedback && UploadErrorText.Text.Length > 0
             ? Visibility.Visible : Visibility.Collapsed;
@@ -121,10 +124,12 @@ public sealed partial class MainWindow
 
     private void CompleteUploadFeedback(AutoConnectFailureNotice.UploadOwner? owner, string? reference, string? error)
     {
-        if (owner is { } card && !_autoFailure.RetainsLogFeedback(card, _snapshot)) return;
+        var retainsCardFeedback = owner is not { } card || _autoFailure.RetainsLogFeedback(card, _snapshot);
+        if (!retainsCardFeedback && (reference is null || owner is not { } connected ||
+            !_autoFailure.RetainsConnectedFeedback(connected, _snapshot))) return;
         _uploadFeedbackOwner = owner;
         if (reference is not null) ShowUploadResult(reference);
-        if (error is not null) ShowUploadError(error);
+        if (error is not null && retainsCardFeedback) ShowUploadError(error);
     }
 
     private bool UploadFeedbackBelongsToOpenCard() =>
@@ -134,9 +139,10 @@ public sealed partial class MainWindow
     private void DiscardStaleAutoUploadFeedback()
     {
         if (_uploadFeedbackOwner is not { } owner || _autoFailure.RetainsLogFeedback(owner, _snapshot)) return;
+        if (UploadErrorText.Text.Length > 0) CloseUploadError();
+        if (UploadStatusText.Text.Length > 0 && _autoFailure.RetainsConnectedFeedback(owner, _snapshot)) return;
         _uploadFeedbackOwner = null;
         CloseUploadResult();
-        CloseUploadError();
     }
 
     private void ShowUploadResult(string reference)
@@ -174,16 +180,15 @@ public sealed partial class MainWindow
             _shareAnnouncementPending = false;
             AnnounceUpload(AutoFailureFeedback, _autoFailureShareError);
         }
-        if (!CanPresentUploadFeedback) return;
         var forCard = UploadFeedbackBelongsToOpenCard();
         // Footer feedback waits until the modal surface closes.
         if (AutoFailureShown && !forCard) return;
-        if (_resultAnnouncementPending)
+        if (_resultAnnouncementPending && CanPresentUploadResult)
         {
             _resultAnnouncementPending = false;
             AnnounceUpload(forCard ? AutoFailureFeedback : UploadStatusText, AutomationProperties.GetName(UploadStatusText));
         }
-        if (_errorAnnouncementPending)
+        if (_errorAnnouncementPending && CanPresentUploadFeedback)
         {
             _errorAnnouncementPending = false;
             AnnounceUpload(forCard ? AutoFailureFeedback : UploadErrorText, UploadErrorText.Text);

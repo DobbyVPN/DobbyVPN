@@ -52,6 +52,7 @@ public sealed partial class MainWindow : Window
     private bool _importWaitsForLoad;
     private string _logsError = "";
     private string _exportError = "";
+    private AutoConnectFailureNotice.UploadOwner? _exportErrorOwner;
     private string _clearLogsError = "";
     private readonly HashSet<string> _dismissedErrors = [];
     private string _lastObservedErrorDetail = "";
@@ -956,7 +957,7 @@ public sealed partial class MainWindow : Window
     {
         get
         {
-            return new[] { _importError, _loadErrorInline ? "" : _loadError, _errors.Operation, _errors.Snapshot, _logsError, _clearLogsError, _exportError }
+            return new[] { _importError, _loadErrorInline ? "" : _loadError, _errors.Operation, _errors.Snapshot, _logsError, _clearLogsError, ShownExportError }
                 .Where(text => text.Length > 0).Distinct().ToList();
         }
     }
@@ -966,14 +967,27 @@ public sealed partial class MainWindow : Window
     private bool ErrorShown => ErrorOverlay.Visibility == Visibility.Visible;
     private bool AutoFailureShown => AutoFailureContent.Visibility == Visibility.Visible && ErrorShown;
 
+    private bool RetainsShareError(AutoConnectFailureNotice.UploadOwner owner) =>
+        _autoFailure.RetainsLogFeedback(owner, _snapshot) || _autoFailure.RetainsConnectedFeedback(owner, _snapshot);
+
+    private string ShownExportError => _exportErrorOwner is not { } owner || _snapshot is not null && RetainsShareError(owner)
+        ? _exportError : "";
+
+    private void SetExportError(string message, AutoConnectFailureNotice.UploadOwner? owner = null)
+    {
+        _exportError = message;
+        _exportErrorOwner = owner;
+    }
+
     private void ReconcileShareError()
     {
+        if (_exportErrorOwner is { } export && !RetainsShareError(export)) SetExportError("");
         if (_shareErrorOwner is not { } owner) return;
-        if (!_autoFailure.RetainsLogFeedback(owner, _snapshot))
+        if (!RetainsShareError(owner))
             ClearAutoFailureShareError();
-        else if (_autoFailure.OpenUploadOwner is null && _autoFailure.OwnsUploadFeedback(owner, _snapshot))
+        else if (_snapshot is not null && _autoFailure.OpenUploadOwner is null)
         {
-            _exportError = _autoFailureShareError;
+            SetExportError(_autoFailureShareError, owner);
             ClearAutoFailureShareError();
         }
     }
@@ -1080,7 +1094,7 @@ public sealed partial class MainWindow : Window
             if (_errors.Operation == _importError) _errors.Operation = "";
             _importError = "";
         }
-        else if (detail == _exportError) _exportError = "";
+        else if (detail == ShownExportError) SetExportError("");
         else if (detail == _clearLogsError) _clearLogsError = "";
         else _dismissedErrors.Add(detail);
         Render();
@@ -1200,7 +1214,8 @@ public sealed partial class MainWindow : Window
         catch (Exception error) when (!_lifetime.IsClosing)
         {
             RecordError(error.ToString());
-            _errors.FailConnectionAction(error.Message);
+            _errors.FailStartAction(error, new(current, actionMode, index ?? 0, current.Digest),
+                false, _feedbackSessionId, _snapshot);
         }
         finally
         {
@@ -1216,7 +1231,7 @@ public sealed partial class MainWindow : Window
 
     private async Task RetryActiveAsync(CancellationToken cancellationToken)
     {
-        if (_lifetime.IsClosing || _busy || !CanRetryActive(_snapshot)) return;
+        if (_lifetime.IsClosing || _busy || _snapshot is not { } origin || !CanRetryActive(origin)) return;
         _busy = true;
         _errors.ClearConnectionAction();
         _errors.Operation = "";
@@ -1242,9 +1257,9 @@ public sealed partial class MainWindow : Window
         catch (Exception error) when (!_lifetime.IsClosing)
         {
             RecordError(error.ToString());
-            _errors.FailConnectionAction(error.Message,
-                error is BackendCommandException { Code: "CONFLICT" } ? requested : null);
-            _errors.ObserveConnection(_snapshot);
+            var target = requested ?? origin;
+            _errors.FailStartAction(error, new(target, target.ActiveMode, target.ActiveIndex, target.ActiveDigest),
+                requested is not null, _feedbackSessionId, _snapshot);
         }
         finally
         {
@@ -2026,13 +2041,13 @@ public sealed partial class MainWindow : Window
             const string message = "Logs could not be saved. Try another location.";
             if (owner is { } card)
             {
-                if (!_autoFailure.RetainsLogFeedback(card, _snapshot)) return;
+                if (!RetainsShareError(card)) return;
                 _shareErrorOwner = card;
                 _autoFailureShareError = message;
                 _shareAnnouncementPending = true;
             }
             else
-                _exportError = message;
+                SetExportError(message);
             RenderError();
         }
         finally

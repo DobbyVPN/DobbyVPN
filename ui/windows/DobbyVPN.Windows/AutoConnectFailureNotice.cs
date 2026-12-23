@@ -10,10 +10,12 @@ internal sealed class AutoConnectFailureNotice
     private string? _uploadDigest;
     private bool _presented;
     private bool _open;
+    private UploadOwner? _connectedFeedbackOwner;
 
     internal void Track(string sessionId, ulong activationId)
     {
         Reset();
+        _connectedFeedbackOwner = null;
         _sessionId = sessionId;
         _activationId = activationId;
     }
@@ -47,6 +49,15 @@ internal sealed class AutoConnectFailureNotice
     internal bool RetainsLogFeedback(UploadOwner owner, Snapshot? snapshot) =>
         snapshot is null ? TracksLogFeedback(owner) : OwnsUploadFeedback(owner, snapshot);
 
+    // Success ends the card but can leave its receipt or export error in the main window.
+    internal bool RetainsConnectedFeedback(UploadOwner owner, Snapshot? snapshot) =>
+        snapshot is null ? _connectedFeedbackOwner == owner :
+        MatchesOwner(owner, snapshot) && (_connectedFeedbackOwner == owner ||
+            TracksLogFeedback(owner) && snapshot.State == "CONNECTED");
+
+    private static bool MatchesOwner(UploadOwner owner, Snapshot snapshot) =>
+        snapshot.SessionId == owner.SessionId && snapshot.ActivationId == owner.ActivationId;
+
     private bool TracksLogFeedback(UploadOwner owner) =>
         _presented && _sessionId == owner.SessionId && _activationId == owner.ActivationId;
 
@@ -56,6 +67,8 @@ internal sealed class AutoConnectFailureNotice
 
     internal bool Update(Snapshot? snapshot, bool canPresent)
     {
+        if (snapshot is not null && _connectedFeedbackOwner is { } connected && !MatchesOwner(connected, snapshot))
+            _connectedFeedbackOwner = null;
         if (_sessionId is null) return false;
         if (snapshot is null) return canPresent && _open;
         if (snapshot.SessionId != _sessionId || (snapshot.ActivationId is { } current && current > _activationId))
@@ -72,6 +85,8 @@ internal sealed class AutoConnectFailureNotice
         }
         if (EndsNotice(snapshot))
         {
+            if (snapshot.State == "CONNECTED" && _presented)
+                _connectedFeedbackOwner = new UploadOwner(_sessionId, _activationId);
             Reset();
             return false;
         }
