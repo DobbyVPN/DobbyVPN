@@ -15,7 +15,9 @@ internal sealed class WindowErrorState
 {
     private SnapshotFailure? _snapshotFailure;
     private RetryConflict? _retryConflict;
-    private StartTarget? _unansweredStart;
+    private StartTarget? _submittedStart;
+    private Snapshot? _startOutcome;
+    private bool _startReplyLost;
 
     private sealed record RetryConflict(string SessionId, ulong ActivationId, long Generation);
     internal readonly record struct StartTarget(Snapshot Origin, string Mode, int Index, string Digest);
@@ -26,44 +28,89 @@ internal sealed class WindowErrorState
     internal void FailConnectionAction(string message, Snapshot? retryOrigin = null)
     {
         ConnectionAction = message;
-        _unansweredStart = null;
+        FinishStart();
         _retryConflict = retryOrigin is { ActivationId: ulong activation } && activation > 0
             ? new RetryConflict(retryOrigin.SessionId, activation, retryOrigin.Generation)
             : null;
     }
 
-    internal void FailStartAction(Exception error, StartTarget target, bool retry, string? observedSession, Snapshot? snapshot)
+    internal void BeginStart(StartTarget target)
     {
-        if (observedSession is not null && observedSession != target.Origin.SessionId) return;
-        FailConnectionAction(error.Message,
-            retry && error is BackendCommandException { Code: "CONFLICT" } ? target.Origin : null);
-        if (error is StartResponseLostException) _unansweredStart = target;
-        ObserveConnection(snapshot);
+        FinishStart();
+        _submittedStart = target;
+    }
+
+    internal void FinishStart()
+    {
+        _submittedStart = null;
+        _startOutcome = null;
+        _startReplyLost = false;
+    }
+
+    internal Snapshot? FailStartAction(Exception error, StartTarget target, bool retry, string? observedSession, Snapshot? snapshot)
+    {
+        if (observedSession is not null && observedSession != target.Origin.SessionId) return null;
+        if (error is OperationCanceledException)
+        {
+            FinishStart();
+            return null;
+        }
+        if (error is StartResponseLostException)
+        {
+            if (_submittedStart != target) return null;
+            ConnectionAction = error.Message;
+            _startReplyLost = true;
+        }
+        else
+            FailConnectionAction(error.Message,
+                retry && error is BackendCommandException { Code: "CONFLICT" } ? target.Origin : null);
+        return ObserveConnection(snapshot);
     }
 
     internal void ClearConnectionAction()
     {
         ConnectionAction = "";
         _retryConflict = null;
-        _unansweredStart = null;
+        FinishStart();
     }
 
-    internal void ObserveConnection(Snapshot? snapshot)
+    internal Snapshot? ObserveConnection(Snapshot? snapshot)
     {
-        if (snapshot is not { State: "CONNECTED", Recovering: false, PendingTarget: null }) return;
+        if (snapshot is null) return null;
+        var connected = snapshot is { State: "CONNECTED", Recovering: false, PendingTarget: null };
         // A background retry can beat the manual Retry's sequence fence.
         // Clear only that conflict after the same activation actually connects.
-        if (_retryConflict is { } retry &&
+        if (connected && _retryConflict is { } retry &&
             snapshot.SessionId == retry.SessionId && snapshot.ActivationId == retry.ActivationId &&
             snapshot.Generation > retry.Generation)
             ClearConnectionAction();
-        // A written Start can succeed even when its reply is lost. Polling
-        // must confirm the new activation and the requested target.
-        else if (_unansweredStart is { } start &&
-            snapshot.SessionId == start.Origin.SessionId && snapshot.ActivationId > (start.Origin.ActivationId ?? 0) &&
-            snapshot.ActiveMode == start.Mode && snapshot.ActiveDigest == start.Digest &&
-            (start.Mode != "PROFILE_INDEX" || snapshot.ActiveIndex == start.Index))
-            ClearConnectionAction();
+        if (_submittedStart is not { } start) return null;
+        var previous = start.Origin.ActivationId ?? 0;
+        if (snapshot.SessionId != start.Origin.SessionId ||
+            snapshot.ActivationId is { } newer && newer > previous && newer - previous != 1)
+        {
+            FinishStart();
+            return null;
+        }
+        // An accepted Start advances the activation once. A pending switch
+        // still reports the old active target until the new one takes over.
+        if (snapshot.ActivationId is not { } activation || activation <= previous ||
+            snapshot.Sequence <= start.Origin.Sequence || snapshot.PendingTarget is not null ||
+            snapshot.Recovering || snapshot.ServiceRestorePending) return null;
+        if (snapshot.ActiveMode != start.Mode || snapshot.ActiveDigest != start.Digest ||
+            start.Mode == "PROFILE_INDEX" && snapshot.ActiveIndex != start.Index || snapshot.FailureAcknowledged ||
+            snapshot.State is "STOPPING" or "IDLE" or "CONFIGURED")
+        {
+            FinishStart();
+            return null;
+        }
+
+        if (connected) _startOutcome = snapshot;
+        else if (start.Mode == "AUTO_SELECT" && snapshot.State == "FAILED" && snapshot.LastFailure?.Code == "PROBE_FAILED")
+            _startOutcome ??= snapshot;
+        if (!_startReplyLost || _startOutcome is not { } outcome) return null;
+        ClearConnectionAction();
+        return outcome.State == "FAILED" ? outcome : null;
     }
 
     internal string Snapshot => _snapshotFailure switch

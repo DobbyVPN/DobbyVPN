@@ -424,7 +424,7 @@ public sealed partial class MainWindow : Window
                 result.RetainDisplayedInventory(previous);
             }
             _snapshot = result;
-            _errors.ObserveConnection(result);
+            TrackRecoveredAuto(_errors.ObserveConnection(result));
             _feedbackSessionId = result.SessionId;
             if (rearmRejected && _subscriptionLoad.RearmSettledRejection() && rearmInline)
             {
@@ -1197,6 +1197,7 @@ public sealed partial class MainWindow : Window
         _errors.ClearConnectionAction();
         _errors.Operation = "";
         Render();
+        var start = new WindowErrorState.StartTarget(current, actionMode, index ?? 0, current.Digest);
         try
         {
             // Observations such as public IP advance sequence independently of
@@ -1204,18 +1205,20 @@ public sealed partial class MainWindow : Window
             var latest = await ReadSnapshotAsync(cancellationToken);
             if (_lifetime.IsClosing || sourceRevision != _subscriptionLoad.Revision || !_subscriptionLoad.CanUseAcceptedInventory) return;
             current.RequireUnchangedConnection(latest);
+            start = start with { Origin = latest };
+            _errors.BeginStart(start);
             var accepted = await _control.CallAsync<JsonElement>("Start", new {
                 session_id = current.SessionId, expected_sequence = latest.Sequence,
                 mode = index is null ? "AUTO_SELECT" : "PROFILE_INDEX", index = index ?? 0,
                 digest = current.Digest, replace_current = true
             }, cancellationToken);
+            _errors.FinishStart();
             TrackAcceptedAuto(current, actionMode, accepted);
         }
         catch (Exception error) when (!_lifetime.IsClosing)
         {
             RecordError(error.ToString());
-            _errors.FailStartAction(error, new(current, actionMode, index ?? 0, current.Digest),
-                false, _feedbackSessionId, _snapshot);
+            TrackRecoveredAuto(_errors.FailStartAction(error, start, false, _feedbackSessionId, _snapshot));
         }
         finally
         {
@@ -1246,6 +1249,7 @@ public sealed partial class MainWindow : Window
             if (_lifetime.IsClosing || !CanRetryActive(current) || !origin.MatchesRetryTarget(current) ||
                 !origin.MatchesRetryTarget(_snapshot)) return;
             requested = current;
+            _errors.BeginStart(new(current, current.ActiveMode, current.ActiveIndex, current.ActiveDigest));
             var accepted = await _control.CallAsync<JsonElement>("Start", new
             {
                 session_id = current.SessionId,
@@ -1254,14 +1258,15 @@ public sealed partial class MainWindow : Window
                 index = current.ActiveIndex,
                 digest = current.ActiveDigest,
             }, cancellationToken);
+            _errors.FinishStart();
             TrackAcceptedAuto(current, current.ActiveMode, accepted);
         }
         catch (Exception error) when (!_lifetime.IsClosing)
         {
             RecordError(error.ToString());
             var target = requested ?? origin;
-            _errors.FailStartAction(error, new(target, target.ActiveMode, target.ActiveIndex, target.ActiveDigest),
-                requested is not null, _feedbackSessionId, _snapshot);
+            TrackRecoveredAuto(_errors.FailStartAction(error, new(target, target.ActiveMode, target.ActiveIndex, target.ActiveDigest),
+                requested is not null, _feedbackSessionId, _snapshot));
         }
         finally
         {
@@ -1281,6 +1286,13 @@ public sealed partial class MainWindow : Window
             accepted.TryGetProperty("activation_id", out var field) && field.ValueKind == JsonValueKind.Number &&
             field.TryGetUInt64(out var activation) && activation > (origin.ActivationId ?? 0))
             _autoFailure.Track(origin.SessionId, activation);
+    }
+
+    private void TrackRecoveredAuto(Snapshot? exhausted)
+    {
+        if (exhausted?.ActivationId is not { } activation) return;
+        _autoFailure.Track(exhausted.SessionId, activation);
+        _autoFailure.Update(exhausted, false);
     }
 
     private static bool ValidSubscription(string source) => Uri.TryCreate(source, UriKind.Absolute, out var uri) && uri.Scheme == "https" && uri.Host.Length > 0;
