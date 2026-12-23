@@ -129,7 +129,7 @@ class Monitor:
         if channel != "xray-stable" and revision(tags[name]["commit"]["sha"]) != commit:
             raise Inconclusive("tag changed during inventory collection")
         release = releases.get(name)
-        publication = "tag-only"
+        publication = "no-visible-release"
         if release is not None:
             publication = "prerelease" if release["prerelease"] else "release"
         detail = {
@@ -141,7 +141,9 @@ class Monitor:
             "url": link(repo, "releases/tag" if release is not None else "tree", name),
             "commit_url": link(repo, "commit", commit),
         }
-        if publication == "prerelease":
+        if release is None:
+            detail["hidden_draft_possible"] = True
+        elif publication == "prerelease":
             detail["review_required"] = True
         return detail
 
@@ -359,6 +361,8 @@ def markdown(data):
             c = row["candidate"]
             lines.append(f"- Candidate: [{code(c['tag'])}]({c['url']}) ({c['publication']}), "
                          f"commit [{c['sha']}]({c['commit_url']})")
+            if c.get("hidden_draft_possible"):
+                lines.append("- The GitHub API shows no release for this tag. A draft may be hidden.")
             if c.get("review_required"):
                 lines.append("- Human review required: GitHub marks this Outline fork release as a prerelease.")
         if "ancestry" in row:

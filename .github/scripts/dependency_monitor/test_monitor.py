@@ -218,7 +218,8 @@ class MonitorBehavior(unittest.TestCase):
 
     def test_outline_x_annotated_tag_without_release_is_update_with_links(self):
         result = outline_x(Fixture().report())
-        self.assertEqual(result["candidate"]["publication"], "tag-only")
+        self.assertEqual(result["candidate"]["publication"], "no-visible-release")
+        self.assertTrue(result["candidate"]["hidden_draft_possible"])
         self.assertEqual(result["candidate"]["tag_object_sha"], ANNOTATED)
         self.assertEqual(result["candidate"]["sha"], X_NEXT)
         self.assertEqual(result["status"], "update")
@@ -229,8 +230,8 @@ class MonitorBehavior(unittest.TestCase):
     def test_outline_dbby_prerelease_keeps_the_update_and_marks_it_for_review(self):
         fixture = Fixture()
         fixture.mod(FORK, X_PIN, f"{OUTLINE}/x", path="x/go.mod")
-        tag_only = fixture.report()
-        fixture.history(tag_only)
+        no_visible_release = fixture.report()
+        fixture.history(no_visible_release)
         fixture.release(FORK, X_TAG, prerelease=True)
 
         data = fixture.report(101)
@@ -238,10 +239,11 @@ class MonitorBehavior(unittest.TestCase):
         self.assertEqual((result["candidate"]["tag"], result["status"]), (X_TAG, "update"))
         self.assertEqual(result["candidate"]["publication"], "prerelease")
         self.assertTrue(result["candidate"]["review_required"])
+        self.assertNotIn("hidden_draft_possible", result["candidate"])
         self.assertEqual(result["candidate"]["url"], f"https://github.com/{FORK}/releases/tag/{X_TAG}")
         self.assertEqual(result["ancestry"]["merge_base_sha"], X_PIN)
         self.assertEqual(result["notification"], "repeat")
-        self.assertEqual(result["finding_key"], outline_x(tag_only)["finding_key"])
+        self.assertEqual(result["finding_key"], outline_x(no_visible_release)["finding_key"])
         summary = markdown(data)
         self.assertIn(f"{X_TAG}</code>]({result['candidate']['url']}) (prerelease)", summary)
         self.assertIn("Human review required: GitHub marks this Outline fork release as a prerelease.", summary)
@@ -266,11 +268,37 @@ class MonitorBehavior(unittest.TestCase):
         self.assertEqual(xray(data)["candidate"]["publication"], "release")
         self.assertEqual(row(data, f"{OUTLINE}/x", "upstream")["candidate"]["tag"], "x/v0.4.0")
         self.assertEqual(outline_x(data)["candidate"]["tag"], X_TAG)
-        self.assertEqual(outline_x(data)["candidate"]["publication"], "tag-only")
+        self.assertEqual(outline_x(data)["candidate"]["publication"], "no-visible-release")
         self.assertFalse(outline_x(data)["candidate"].get("review_required", False))
         # Prefix/full-tag matching also keeps the unprefixed dbby tag out of x.
         root = row(data, OUTLINE, "fork")
         self.assertEqual(root["candidate"]["tag"], "v0.9.0-dbby.1")
+
+    def test_hidden_drafts_keep_public_outline_tags_with_uncertain_release_visibility(self):
+        fixture = Fixture()
+        module = f"{OUTLINE}/x"
+        fixture.mod(FORK, X_PIN, module, path="x/go.mod")
+        fixture.release(FORK, X_TAG, draft=True)
+        fixture.release(OUTLINE_REPO, "x/v0.4.0", draft=True)
+        visible = fixture.report()
+        self.assertEqual(outline_x(visible)["status"], "current")
+        self.assertNotIn("candidate", row(visible, module, "upstream"))
+
+        # A read-only release listing omits drafts but still exposes their public tags.
+        for repo in (FORK, OUTLINE_REPO):
+            path = f"/repos/{repo}/releases"
+            releases = json.loads(fixture.payloads[path, None][2])
+            fixture.put(path, [release for release in releases if not release["draft"]])
+        hidden = fixture.report()
+        summary = markdown(hidden)
+        for channel, tag, status in (("fork", X_TAG, "update"), ("upstream", "x/v0.4.0", "diverged")):
+            with self.subTest(channel=channel):
+                result = row(hidden, module, channel)
+                self.assertEqual((result["candidate"]["tag"], result["status"]), (tag, status))
+                self.assertEqual(result["candidate"]["publication"], "no-visible-release")
+                self.assertTrue(result["candidate"]["hidden_draft_possible"])
+                self.assertIn(f"{tag}</code>]({result['candidate']['url']}) (no-visible-release)", summary)
+        self.assertIn("The GitHub API shows no release for this tag. A draft may be hidden.", summary)
 
     def test_root_only_update_and_numeric_dbby_order(self):
         fixture = Fixture()
@@ -541,7 +569,7 @@ class MonitorBehavior(unittest.TestCase):
             data = json.loads(json_path.read_text())
             self.assertEqual(data["product_sha"], PRODUCT_SHA)
             self.assertEqual(md_path.read_text(), markdown(data))
-            for expected in (XRAY_TAG, X_TAG, "tag-only", "first_observation", "PR #870", "diverged"):
+            for expected in (XRAY_TAG, X_TAG, "no-visible-release", "first_observation", "PR #870", "diverged"):
                 self.assertIn(expected, md_path.read_text())
 
 
