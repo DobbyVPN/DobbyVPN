@@ -253,7 +253,7 @@ def failure_reason(stream) -> str:
     )
     return next((code for signature, code in signatures if signature in data), "COMMAND_EXECUTION")
 
-DIAGNOSTICS_VERSION = 4
+DIAGNOSTICS_VERSION = 5
 CORE_LABELS = frozenset(LABELS[:10])
 CI_SECRET_NAMES = frozenset({
     "HETZNER_API_TOKEN", "HETZNER_SSH_KEY", "TORTURER_READ_KEY", "FIREBASE_TESTLAB_SA_KEY",
@@ -474,8 +474,14 @@ def collect_diagnostics(runner_temp: Path, destination: Path, environment) -> No
 def verify_checkout(product: Path, torturer: Path, environment: dict[str, str]) -> None:
     head = subprocess.check_output(["git", "-C", str(torturer), "rev-parse", "HEAD"], timeout=15).decode().strip()
     ref = "refs/heads/main"
-    branch = environment.get("GITHUB_HEAD_REF")
-    if branch and environment.get("GITHUB_EVENT_NAME") == "pull_request":
+    branch = None
+    if environment.get("GITHUB_EVENT_NAME") == "pull_request":
+        branch = environment.get("GITHUB_HEAD_REF")
+    elif environment.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+        product_ref = environment.get("GITHUB_REF", "")
+        if product_ref.startswith("refs/heads/"):
+            branch = product_ref.removeprefix("refs/heads/")
+    if branch:
         candidate = "refs/heads/" + branch
         found = subprocess.run(["git", "-C", str(torturer), "show-ref", "--verify", "--quiet",
                                 candidate.replace("refs/heads/", "refs/remotes/origin/", 1)], timeout=15)

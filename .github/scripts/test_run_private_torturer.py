@@ -18,6 +18,8 @@ import unittest
 import urllib.parse
 from unittest.mock import Mock, patch
 
+import yaml
+
 SYNTHETIC = "test-credential"
 
 spec = importlib.util.spec_from_file_location("run_private_torturer", Path(__file__).with_name("run_private_torturer.py"))
@@ -557,6 +559,74 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
             pins+=re.findall(r"(?:'run_private_torturer\.py': '|launcher-sha256: |TORTURER_BOOTSTRAP_SHA256: )([0-9a-f]{64})",text)
         self.assertEqual(len(pins),11)
         self.assertEqual(set(pins),{digest})
+
+    def test_action_and_launcher_agree_on_manual_branch_and_reject_wrong_checkout(self):
+        root = Path(__file__).resolve().parents[2]
+        action = yaml.load((root / '.github/actions/private-torturer/action.yml').read_text(),
+                           Loader=yaml.BaseLoader)
+        resolve = next(step['run'] for step in action['runs']['steps']
+                       if step.get('name') == 'Resolve Torturer branch')
+        core = yaml.load((root / '.github/workflows/torturer_core.yml').read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual(resolve, next(step['run'] for step in core['jobs']['core']['steps']
+                                       if step.get('name') == 'Resolve Torturer branch'))
+        main = subprocess.check_output(['git', '-C', str(self.private), 'rev-parse', 'HEAD']).decode().strip()
+        subprocess.run(['git', '-C', str(self.private), '-c', 'user.name=Test', '-c', 'user.email=fixture',
+                        'commit', '-q', '--allow-empty', '-m', 'paired branch'], check=True)
+        paired = subprocess.check_output(['git', '-C', str(self.private), 'rev-parse', 'HEAD']).decode().strip()
+        subprocess.run(['git', '-C', str(self.private), 'update-ref',
+                        'refs/remotes/origin/handler/paired', paired], check=True)
+        cases = (
+            ('workflow_dispatch', '', 'refs/heads/handler/paired', paired),
+            ('workflow_dispatch', 'absent', 'refs/heads/handler/paired', paired),
+            ('workflow_dispatch', 'handler/paired', 'refs/heads/main', main),
+            ('workflow_dispatch', '', 'refs/heads/absent', main),
+            ('workflow_dispatch', 'handler/paired', 'refs/tags/handler/paired', main),
+            ('workflow_dispatch', 'handler/paired', '', main),
+            ('pull_request', 'handler/paired', 'refs/pull/123/merge', paired),
+            ('pull_request', 'absent', 'refs/heads/handler/paired', main),
+            ('push', 'handler/paired', 'refs/heads/handler/paired', main),
+            ('schedule', 'handler/paired', 'refs/heads/handler/paired', main),
+        )
+        for event, head_ref, ref, expected in cases:
+            with self.subTest(event=event, head_ref=head_ref, ref=ref):
+                environment = {**self.environment, 'GITHUB_EVENT_NAME': event,
+                               'GITHUB_HEAD_REF': head_ref, 'GITHUB_REF': ref}
+                result = subprocess.run(['bash', '-c', resolve], cwd=self.private, env=environment,
+                                        capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('Torturer exact commit SHA: ' + expected, result.stdout)
+                code, output = self.invoke('pass', environment=environment)
+                self.assertEqual(code, 0, output)
+                self.assertIn(expected, output)
+                wrong = main if expected == paired else paired
+                subprocess.run(['git', '-C', str(self.private), 'checkout', '-q', '--detach', wrong], check=True)
+                self.assertEqual(self.invoke('pass', environment=environment)[0], 2)
+
+    def test_bootstrap_replaces_launcher_without_manual_branch_support(self):
+        root = Path(__file__).resolve().parents[2]
+        for filename, job in (('ci.yml', 'ci_scope'), ('torturer_core.yml', 'scope'),
+                              ('torturer_core.yml', 'core'), ('torturer_cli.yml', 'scope')):
+            with self.subTest(workflow=filename, job=job), tempfile.TemporaryDirectory() as name:
+                workflow = yaml.load((root / '.github/workflows' / filename).read_text(), Loader=yaml.BaseLoader)
+                bootstrap = next(step['run'] for step in workflow['jobs'][job]['steps']
+                                 if step.get('name') == 'Select trusted helpers with digest-checked bootstrap')
+                script = bootstrap.split("<<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]
+                workspace = Path(name) / 'workspace'
+                candidate = workspace / 'candidate/.github/scripts'
+                trusted = Path(name) / 'trusted/.github/scripts'
+                candidate.mkdir(parents=True)
+                trusted.mkdir(parents=True)
+                for helper in ('ci_scope.py', 'run_private_torturer.py'):
+                    shutil.copyfile(root / '.github/scripts' / helper, candidate / helper)
+                    shutil.copyfile(root / '.github/scripts' / helper, trusted / helper)
+                (trusted / 'run_private_torturer.py').write_text('DIAGNOSTICS_VERSION = 4\n')
+                result = subprocess.run([sys.executable, '-I', '-c', script],
+                                        env={**os.environ, 'TRUSTED_CI': str(trusted.parents[1]),
+                                             'GITHUB_WORKSPACE': str(workspace)},
+                                        capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((trusted / 'run_private_torturer.py').read_bytes(),
+                                 (candidate / 'run_private_torturer.py').read_bytes())
 
 
 class FirebaseDiagnosticTests(unittest.TestCase):
