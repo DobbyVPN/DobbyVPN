@@ -75,12 +75,9 @@ internal sealed class AutoConnectFailureNotice
             Reset();
             return false;
         }
-        // Keep the open notice while the import confirmation owns presentation.
-        if (!canPresent) return false;
         // PROBE_FAILED ends the observed batch even when another batch is scheduled.
-        // A later probe can keep the current dialog visible but cannot open one.
-        if (snapshot.State != "FAILED") return _open;
-        if (!_presented)
+        // Keep the first exhaustion and its recipient through a modal import and later probes.
+        if (snapshot.State == "FAILED" && !_presented)
         {
             // The loaded subscription can change while this activation still
             // owns the failed connection. Never borrow its upload recipient.
@@ -88,6 +85,6 @@ internal sealed class AutoConnectFailureNotice
             _presented = true;
             _open = true;
         }
-        return _open;
+        return canPresent && _open;
     }
 }
