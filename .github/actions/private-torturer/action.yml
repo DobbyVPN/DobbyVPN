@@ -15,7 +15,7 @@ runs:
       env:
         READ_KEY: ${{ inputs.read-key }}
         LAUNCHER_SHA256: ${{ inputs.launcher-sha256 }}
-        TORTURER_BOOTSTRAP_SHA256: c03a92160afb29e461656e27a74dfd5322b2bfce1614ed04e265856483d82851
+        TORTURER_BOOTSTRAP_SHA256: f9f4d4f253673e91a08ff1cd041ca95f072bcc9d2897abdb931f4417723e01fb
       run: |
         set -euo pipefail
         python=python3
