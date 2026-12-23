@@ -409,10 +409,31 @@ jobs:
           python3 .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-fetch -- python3 -m disposable_vpn_server.hetzner fetch-profile --run-id "$FIXTURE_RUN_ID" --output "$RUNNER_TEMP/torturer-profile.toml"
       - name: Run physical Android tests
         env:
+          DOBBY_FIREBASE_DIAGNOSTICS: ${{ runner.temp }}/torturer-diagnostics
           FIREBASE_TESTLAB_SA_KEY: ${{ secrets.FIREBASE_TESTLAB_SA_KEY }}
         run: |
           umask 077
           python3 .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate --timeout-seconds 5400 -- python3 -m torturer_runner.firebase_test_lab android --product-root "$GITHUB_WORKSPACE" --work-dir "$RUNNER_TEMP/torturer-firebase" --profile "$RUNNER_TEMP/torturer-profile.toml"
+      - name: Summarize Firebase daily quota
+        if: always()
+        run: |
+          python3 -I - <<'PYTHON'
+          import json, os, re
+          from pathlib import Path
+          try:
+              quota = json.loads((Path(os.environ['RUNNER_TEMP']) / 'torturer-diagnostics/firebase-daily-quota.json').read_text())
+              used, remaining = quota['used_physical_runs'], quota['remaining_physical_runs']
+              reset = quota['reset_madrid']
+              if type(used) is not int or used < 0 or type(remaining) is not int or remaining != max(0, 5 - used):
+                  raise ValueError('invalid quota counts')
+              if quota['daily_limit'] != 5 or not isinstance(reset, str) or not re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]', reset):
+                  raise ValueError('invalid quota reset')
+              note = '' if quota.get('complete') is True else ' (partial/unavailable)'
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+                  summary.write(f'Firebase daily physical runs: {used} / 5 used today, {remaining} remaining, resets {reset} Madrid{note}\n')
+          except (OSError, ValueError, KeyError, TypeError):
+              pass
+          PYTHON
       - name: Collect firebase diagnostics
         if: always()
         env:
@@ -468,10 +489,31 @@ jobs:
       - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
       - name: Run physical iPhone tests
         env:
+          DOBBY_FIREBASE_DIAGNOSTICS: ${{ runner.temp }}/torturer-diagnostics
           FIREBASE_TESTLAB_SA_KEY: ${{ secrets.FIREBASE_TESTLAB_SA_KEY }}
         run: |
           umask 077
           python3 .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate --timeout-seconds 5400 -- python3 -m torturer_runner.firebase_test_lab ios --product-root "$GITHUB_WORKSPACE" --work-dir "$RUNNER_TEMP/torturer-firebase"
+      - name: Summarize Firebase daily quota
+        if: always()
+        run: |
+          python3 -I - <<'PYTHON'
+          import json, os, re
+          from pathlib import Path
+          try:
+              quota = json.loads((Path(os.environ['RUNNER_TEMP']) / 'torturer-diagnostics/firebase-daily-quota.json').read_text())
+              used, remaining = quota['used_physical_runs'], quota['remaining_physical_runs']
+              reset = quota['reset_madrid']
+              if type(used) is not int or used < 0 or type(remaining) is not int or remaining != max(0, 5 - used):
+                  raise ValueError('invalid quota counts')
+              if quota['daily_limit'] != 5 or not isinstance(reset, str) or not re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]', reset):
+                  raise ValueError('invalid quota reset')
+              note = '' if quota.get('complete') is True else ' (partial/unavailable)'
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+                  summary.write(f'Firebase daily physical runs: {used} / 5 used today, {remaining} remaining, resets {reset} Madrid{note}\n')
+          except (OSError, ValueError, KeyError, TypeError):
+              pass
+          PYTHON
       - name: Collect firebase diagnostics
         if: always()
         env:

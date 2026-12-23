@@ -96,6 +96,52 @@ class PhysicalWorkflowTests(unittest.TestCase):
                 self.assertFalse((bundle / 'torturer-profile.toml').exists())
                 self.assertFalse((bundle / 'torturer-firebase/private').exists())
 
+    def test_quota_summary_always_runs_after_private_lane_before_upload(self):
+        for platform in ('android', 'ios'):
+            steps = self.jobs['firebase_' + platform]['steps']
+            run = next(step for step in steps if 'Run physical' in step.get('name', ''))
+            summary = next(step for step in steps if step.get('name') == 'Summarize Firebase daily quota')
+            upload = next(step for step in steps if step.get('name') == 'Upload firebase diagnostics')
+            self.assertEqual(summary['if'], 'always()')
+            self.assertEqual(run['env']['DOBBY_FIREBASE_DIAGNOSTICS'], '${{ runner.temp }}/torturer-diagnostics')
+            self.assertLess(steps.index(run), steps.index(summary))
+            self.assertLess(steps.index(summary), steps.index(upload))
+            self.assertNotIn('env', summary)
+
+    def test_quota_summary_reads_only_safe_fields_and_ignores_absent_or_invalid_data(self):
+        for platform in ('android', 'ios'):
+            script = next(step['run'] for step in self.jobs['firebase_' + platform]['steps']
+                          if step.get('name') == 'Summarize Firebase daily quota')
+            cases = [None, 'invalid json', [], {},
+                     {'used_physical_runs': 'secret', 'remaining_physical_runs': 2, 'reset_madrid': '09:00', 'daily_limit': 5},
+                     {'used_physical_runs': 3, 'remaining_physical_runs': 2, 'reset_madrid': '09:00\\nsecret', 'daily_limit': 5},
+                     {'used_physical_runs': True, 'remaining_physical_runs': 4, 'reset_madrid': '09:00', 'daily_limit': 5}]
+            for complete in (True, False):
+                cases.append(dict(used_physical_runs=3, remaining_physical_runs=2, reset_madrid='09:00',
+                                  daily_limit=5, complete=complete, private_detail='synthetic-secret'))
+            for document in cases:
+                with self.subTest(platform=platform, document=document), tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    summary = root / 'summary'
+                    summary.write_text('Existing summary\n')
+                    diagnostics = root / 'torturer-diagnostics'
+                    diagnostics.mkdir()
+                    if document is not None:
+                        (diagnostics / 'firebase-daily-quota.json').write_text(
+                            document if isinstance(document, str) else json.dumps(document))
+                    result = subprocess.run(['bash', '-e', '-c', script],
+                                            env=dict(os.environ, RUNNER_TEMP=str(root), GITHUB_STEP_SUMMARY=str(summary)),
+                                            capture_output=True, timeout=15)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    content = summary.read_text()
+                    self.assertNotIn('synthetic-secret', content)
+                    if isinstance(document, dict) and 'complete' in document:
+                        expected = 'Existing summary\nFirebase daily physical runs: 3 / 5 used today, 2 remaining, resets 09:00 Madrid'
+                        expected += '' if document['complete'] else ' (partial/unavailable)'
+                        self.assertEqual(content, expected + '\n')
+                    else:
+                        self.assertEqual(content, 'Existing summary\n')
+
     def test_gate_requires_exact_selected_device_results(self):
         step = self.jobs['required']['steps'][0]
         for platform in ('ANDROID', 'IOS'):
