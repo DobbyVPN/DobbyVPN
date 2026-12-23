@@ -16,6 +16,7 @@ import (
 	"github.com/xjasonlyu/tun2socks/v2/core/device"
 	"github.com/xjasonlyu/tun2socks/v2/core/device/fdbased"
 	"github.com/xjasonlyu/tun2socks/v2/core/device/iobased"
+	"golang.org/x/sys/unix"
 )
 
 func startPlatformEngine(cfg EngineConfig, handler stackAdapter.TransportHandler) (bool, error) {
@@ -24,21 +25,14 @@ func startPlatformEngine(cfg EngineConfig, handler stackAdapter.TransportHandler
 		offset = 4
 	}
 	return startStack(handler, func() (device.Device, error) {
-		if runtime.GOOS == "ios" {
-			return openOwnedFileDevice(cfg.FD, TunnelMTU, offset)
-		}
-		return fdbased.Open(strconv.Itoa(cfg.FD), TunnelMTU, offset)
+		return openOwnedFileDevice(cfg.FD, TunnelMTU, offset)
 	})
 }
 
-// ownedFileDevice keeps the *os.File used as the iOS tunnel reader so teardown
-// can close that file rather than only its integer descriptor. On iOS
-// fdbased.Open wraps the descriptor with os.NewFile (fdbased/open_unix.go:15),
-// which registers it with the runtime poller; fdbased.FD.Close then calls
-// unix.Close on the integer only (fdbased/fd_unix.go:47), so the poller entry
-// stays behind and iobased.dispatchLoop's os.File.Read never returns. gVisor
-// Stack.Wait then waits forever on iobased.(*Endpoint).Wait (see the #272
-// goroutine dump: stack.go:2073 -> endpoint.go:85 -> endpoint.go:99).
+// ownedFileDevice keeps the *os.File used as the FD tunnel reader so teardown
+// can close that file rather than only its integer descriptor. The file is
+// registered with the runtime poller so Close wakes a blocked reader and
+// lets teardown join the link endpoint before closing the stack.
 type ownedFileDevice struct {
 	*iobased.Endpoint
 	file *os.File
@@ -47,6 +41,9 @@ type ownedFileDevice struct {
 }
 
 func openOwnedFileDevice(fd int, mtu uint32, offset int) (device.Device, error) {
+	if err := unix.SetNonblock(fd, true); err != nil {
+		return nil, fmt.Errorf("set packet-flow descriptor nonblocking: %w", err)
+	}
 	name := strconv.Itoa(fd)
 	file := os.NewFile(uintptr(fd), name)
 	if file == nil {
@@ -64,7 +61,15 @@ func openOwnedFileDevice(fd int, mtu uint32, offset int) (device.Device, error) 
 func (d *ownedFileDevice) Name() string { return d.name }
 func (d *ownedFileDevice) Type() string { return fdbased.Driver }
 
-// Close runs in the device-close phase, before stack-wait. Closing the os.File
+// Wait joins the link endpoint's packet loops after Close. A partial device
+// has no endpoint to wait for.
+func (d *ownedFileDevice) Wait() {
+	if d.Endpoint != nil {
+		d.Endpoint.Wait()
+	}
+}
+
+// Close runs in the device-close phase, before link-wait. Closing the os.File
 // goes through internal/poll.FD.Close, which deregisters the descriptor from
 // the runtime poller and wakes the blocked reader; closing the integer fd
 // alone does not. The endpoint close then stops the outbound queue goroutine.
@@ -80,23 +85,19 @@ func (d *ownedFileDevice) Close() {
 }
 
 func stopPlatformEngine(ctx context.Context, stopDevice func(context.Context) error) error {
-	// Linux's fd endpoint borrows the descriptor. Stop its packet writers and
-	// interruptible readers before device.Close releases that descriptor for
-	// reuse. iOS's owned file device instead closes its os.File in
-	// device-close, which unblocks the endpoint reader before stack-wait.
-	if (runtime.GOOS == "linux" || runtime.GOOS == "android") && ownedStack != nil {
-		// Stack.Wait holds stack locks while removing NICs. Stop the FD reader
-		// first, outside those locks: an ingress callback may need FindRoute
-		// before it can return. The borrowed descriptor stays open until drain.
-		if ownedDevice != nil {
-			if err := stopPhaseCtx(ctx, "link-detach", func() { ownedDevice.Attach(nil) }); err != nil {
+	// Close the owned file to interrupt the endpoint reader, then join link
+	// callbacks outside stack locks. Stack.Wait must not run while an ingress
+	// callback needs the stack's route mutex. Retain ownership on timeout so
+	// the memoized phases can be awaited by the next Stop.
+	if ownedDevice != nil {
+		if err := stopPhaseCtx(ctx, "device-close", ownedDevice.Close); err != nil {
+			return err
+		}
+		if waiter, ok := ownedDevice.(interface{ Wait() }); ok {
+			if err := stopPhaseCtx(ctx, "link-wait", waiter.Wait); err != nil {
 				return err
 			}
 		}
-		if err := drainStack(ctx); err != nil {
-			return err
-		}
-		log.Debugf(Category, "[Engine][FD] stack_drained=true device_release=starting")
 	}
 	return stopDevice(ctx)
 }

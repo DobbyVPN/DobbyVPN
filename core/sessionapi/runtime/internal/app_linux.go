@@ -95,7 +95,9 @@ func (app *App) Run(ctx context.Context, initResult chan<- error) (runErr error)
 	if err != nil {
 		return fail(err)
 	}
-	engine, err = tunnel.StartOwnedFDEngine(platform_engine.EngineConfig{FD: tunFD})
+	engine, err = tunnel.StartOwnedFDEngine(platform_engine.EngineConfig{
+		FD: tunFD, NetworkSession: app.NetworkRef.SessionID, NetworkGeneration: app.NetworkRef.Generation,
+	})
 	app.Engine = engine
 	if err != nil {
 		return fail(err)
