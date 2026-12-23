@@ -318,6 +318,63 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
         self.assertIn('timeout detail', output)
         self.assertIn('TimeoutExpired', output)
 
+    def test_cp1252_failure_preserves_child_exit_full_output_and_redaction(self):
+        prefix = f"PASS core/log: café 😀 {SYNTHETIC}\n"
+        tail = f"\nFAIL: résumé 😀 {SYNTHETIC}\n"
+        stderr_line = f"stderr: déjà vu 😀 {SYNTHETIC}\n"
+        script = ("import sys; sys.stdout.buffer.write(("
+                  f"{ascii(prefix)} + 'x' * (256 * 1024) + {ascii(tail)}).encode('utf-8')); "
+                  "sys.stdout.buffer.flush(); "
+                  f"sys.stderr.buffer.write({ascii(stderr_line)}.encode('utf-8')); raise SystemExit(1)")
+        arguments = ["--product-root", str(self.product), "--torturer-root", str(self.private),
+                     "--label", "go-tests", "--timeout-seconds", "15",
+                     "--", sys.executable, "-c", script]
+        expected = (prefix + 'x' * (256 * 1024) + tail + stderr_line).replace(SYNTHETIC, "[redacted]")
+        for entrypoint in ("main", "cli"):
+            with self.subTest(entrypoint=entrypoint):
+                if entrypoint == "main":
+                    with (io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict", newline="\n") as stdout,
+                          io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict", newline="\n") as stderr):
+                        self.assertEqual((stdout.encoding, stdout.errors), ("cp1252", "strict"))
+                        with patch.dict(os.environ, self.environment, clear=True), redirect_stdout(stdout), redirect_stderr(stderr):
+                            code = launcher.main(arguments)
+                        stdout.flush()
+                        stderr.flush()
+                        output = stdout.buffer.getvalue().decode("utf-8")
+                        error_output = stderr.buffer.getvalue()
+                else:
+                    # Reproduce Windows' strict legacy streams under Python -I,
+                    # without depending on the host's locale or environment flags.
+                    bootstrap = (
+                        "import io, runpy, sys; "
+                        "sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='cp1252', errors='strict', newline='\\n'); "
+                        "sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='cp1252', errors='strict', newline='\\n'); "
+                        "sys.argv = sys.argv[1:]; "
+                        "runpy.run_path(sys.argv[0], run_name='__main__')"
+                    )
+                    result = subprocess.run([sys.executable, "-I", "-c", bootstrap,
+                                             str(Path(launcher.__file__).resolve()), *arguments],
+                                            env=self.environment, capture_output=True, timeout=30)
+                    code, output, error_output = result.returncode, result.stdout.decode("utf-8"), result.stderr
+                self.assertEqual(code, 1, output)
+                self.assertEqual(error_output, b"", error_output.decode("utf-8"))
+                self.assertIn(expected, output)
+                self.assertNotIn(SYNTHETIC, output)
+                self.assertNotIn("UnicodeEncodeError", output)
+                self.assertIn("go-tests: FAIL (exit=1,", output)
+                self.assertFalse(list(self.runner.glob("torturer-logs-*/launcher-error.log")))
+                lines = output.splitlines()
+                self.assertEqual(lines[-1], "::" + lines[0].split("::")[-1] + "::")
+
+    def test_cp1252_argument_errors_use_utf8_stderr(self):
+        with (io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict") as stdout,
+              io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict") as stderr):
+            with redirect_stdout(stdout), redirect_stderr(stderr), self.assertRaises(SystemExit) as error:
+                launcher.main(["--torturer-root", str(self.private), "--label", "café😀"])
+            self.assertEqual(error.exception.code, 2)
+            stderr.flush()
+            self.assertIn("café😀", stderr.buffer.getvalue().decode("utf-8"))
+
     def test_absent_secrets_skip_regex(self):
         text = 'ordinary diagnostic output\n' * 100000
         with patch.object(launcher.re, 'compile', side_effect=AssertionError('unexpected regex compilation')):
@@ -458,15 +515,19 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
         original=Path.read_bytes
         def read(path):
             if path==broken:
-                raise OSError('synthetic collector failure '+SYNTHETIC)
+                raise OSError('synthetic collector failure café 😀 '+SYNTHETIC)
             return original(path)
         destination=self.runner/'bundle'
-        with patch.object(Path,'read_bytes',read), redirect_stdout(io.StringIO()), self.assertRaises(RuntimeError):
-            launcher.collect_diagnostics(self.runner,destination,self.environment)
-        error=(destination/'collector-errors.log').read_text()
+        with io.TextIOWrapper(io.BytesIO(), encoding='cp1252', errors='strict') as stdout:
+            with patch.object(Path,'read_bytes',read), redirect_stdout(stdout), self.assertRaisesRegex(RuntimeError, 'diagnostic collection failed'):
+                launcher.collect_diagnostics(self.runner,destination,self.environment)
+            stdout.flush()
+            output=stdout.buffer.getvalue().decode('utf-8')
+        error=(destination/'collector-errors.log').read_text(encoding='utf-8')
         self.assertIn('Traceback (most recent call last):',error)
-        self.assertIn('synthetic collector failure',error)
+        self.assertIn('synthetic collector failure café 😀 [redacted]',error)
         self.assertNotIn(SYNTHETIC,error)
+        self.assertEqual(output.replace('\r\n', '\n'), error+'\n')
         self.assertIn('full functional receipt',(destination/'torturer-cli/functional.json').read_text())
 
     def test_resolved_branch_and_sha_and_missing_checkout(self):

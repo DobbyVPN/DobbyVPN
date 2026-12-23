@@ -633,6 +633,7 @@ func startOwnedEngineLocked(cfg platform_engine.EngineConfig) (*Engine, bool, er
 	}
 	handle.session.session, handle.session.networkGeneration = cfg.NetworkSession, cfg.NetworkGeneration
 	activeEngine = handle
+	handle.logProcessResources("start")
 	// Install the stable router before the descriptor can receive packets.
 	// No transport exists until an attempt has passed its readiness check.
 	handle.router.startTCPRelay()
@@ -642,6 +643,7 @@ func startOwnedEngineLocked(cfg platform_engine.EngineConfig) (*Engine, bool, er
 		}
 		handle.router.close()
 		activeEngine = nil
+		handle.logProcessResources("rejected")
 		return nil, false, err
 	}
 	handle.ifaceName = platform_engine.InterfaceName()
@@ -835,6 +837,7 @@ func (e *Engine) Stop(ctx context.Context) error {
 	engineMu.Unlock()
 	log.Infof(Category, "[Engine] owned tun2socks engine stopped operation=%d generation=%d interface=%s", operation, generation, iface)
 	e.session.finish()
+	e.logProcessResources("end")
 	return e.stopErr
 }
 
