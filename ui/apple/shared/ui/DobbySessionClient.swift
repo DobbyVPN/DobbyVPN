@@ -637,6 +637,7 @@ struct DobbyAutoFailureNotice: Equatable {
     }
 
     private(set) var owner: Owner?
+    private var connectedUploadOwner: Owner?
     private var providerDigest = ""
     private var presented = false
     private(set) var isOpen = false
@@ -653,6 +654,8 @@ struct DobbyAutoFailureNotice: Equatable {
         return DobbyAutoUploadTarget(owner: owner, digest: providerDigest)
     }
 
+    var uploadFeedbackOwner: Owner? { owner ?? connectedUploadOwner }
+
     mutating func revokeUpload(for target: DobbyAutoUploadTarget) {
         if owner == target.owner && providerDigest == target.digest { providerDigest = "" }
     }
@@ -660,7 +663,7 @@ struct DobbyAutoFailureNotice: Equatable {
     mutating func dismiss() { isOpen = false }
 
     mutating func observe(_ snapshot: DobbySessionSnapshot) {
-        guard let owner, !snapshot.sessionID.isEmpty else { return }
+        guard let owner = uploadFeedbackOwner, !snapshot.sessionID.isEmpty else { return }
         if snapshot.sessionID != owner.sessionID || (snapshot.activationID ?? 0) > owner.activation {
             self = Self()
             return
@@ -671,13 +674,23 @@ struct DobbyAutoFailureNotice: Equatable {
             dismiss()
             return
         }
-        if snapshot.failureAcknowledged || ["CONNECTED", "STOPPING", "IDLE", "CONFIGURED"].contains(snapshot.state)
+        if snapshot.failureAcknowledged || ["STOPPING", "IDLE", "CONFIGURED"].contains(snapshot.state)
             || snapshot.state == "FAILED" && !snapshot.isAutoExhaustion {
             self = Self()
             return
         }
+        if snapshot.state == "CONNECTED" {
+            if self.owner != nil {
+                let feedbackOwner = presented ? owner : nil
+                self = Self()
+                // Recovery ends the card and its Send permission. Feedback from
+                // a Send already made there can still appear by the ordinary logs.
+                connectedUploadOwner = feedbackOwner
+            }
+            return
+        }
         // PROBE_FAILED ends a sweep even when another sweep is scheduled.
-        if snapshot.state == "FAILED", !presented {
+        if snapshot.state == "FAILED", self.owner != nil, !presented {
             presented = true
             isOpen = true
         }

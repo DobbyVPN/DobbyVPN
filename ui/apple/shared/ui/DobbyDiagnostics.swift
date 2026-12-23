@@ -165,7 +165,7 @@ extension DobbySessionViewModel {
 
     func autoUploadFeedback(inDialog: Bool) -> DobbyAutoUploadFeedback? {
         guard inDialog == showsAutoFailureDialog, let feedback = autoUploadOutcome,
-              feedback.operation.card == autoFailureNotice.owner,
+              feedback.operation.card == autoFailureNotice.uploadFeedbackOwner,
               feedback.result != nil || !feedback.error.isEmpty else { return nil }
         return feedback
     }

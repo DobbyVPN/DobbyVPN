@@ -689,7 +689,7 @@ extension DobbySessionViewModel {
         }
         if let card = operation.card {
             if let result { recordUploadResult(result) }
-            guard card == autoFailureNotice.owner else { return }
+            guard card == autoFailureNotice.uploadFeedbackOwner else { return }
             autoUploadOutcome = DobbyAutoUploadFeedback(operation: operation, result: result, error: failure)
         } else {
             if let result { finishUpload(result) }
