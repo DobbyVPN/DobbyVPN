@@ -27,8 +27,8 @@ internal sealed class WindowErrorState
 
     internal void FailConnectionAction(string message, Snapshot? retryOrigin = null)
     {
-        ConnectionAction = message;
         FinishStart();
+        ConnectionAction = message;
         _retryConflict = retryOrigin is { ActivationId: ulong activation } && activation > 0
             ? new RetryConflict(retryOrigin.SessionId, activation, retryOrigin.Generation)
             : null;
@@ -42,6 +42,7 @@ internal sealed class WindowErrorState
 
     internal void FinishStart()
     {
+        if (_startReplyLost) ConnectionAction = "";
         _submittedStart = null;
         _startOutcome = null;
         _startReplyLost = false;
@@ -89,8 +90,6 @@ internal sealed class WindowErrorState
         if (snapshot.SessionId != start.Origin.SessionId ||
             snapshot.ActivationId is { } newer && newer > previous && newer - previous != 1)
         {
-            if (_startReplyLost && snapshot.SessionId == start.Origin.SessionId)
-                ConnectionAction = "";
             FinishStart();
             return null;
         }
