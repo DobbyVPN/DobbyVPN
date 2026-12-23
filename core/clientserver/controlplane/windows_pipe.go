@@ -35,7 +35,7 @@ func DesktopControlPipeName() string {
 }
 
 func DialDesktopControl(ctx context.Context) (net.Conn, error) {
-	return winio.DialPipeContext(ctx, DesktopControlPipeName())
+	return dialDesktopControlPipe(ctx, DesktopControlPipeName())
 }
 
 func ListenDesktopControlPipe() (net.Listener, error) {
@@ -47,7 +47,20 @@ func ListenDesktopControlPipe() (net.Listener, error) {
 }
 
 func listenDesktopControlPipe(name string, userSID *windows.SID) (net.Listener, error) {
-	sddl := fmt.Sprintf("D:P(A;;GA;;;SY)(A;;GRGW;;;%s)", userSID.String())
+	if userSID == nil {
+		return nil, fmt.Errorf("desktop control installed-user SID is unavailable")
+	}
+	creatorSID, err := desktopControlCreatorSID()
+	if err != nil {
+		return nil, fmt.Errorf("resolve desktop control pipe owner: %w", err)
+	}
 	// go-winio sets PIPE_REJECT_REMOTE_CLIENTS on every pipe instance.
-	return winio.ListenPipe(name, &winio.PipeConfig{SecurityDescriptor: sddl})
+	return winio.ListenPipe(name, &winio.PipeConfig{
+		SecurityDescriptor: desktopControlPipeSDDL(creatorSID, userSID.String()),
+	})
+}
+
+func desktopControlPipeSDDL(creatorSID, installedUserSID string) string {
+	return fmt.Sprintf("O:%sD:P(A;;GA;;;SY)(A;;0x%08x;;;%s)",
+		creatorSID, desktopControlClientAccess, installedUserSID)
 }
