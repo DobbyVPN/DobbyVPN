@@ -92,7 +92,7 @@ jobs:
               'linux': ('ubuntu-24.04', 'go-tests python-tests local-protocol'),
               'linux-arm': ('ubuntu-24.04-arm', 'go-native-runtime'),
               'windows': ('windows-2022', 'go-native-runtime windows-mutations'),
-              'macos': ('macos-15', 'go-native-runtime swift-unit swift-mutations'),
+              'macos': ('macos-26', 'go-native-runtime swift-unit swift-mutations'),
               'android': ('ubuntu-24.04', 'android-unit android-mutations'),
           }
           selected = [] if scope == 'light' else list(platforms)
