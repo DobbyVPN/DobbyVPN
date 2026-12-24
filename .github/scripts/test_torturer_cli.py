@@ -35,7 +35,7 @@ class PhysicalWorkflowTests(unittest.TestCase):
             self.assertEqual(run['env']['FIREBASE_TESTLAB_SA_KEY'], '${{ secrets.FIREBASE_TESTLAB_SA_KEY }}')
             self.assertNotIn('gcloud firebase', str(steps))
             self.assertEqual(steps[-1]['if'], 'always()')
-        self.assertEqual(self.jobs['firebase_ios']['runs-on'], 'macos-15')
+        self.assertEqual(self.jobs['firebase_ios']['runs-on'], 'macos-26')
         self.assertEqual(self.jobs['stop_vpn']['needs'], ['start_vpn', 'cli', 'firebase_android'])
         self.assertEqual(self.jobs['stop_vpn']['if'], "always() && needs.start_vpn.result != 'skipped'")
         self.assertEqual(self.jobs['required']['needs'],

@@ -465,7 +465,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.include_firebase_ios
     needs: [scope]
     environment: release-tests
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 100
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
