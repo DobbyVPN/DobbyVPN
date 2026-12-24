@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Run private checks and preserve complete diagnostics, redacting only known secrets."""
+"""Run private checks and preserve diagnostic text with credential redaction."""
 from __future__ import annotations
 
 import argparse
 import base64
+import binascii
 import ctypes
+import html
 import json
 import math
 import os
+import plistlib
+from xml.parsers.expat import ExpatError
 from pathlib import Path
 import re
 import secrets
@@ -253,7 +257,7 @@ def failure_reason(stream) -> str:
     )
     return next((code for signature, code in signatures if signature in data), "COMMAND_EXECUTION")
 
-DIAGNOSTICS_VERSION = 5
+DIAGNOSTICS_VERSION = 9
 CORE_LABELS = frozenset(LABELS[:10])
 CI_SECRET_NAMES = frozenset({
     "HETZNER_API_TOKEN", "HETZNER_SSH_KEY", "TORTURER_READ_KEY", "FIREBASE_TESTLAB_SA_KEY",
@@ -365,8 +369,274 @@ def diagnostic_values(runner_temp, environment):
     return values
 
 
+# Mirrored in the other repository's Firebase/private artifact collector.
+_DIAGNOSTIC_TEXT_SUFFIXES = frozenset({
+    '.txt', '.log', '.json', '.jsonl', '.ndjson', '.xml', '.ips', '.crash',
+    '.csv', '.md', '.yaml', '.yml', '.plist', '.logcat', '.out', '.err',
+    '.results', '.stdout', '.stderr',
+})
+_DIAGNOSTIC_BLOCKED_SUFFIXES = frozenset({
+    '.p12', '.pfx', '.pem', '.key', '.p8', '.mobileprovision', '.provisionprofile',
+    '.cer', '.crt', '.cert', '.der', '.csr', '.jks', '.keystore', '.p7b', '.p7c',
+    '.p7s', '.ppk', '.asc', '.gpg', '.pgp', '.kdbx',
+    '.apk', '.aab', '.ipa', '.zip', '.tar', '.gz', '.bz2', '.xz', '.7z', '.rar',
+    '.dmg', '.pkg', '.exe', '.dll', '.so', '.dylib', '.a', '.o', '.class', '.jar',
+    '.aar', '.bin', '.dat', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.heic',
+    '.pdf', '.mp4', '.mov', '.avi', '.webm', '.mp3', '.wav', '.pcap', '.pcapng',
+    '.etl', '.trace', '.xcresult', '.xcactivitylog', '.profdata', '.profraw', '.sqlite', '.db',
+    '.pkcs12', '.pkcs8', '.pub', '.bmp', '.ico', '.tif', '.tiff', '.svg', '.avif',
+    '.mkv', '.m4v', '.m4a', '.flac', '.ogg', '.aac', '.aiff', '.caf', '.tgz',
+    '.zst', '.lz4', '.wasm', '.dmp', '.core',
+})
+
+
+def diagnostic_exclusion(path) -> str | None:
+    """Admit named text formats only; a trailing .log cannot hide a credential."""
+    name = path.name.casefold().lstrip('.')
+    protected = ('profile', 'torturer-profile', 'connection-url', 'accepted-configuration',
+                 'account', 'application_default_credentials', 'firebase-test-lab-key')
+    if any(name == stem or any(name.startswith(stem + boundary) for boundary in '-_.') for stem in protected):
+        return 'protected credential filename; excluded from diagnostics'
+    # Prefixing also exposes the suffix of dotfiles such as .key.log or .pem.
+    suffixes = [suffix.casefold() for suffix in Path('artifact' + path.name).suffixes]
+    blocked = sorted(set(suffixes) & _DIAGNOSTIC_BLOCKED_SUFFIXES)
+    if blocked:
+        return 'credential/binary suffix ' + ', '.join(blocked) + '; excluded from diagnostics'
+    if path.name.casefold() in {'logcat', 'stdout', 'stderr'} or re.fullmatch(r'\d{4}_logcat', path.name, re.I):
+        return None
+    if suffixes and (suffixes[-1] == '.previous' or suffixes[-1][1:].isdigit()):
+        suffixes.pop()  # A single explicit log rotation generation.
+    if not suffixes or suffixes[-1] not in _DIAGNOSTIC_TEXT_SUFFIXES:
+        return 'unrecognized diagnostic text format; excluded from diagnostics'
+    return None
+
+
+def diagnostic_text_payload(path, payload: bytes) -> bool:
+    """Admit UTF-8 diagnostic text only, regardless of its filename extension."""
+    if b'\x00' in payload:
+        return False
+    magic = (
+        b'bplist', b'\x89PNG', b'PK\x03\x04', b'PK\x05\x06', b'PK\x07\x08',
+        b'\x7fELF', b'\xfe\xed\xfa\xce', b'\xce\xfa\xed\xfe',
+        b'\xfe\xed\xfa\xcf', b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe',
+        b'\xbe\xba\xfe\xca', b'\xca\xfe\xba\xbf', b'\xbf\xba\xfe\xca',
+        b'\x30\x80', b'\x30\x81', b'\x30\x82', b'\x30\x83', b'\x30\x84',
+        b'\x0a\x0d\x0d\x0a', b'%PDF-', b'\x1f\x8b',
+    )
+    beginning = payload.removeprefix(b'\xef\xbb\xbf').lstrip(b' \t\r\n')
+    if payload.startswith(magic) or beginning.startswith(magic):
+        return False
+    try:
+        text = payload.decode('utf-8-sig')
+        # Preserve normal whitespace, terminal backspace, and ANSI log colors.
+        controls = sum((ord(char) < 32 or 127 <= ord(char) <= 159) and
+                       char not in '\t\n\r\f\b\x1b' for char in text)
+        if controls * 100 > len(text):  # More than 1% non-text controls.
+            return False
+        suffixes = {suffix.casefold() for suffix in Path('artifact' + path.name).suffixes}
+        if '.json' in suffixes:
+            json.loads(text)
+        if '.ndjson' in suffixes:
+            for line in text.splitlines():
+                if line.strip():
+                    json.loads(line)
+        if '.plist' in suffixes:
+            if not text.lstrip().startswith(('<?xml', '<plist')):
+                return False
+            plistlib.loads(payload)
+        return True
+    except (UnicodeError, ValueError, plistlib.InvalidFileException, ExpatError):
+        return False
+
+
+_AUTH_FIELD = (
+    r'(?:access_?token|refresh_?token|id_?token|auth_?token|bearer_?token|oauth2?_?token|'
+    r'oauth_?(?:signature|verifier)|client_?(?:secret|assertion)|private_?key|api_?key|'
+    r'consumer_?secret|authorization_?code)'
+)
+_AUTH_ASSIGNMENT = re.compile(
+    rf'''(?ix)\b{_AUTH_FIELD}\b(?P<key_quote>\\*["'])?\s*[:=]\s*'''
+)
+
+
+def _redact_json_keys(text: str) -> str:
+    """Decode escaped keys in valid JSON, preserving unrelated source text."""
+    if '\\u' not in text:
+        return text  # Ordinary keys are handled by the existing field scanner.
+    if text.startswith('\ufeff'):
+        return '\ufeff' + _redact_json_keys(text[1:])
+    try:
+        json.loads(text)
+    except ValueError:
+        lines = text.splitlines(keepends=True)
+        return ''.join(_redact_json_keys(line) for line in lines) if len(lines) > 1 else text
+    edits, covered_to = [], 0
+    decoder = json.JSONDecoder()
+    for token in re.finditer(r'"(?:\\.|[^"\\])*"', text):
+        if token.start() < covered_to:
+            continue
+        value = json.loads(token[0])
+        after = token.end()
+        while after < len(text) and text[after].isspace():
+            after += 1
+        if after < len(text) and text[after] == ':':
+            if re.fullmatch(_AUTH_FIELD, value, re.I):
+                start = after + 1
+                while text[start].isspace():
+                    start += 1
+                _, end = decoder.raw_decode(text, start)
+                edits.append((start, end, '"[redacted]"'))
+                covered_to = end
+        elif value.lstrip().startswith(('{', '[', '"')):
+            nested = _redact_json_keys(value)
+            if nested != value:
+                edits.append((token.start(), token.end(), json.dumps(nested)))
+    for start, end, replacement in reversed(edits):
+        text = text[:start] + replacement + text[end:]
+    return text
+
+
+def _redact_auth_fields(text: str) -> str:
+    """Scan complete values; escaped characters must not leave a secret suffix."""
+    edits = []
+    covered_to = 0
+    for match in _AUTH_ASSIGNMENT.finditer(text):
+        if match.start() < covered_to or match.end() == len(text):
+            continue
+        start = match.end()
+        if text.startswith('[redacted]', start):
+            continue  # Firebase and the uploader may sanitize the same text.
+        quote_at = start
+        while quote_at < len(text) and text[quote_at] == '\\':
+            quote_at += 1
+        replacement = '[redacted]'
+        if quote_at < len(text) and text[quote_at] in {'"', "'"}:
+            quote = text[quote_at]
+            # At JSON nesting depth d a delimiter has 2**d - 1 backslashes.
+            # A value's escaped quote has the opposite parity at that depth.
+            escapes = quote_at - start
+            start = quote_at + 1
+            end = len(text)  # A truncated quoted secret is redacted to EOF.
+            for index in range(start, len(text)):
+                if text[index] != quote:
+                    continue
+                preceding = index
+                while preceding > start and text[preceding - 1] == '\\':
+                    preceding -= 1
+                if (index - preceding) % (2 * (escapes + 1)) == escapes:
+                    end = index - escapes
+                    break
+        elif text[start] in '{[':
+            try:
+                _, end = json.JSONDecoder().raw_decode(text, start)
+            except ValueError:
+                end = len(text)
+            replacement = '"[redacted]"'
+        else:
+            header = re.match(r'(?i)(?:Bearer|Basic|OAuth)(?:\s|\\[nrt]|\\u00(?:09|0a|0d|20))+(?:\[redacted\]|(?:[A-Za-z0-9._~+/-]|\\/)+=*)', text[start:])
+            end = start + header.end() if header else start
+            while end < len(text):
+                if text[end] == '\\' and end + 1 < len(text):
+                    end += 2
+                elif text[end].isspace() or text[end] in '\'"<>,;&}]':
+                    break
+                else:
+                    end += 1
+            if end == start:
+                continue
+            if match['key_quote']:
+                try:
+                    json.loads(text[start:end])
+                    replacement = '"[redacted]"'
+                except ValueError:
+                    pass
+        edits.append((start, end, replacement))
+        covered_to = end
+    output, cursor = [], 0
+    for start, end, replacement in edits:
+        output.extend((text[cursor:start], replacement))
+        cursor = end
+    output.append(text[cursor:])
+    text = ''.join(output)
+    # Tokenize XML so CDATA/comments and nested tags cannot end a field early.
+    spans, active = [], None
+    plist_key_start, plist_key = None, None
+    tags = re.finditer(
+        r'''(?s)<!\[CDATA\[.*?\]\]>|<!--.*?-->|<(?P<closing>/)?(?P<tag>[\w:.-]+)
+            (?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>''', text, flags=re.X)
+    for tag in tags:
+        name = tag['tag']
+        if name is None:
+            continue
+        name = name.casefold()
+        closing, self_closing = bool(tag['closing']), tag[0].endswith('/>')
+        if active is not None:
+            owner, start, depth = active
+            if name == owner:
+                depth += -1 if closing else (0 if self_closing else 1)
+                active = (owner, start, depth)
+                if depth == 0:
+                    spans.append((start, tag.start()))
+                    active = None
+        elif not closing and not self_closing:
+            sensitive = re.fullmatch(_AUTH_FIELD, name.split(':')[-1], re.I)
+            if name == 'string' and plist_key is not None:
+                key, key_end = plist_key
+                sensitive = sensitive or (not text[key_end:tag.start()].strip() and
+                                           re.fullmatch(_AUTH_FIELD, key, re.I))
+            if sensitive:
+                active = (name, tag.end(), 1)
+        if name == 'key':
+            if not closing:
+                plist_key_start = tag.end()
+            elif plist_key_start is not None:
+                plist_key = (html.unescape(text[plist_key_start:tag.start()]).strip(), tag.end())
+                plist_key_start = None
+    if active is not None:
+        spans.append((active[1], len(text)))
+    output, cursor = [], 0
+    for start, end in spans:
+        output.extend((text[cursor:start], '[redacted]'))
+        cursor = end
+    output.append(text[cursor:])
+    return ''.join(output)
+
+
+def _redact_jwt(match) -> str:
+    def decode(segment):
+        raw = segment.encode('ascii')
+        return base64.b64decode(raw + b'=' * (-len(raw) % 4), altchars=b'-_', validate=True)
+
+    try:
+        header = decode(match[1])
+        if not header.lstrip().startswith(b'{'):
+            return match[0]
+        header = json.loads(header)
+        if not isinstance(header, dict) or not ({'alg', 'typ'} & header.keys()):
+            return match[0]
+        decode(match[2])
+        decode(match[3])
+    except (ValueError, UnicodeError, binascii.Error):
+        return match[0]
+    return '[redacted]'
+
+
+def redact_auth_secrets(text: str) -> str:
+    """Redact structured secret fields, auth schemes, JWTs, and PEM material."""
+    text = re.sub(r'-----BEGIN ([A-Z0-9 ]+)-----.*?(?:-----END \1-----|\Z)',
+                  '[redacted]', text, flags=re.S)
+    text = re.sub(r'(?i)\b((?:Bearer|Basic)(?:\s|\\[nrt]|\\u00(?:09|0a|0d|20))+)((?:[A-Za-z0-9._~+/-]|\\/)+=*)',
+                  lambda match: match[1] + '[redacted]', text)
+    text = _redact_json_keys(text)
+    text = _redact_auth_fields(text)
+    text = re.sub(r'(?i)\b(OAuth(?:\s|\\[nrt]|\\u00(?:09|0a|0d|20))+)((?:[A-Za-z0-9._~+/-]|\\/)+=*)',
+                  lambda match: match[1] + '[redacted]', text)
+    text = re.sub(r'(?<![A-Za-z0-9_-])([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]*)(?![A-Za-z0-9_-])',
+                  _redact_jwt, text)
+    return re.sub(r'\bya29\.[A-Za-z0-9._~-]+', '[redacted]', text)
+
 def redact_text(text, values):
-    """Replace only actual profile/CI secret values and their transport encodings."""
+    """Redact known profile/CI values and generic authentication material."""
     forms = set()
     for value in values:
         if not value:
@@ -384,27 +654,26 @@ def redact_text(text, values):
                           urllib.parse.quote(variant, safe=""), base64.b64encode(variant.encode()).decode()))
     present = [value for value in sorted(forms, key=len, reverse=True) if value in text]
     if not present:
-        return text
+        return redact_auth_secrets(text)
     # Short credentials and exact IPs must not erase parts of unrelated identifiers.
     pattern = re.compile(r"(?<![\w])(?:" + "|".join(re.escape(value) for value in present) + r")(?![\w])")
-    return pattern.sub("[redacted]", text)
+    return redact_auth_secrets(pattern.sub("[redacted]", text))
 
 
 def collect_diagnostics(runner_temp: Path, destination: Path, environment) -> None:
     """Collect evidence roots, pruning private checkouts before scratch removal."""
     destination.mkdir(parents=True, exist_ok=True)
     values = ci_secret_values(environment)
-    (destination / "run.json").write_text(json.dumps({
+    (destination / "run.json").write_text(redact_text(json.dumps({
         "event": environment.get("GITHUB_EVENT_NAME"), "product_sha": environment.get("GITHUB_SHA"),
         "run_id": environment.get("GITHUB_RUN_ID"), "attempt": environment.get("GITHUB_RUN_ATTEMPT"),
-    }, indent=2) + "\n", encoding="utf-8")
+    }, indent=2), values) + "\n", encoding="utf-8")
     errors = []
     try:
         values = diagnostic_values(runner_temp, environment)
     except Exception:
         errors.append(traceback.format_exc())
     paths = [runner_temp / "emulator-boot.log"]
-    diagnostic = re.compile(r"\.(?:log|jsonl|txt|logcat|json|xml|png|trace|etl|pcap|pcapng)(?:\.[\w-]+)*$|(?:stdout|stderr)$")
 
     def evidence_directory(path):
         name = path.name.casefold()
@@ -418,8 +687,7 @@ def collect_diagnostics(runner_temp: Path, destination: Path, environment) -> No
     def walk_error(error):
         raise error
 
-    # Command capture and dedicated log/output roots contain evidence of any
-    # file type. Other CLI/scratch directories contribute diagnostic files only.
+    # Every evidence root uses the same text-only filename admission policy.
     roots = []
     try:
         for root in runner_temp.iterdir():
@@ -429,13 +697,12 @@ def collect_diagnostics(runner_temp: Path, destination: Path, environment) -> No
             if root.name in {"torturer-go-cache", "torturer-tool-cache"}:
                 continue
             if root.is_dir():
-                roots.append((root, root.name.startswith("torturer-logs-")
-                              or root.name in {"dobbyvpn-go-coverage", "dobbyvpn-swift-coverage"}))
-            elif diagnostic.search(root.name):
+                roots.append(root)
+            elif diagnostic_exclusion(root) is None:
                 paths.append(root)
     except Exception:
         errors.append(traceback.format_exc())
-    for root, all_files in roots:
+    for root in roots:
         try:
             if not root.is_dir() or not evidence_directory(root):
                 continue
@@ -443,24 +710,21 @@ def collect_diagnostics(runner_temp: Path, destination: Path, environment) -> No
                 # Prune before descent: an interrupted check may leave a full
                 # staged product tree at any depth inside a scratch directory.
                 subdirs[:] = [name for name in subdirs if evidence_directory(Path(directory) / name)]
-                keep_all = all_files or bool({"logs", "output"}.intersection(Path(directory).relative_to(root).parts))
                 paths.extend(Path(directory) / name for name in files
-                             if keep_all or diagnostic.search(name))
+                             if diagnostic_exclusion(Path(name)) is None)
         except Exception:
             errors.append(traceback.format_exc())
     for path in sorted(set(paths)):
         try:
             if (not path.is_file() or any(parent.is_symlink() for parent in (path, *path.parents))
-                    or path.suffix.casefold() in {".apk", ".aab", ".ipa", ".zip", ".jks", ".keystore", ".p12", ".pfx"}
-                    or path.name in {"profile", "profile.toml", "torturer-profile.toml", "connection-url.txt",
-                                     "accepted-configuration.json", "account.json", "application_default_credentials.json",
-                                     "firebase-test-lab-key.json"}):
+                    or diagnostic_exclusion(path) is not None):
                 continue
+            payload = path.read_bytes()
+            if not diagnostic_text_payload(path, payload):
+                continue
+            payload = redact_text(payload.decode("utf-8", errors="strict"), values).encode("utf-8", errors="strict")
             target = destination / path.relative_to(runner_temp)
             target.parent.mkdir(parents=True, exist_ok=True)
-            payload = path.read_bytes()
-            if path.suffix.lower() not in {".png", ".etl", ".pcap", ".pcapng"}:
-                payload = redact_text(payload.decode("utf-8", errors="surrogateescape"), values).encode("utf-8", errors="surrogateescape")
             target.write_bytes(payload)
         except Exception:
             errors.append(traceback.format_exc())
