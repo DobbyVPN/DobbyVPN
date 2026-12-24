@@ -46,7 +46,7 @@ permissions:
 
 jobs:
   packages:
-    runs-on: macos-15
+    runs-on: macos-26
     # Only the release Build from main reads the Developer ID credentials,
     # which live in the main-only release environment.
     environment: ${{ inputs.release && github.workflow_ref == 'DobbyVPN/DobbyVPN/.github/workflows/build.yml@refs/heads/main' && 'release' || '' }}

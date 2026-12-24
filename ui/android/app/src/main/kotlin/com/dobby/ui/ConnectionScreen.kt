@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.only
@@ -87,7 +88,9 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.testTagsAsResourceId
@@ -112,12 +115,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import androidx.core.view.ViewCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import com.dobby.presentation.LogUploadPresentation
 import com.dobby.presentation.scrollableLogStackHeight
 import com.dobby.presentation.shownError
 import com.dobby.nativebridge.NativeVpnBridge
@@ -216,6 +221,7 @@ internal fun DobbyApp(controller: SessionController, controlsInsets: WindowInset
                     SubscriptionField(controller)
                     Column {
                         MainActions(controller)
+                        InlineConnectionFailure(controller)
                         PublicIPLine(controller)
                         if (controller.state.session.offlineAcceptedAt.isNotEmpty()) {
                             Text("Using saved profiles from " + controller.state.session.offlineAcceptedAt,
@@ -229,6 +235,7 @@ internal fun DobbyApp(controller: SessionController, controlsInsets: WindowInset
             }
         }
         ErrorDialog(controller)
+        if (controller.showAutoConnectFailure) AutoConnectFailureDialog(controller)
         ImportDialog(controller)
     }
 }
@@ -685,7 +692,9 @@ private fun Logs(controller: SessionController, modifier: Modifier, notices: Not
         state.subscriptionNotice?.let { SubscriptionNotice(it, controller::dismissSubscriptionNotice) }
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
             Column(Modifier.fillMaxSize()) {
-                UploadNotices(controller, this@BoxWithConstraints.maxHeight, notices)
+                if (!controller.showAutoConnectFailure) {
+                    UploadNotices(controller, this@BoxWithConstraints.maxHeight, notices)
+                }
                 Box(Modifier.fillMaxWidth().weight(1f)) {
                     AndroidView(
                         factory = { context ->
@@ -693,7 +702,7 @@ private fun Logs(controller: SessionController, modifier: Modifier, notices: Not
                                 isVerticalScrollBarEnabled = false
                                 with(density) { setPadding(12.dp.roundToPx(), 0, 12.dp.roundToPx(), 0) }
                                 onDoubleTap = { x, y -> menuAt = IntOffset(x, y) }
-                                // Send over… and Upload are buttons below; TalkBack keeps only Clear here.
+                                // The footer exposes log actions; TalkBack keeps only Clear here.
                                 ViewCompat.addAccessibilityAction(this, "Clear") { _, _ -> controller.clearLogs(); true }
                             }
                         },
@@ -716,7 +725,14 @@ private fun Logs(controller: SessionController, modifier: Modifier, notices: Not
                 .wrapContentHeight(align = Alignment.Top, unbounded = true)
                 .onSizeChanged { with(density) { onFooterHeight(it.height.toDp()) } },
         ) {
-            LogButtons(controller)
+            if (!controller.showAutoConnectFailure) {
+                LogExportFeedback(controller.state.logExportError, Modifier.padding(horizontal = 12.dp))
+            }
+            LogButtons(
+                controller,
+                prefix = "logs",
+                modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = (20f / 3).dp, bottom = 4.dp),
+            )
             Text(
                 NativeVpnBridge.buildLine(),
                 Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 3.dp, bottom = 6.dp).testTag("app.version"),
@@ -730,66 +746,74 @@ private fun Logs(controller: SessionController, modifier: Modifier, notices: Not
     }
 }
 
-// Upload keeps its half of the row while a transfer is in progress. When hidden, Send over…
-// takes the whole row.
 @Composable
-private fun LogButtons(controller: SessionController) {
+private fun LogButtons(
+    controller: SessionController,
+    prefix: String,
+    modifier: Modifier = Modifier,
+    upload: LogUploadPresentation = controller.state.logUpload,
+    onUpload: () -> Unit = controller::uploadLogs,
+    onShare: () -> Unit = controller::exportLogs,
+) {
     val state = controller.state
-    Row(
-        // From the last line box of a full journal to the border, 20 px at 3×.
-        Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = (20f / 3).dp, bottom = 4.dp)
-            .height(IntrinsicSize.Min),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        LogButton("Send over…", "Send logs over…", "logs.export", !state.exportingLogs, Modifier.weight(1f), ShareIcon) {
-            controller.exportLogs()
-        }
-        val upload = state.logUpload
-        if (upload.visible) {
+    BoxWithConstraints(modifier.fillMaxWidth()) {
+        val showIcons = maxWidth >= 280.dp && LocalDensity.current.fontScale <= 1.3f
+        Row(
+            Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             LogButton(
-                upload.title,
-                upload.accessibleName,
-                "logs.upload",
-                upload.canStart,
-                Modifier.weight(1f),
-                UploadIcon,
-                upload.uploading,
-            ) { controller.uploadLogs() }
+                "Share", "Share logs", "$prefix.export", !state.exportingLogs,
+                Modifier.weight(1f), ShareIcon.takeIf { showIcons },
+                onClick = onShare,
+            )
+            if (upload.visible) {
+                LogButton(
+                    upload.title, upload.accessibleName, "$prefix.upload", upload.canStart && !state.uploadingLogs,
+                    Modifier.weight(1.7f), UploadIcon.takeIf { showIcons }, primary = true,
+                    uploading = upload.uploading, onClick = onUpload,
+                )
+            }
         }
     }
 }
 
-// Outlined, so the main VPN button stays the only filled one; disabled text is muted with a light border.
-// Compose drops the description of a clickable node that merges a Text child, so the button
-// replaces its child semantics: TalkBack reads the label, and the visible title stays its text.
 @Composable
 private fun LogButton(
     title: String, label: String, tag: String, enabled: Boolean, modifier: Modifier,
-    icon: androidx.compose.ui.graphics.Path, uploading: Boolean = false, onClick: () -> Unit,
+    icon: androidx.compose.ui.graphics.Path?, primary: Boolean = false, uploading: Boolean = false,
+    onClick: () -> Unit,
 ) {
-    val tint = if (enabled) Ink else Muted
+    val tint = when {
+        !enabled -> Muted
+        primary -> Surface
+        else -> Ink
+    }
     Row(
         modifier.fillMaxHeight().heightIn(min = 48.dp).testTag(tag)
             .clip(ButtonShape)
-            .background(Surface)
+            .background(if (primary && enabled) Ink else Surface)
             .border(1.5.dp, if (enabled) Ink else Rule, ButtonShape)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .clearAndSetSemantics {
                 contentDescription = label
                 text = AnnotatedString(title)
             }
-            .padding(horizontal = 6.dp, vertical = 3.dp),
+            .padding(horizontal = 8.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (uploading) CircularProgressIndicator(Modifier.size(18.dp), color = tint, strokeWidth = 2.dp)
-        else LogIcon(icon, tint, 18.dp)
+        if (uploading) {
+            CircularProgressIndicator(Modifier.size(18.dp), color = tint, strokeWidth = 2.dp)
+        } else if (icon != null) {
+            LogIcon(icon, tint, 18.dp)
+        }
         Text(title, color = tint, fontSize = 15.sp, lineHeight = 19.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
     }
 }
 
 // The logs menu opens at the double-tap point as one panel in the app's button style.
-// Send over… and Upload are buttons under the logs, so Clear is its only action.
+// The footer exposes log actions, so Clear is the menu's only action.
 @Composable
 private fun LogsMenu(controller: SessionController, position: IntOffset, close: () -> Unit) {
     val shape = RoundedCornerShape(14.dp)
@@ -848,14 +872,101 @@ internal fun displayErrorDetail(raw: String): String {
 }
 
 @Composable
+private fun InlineConnectionFailure(controller: SessionController) {
+    if (controller.showAutoConnectFailure) return
+    val detail = controller.inlineConnectionFailure ?: return
+    val text = if (controller.state.connectionError.isEmpty() && controller.state.session.failureCode == "NO_NETWORK") {
+        stringResource(R.string.connection_error_no_network_title) + " " +
+            stringResource(R.string.connection_error_no_network_message)
+    } else detail
+    Text(
+        displayErrorDetail(text),
+        color = LogError,
+        fontSize = 13.sp,
+        lineHeight = 18.sp,
+        modifier = Modifier.fillMaxWidth().padding(top = 6.dp).heightIn(max = 90.dp)
+            .verticalScroll(rememberScrollState()).testTag("connection.failure.inline")
+            .semantics { liveRegion = LiveRegionMode.Polite },
+    )
+}
+
+@Composable
+private fun AutoConnectFailureDialog(controller: SessionController) {
+    val owner = controller.autoFailureLogOwner ?: return
+    val focus = LocalFocusManager.current
+    LaunchedEffect(owner) { focus.clearFocus() }
+    val close = { if (owner == controller.autoFailureLogOwner) controller.dismissAutoConnectFailure() }
+    Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
+            Column(
+                Modifier.widthIn(max = 420.dp).fillMaxWidth()
+                    .semantics {
+                        testTagsAsResourceId = true
+                        paneTitle = "Couldn't connect."
+                    }
+                    .testTag("connection.failure.auto")
+                    .clip(ButtonShape).background(Surface).border(1.5.dp, Ink, ButtonShape)
+                    .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+            ) {
+                Box(
+                    Modifier.align(Alignment.End).size(48.dp).testTag("connection.failure.auto.dismiss")
+                        .clickable(role = Role.Button, onClick = close)
+                        .semantics { contentDescription = "Dismiss connection dialog" },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("×", color = Ink, fontSize = 24.sp, modifier = Modifier.clearAndSetSemantics {})
+                }
+                Column(
+                    Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        "Couldn't connect.", color = Ink, fontSize = 20.sp, lineHeight = 24.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    Text(
+                        "Please send logs to your provider for troubleshooting.",
+                        color = Muted, fontSize = 15.sp, lineHeight = 21.sp,
+                    )
+                    val state = controller.state.forLogDialog(owner)
+                    if (state.uploadedReference.isNotEmpty() || state.uploadError.isNotEmpty()) {
+                        BoxWithConstraints(Modifier.fillMaxWidth()) {
+                            UploadNotices(controller, 224.dp, state.noticeHeight(maxWidth), dialogOwner = owner)
+                        }
+                    }
+                    LogExportFeedback(state.logExportError)
+                    val target = controller.autoFailureUploadTarget
+                    LogButtons(
+                        controller, prefix = "connection.failure.auto",
+                        upload = LogUploadPresentation(target != null, target != null && state.uploadingLogs),
+                        onUpload = { target?.let(controller::uploadAutoFailureLogs) },
+                        onShare = { controller.exportAutoFailureLogs(owner) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LogExportFeedback(error: String, modifier: Modifier = Modifier) {
+    if (error.isEmpty()) return
+    Text(
+        error, color = LogError, fontSize = 13.sp, lineHeight = 18.sp,
+        modifier = modifier.fillMaxWidth().testTag("logs.export.error")
+            .semantics { liveRegion = LiveRegionMode.Polite },
+    )
+}
+
+@Composable
 private fun ErrorDialog(controller: SessionController) {
     val focus = LocalFocusManager.current
     val errors = controller.errors
     LaunchedEffect(controller.rawErrors, controller.state.session.sessionId) { controller.forgetClearedErrors() }
+    if (controller.showAutoConnectFailure) return
     val detail = shownError(errors, controller.dismissedErrors) ?: return
     val loadFailed = detail == controller.state.loadError
-    val noNetwork = !loadFailed && detail == controller.state.session.failure &&
-        controller.state.session.failureCode == "NO_NETWORK"
     val protectedFailure = controller.isProtectedFailure
     val showStop = controller.state.session.primaryAction == "STOP" && controller.state.session.vpnActive ||
         controller.state.session.hasUnacknowledgedTerminalFailure
@@ -875,11 +986,7 @@ private fun ErrorDialog(controller: SessionController) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 SockIcon(holey = true, width = 26.dp)
                 Text(
-                    when {
-                        loadFailed -> "Couldn't load the subscription"
-                        noNetwork -> stringResource(R.string.connection_error_no_network_title)
-                        else -> "Something went wrong"
-                    },
+                    if (loadFailed) "Couldn't load the subscription" else "Something went wrong",
                     color = Ink,
                     fontSize = 18.sp,
                     lineHeight = 22.sp,
@@ -895,15 +1002,7 @@ private fun ErrorDialog(controller: SessionController) {
                     modifier = Modifier.padding(top = 8.dp),
                 )
             }
-            if (noNetwork) {
-                Text(
-                    stringResource(R.string.connection_error_no_network_message),
-                    color = Muted,
-                    fontSize = 14.sp,
-                    lineHeight = 20.sp,
-                    modifier = Modifier.padding(top = 8.dp),
-                )
-            } else Row(
+            Row(
                 Modifier.weight(1f, fill = false).padding(top = 10.dp)
                     .heightIn(max = 240.dp)
                     .fillMaxWidth()

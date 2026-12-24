@@ -69,7 +69,7 @@ final class DobbyLogTextView: NSTextView {
         visibleMacLogRecordFragments(in: self)
     }
 
-    /// Send over… and Upload are buttons under the log; the log's own menu holds only Clear.
+    /// Share and Send to the provider are buttons under the log; the log's own menu holds only Clear.
     var logsMenu: NSMenu {
         let menu = NSMenu()
         menu.addItem(LogsMenuItem("Clear") { [weak self] in self?.onClear() })

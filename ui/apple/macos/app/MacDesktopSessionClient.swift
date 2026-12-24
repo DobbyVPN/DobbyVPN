@@ -100,6 +100,7 @@ final class MacDesktopSessionClient: DobbySystemApprovalProviding, DobbyEditedSu
         }
         let requestID = UUID().uuidString.lowercased()
         let sampled = sample(method)
+        let logsResponseDetails = method != "PrepareLogUpload"
         let started = clock()
         var identity: [String: Any] = [:]
         for key in ["session_id", "generation", "expected_sequence"] {
@@ -129,7 +130,8 @@ final class MacDesktopSessionClient: DobbySystemApprovalProviding, DobbyEditedSu
         } catch let error as POSIXError where error.code == .ECANCELED && cancellation != nil {
             return #"{"ok":false,"error":{"code":"CANCELED","message":"The subscription editor superseded the request."}}"#
         } catch {
-            record("control.command.failure", "ERROR", "Desktop control exchange failed", error: String(reflecting: error))
+            record("control.command.failure", "ERROR", "Desktop control exchange failed",
+                   error: logsResponseDetails ? String(reflecting: error) : nil)
             let envelope: [String: Any] = ["ok": false, "error": ["code": "PLATFORM_FAILED", "message": error.localizedDescription]]
             guard let data = try? JSONSerialization.data(withJSONObject: envelope),
                   let response = String(data: data, encoding: .utf8) else {
@@ -147,12 +149,13 @@ final class MacDesktopSessionClient: DobbySystemApprovalProviding, DobbyEditedSu
             }
             succeeded = ok
             if !ok {
-                record("control.command.failure", "ERROR", "Desktop control command failed", error: response)
+                record("control.command.failure", "ERROR", "Desktop control command failed", error: logsResponseDetails ? response : nil)
             } else if sampled {
                 record("control.command.complete", "INFO", "Completed desktop control command")
             }
         } catch {
-            record("control.command.failure", "ERROR", "Desktop control response inspection failed", error: String(reflecting: error))
+            record("control.command.failure", "ERROR", "Desktop control response inspection failed",
+                   error: logsResponseDetails ? String(reflecting: error) : nil)
         }
         recordConfigureResponse(method, succeeded: succeeded)
         return response

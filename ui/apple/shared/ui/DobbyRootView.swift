@@ -88,7 +88,7 @@ public struct DobbyRootView: View {
     @State private var sourceFocused = false
     @State private var canPaste = false
     @State private var followingLogs = true
-    @State private var exportedLogsURL: URL?
+    @State private var exportedLogs: DobbyLogsExport?
     @State private var showingExport = false
     @State private var showingLogMenu = false
     @State private var rowHeight: CGFloat = 0
@@ -131,6 +131,11 @@ public struct DobbyRootView: View {
                         DobbyPermissionNotice(text: "Allow DobbyVPN in System Settings to connect.", identifier: "system.approval")
                     }
                     mainButton
+                    if let failure = model.connectionFailureStatus {
+                        Text(failure).dobbyFont(13).foregroundColor(.muted)
+                            .lineLimit(sizeCategory.isAccessibilityCategory ? 3 : 2)
+                            .accessibilityIdentifier("connection.failure-status")
+                    }
                     publicIPLine
                     reconnectLine(identifier: "connection.reconnect")
                     connections
@@ -168,20 +173,21 @@ public struct DobbyRootView: View {
             .frame(maxWidth: .infinity)
 #endif
         }
-        .disabled(showingError || model.vpnSetupExplanationVisible)
-        .accessibilityHidden(showingError || model.vpnSetupExplanationVisible)
+        .disabled(showingError || showingAutoFailure || model.vpnSetupExplanationVisible)
+        .accessibilityHidden(showingError || showingAutoFailure || model.vpnSetupExplanationVisible)
         .background(Color.paper.ignoresSafeArea().onTapGesture {
             model.recordDiagnostic("background tap editor_focused=\(sourceFocused)",
                                    event: "subscription.focus", level: "INFO", refresh: false)
             sourceFocused = false
         })
         .ignoresSafeArea(.keyboard)
+        .overlay { autoFailurePopup }
         .overlay { errorPopup }
         .overlay { vpnSetupExplanation }
-        .onChange(of: model.uploadResult?.reference) { reference in
+        .onChange(of: model.visibleUploadReference) { reference in
             // The line appears without taking focus; VoiceOver hears the number, and
             // after Close focus returns to the logs.
-            if reference != nil { announceUpload() } else { logsFocused = true }
+            if reference != nil { announceUpload() } else if !showingAutoFailure { logsFocused = true }
         }
         .preferredColorScheme(.light)
 #if os(macOS)
@@ -201,7 +207,13 @@ public struct DobbyRootView: View {
             model.announceSubscription(audible: canAnnounce, post: announce)
         }
         .onChange(of: model.status) { announceStatus($0) }
+        .onChange(of: model.logsShareError(inDialog: showingAutoFailure)) { message in
+            if !message.isEmpty && !showingError && !model.vpnSetupExplanationVisible && model.pendingImport == nil && canAnnounce {
+                announce(message)
+            }
+        }
         .onChange(of: showingError) { if $0 { sourceFocused = false } else { announceUpload() } }
+        .onChange(of: showingAutoFailure) { if $0 { sourceFocused = false } }
         // A number that finished behind a dialog is announced once the dialog closes.
         .onChange(of: model.pendingImport == nil) { if $0 { announceUpload() } }
         .onChange(of: model.vpnSetupExplanationVisible) {
@@ -228,8 +240,8 @@ public struct DobbyRootView: View {
             model.recordLogsShare(kind: "archive", phase: "dismissed")
             removeExport()
         }) {
-            if let url = exportedLogsURL {
-                DobbyShareSheet(url: url) {
+            if let export = exportedLogs {
+                DobbyShareSheet(url: export.url) {
                     model.recordLogsShare(kind: "archive", phase: "controller-created")
                 }.onAppear { model.recordLogsShare(kind: "archive", phase: "view-appeared") }
             }
@@ -250,7 +262,7 @@ public struct DobbyRootView: View {
 #if os(iOS)
     private var compactA11y: Bool {
         sizeCategory.isAccessibilityCategory && (verticalSizeClass == .compact ||
-            model.uploadResult != nil || !model.uploadError.isEmpty)
+            model.hasFooterUploadFeedback)
     }
 #else
     private let compactA11y = false
@@ -263,7 +275,7 @@ public struct DobbyRootView: View {
         let usualLimit = trayHeight(height)
 #if os(iOS)
         let needsRoomForNotices = !usesCompactUploadNotices &&
-            ((sizeCategory == .large && !model.logEvents.isEmpty) || model.subscriptionNotice != nil)
+            ((sizeCategory == .large && DobbyLogAreaHeight.hasNotices(for: model, usesQueue: true)) || model.subscriptionNotice != nil)
             && logActionsHeight > 0 && uploadLayoutSpace.tray > 0 && uploadLayoutSpace.log > 0
         if adjustsForUploadNotices || needsRoomForNotices {
             return uploadLayoutSpace.profileLimit(usual: usualLimit, noticeHeight: logActionsHeight,
@@ -284,7 +296,7 @@ public struct DobbyRootView: View {
 
     private var adjustsForUploadNotices: Bool {
         !usesCompactUploadNotices && sizeCategory.isAccessibilityCategory
-            && (model.uploadResult != nil || !model.uploadError.isEmpty)
+            && model.hasFooterUploadFeedback
             && logActionsHeight > 0 && uploadLayoutSpace.tray > 0 && uploadLayoutSpace.log > 0
     }
 
@@ -503,20 +515,17 @@ public struct DobbyRootView: View {
         .background(Color.surface.ignoresSafeArea(edges: .bottom))
     }
 
-    /// Send over… and, when the configuration allows it, Upload: one row under the log.
-    /// Upload is hidden rather than disabled when it is not allowed.
     private var logButtons: some View {
-        HStack(spacing: pt(8)) {
-            DobbyLogButton(title: "Send over…", symbol: "square.and.arrow.up",
-                           label: "Send logs over…", id: "logs.share", action: sendLogs)
-            if model.showsLogUploadButton {
-                DobbyLogButton(title: model.uploading ? "Uploading…" : "Upload", symbol: "icloud.and.arrow.up",
-                               label: model.uploading ? "Uploading logs" : "Upload logs",
-                               id: "logs.upload", uploading: model.uploading, action: model.startLogsUpload)
-            }
-        }
-        .padding(.top, controlsVerticalPadding)
-        .padding(.horizontal, pt(12))
+        logActions().padding(.top, controlsVerticalPadding).padding(.horizontal, pt(12))
+    }
+
+    private func logActions(inDialog: Bool = false) -> some View {
+        let shareError = inDialog || !showingAutoFailure ? model.logsShareError(inDialog: inDialog) : ""
+        let card = inDialog ? model.autoFailureNotice.owner : nil
+        let upload = model.logUploadAction(inDialog: inDialog)
+        return DobbyLogActions(canSend: upload.available, sending: upload.sending, sharing: model.exportingLogs,
+                               inDialog: inDialog, shareError: shareError,
+                               share: { sendLogs(fromCard: card) }, send: upload.perform)
     }
 
     /// The last line on screen: "doBBYVPN <version> · <commit>", not selectable.
@@ -559,29 +568,46 @@ public struct DobbyRootView: View {
 #endif
     }
 
-    private func sendLogs() {
+    private func sendLogs(fromCard card: DobbyAutoFailureNotice.Owner?) {
 #if os(iOS)
+        guard exportedLogs == nil else { return }
         model.recordLogsShare(kind: "archive", phase: "requested", context: "scene=\(String(describing: scenePhase)) archive_binding=\(showingExport) menu_open=\(showingLogMenu)")
 #endif
-        model.prepareLogsExport { url in
+        model.prepareLogsExport(fromCard: card) { export in
 #if os(macOS)
-            DobbyMacSharePresenter.present(url: url, reportError: model.reportLogsError)
+            DobbyMacSharePresenter.present(url: export.url, reportError: export.reportError)
 #else
-            exportedLogsURL = url
+            exportedLogs = export
             showingExport = true
 #endif
         }
     }
 
     private func removeExport() {
-        guard let url = exportedLogsURL else { return }
-        do { try FileManager.default.removeItem(at: url) } catch { model.reportLogsError(error.localizedDescription) }
-        exportedLogsURL = nil
+        guard let export = exportedLogs else { return }
+        do { try FileManager.default.removeItem(at: export.url) } catch { export.reportError(error.localizedDescription) }
+        exportedLogs = nil
     }
 }
 
 extension DobbyRootView {
     private var showingError: Bool { !model.visibleFailure.isEmpty }
+    private var showingAutoFailure: Bool { model.showsAutoFailureDialog }
+
+    @ViewBuilder
+    private var autoFailurePopup: some View {
+        if showingAutoFailure {
+            DobbyAutoFailureDialog(
+                dismiss: { model.autoFailureNotice.dismiss() },
+                actions: { logActions(inDialog: true) },
+                notices: {
+                    if model.autoUploadFeedback(inDialog: true) != nil {
+                        DobbyUploadNotices(model: model, copy: copyUploadReference, announce: announce,
+                                           scrollsErrorText: false, uploadsOnly: true)
+                    }
+                })
+        }
+    }
 
     @ViewBuilder
     private var errorPopup: some View {

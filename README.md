@@ -16,11 +16,11 @@ without written permission from Alexander Potemkin.
 **Open-Source Conversion (Countdown on Request):** If you require a binding
 time-delayed conversion to Apache-2.0 (via PolyForm Countdown) before adopting
 DobbyVPN, open a request in
-[GitHub Discussions](https://github.com/DobbyVPN/DobbyVPN/discussions) and this
+[GitHub Discussions](https://github.com/DobbyVPN/Forum/discussions) and this
 clause (`+2 years`) will be added immediately.
 
 **Discussions & Feedback:** Issues and external pull requests are closed. Use
-[GitHub Discussions](https://github.com/DobbyVPN/DobbyVPN/discussions) for bug
+[GitHub Discussions](https://github.com/DobbyVPN/Forum/discussions) for bug
 reports, licensing requests, and proposals.
 
 ## Using DobbyVPN
