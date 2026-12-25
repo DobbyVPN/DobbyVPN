@@ -1,5 +1,5 @@
 name: Check out private checks
-description: Resolve the matching PR branch or main with a nonpersistent read-only deploy key.
+description: Resolve the matching PR or manual-run branch or main with a nonpersistent read-only deploy key.
 inputs:
   read-key:
     description: Read-only test repository deploy key
@@ -15,7 +15,7 @@ runs:
       env:
         READ_KEY: ${{ inputs.read-key }}
         LAUNCHER_SHA256: ${{ inputs.launcher-sha256 }}
-        TORTURER_BOOTSTRAP_SHA256: f9f4d4f253673e91a08ff1cd041ca95f072bcc9d2897abdb931f4417723e01fb
+        TORTURER_BOOTSTRAP_SHA256: 6610db7590de57bd700a1802205de49c86d3b944152062d78ab25e8f3f33d6d5
       run: |
         set -euo pipefail
         python=python3
@@ -43,8 +43,19 @@ runs:
       run: |
         set -euo pipefail
         ref=refs/heads/main
-        if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ -n "$GITHUB_HEAD_REF" ] && git show-ref --verify --quiet "refs/remotes/origin/$GITHUB_HEAD_REF"; then
-          ref="refs/heads/$GITHUB_HEAD_REF"
+        branch=
+        if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+          branch="${GITHUB_HEAD_REF:-}"
+        elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [[ "${GITHUB_REF:-}" == refs/heads/* ]]; then
+          branch="${GITHUB_REF#refs/heads/}"
+        fi
+        if [ -n "$branch" ]; then
+          if git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+            ref="refs/heads/$branch"
+          else
+            status=$?
+            if [ "$status" -ne 1 ]; then exit "$status"; fi
+          fi
         fi
         git checkout --detach "refs/remotes/origin/${ref#refs/heads/}"
         echo "Torturer resolved ref: $ref"

@@ -18,6 +18,8 @@ import unittest
 import urllib.parse
 from unittest.mock import Mock, patch
 
+import yaml
+
 SYNTHETIC = "test-credential"
 
 spec = importlib.util.spec_from_file_location("run_private_torturer", Path(__file__).with_name("run_private_torturer.py"))
@@ -421,9 +423,10 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
             self.invoke(script, label=label)
         root=self.runner/'torturer-cli'
         for name in ('logs/backend.jsonl.stderr.previous', 'platform.json', 'functional.json',
-                     'output/receipt.json', 'logs/trace.trace', 'emulator-boot.log'):
+                     'output/receipt.json', 'logs/trace.log', 'emulator-boot.log'):
             path=root/name; path.parent.mkdir(parents=True,exist_ok=True)
-            path.write_bytes(b'127.0.0.1 probe.example.org\nfixture-password-73\nvpn.example.net\n'+b'x'*300000+b'\nFULL-END\x00\xff')
+            payload = '127.0.0.1 probe.example.org\nfixture-password-73\nvpn.example.net\n' + 'x'*300000 + '\nFULL-END λ 😀'
+            path.write_text(json.dumps(payload.splitlines(), ensure_ascii=False) if path.suffix == '.json' else payload)
         png=root/'output/screenshot.png'; png.write_bytes(b'\x89PNG\r\n\x1a\n\x00\xffpixel data')
         (root/'profile').write_text(profile)
         (root/'connection-url.txt').write_text('https://vpn.example.net/private-subscription')
@@ -436,16 +439,100 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
         combined=b'\n'.join(path.read_bytes() for path in child_logs)
         for evidence in (b'prepare evidence',b'execution evidence',b'cleanup stderr evidence'):
             self.assertIn(evidence,combined)
-        for name in ('platform.json','functional.json','output/receipt.json','logs/trace.trace','emulator-boot.log', 'logs/backend.jsonl.stderr.previous'):
+        for name in ('platform.json','functional.json','output/receipt.json','logs/trace.log','emulator-boot.log', 'logs/backend.jsonl.stderr.previous'):
             data=(destination/'torturer-cli'/name).read_bytes()
             self.assertIn(b'127.0.0.1 probe.example.org',data)
-            self.assertIn(b'FULL-END\x00\xff',data)
+            self.assertIn('FULL-END λ 😀'.encode(),data)
             self.assertNotIn(b'fixture-password-73',data)
             self.assertNotIn(b'vpn.example.net',data)
-        self.assertEqual((destination/'torturer-cli/output/screenshot.png').read_bytes(),png.read_bytes())
+        self.assertFalse((destination/'torturer-cli/output/screenshot.png').exists())
         self.assertFalse((destination/'torturer-cli/profile').exists())
         self.assertFalse((destination/'torturer-cli/connection-url.txt').exists())
         self.assertFalse((destination/'torturer-cli/logs/link.log').exists())
+        exclusions = json.loads((destination/'excluded-diagnostics.json').read_text(encoding='utf-8'))['excluded']
+        excluded_map = {row['path']: row['reason'] for row in exclusions}
+        self.assertIn('torturer-cli/output/screenshot.png', excluded_map)
+        self.assertIn('torturer-cli/profile', excluded_map)
+        self.assertIn('torturer-cli/connection-url.txt', excluded_map)
+        if os.name != 'nt':
+            self.assertIn('torturer-cli/logs/link.log', excluded_map)
+
+    def test_collector_decodes_utf16_msi_stray_bytes_truncated_json_and_records_binary_exclusions(self):
+        root = self.runner / 'torturer-cli' / 'logs'
+        root.mkdir(parents=True)
+        (self.runner / 'torturer-cli' / 'profile').write_text('[[Outline]]\nPassword = "fixture-password-73"\n')
+        # UTF-16 with BOM and BOM-less MSI logs, plus mixed UTF-8/UTF-16 stderr from _emit_file.
+        (root / 'desktop-package-install.msi.log').write_bytes(
+            'MSI (s) Note: fixture-password-73 ok λ\r\n'.encode('utf-16')
+        )
+        (root / 'desktop-package-uninstall.msi.log').write_bytes(
+            'MSI (s) Note: uninstall complete\r\n'.encode('utf-16-le')
+        )
+        (root / 'install-stderr.log').write_bytes(
+            b'[desktop install-log begin]\n'
+            + 'MSI (s) (12:34) Note: Bearer leaked-token-99\r\n'.encode('utf-16')
+            + b'\n[desktop install-log end]\n'
+        )
+        # Even-length mixed UTF-8/UTF-16 logs in BOTH byte alignments (>40% NUL pairs)
+        # with secrets in both the UTF-8 wrapper and UTF-16 body must never decode as whole-file UTF-16.
+        msi_long = ('MSI (s) (12:34) Note: ' + ('a' * 80) + ' Bearer msi-secret-even\r\n').encode('utf-16')
+        mixed_even = (
+            b'[desktop begin]\nBearer utf8-even-secret\n'  # 40 bytes (even offset -> odd NULs)
+            + msi_long
+            + b'\n[desktop end]\n!'  # 16 bytes -> even total
+        )
+        mixed_odd = (
+            b'[desktop begin]!\nBearer utf8-odd-secret1\n'  # 41 bytes (odd offset -> even NULs)
+            + msi_long
+            + b'\n[desktop end]\n'  # 15 bytes -> even total
+        )
+        self.assertEqual(len(mixed_even) % 2, 0)
+        self.assertGreaterEqual(mixed_even[1::2].count(0) * 10, (len(mixed_even) // 2) * 4)
+        self.assertEqual(len(mixed_odd) % 2, 0)
+        self.assertGreaterEqual(mixed_odd[0::2].count(0) * 10, (len(mixed_odd) // 2) * 4)
+        (root / 'install-stderr-even.log').write_bytes(mixed_even)
+        (root / 'install-stderr-odd.log').write_bytes(mixed_odd)
+        (root / 'android-logcat.txt').write_bytes(b'INFO startup ok\nbad \xff byte in logcat\n')
+        (root / 'partial-receipt.json').write_bytes(b'{"status": "running", "access_token": "truncated-secret')
+        (root / 'disguised-png.log').write_bytes(b'\x89PNG\r\n\x1a\nnot-text')
+        (root / 'embedded-nul.log').write_bytes(b'visible\x00hidden')
+        destination = self.runner / 'bundle-decode'
+        launcher.collect_diagnostics(self.runner, destination, self.environment)
+        out = destination / 'torturer-cli' / 'logs'
+        msi_bom = (out / 'desktop-package-install.msi.log').read_text(encoding='utf-8')
+        self.assertIn('MSI (s) Note:', msi_bom)
+        self.assertIn('ok λ', msi_bom)
+        self.assertNotIn('fixture-password-73', msi_bom)
+        self.assertIn('uninstall complete', (out / 'desktop-package-uninstall.msi.log').read_text(encoding='utf-8'))
+        stderr_text = (out / 'install-stderr.log').read_text(encoding='utf-8')
+        self.assertIn('[desktop install-log begin]', stderr_text)
+        self.assertIn('MSI (s) (12:34) Note: Bearer [redacted]', stderr_text)
+        self.assertNotIn('leaked-token-99', stderr_text)
+        self.assertIn('[desktop install-log end]', stderr_text)
+        for filename, prefix, utf8_secret in (
+            ('install-stderr-even.log', '[desktop begin]\nBearer [redacted]\n', 'utf8-even-secret'),
+            ('install-stderr-odd.log', '[desktop begin]!\nBearer [redacted]\n', 'utf8-odd-secret1'),
+        ):
+            text = (out / filename).read_text(encoding='utf-8')
+            self.assertTrue(text.startswith(prefix), (filename, text[:80]))
+            self.assertIn('MSI (s) (12:34) Note: ' + ('a' * 80) + ' Bearer [redacted]', text)
+            self.assertIn('[desktop end]', text)
+            self.assertNotIn(utf8_secret, text)
+            self.assertNotIn('msi-secret-even', text)
+        logcat = (out / 'android-logcat.txt').read_text(encoding='utf-8')
+        self.assertIn('INFO startup ok', logcat)
+        self.assertIn('\ufffd', logcat)
+        partial = (out / 'partial-receipt.json').read_text(encoding='utf-8')
+        self.assertIn('"status": "running"', partial)
+        self.assertNotIn('truncated-secret', partial)
+        self.assertFalse((out / 'disguised-png.log').exists())
+        self.assertFalse((out / 'embedded-nul.log').exists())
+        exclusions = {
+            row['path']: row['reason']
+            for row in json.loads((destination / 'excluded-diagnostics.json').read_text(encoding='utf-8'))['excluded']
+        }
+        self.assertEqual(exclusions['torturer-cli/logs/disguised-png.log'], 'binary or invalid diagnostic text payload')
+        self.assertEqual(exclusions['torturer-cli/logs/embedded-nul.log'], 'binary or invalid diagnostic text payload')
 
     def test_collector_keeps_evidence_without_traversing_checkouts_or_staged_sources(self):
         evidence = (
@@ -455,18 +542,19 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
             'torturer-cli/platform.json', 'torturer-cli/functional.json',
             'torturer-cli/prepare.log', 'torturer-cli/logs/backend.jsonl.stderr.previous',
             'torturer-cli/logs/nested/stdout', 'torturer-cli/logs/coverage.out',
-            'torturer-cli/output/screenshot.png', 'torturer-cli/output/trace.trace',
-            'torturer-cli/output/nested/receipt', 'torturer-cli/crashes/native.log',
-            'torturer-cli/traces/network.pcapng', 'torturer-cli/work/check/logs/raw.log',
+            'torturer-cli/output/trace.log',
+            'torturer-cli/output/nested/receipt.json', 'torturer-cli/crashes/native.log',
+            'torturer-cli/work/check/logs/raw.log',
             'torturer-work-core-1/command.log',
             'torturer-work-core-1/check/logs/raw.log',
-            'torturer-work-core-1/check/trace.trace', 'emulator-boot.log',
+            'torturer-work-core-1/check/trace.log', 'emulator-boot.log',
             'dobbyvpn-go-coverage/coverage.out',
             'dobbyvpn-swift-coverage/coverage.json',
             'dobbyvpn-desktop-windows-1/logs/installer.log',
             'torturer-emulator/emulator.log',
         )
         excluded = (
+            'torturer-cli/output/screenshot.png', 'torturer-cli/traces/network.pcapng',
             'torturer-cli/tests/torturer_runner/hosted_service_scripts.json',
             'torturer-cli/tests/source_tests/android-verification-pins.xml',
             'torturer-cli/source/core/build/intermediates/receipt.json',
@@ -488,7 +576,8 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
         for name in (*evidence, *excluded):
             path = self.runner / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(b'complete evidence\x00\xff' if name in evidence else b'private checkout copy')
+            payload = 'complete evidence λ 😀' if name in evidence else 'private checkout copy'
+            path.write_text(json.dumps(payload, ensure_ascii=False) if path.suffix == '.json' else payload)
         destination = self.runner / 'bundle'
         visited = []
         original_scandir = os.scandir
@@ -500,7 +589,12 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
         with patch.object(os, 'scandir', scandir):
             launcher.collect_diagnostics(self.runner, destination, self.environment)
         collected = {path.relative_to(destination).as_posix() for path in destination.rglob('*') if path.is_file()}
-        self.assertEqual(collected, {'run.json', *evidence})
+        self.assertEqual(collected, {'run.json', 'excluded-diagnostics.json', *evidence})
+        recorded = {
+            row['path']
+            for row in json.loads((destination / 'excluded-diagnostics.json').read_text(encoding='utf-8'))['excluded']
+        }
+        self.assertEqual(recorded, {'torturer-cli/output/screenshot.png', 'torturer-cli/traces/network.pcapng'})
         for name in evidence:
             self.assertEqual((destination / name).read_bytes(), (self.runner / name).read_bytes())
         for path in visited:
@@ -510,7 +604,7 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
 
     def test_collector_preserves_tracebacks_and_other_files_after_copy_error(self):
         root=self.runner/'torturer-cli'; root.mkdir()
-        (root/'functional.json').write_text('full functional receipt')
+        (root/'functional.json').write_text(json.dumps('full functional receipt'))
         broken=root/'platform.json'; broken.write_text('broken')
         original=Path.read_bytes
         def read(path):
@@ -555,8 +649,367 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
         for relative in ('.github/workflows/ci.yml','.github/workflows/torturer_core.yml','.github/workflows/torturer_cli.yml','.github/actions/private-torturer/action.yml'):
             text=(root/relative).read_text()
             pins+=re.findall(r"(?:'run_private_torturer\.py': '|launcher-sha256: |TORTURER_BOOTSTRAP_SHA256: )([0-9a-f]{64})",text)
-        self.assertEqual(len(pins),9)
+        self.assertEqual(len(pins),11)
         self.assertEqual(set(pins),{digest})
+
+    def test_action_and_launcher_agree_on_manual_branch_and_reject_wrong_checkout(self):
+        root = Path(__file__).resolve().parents[2]
+        action = yaml.load((root / '.github/actions/private-torturer/action.yml').read_text(),
+                           Loader=yaml.BaseLoader)
+        resolve = next(step['run'] for step in action['runs']['steps']
+                       if step.get('name') == 'Resolve Torturer branch')
+        core = yaml.load((root / '.github/workflows/torturer_core.yml').read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual(resolve, next(step['run'] for step in core['jobs']['core']['steps']
+                                       if step.get('name') == 'Resolve Torturer branch'))
+        main = subprocess.check_output(['git', '-C', str(self.private), 'rev-parse', 'HEAD']).decode().strip()
+        subprocess.run(['git', '-C', str(self.private), '-c', 'user.name=Test', '-c', 'user.email=fixture',
+                        'commit', '-q', '--allow-empty', '-m', 'paired branch'], check=True)
+        paired = subprocess.check_output(['git', '-C', str(self.private), 'rev-parse', 'HEAD']).decode().strip()
+        subprocess.run(['git', '-C', str(self.private), 'update-ref',
+                        'refs/remotes/origin/handler/paired', paired], check=True)
+        cases = (
+            ('workflow_dispatch', '', 'refs/heads/handler/paired', paired),
+            ('workflow_dispatch', 'absent', 'refs/heads/handler/paired', paired),
+            ('workflow_dispatch', 'handler/paired', 'refs/heads/main', main),
+            ('workflow_dispatch', '', 'refs/heads/absent', main),
+            ('workflow_dispatch', 'handler/paired', 'refs/tags/handler/paired', main),
+            ('workflow_dispatch', 'handler/paired', '', main),
+            ('pull_request', 'handler/paired', 'refs/pull/123/merge', paired),
+            ('pull_request', 'absent', 'refs/heads/handler/paired', main),
+            ('push', 'handler/paired', 'refs/heads/handler/paired', main),
+            ('schedule', 'handler/paired', 'refs/heads/handler/paired', main),
+        )
+        for event, head_ref, ref, expected in cases:
+            with self.subTest(event=event, head_ref=head_ref, ref=ref):
+                environment = {**self.environment, 'GITHUB_EVENT_NAME': event,
+                               'GITHUB_HEAD_REF': head_ref, 'GITHUB_REF': ref}
+                result = subprocess.run(['bash', '-c', resolve], cwd=self.private, env=environment,
+                                        capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('Torturer exact commit SHA: ' + expected, result.stdout)
+                code, output = self.invoke('pass', environment=environment)
+                self.assertEqual(code, 0, output)
+                self.assertIn(expected, output)
+                wrong = main if expected == paired else paired
+                subprocess.run(['git', '-C', str(self.private), 'checkout', '-q', '--detach', wrong], check=True)
+                self.assertEqual(self.invoke('pass', environment=environment)[0], 2)
+
+    def test_bootstrap_replaces_launcher_without_manual_branch_support(self):
+        root = Path(__file__).resolve().parents[2]
+        for filename, job in (('ci.yml', 'ci_scope'), ('torturer_core.yml', 'scope'),
+                              ('torturer_core.yml', 'core'), ('torturer_cli.yml', 'scope')):
+            with self.subTest(workflow=filename, job=job), tempfile.TemporaryDirectory() as name:
+                workflow = yaml.load((root / '.github/workflows' / filename).read_text(), Loader=yaml.BaseLoader)
+                bootstrap = next(step['run'] for step in workflow['jobs'][job]['steps']
+                                 if step.get('name') == 'Select trusted helpers with digest-checked bootstrap')
+                script = bootstrap.split("<<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]
+                workspace = Path(name) / 'workspace'
+                candidate = workspace / 'candidate/.github/scripts'
+                trusted = Path(name) / 'trusted/.github/scripts'
+                candidate.mkdir(parents=True)
+                trusted.mkdir(parents=True)
+                for helper in ('ci_scope.py', 'run_private_torturer.py'):
+                    shutil.copyfile(root / '.github/scripts' / helper, candidate / helper)
+                    shutil.copyfile(root / '.github/scripts' / helper, trusted / helper)
+                (trusted / 'run_private_torturer.py').write_text('DIAGNOSTICS_VERSION = 4\n')
+                result = subprocess.run([sys.executable, '-I', '-c', script],
+                                        env={**os.environ, 'TRUSTED_CI': str(trusted.parents[1]),
+                                             'GITHUB_WORKSPACE': str(workspace)},
+                                        capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((trusted / 'run_private_torturer.py').read_bytes(),
+                                 (candidate / 'run_private_torturer.py').read_bytes())
+
+
+class FirebaseDiagnosticTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.runner = Path(self.temporary.name)
+        self.account = {'project_id': 'test-project', 'private_key_id': 'synthetic-key-id-73',
+                        'private_key': SYNTHETIC + '\n' + SYNTHETIC + '-second-line',
+                        'client_email': SYNTHETIC + '-account', 'client_id': 'synthetic-client-id-73'}
+        self.environment = dict(FIREBASE_TESTLAB_SA_KEY=json.dumps(self.account),
+                                HETZNER_API_TOKEN=SYNTHETIC + '-api', HETZNER_SSH_KEY=SYNTHETIC + '-ssh',
+                                TORTURER_READ_KEY=SYNTHETIC + '-checkout')
+
+    def test_crash_and_ndjson_evidence_is_retained_and_redacted(self):
+        paths = ('torturer-diagnostics/device-results/CrashLogs/App.ips',
+                 'torturer-diagnostics/device-results/CrashLogs/App.crash',
+                 'torturer-diagnostics/device-results/filtered.ndjson',
+                 'torturer-diagnostics/device-results/App.ips.log')
+        for name in paths:
+            source = self.runner / name
+            source.parent.mkdir(parents=True, exist_ok=True)
+            payload = 'full crash stack λ 😀 ' + self.account['client_email'] + '\n'
+            source.write_text(json.dumps(payload, ensure_ascii=False) if source.suffix == '.ndjson' else payload)
+        destination = self.runner / 'bundle'
+        launcher.collect_diagnostics(self.runner, destination, self.environment)
+        for name in paths:
+            text = (destination / name).read_text()
+            self.assertEqual(json.loads(text) if name.endswith('.ndjson') else text, 'full crash stack λ 😀 [redacted]\n')
+
+    def test_unknown_auth_secrets_are_redacted_from_every_text_artifact(self):
+        tokens = ['audit-bearer-token-73', 'dXNlcjphdWRpdC1wYXNz', 'audit-oauth-73',
+                  'audit-refresh-73', 'eyJhbGciOiJub25lIn0.eyJzdWIiOiJhdWRpdCJ9.c2ln', 'AUDIT-PRIVATE-MATERIAL', 'audit-signature-73', 'a/b+==']
+        payload = json.dumps({'message': 'evidence λ 😀 Bearer ' + tokens[0] + ' Basic ' + tokens[1] + ' OAuth ' + tokens[2],
+                              'refresh_token': tokens[3], 'jwt': tokens[4],
+                              'nested_auth': 'OAuth oauth_signature="' + tokens[6] + '"',
+                              'escaped_basic': 'Basic ' + tokens[7],
+                              'pem': '-----BEGIN PRIVATE KEY-----\n' + tokens[5] + '\n-----END PRIVATE KEY-----'}).replace(tokens[7], r'a\/b+==')
+        for suffix in ('.ips', '.ndjson', '.log', '.json', '.txt', '.xml', '.crash'):
+            path = self.runner / ('torturer-diagnostics/device-results/report' + suffix)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(payload)
+        destination = self.runner / 'bundle'
+        launcher.collect_diagnostics(self.runner, destination, self.environment)
+        for path in (destination / 'torturer-diagnostics/device-results').iterdir():
+            text = path.read_text()
+            document = json.loads(text)
+            self.assertIn('evidence λ 😀', document['message'])
+            self.assertEqual(document['escaped_basic'], 'Basic [redacted]')
+            self.assertIn('Bearer [redacted]', text)
+            for token in tokens:
+                self.assertNotIn(token, text)
+        self.assertEqual(len(list((destination / 'torturer-diagnostics/device-results').iterdir())), 7)
+
+    def test_credential_and_binary_suffixes_cannot_be_smuggled_into_log_roots(self):
+        blocked = ('credentials.p12', 'image.png', 'capture.pcapng', 'private.pem', '.key',
+                   'profile.mobileprovision', 'capture.pcap', 'trace.etl', 'video.mp4', 'test.zip',
+                   'credentials.p12.log', 'private.pem.txt', '.key.log', 'image.PNG.json',
+                   'capture.PCAPNG.ndjson', 'trace.trace.log', 'unknown', 'report.txt.unknown')
+        for root in ('torturer-diagnostics', 'torturer-logs-candidate', 'torturer-cli/output'):
+            for name in blocked:
+                source = self.runner / root / name
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_text('must never be read or staged')
+        xml = self.runner / 'torturer-diagnostics/retained.plist'
+        xml.write_bytes(launcher.plistlib.dumps({'message': 'evidence'}))
+        binary = self.runner / 'torturer-diagnostics/binary.plist.log'
+        binary.write_bytes(launcher.plistlib.dumps({'secret': 'private'}, fmt=launcher.plistlib.FMT_BINARY))
+        destination = self.runner / 'bundle'
+        original = Path.read_bytes
+        def read(path):
+            if path.name in blocked:
+                raise AssertionError('collector read a denied artifact')
+            return original(path)
+        with patch.object(Path, 'read_bytes', read):
+            launcher.collect_diagnostics(self.runner, destination, self.environment)
+        self.assertEqual({path.relative_to(destination).as_posix() for path in destination.rglob('*') if path.is_file()},
+                         {'run.json', 'excluded-diagnostics.json', 'torturer-diagnostics/retained.plist'})
+
+    def test_plist_pairs_auth_schemes_and_unicode_escaped_json_keys(self):
+        import plistlib
+        redact = launcher.redact_auth_secrets
+        values = {key: 'sensitive' for key in ('access_token', 'refresh_token', 'client_secret', 'private_key')}
+        values['visible'] = 'retain λ 😀'
+        decoded = plistlib.loads(redact(plistlib.dumps(values).decode()).encode())
+        self.assertEqual(decoded, {key: value if key == 'visible' else '[redacted]' for key, value in values.items()})
+        for scheme in ('Bearer', 'Basic', 'OAuth'):
+            self.assertEqual(redact('access_token=' + scheme + ' sensitive status=visible'),
+                             'access_token=[redacted] status=visible')
+            self.assertEqual(redact(scheme + r'\nsensitive'), scheme + r'\n[redacted]')
+        document = r'{"\u0061ccess_token":"sensitive","visible":"keep"}'
+        for depth in range(3):
+            value = document
+            for _ in range(depth):
+                value = json.dumps({'message': value})
+            redacted = redact(value)
+            self.assertNotIn('sensitive', redacted)
+            for _ in range(depth):
+                redacted = json.loads(redacted)['message']
+            self.assertEqual(json.loads(redacted), {'access_token': '[redacted]', 'visible': 'keep'})
+        ndjson = document + '\n' + r'{"\u0072efresh_token":"sensitive","visible":"keep"}' + '\n'
+        redacted = redact(ndjson)
+        self.assertNotIn('sensitive', redacted)
+        self.assertEqual([json.loads(line)['visible'] for line in redacted.splitlines()], ['keep', 'keep'])
+        self.assertEqual(redact(redacted), redacted)
+
+    def test_json_and_ndjson_payloads_must_parse_before_upload(self):
+        root = self.runner / 'torturer-diagnostics'
+        root.mkdir()
+        der = b'\x30\x62\x04\x60' + b'A' * 96
+        payloads = {'der.json': der, 'der.ndjson': der, 'not-json.json': b'not JSON',
+                    'not-json.ndjson': b'not JSON', 'multiple.json': b'{"a":1}\n{"b":2}\n',
+                    'valid.json': b'{"visible":"keep"}', 'valid.ndjson': b'{"a":1}\n{"b":2}\n'}
+        for name, payload in payloads.items():
+            (root / name).write_bytes(payload)
+        destination = self.runner / 'bundle'
+        launcher.collect_diagnostics(self.runner, destination, self.environment)
+        self.assertEqual({path.name for path in (destination / 'torturer-diagnostics').iterdir()},
+                         {'valid.json', 'valid.ndjson'})
+        for name in ('valid.json', 'valid.ndjson'):
+            self.assertEqual((destination / 'torturer-diagnostics' / name).read_bytes(), payloads[name])
+
+    def test_complete_token_fields_xml_escaping_and_whitespace_jwt_headers(self):
+        import xml.etree.ElementTree as ET
+        redact = launcher.redact_auth_secrets
+        fields = ('accessToken', 'refreshToken', 'idToken', 'clientSecret', 'privateKey',
+                  'access_token', 'refresh_token', 'id_token', 'client_secret', 'private_key')
+        secret = 'audit-prefix\\escaped-suffix-"END-731'
+        document = {name: secret for name in fields}
+        document['visible'] = 'retain λ 😀'
+        for depth in range(4):
+            value = json.dumps(document)
+            for _ in range(depth):
+                value = json.dumps({'message': value})
+            redacted = redact(value)
+            self.assertNotIn('audit-prefix', redacted)
+            self.assertNotIn('END-731', redacted)
+            self.assertEqual(redact(redacted), redacted)
+            for _ in range(depth):
+                redacted = json.loads(redacted)['message']
+            decoded = json.loads(redacted)
+            self.assertEqual(decoded['visible'], document['visible'])
+            for name in fields:
+                self.assertEqual(decoded[name], '[redacted]')
+        for name in fields:
+            for value in (name + '=' + json.dumps(secret), name + ': audit-prefix\\suffix-END-731'):
+                redacted = redact(value + ' status=visible')
+                self.assertNotIn('audit-prefix', redacted)
+                self.assertNotIn('END-731', redacted)
+                self.assertIn('status=visible', redacted)
+                self.assertEqual(redact(redacted), redacted)
+        xml = ('<logs access_token="audit-attribute-END-731" clientSecret="audit-client-END-731">'
+               '<accessToken>audit-element-END-731</accessToken>'
+               '<refresh_token>audit-refresh-END-731</refresh_token>'
+               '<privateKey><![CDATA[audit </privateKey> suffix-END-731]]>'
+               '<privateKey>nested-END-731</privateKey>outer-END-731</privateKey>'
+               '<visible>retain λ 😀</visible></logs>')
+        redacted = redact(xml)
+        self.assertNotIn('END-731', redacted)
+        decoded = ET.fromstring(redacted)
+        self.assertEqual(set(decoded.attrib.values()), {'[redacted]'})
+        for tag in ('accessToken', 'refresh_token', 'privateKey'):
+            self.assertEqual(decoded.findtext(tag), '[redacted]')
+        self.assertEqual(decoded.findtext('visible'), 'retain λ 😀')
+        for header in ('{\n  "alg":"HS256"}', '{ "typ":"JWT"}', '{\t"alg":"none"}'):
+            encoded = base64.urlsafe_b64encode(header.encode()).decode().rstrip('=')
+            jwt = encoded + '.e30.c2ln'
+            self.assertEqual(redact('jwt=' + jwt + ' status=visible'), 'jwt=[redacted] status=visible')
+        self.assertEqual(redact('version=1.2.3 status=visible'), 'version=1.2.3 status=visible')
+        opaque = base64.urlsafe_b64encode(b'{"visible":true}').decode().rstrip('=') + '.e30.c2ln'
+        self.assertEqual(redact(opaque), opaque)
+
+    def test_protected_credential_stems_cannot_be_uploaded_under_rotated_names(self):
+        blocked = ('account.json.log', 'firebase-test-lab-key.json.1',
+                   'application_default_credentials.json.previous', '.ACCOUNT.JSON.LOG',
+                   'profile.toml.log', 'connection-url.txt.1.log',
+                   'account-20261224.json', 'firebase-test-lab-key_backup.json')
+        root = self.runner / 'torturer-diagnostics'
+        root.mkdir()
+        for name in blocked:
+            (root / name).write_text('must never be read or staged')
+        (root / 'accounting.log').write_text('retain diagnostic text')
+        original = Path.read_bytes
+        def read(path):
+            if path.name in blocked:
+                raise AssertionError('collector read a protected credential stem')
+            return original(path)
+        destination = self.runner / 'bundle'
+        with patch.object(Path, 'read_bytes', read):
+            launcher.collect_diagnostics(self.runner, destination, self.environment)
+        self.assertEqual({path.relative_to(destination).as_posix() for path in destination.rglob('*') if path.is_file()},
+                         {'run.json', 'excluded-diagnostics.json', 'torturer-diagnostics/accounting.log'})
+
+    def test_binary_payloads_are_rejected_under_all_admitted_extensions(self):
+        binary = [b'visible\x00hidden', b'bplist00binary', b'\x89PNG\r\n\x1a\nimage',
+                  b'PK\x03\x04archive', b'\xcf\xfa\xed\xfemach-o', b'\x7fELFexecutable',
+                  b'\x30\x82pkcs12', b'\x0a\x0d\x0d\x0apcapng', b'%PDF-1.7\npdf',
+                  b'\x1f\x8bgzip', b'\x01\x02\x03\x04control-data', bytes(range(128, 256))]
+        root = self.runner / 'torturer-diagnostics'
+        root.mkdir()
+        for index, value in enumerate(binary):
+            for suffix in ('.ips', '.ndjson', '.log', '.txt', '.json', '.xml', '.csv', '.md', '.yaml', '.yml', '.plist'):
+                (root / f'binary-{index}{suffix}').write_bytes(value)
+        clean = 'full diagnostic λ 😀\r\n\x1b[32mINFO\x1b[0m\n'.encode()
+        (root / 'retained.log').write_bytes(clean)
+        destination = self.runner / 'bundle'
+        launcher.collect_diagnostics(self.runner, destination, self.environment)
+        self.assertEqual({path.relative_to(destination).as_posix() for path in destination.rglob('*') if path.is_file()},
+                         {'run.json', 'excluded-diagnostics.json', 'torturer-diagnostics/retained.log'})
+        self.assertEqual((destination / 'torturer-diagnostics/retained.log').read_bytes(), clean)
+
+    def test_pem_inside_pretty_account_json_preserves_diagnostics_and_redacts_key_lines(self):
+        body = ['c3ludGhldGljLWtleS1saW5lLTcz', 'c3ludGhldGljLWtleS1saW5lLTc0']
+        for kind in ('PRIVATE KEY', 'RSA PRIVATE KEY', 'OPENSSH PRIVATE KEY'):
+            with self.subTest(kind=kind):
+                key = f'-----BEGIN {kind}-----\n' + '\n'.join(body) + f'\n-----END {kind}-----\n'
+                account = {**self.account, 'private_key': key}
+                raw = json.dumps(account, indent=2)
+                environment = {**self.environment, 'FIREBASE_TESTLAB_SA_KEY': raw}
+                logs = self.runner / 'torturer-firebase/logs'
+                logs.mkdir(parents=True, exist_ok=True)
+                evidence = {'state': 'FINISHED', 'testExecutions': [{'id': 'matrix-test'}],
+                            'credential': account['client_email']}
+                (logs / 'firebase-matrix-test.json').write_text(json.dumps(evidence, indent=2) + '\n')
+                forms = [form for value in (raw, key, *body) for form in (
+                    value, json.dumps(value)[1:-1], urllib.parse.quote(value, safe=''),
+                    base64.b64encode(value.encode()).decode())]
+                (logs / 'compiler.stderr').write_text('\n'.join(forms) + '\nIntent { cmp=app/Activity }\n')
+                destination = self.runner / kind.replace(' ', '-')
+                launcher.collect_diagnostics(self.runner, destination, environment)
+                saved = destination / 'torturer-firebase/logs'
+                self.assertEqual(json.loads((saved / 'firebase-matrix-test.json').read_text()),
+                                 {**evidence, 'credential': '[redacted]'})
+                output = (saved / 'compiler.stderr').read_text()
+                self.assertIn('Intent { cmp=app/Activity }', output)
+                for form in forms:
+                    self.assertNotIn(form, output)
+
+    def test_collection_keeps_full_diagnostics_and_redacts_complete_and_individual_secrets(self):
+        (self.runner/'torturer-profile.toml').write_text('[[Outline]]\nPassword=' + json.dumps(SYNTHETIC + '-vpn') + '\n')
+        logs = self.runner/'torturer-firebase/logs'
+        logs.mkdir(parents=True)
+        values = [*self.environment.values(), self.account['private_key_id'], self.account['private_key'],
+                  self.account['client_email'], self.account['client_id'], SYNTHETIC + '-vpn']
+        forms = [form for value in values for form in (value, json.dumps(value)[1:-1],
+                 urllib.parse.quote(value, safe=''), base64.b64encode(value.encode()).decode())]
+        payload = 'FULL-BUILD-START\n' + '\n'.join(forms) + '\n' + 'x'*300000 + '\nFULL-TEST-END λ 😀'
+        (logs / 'compiler.stderr').write_bytes(payload.encode('utf-8'))
+        for name in ('firebase-android-diagnostics', 'firebase-ios-diagnostics'):
+            with self.subTest(bundle=name):
+                destination = self.runner/name
+                launcher.collect_diagnostics(self.runner, destination, self.environment)
+                data = (destination/'torturer-firebase'/'logs'/'compiler.stderr').read_text()
+                self.assertIn('FULL-BUILD-START', data)
+                self.assertIn('FULL-TEST-END λ 😀', data)
+                self.assertIn('x'*300000, data)
+                for value in forms:
+                    self.assertNotIn(value, data)
+                self.assertFalse((destination/'torturer-profile.toml').exists())
+
+    def test_collector_prunes_interrupted_secret_workspaces_and_excludes_loose_credentials(self):
+        excluded = ('torturer-firebase/private/firebase-interrupted/auth/account.json',
+                    'torturer-firebase/private/firebase-interrupted/test.apk',
+                    'torturer-firebase/gcloud/application_default_credentials.json',
+                    'torturer-firebase/logs/account.json', 'torturer-firebase/logs/torturer-profile.toml',
+                    'torturer-firebase/logs/firebase-test-lab-key.json',
+                    'torturer-firebase/logs/application_default_credentials.json',
+                    'torturer-firebase/logs/test.apk', 'torturer-firebase/output/tests.zip')
+        for name in excluded:
+            path = self.runner/name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('raw secret bytes')
+        evidence = self.runner/'torturer-firebase/logs/device-result.xml'
+        evidence.write_text('<testsuite failures="1">full assertion detail</testsuite>')
+        original = os.scandir
+        def scandir(path):
+            if Path(path).name in {'private', 'gcloud'}:
+                raise AssertionError('collector descended into secret workspace')
+            return original(path)
+        with patch.object(os, 'scandir', side_effect=scandir):
+            destination = self.runner/'bundle'
+            launcher.collect_diagnostics(self.runner, destination, self.environment)
+        self.assertEqual({p.relative_to(destination).as_posix() for p in destination.rglob('*') if p.is_file()},
+                         {'run.json', 'excluded-diagnostics.json', 'torturer-firebase/logs/device-result.xml'})
+
+    def test_firebase_credential_is_only_forwarded_to_candidate_and_malformed_json_is_redacted(self):
+        for label in launcher.LABELS:
+            child = launcher.child_environment(self.environment, label, self.runner)
+            self.assertEqual('FIREBASE_TESTLAB_SA_KEY' in child, label == 'candidate')
+        values = launcher.ci_secret_values({'FIREBASE_TESTLAB_SA_KEY': 'malformed-synthetic-key'})
+        self.assertEqual(launcher.redact_text('tool error malformed-synthetic-key', values), 'tool error [redacted]')
 
 
 class TemporaryRootAliasTests(unittest.TestCase):
