@@ -1,0 +1,289 @@
+name: Firebase Physical Devices
+on:
+  workflow_dispatch:
+    inputs:
+      include_android:
+        description: Run standalone UI tests and a live VPN probe on physical Android phones
+        type: boolean
+        default: true
+      include_ios:
+        description: Run standalone UI and renderer tests on a physical iPhone
+        type: boolean
+        default: true
+permissions:
+  contents: read
+concurrency:
+  group: firebase-devices-${{ github.run_id }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+jobs:
+  start_vpn:
+    if: inputs.include_android
+    environment: release-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/private-torturer
+        with:
+          read-key: ${{ secrets.TORTURER_READ_KEY }}
+          launcher-sha256: 6610db7590de57bd700a1802205de49c86d3b944152062d78ab25e8f3f33d6d5
+      - name: Start the shared fixture
+        env:
+          HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
+          HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
+          FIXTURE_RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-up -- python3 -m disposable_vpn_server.hetzner up --run-id "$FIXTURE_RUN_ID" --ttl-minutes 120
+      - name: Remove private checkout and scratch
+        if: always()
+        run: sudo -n rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
+  firebase_android:
+    if: inputs.include_android
+    needs: [start_vpn]
+    environment: release-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/private-torturer
+        with:
+          read-key: ${{ secrets.TORTURER_READ_KEY }}
+          launcher-sha256: 6610db7590de57bd700a1802205de49c86d3b944152062d78ab25e8f3f33d6d5
+      - name: Restore dependency archives
+        uses: ./.github/actions/dependency-cache
+        with:
+          gradle: 'true'
+          pinned-tools: 'true'
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: .go-version
+          cache: false
+      - name: Read Android pins
+        id: pins
+        run: |
+          for pin in java_major android_sdk_platform android_build_tools android_ndk; do
+            echo "$pin=$(python3 .github/scripts/android/android_dependency_provenance.py --print-pin "$pin")" >> "$GITHUB_OUTPUT"
+          done
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: ${{ steps.pins.outputs.java_major }}
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
+        with:
+          cmdline-tools-version: '15859902'
+          packages: platforms;${{ steps.pins.outputs.android_sdk_platform }} build-tools;${{ steps.pins.outputs.android_build_tools }} ndk;${{ steps.pins.outputs.android_ndk }} platform-tools
+      - name: Select pinned Android NDK
+        run: echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT:-$ANDROID_HOME}/ndk/${{ steps.pins.outputs.android_ndk }}" >> "$GITHUB_ENV"
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
+      - name: Fetch the shared profile over pinned SSH
+        env:
+          HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
+          HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
+          FIXTURE_RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-fetch -- python3 -m disposable_vpn_server.hetzner fetch-profile --run-id "$FIXTURE_RUN_ID" --output "$RUNNER_TEMP/torturer-profile.toml"
+      - name: Run physical Android tests
+        env:
+          DOBBY_FIREBASE_DIAGNOSTICS: ${{ runner.temp }}/torturer-diagnostics
+          FIREBASE_TESTLAB_SA_KEY: ${{ secrets.FIREBASE_TESTLAB_SA_KEY }}
+        run: |
+          umask 077
+          python3 .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate --timeout-seconds 5400 -- python3 -m torturer_runner.firebase_test_lab android --product-root "$GITHUB_WORKSPACE" --work-dir "$RUNNER_TEMP/torturer-firebase" --profile "$RUNNER_TEMP/torturer-profile.toml"
+      - name: Summarize Firebase daily quota
+        if: always()
+        run: |
+          python3 -I - <<'PYTHON'
+          import json, os, re
+          from pathlib import Path
+          try:
+              quota = json.loads((Path(os.environ['RUNNER_TEMP']) / 'torturer-diagnostics/firebase-daily-quota.json').read_text())
+              used, remaining = quota['used_physical_runs'], quota['remaining_physical_runs']
+              reset = quota['reset_madrid']
+              if type(used) is not int or used < 0 or type(remaining) is not int or remaining != max(0, 5 - used):
+                  raise ValueError('invalid quota counts')
+              if quota['daily_limit'] != 5 or not isinstance(reset, str) or not re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]', reset):
+                  raise ValueError('invalid quota reset')
+              note = '' if quota.get('complete') is True else ' (partial/unavailable)'
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+                  summary.write(f'Firebase daily physical runs: {used} / 5 used today, {remaining} remaining, resets {reset} Madrid{note}\n')
+          except (OSError, ValueError, KeyError, TypeError):
+              pass
+          PYTHON
+      - name: Collect firebase diagnostics
+        if: always()
+        env:
+          FIREBASE_TESTLAB_SA_KEY: ${{ secrets.FIREBASE_TESTLAB_SA_KEY }}
+          HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
+          HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
+          TORTURER_READ_KEY: ${{ secrets.TORTURER_READ_KEY }}
+        run: |
+          python3 -I - <<'PYTHON'
+          import os, runpy
+          from pathlib import Path
+          launcher = runpy.run_path(".github/scripts/run_private_torturer.py")
+          temporary = Path(os.environ["RUNNER_TEMP"])
+          launcher["collect_diagnostics"](temporary, temporary / "firebase-diagnostics", os.environ)
+          PYTHON
+      - name: Upload firebase diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: firebase-android-diagnostics-${{ github.run_attempt }}
+          retention-days: ${{ job.status == 'success' && 1 || 7 }}
+          if-no-files-found: warn
+          include-hidden-files: true
+          path: ${{ runner.temp }}/firebase-diagnostics
+      - name: Remove private checkout and scratch
+        if: always()
+        run: rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
+  firebase_ios:
+    if: inputs.include_ios
+    environment: release-tests
+    runs-on: macos-26
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/private-torturer
+        with:
+          read-key: ${{ secrets.TORTURER_READ_KEY }}
+          launcher-sha256: 6610db7590de57bd700a1802205de49c86d3b944152062d78ab25e8f3f33d6d5
+      - name: Restore Go module download archives
+        uses: ./.github/actions/dependency-cache
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: .go-version
+          cache: false
+      - name: Select Xcode 26.3
+        run: |
+          sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
+          test "$(xcodebuild -version | tee /dev/stderr | tr '\n' ' ')" = "Xcode 26.3 Build version 17C529 "
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
+      - name: Run physical iPhone tests
+        env:
+          DOBBY_FIREBASE_DIAGNOSTICS: ${{ runner.temp }}/torturer-diagnostics
+          FIREBASE_TESTLAB_SA_KEY: ${{ secrets.FIREBASE_TESTLAB_SA_KEY }}
+        run: |
+          umask 077
+          python3 .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate --timeout-seconds 5400 -- python3 -m torturer_runner.firebase_test_lab ios --product-root "$GITHUB_WORKSPACE" --work-dir "$RUNNER_TEMP/torturer-firebase"
+      - name: Summarize Firebase daily quota
+        if: always()
+        run: |
+          python3 -I - <<'PYTHON'
+          import json, os, re
+          from pathlib import Path
+          try:
+              quota = json.loads((Path(os.environ['RUNNER_TEMP']) / 'torturer-diagnostics/firebase-daily-quota.json').read_text())
+              used, remaining = quota['used_physical_runs'], quota['remaining_physical_runs']
+              reset = quota['reset_madrid']
+              if type(used) is not int or used < 0 or type(remaining) is not int or remaining != max(0, 5 - used):
+                  raise ValueError('invalid quota counts')
+              if quota['daily_limit'] != 5 or not isinstance(reset, str) or not re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]', reset):
+                  raise ValueError('invalid quota reset')
+              note = '' if quota.get('complete') is True else ' (partial/unavailable)'
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+                  summary.write(f'Firebase daily physical runs: {used} / 5 used today, {remaining} remaining, resets {reset} Madrid{note}\n')
+          except (OSError, ValueError, KeyError, TypeError):
+              pass
+          PYTHON
+      - name: Collect firebase diagnostics
+        if: always()
+        env:
+          FIREBASE_TESTLAB_SA_KEY: ${{ secrets.FIREBASE_TESTLAB_SA_KEY }}
+          HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
+          HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
+          TORTURER_READ_KEY: ${{ secrets.TORTURER_READ_KEY }}
+        run: |
+          python3 -I - <<'PYTHON'
+          import os, runpy
+          from pathlib import Path
+          launcher = runpy.run_path(".github/scripts/run_private_torturer.py")
+          temporary = Path(os.environ["RUNNER_TEMP"])
+          launcher["collect_diagnostics"](temporary, temporary / "firebase-diagnostics", os.environ)
+          PYTHON
+      - name: Upload firebase diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: firebase-ios-diagnostics-${{ github.run_attempt }}
+          retention-days: ${{ job.status == 'success' && 1 || 7 }}
+          if-no-files-found: warn
+          include-hidden-files: true
+          path: ${{ runner.temp }}/firebase-diagnostics
+      - name: Remove private checkout and scratch
+        if: always()
+        run: rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
+  stop_vpn:
+    needs: [start_vpn, firebase_android]
+    if: always() && needs.start_vpn.result != 'skipped'
+    environment: release-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/private-torturer
+        with:
+          read-key: ${{ secrets.TORTURER_READ_KEY }}
+          launcher-sha256: 6610db7590de57bd700a1802205de49c86d3b944152062d78ab25e8f3f33d6d5
+      - name: Delete the shared fixture and verify no resources remain
+        env:
+          HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
+          HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
+          FIXTURE_RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-down -- python3 -m disposable_vpn_server.hetzner down --run-id "$FIXTURE_RUN_ID"
+      - name: Remove private checkout and scratch
+        if: always()
+        run: sudo -n rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
+  required:
+    name: Firebase physical device tests
+    if: always()
+    needs: [start_vpn, firebase_android, firebase_ios, stop_vpn]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require all selected physical device jobs
+        env:
+          INCLUDE_ANDROID: ${{ inputs.include_android && 'true' || 'false' }}
+          INCLUDE_IOS: ${{ inputs.include_ios && 'true' || 'false' }}
+          START_RESULT: ${{ needs.start_vpn.result }}
+          ANDROID_RESULT: ${{ needs.firebase_android.result }}
+          IOS_RESULT: ${{ needs.firebase_ios.result }}
+          STOP_RESULT: ${{ needs.stop_vpn.result }}
+        run: |
+          set -euo pipefail
+          if [ "$INCLUDE_ANDROID" != true ] && [ "$INCLUDE_IOS" != true ]; then
+            echo "Select at least one physical device lane." >&2
+            exit 1
+          fi
+          case "$INCLUDE_ANDROID" in
+            true)
+              test "$START_RESULT" = success
+              test "$ANDROID_RESULT" = success
+              test "$STOP_RESULT" = success
+              ;;
+            false)
+              test "$START_RESULT" = skipped
+              test "$ANDROID_RESULT" = skipped
+              test "$STOP_RESULT" = skipped
+              ;;
+            *) exit 1 ;;
+          esac
+          case "$INCLUDE_IOS" in
+            true) test "$IOS_RESULT" = success ;;
+            false) test "$IOS_RESULT" = skipped ;;
+            *) exit 1 ;;
+          esac

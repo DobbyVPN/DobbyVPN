@@ -5,6 +5,7 @@ on:
     - cron: '23 3 * * *'
 
 permissions:
+  issues: read
   pull-requests: write
 
 jobs:
