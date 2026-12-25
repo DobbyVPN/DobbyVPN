@@ -30,6 +30,10 @@ func mapWindowsControlError(err error) error {
 	if err == nil {
 		return nil
 	}
+	var verificationErr *controlplane.DesktopControlVerificationError
+	if errors.As(err, &verificationErr) {
+		return err
+	}
 	var pathErr *os.PathError
 	if errors.As(err, &pathErr) && errors.Is(pathErr.Err, windows.ERROR_ACCESS_DENIED) {
 		return &controljson.CallError{

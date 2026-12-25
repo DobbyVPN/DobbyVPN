@@ -114,6 +114,14 @@ func authenticateDesktopControlServer(probe desktopControlServerProbe) error {
 	return nil
 }
 
+// DesktopControlVerificationError marks failures after a control endpoint
+// opened, while authenticating its server before application bytes are sent.
+type DesktopControlVerificationError struct{ Err error }
+
+func (e *DesktopControlVerificationError) Error() string { return e.Err.Error() }
+
+func (e *DesktopControlVerificationError) Unwrap() error { return e.Err }
+
 // dialAuthenticatedDesktopControl closes a connection if server verification
 // fails, without reading or writing application bytes.
 func dialAuthenticatedDesktopControl(ctx context.Context, dial func(context.Context) (net.Conn, error), verify func(net.Conn) error) (net.Conn, error) {
@@ -123,11 +131,13 @@ func dialAuthenticatedDesktopControl(ctx context.Context, dial func(context.Cont
 	}
 	if verify == nil {
 		_ = conn.Close()
-		return nil, errors.New("desktop control server verifier is unavailable")
+		return nil, &DesktopControlVerificationError{
+			Err: errors.New("desktop control server verifier is unavailable"),
+		}
 	}
 	if err := verify(conn); err != nil {
 		_ = conn.Close()
-		return nil, err
+		return nil, &DesktopControlVerificationError{Err: err}
 	}
 	return conn, nil
 }
