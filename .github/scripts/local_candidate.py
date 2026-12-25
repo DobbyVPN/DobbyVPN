@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import platform as host_platform
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -437,6 +438,40 @@ def prepare_candidate(
             if platform == "macos"
             else None
         )
+        if platform == "windows":
+            staged_runtime: list[tuple[str, Path, Path]] = []
+            for name in (
+                SERVICE_NAMES["windows"],
+                CLI_NAMES["windows"],
+                "dobby_bridge.dll",
+                "wintun.dll",
+            ):
+                source = _regular_file(
+                    source_root / "core" / name,
+                    source_root,
+                    f"Windows candidate runtime {name}",
+                )
+                destination = _confined(
+                    ui_path.parent / name,
+                    request_root,
+                    f"Windows candidate runtime destination {name}",
+                )
+                if destination.is_dir():
+                    raise CandidateError(
+                        f"Windows candidate runtime destination is a directory: {destination}"
+                    )
+                staged_runtime.append((name, source, destination))
+            for name, source, destination in staged_runtime:
+                if source == destination:
+                    continue
+                try:
+                    shutil.copyfile(source, destination)
+                except OSError as error:
+                    raise CandidateError(
+                        f"could not stage Windows candidate runtime {name}: {error}"
+                    ) from error
+            service_path = ui_path.parent / SERVICE_NAMES["windows"]
+            cli_path = ui_path.parent / CLI_NAMES["windows"]
         app_path = None
     else:
         app_path = _build_android(
