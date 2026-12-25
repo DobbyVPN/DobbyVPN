@@ -646,10 +646,10 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
         root = Path(__file__).resolve().parents[2]
         digest = hashlib.sha256((root / '.github/scripts/run_private_torturer.py').read_bytes().replace(b'\r\n',b'\n')).hexdigest()
         pins=[]
-        for relative in ('.github/workflows/ci.yml','.github/workflows/torturer_core.yml','.github/workflows/torturer_cli.yml','.github/actions/private-torturer/action.yml'):
+        for relative in ('.github/workflows/ci.yml','.github/workflows/torturer_core.yml','.github/workflows/torturer_cli.yml','.github/workflows/firebase_devices.yml','.github/actions/private-torturer/action.yml'):
             text=(root/relative).read_text()
             pins+=re.findall(r"(?:'run_private_torturer\.py': '|launcher-sha256: |TORTURER_BOOTSTRAP_SHA256: )([0-9a-f]{64})",text)
-        self.assertEqual(len(pins),11)
+        self.assertEqual(len(pins),13)
         self.assertEqual(set(pins),{digest})
 
     def test_action_and_launcher_agree_on_manual_branch_and_reject_wrong_checkout(self):

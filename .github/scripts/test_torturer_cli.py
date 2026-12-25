@@ -1,8 +1,9 @@
-"""The manual device lanes must preserve the CLI gate and fixture teardown."""
+"""The standalone physical-device workflow must stay decoupled from the CLI gate."""
+import hashlib
 import itertools
+import json
 import os
 from pathlib import Path
-import json
 import subprocess
 import sys
 import tempfile
@@ -14,19 +15,38 @@ import yaml
 class PhysicalWorkflowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        path = Path(__file__).resolve().parents[1] / 'workflows/torturer_cli.yml'
-        cls.workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+        workflows = Path(__file__).resolve().parents[1] / 'workflows'
+        cls.cli_workflow = yaml.load((workflows / 'torturer_cli.yml').read_text(), Loader=yaml.BaseLoader)
+        cls.workflow = yaml.load((workflows / 'firebase_devices.yml').read_text(), Loader=yaml.BaseLoader)
         cls.jobs = cls.workflow['jobs']
 
-    def test_device_lanes_are_manual_and_independent(self):
+    def test_cli_workflow_has_no_firebase_jobs_or_inputs(self):
+        self.assertNotIn('firebase_android', self.cli_workflow['jobs'])
+        self.assertNotIn('firebase_ios', self.cli_workflow['jobs'])
+        self.assertFalse(self.cli_workflow['on']['workflow_dispatch'])
+        self.assertEqual(self.cli_workflow['jobs']['stop_vpn']['needs'], ['start_vpn', 'cli'])
+        self.assertEqual(self.cli_workflow['jobs']['required']['needs'],
+                         ['scope', 'start_vpn', 'cli', 'stop_vpn'])
+
+    def test_device_lanes_are_standalone_manual_and_independent(self):
+        self.assertEqual(list(self.workflow['on'].keys()), ['workflow_dispatch'])
         inputs = self.workflow['on']['workflow_dispatch']['inputs']
+        launcher = Path(__file__).resolve().with_name('run_private_torturer.py')
+        digest = hashlib.sha256(launcher.read_bytes().replace(b'\r\n', b'\n')).hexdigest()
+        for job_name, job in self.jobs.items():
+            for step in job['steps']:
+                if step.get('uses') == './.github/actions/private-torturer':
+                    self.assertEqual(step['with']['launcher-sha256'], digest, job_name)
         for platform in ('android', 'ios'):
             name = 'firebase_' + platform
-            self.assertEqual(inputs['include_' + name]['type'], 'boolean')
-            self.assertEqual(inputs['include_' + name]['default'], 'false')
+            self.assertEqual(inputs['include_' + platform]['type'], 'boolean')
+            self.assertEqual(inputs['include_' + platform]['default'], 'true')
             job = self.jobs[name]
-            self.assertEqual(job['if'], "github.event_name == 'workflow_dispatch' && inputs.include_" + name)
-            self.assertEqual(job['needs'], ['scope', 'start_vpn'] if platform == 'android' else ['scope'])
+            self.assertEqual(job['if'], 'inputs.include_' + platform)
+            if platform == 'android':
+                self.assertEqual(job['needs'], ['start_vpn'])
+            else:
+                self.assertNotIn('needs', job)
             self.assertEqual(job['environment'], 'release-tests')
             steps = job['steps']
             self.assertTrue(any(step.get('uses') == './.github/actions/private-torturer' for step in steps))
@@ -36,13 +56,15 @@ class PhysicalWorkflowTests(unittest.TestCase):
             self.assertNotIn('gcloud firebase', str(steps))
             self.assertEqual(steps[-1]['if'], 'always()')
         self.assertEqual(self.jobs['firebase_ios']['runs-on'], 'macos-26')
-        self.assertEqual(self.jobs['stop_vpn']['needs'], ['start_vpn', 'cli', 'firebase_android'])
+        self.assertEqual(self.jobs['start_vpn']['if'], 'inputs.include_android')
+        self.assertEqual(self.jobs['stop_vpn']['needs'], ['start_vpn', 'firebase_android'])
         self.assertEqual(self.jobs['stop_vpn']['if'], "always() && needs.start_vpn.result != 'skipped'")
         self.assertEqual(self.jobs['required']['needs'],
-                         ['scope', 'start_vpn', 'cli', 'firebase_android', 'firebase_ios', 'stop_vpn'])
+                         ['start_vpn', 'firebase_android', 'firebase_ios', 'stop_vpn'])
 
     def test_device_diagnostics_always_collect_and_upload_before_cleanup(self):
-        cli_upload = next(step for step in self.jobs['cli']['steps'] if step.get('name') == 'Upload cli diagnostics')
+        cli_upload = next(step for step in self.cli_workflow['jobs']['cli']['steps']
+                          if step.get('name') == 'Upload cli diagnostics')
         for platform in ('android', 'ios'):
             steps = self.jobs['firebase_' + platform]['steps']
             collect = next(step for step in steps if step.get('name') == 'Collect firebase diagnostics')
@@ -73,7 +95,6 @@ class PhysicalWorkflowTests(unittest.TestCase):
                 environment = dict(os.environ, RUNNER_TEMP=str(root), FIREBASE_TESTLAB_SA_KEY=key)
                 environment.update({name: 'synthetic-' + name.casefold() for name in
                                     ('HETZNER_API_TOKEN', 'HETZNER_SSH_KEY', 'TORTURER_READ_KEY')})
-                # Raw files remain available to compute redactions, but must never enter the bundle.
                 (root / 'torturer-profile.toml').write_text('[[Outline]]\nPassword=' + json.dumps('synthetic-vpn-secret') + '\n')
                 private = root / 'torturer-firebase/private'
                 private.mkdir(parents=True)
@@ -142,23 +163,23 @@ class PhysicalWorkflowTests(unittest.TestCase):
                     else:
                         self.assertEqual(content, 'Existing summary\n')
 
-    def test_gate_requires_exact_selected_device_results(self):
+    def test_gate_requires_at_least_one_selected_lane_and_exact_results(self):
         step = self.jobs['required']['steps'][0]
-        for platform in ('ANDROID', 'IOS'):
-            self.assertEqual(step['env']['INCLUDE_FIREBASE_' + platform],
-                             "${{ github.event_name == 'workflow_dispatch' && inputs.include_firebase_" + platform.lower() + " && 'true' || 'false' }}")
+        self.assertEqual(step['env']['INCLUDE_ANDROID'], "${{ inputs.include_android && 'true' || 'false' }}")
+        self.assertEqual(step['env']['INCLUDE_IOS'], "${{ inputs.include_ios && 'true' || 'false' }}")
         states = ('success', 'failure', 'cancelled', 'skipped', '')
-        for android, ios, android_result, ios_result in itertools.product(('true', 'false'), ('true', 'false'), states, states):
-            environment = dict(os.environ, SCOPE_RESULT='success', SELECTED='true', CI_SCOPE='full',
-                               CI_SCOPE_REASON='non-pull-request-event', START_RESULT='success',
-                               CLI_RESULT='success', STOP_RESULT='success',
-                               INCLUDE_FIREBASE_ANDROID=android, INCLUDE_FIREBASE_IOS=ios,
-                               FIREBASE_ANDROID_RESULT=android_result, FIREBASE_IOS_RESULT=ios_result)
+        for android, ios, start_res, android_res, stop_res, ios_res in itertools.product(
+                ('true', 'false'), ('true', 'false'), ('success', 'failure', 'skipped'), states, ('success', 'failure', 'skipped'), states):
+            environment = dict(os.environ, INCLUDE_ANDROID=android, INCLUDE_IOS=ios,
+                               START_RESULT=start_res, ANDROID_RESULT=android_res,
+                               STOP_RESULT=stop_res, IOS_RESULT=ios_res)
             result = subprocess.run(['bash', '-c', step['run']], env=environment, capture_output=True, timeout=10)
-            expected = (android_result == ('success' if android == 'true' else 'skipped') and
-                        ios_result == ('success' if ios == 'true' else 'skipped'))
+            android_ok = (start_res == android_res == stop_res == 'success') if android == 'true' else (
+                start_res == android_res == stop_res == 'skipped')
+            ios_ok = (ios_res == 'success') if ios == 'true' else (ios_res == 'skipped')
+            expected = (android == 'true' or ios == 'true') and android_ok and ios_ok
             self.assertEqual(result.returncode == 0, expected,
-                             (android, ios, android_result, ios_result))
+                             (android, ios, start_res, android_res, stop_res, ios_res))
 
 
 if __name__ == '__main__':
