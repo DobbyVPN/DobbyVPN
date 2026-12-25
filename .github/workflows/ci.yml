@@ -62,12 +62,12 @@ jobs:
           candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
           approved = {
               'ci_scope.py': 'f4654303e468ad06f1a57fd4d769866eed49c96f42f65d63e5e8d7b34fe80808',
-              'run_private_torturer.py': 'f9f4d4f253673e91a08ff1cd041ca95f072bcc9d2897abdb931f4417723e01fb',
+              'run_private_torturer.py': '6610db7590de57bd700a1802205de49c86d3b944152062d78ab25e8f3f33d6d5',
           }
           for name, digest in approved.items():
               target = trusted / name
               # Main always wins when it contains the compatible helper.
-              marker = 'TORTURER_CORE_SCOPE_VERSION = 5' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 3'
+              marker = 'TORTURER_CORE_SCOPE_VERSION = 5' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 9'
               compatible = target.is_file() and marker in target.read_text()
               if compatible:
                   continue
@@ -381,7 +381,7 @@ jobs:
     name: Apple development checks
     needs: ci_scope
     if: ${{ !cancelled() && needs.ci_scope.outputs.scope == 'full' }}
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 85
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
