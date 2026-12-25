@@ -473,6 +473,25 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
             + 'MSI (s) (12:34) Note: Bearer leaked-token-99\r\n'.encode('utf-16')
             + b'\n[desktop install-log end]\n'
         )
+        # Even-length mixed UTF-8/UTF-16 logs in BOTH byte alignments (>40% NUL pairs)
+        # with secrets in both the UTF-8 wrapper and UTF-16 body must never decode as whole-file UTF-16.
+        msi_long = ('MSI (s) (12:34) Note: ' + ('a' * 80) + ' Bearer msi-secret-even\r\n').encode('utf-16')
+        mixed_even = (
+            b'[desktop begin]\nBearer utf8-even-secret\n'  # 40 bytes (even offset -> odd NULs)
+            + msi_long
+            + b'\n[desktop end]\n!'  # 16 bytes -> even total
+        )
+        mixed_odd = (
+            b'[desktop begin]!\nBearer utf8-odd-secret1\n'  # 41 bytes (odd offset -> even NULs)
+            + msi_long
+            + b'\n[desktop end]\n'  # 15 bytes -> even total
+        )
+        self.assertEqual(len(mixed_even) % 2, 0)
+        self.assertGreaterEqual(mixed_even[1::2].count(0) * 10, (len(mixed_even) // 2) * 4)
+        self.assertEqual(len(mixed_odd) % 2, 0)
+        self.assertGreaterEqual(mixed_odd[0::2].count(0) * 10, (len(mixed_odd) // 2) * 4)
+        (root / 'install-stderr-even.log').write_bytes(mixed_even)
+        (root / 'install-stderr-odd.log').write_bytes(mixed_odd)
         (root / 'android-logcat.txt').write_bytes(b'INFO startup ok\nbad \xff byte in logcat\n')
         (root / 'partial-receipt.json').write_bytes(b'{"status": "running", "access_token": "truncated-secret')
         (root / 'disguised-png.log').write_bytes(b'\x89PNG\r\n\x1a\nnot-text')
@@ -490,6 +509,16 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
         self.assertIn('MSI (s) (12:34) Note: Bearer [redacted]', stderr_text)
         self.assertNotIn('leaked-token-99', stderr_text)
         self.assertIn('[desktop install-log end]', stderr_text)
+        for filename, prefix, utf8_secret in (
+            ('install-stderr-even.log', '[desktop begin]\nBearer [redacted]\n', 'utf8-even-secret'),
+            ('install-stderr-odd.log', '[desktop begin]!\nBearer [redacted]\n', 'utf8-odd-secret1'),
+        ):
+            text = (out / filename).read_text(encoding='utf-8')
+            self.assertTrue(text.startswith(prefix), (filename, text[:80]))
+            self.assertIn('MSI (s) (12:34) Note: ' + ('a' * 80) + ' Bearer [redacted]', text)
+            self.assertIn('[desktop end]', text)
+            self.assertNotIn(utf8_secret, text)
+            self.assertNotIn('msi-secret-even', text)
         logcat = (out / 'android-logcat.txt').read_text(encoding='utf-8')
         self.assertIn('INFO startup ok', logcat)
         self.assertIn('\ufffd', logcat)

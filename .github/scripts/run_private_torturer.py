@@ -411,6 +411,7 @@ def diagnostic_exclusion(path) -> str | None:
     return None
 
 
+_PLAIN_ASCII_RUN = re.compile(rb'[\x09\x0a\x0d\x20-\x7e]{4,}')
 _UTF16_LE_RUN = re.compile(rb'(?:\xff\xfe)?(?:[\x09\x0a\x0d\x20-\x7e]\x00){4,}(?:[\x09\x0a\x0d\x20-\xff]\x00)*')
 _UTF16_BE_RUN = re.compile(rb'(?:\xfe\xff)?(?:\x00[\x09\x0a\x0d\x20-\x7e]){4,}(?:\x00[\x09\x0a\x0d\x20-\xff])*')
 
@@ -460,7 +461,8 @@ def decode_diagnostic_text(path, payload: bytes) -> str | None:
             text = payload.decode('utf-8-sig', errors='replace')
         else:
             decoded_utf16 = None
-            if len(payload) >= 4 and len(payload) % 2 == 0:
+            if (not _PLAIN_ASCII_RUN.search(payload)
+                    and len(payload) >= 4 and len(payload) % 2 == 0):
                 pairs = len(payload) // 2
                 even_nuls = payload[0::2].count(0)
                 odd_nuls = payload[1::2].count(0)
