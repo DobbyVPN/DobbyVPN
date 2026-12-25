@@ -270,9 +270,10 @@ def _next_link(header: object) -> str | None:
 
 
 class GitHubAPI:
-    def __init__(self, repository: str, token: str, budget: Budget,
-                 opener, now):
+    def __init__(self, repository: str, repository_id: int, token: str,
+                 budget: Budget, opener, now):
         self.repository = repository
+        self.repository_id = repository_id
         self.token = token
         self.budget = budget
         self.opener = opener
@@ -286,10 +287,14 @@ class GitHubAPI:
 
     def _validate_next(self, url: str) -> str:
         parts = urlsplit(url)
+        prefixes = (
+            f"/repos/{self.repository}/",
+            f"/repositories/{self.repository_id}/",
+        )
         if (parts.scheme != "https" or parts.netloc != "api.github.com"
                 or parts.username is not None or parts.password is not None
                 or parts.fragment
-                or not parts.path.startswith(f"/repos/{self.repository}/")):
+                or not any(parts.path.startswith(prefix) for prefix in prefixes)):
             raise APIError("malformed-pagination")
         return url
 
@@ -757,6 +762,8 @@ def _inspect_candidate(api: GitHubAPI, repository: str, target: Target,
     run = api.get_object(f"actions/runs/{expected_run_id}")
     run_id, head_sha, head_branch, head_repo_id, repository_id = _validate_run_basic(
         run, repository, target)
+    if repository_id != api.repository_id:
+        raise Skip("run-identity")
     if expected_run_id is not None and run_id != expected_run_id:
         raise Skip("stale-run")
     if run["workflow_id"] != expected_workflow_id:
@@ -975,6 +982,16 @@ def _submit(api: GitHubAPI, repository: str, target: Target,
         candidate = fresh
         if candidate.used_retries >= RETRY_LIMIT:
             raise Exhausted(candidate)
+        pr = _fetch_pull(api, candidate.pr_number)
+        if (pr.get("number") != candidate.pr_number
+                or _pull_matches(
+                    pr, repository=repository,
+                    repository_id=candidate.repository_id,
+                    head_sha=candidate.head_sha,
+                    head_branch=candidate.head_branch,
+                    head_repo_name=candidate.head_repo_name,
+                    head_repo_id=candidate.head_repo_id) is not True):
+            raise Skip("pr-not-current")
         try:
             api.rerun_job(candidate.target_job_id, secondary_attempts)
         except RateLimitWait as wait:
@@ -1047,7 +1064,9 @@ def retry_pr_macos(event: dict, repository: str, token: str, *,
         if not isinstance(token, str) or not token:
             raise APIError("missing-token")
         budget = Budget.start(sleep, monotonic)
-        api = GitHubAPI(repository, token, budget, opener, now)
+        api = GitHubAPI(
+            repository, source_run["repository"]["id"], token, budget,
+            opener, now)
         return _execute(api, repository, target, source_run["run_attempt"], ctx, emit)
     except Skip as skipped:
         _report("skipped", skipped.reason, ctx, emit)
