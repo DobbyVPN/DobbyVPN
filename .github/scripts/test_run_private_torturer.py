@@ -449,6 +449,61 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
         self.assertFalse((destination/'torturer-cli/profile').exists())
         self.assertFalse((destination/'torturer-cli/connection-url.txt').exists())
         self.assertFalse((destination/'torturer-cli/logs/link.log').exists())
+        exclusions = json.loads((destination/'excluded-diagnostics.json').read_text(encoding='utf-8'))['excluded']
+        excluded_map = {row['path']: row['reason'] for row in exclusions}
+        self.assertIn('torturer-cli/output/screenshot.png', excluded_map)
+        self.assertIn('torturer-cli/profile', excluded_map)
+        self.assertIn('torturer-cli/connection-url.txt', excluded_map)
+        if os.name != 'nt':
+            self.assertIn('torturer-cli/logs/link.log', excluded_map)
+
+    def test_collector_decodes_utf16_msi_stray_bytes_truncated_json_and_records_binary_exclusions(self):
+        root = self.runner / 'torturer-cli' / 'logs'
+        root.mkdir(parents=True)
+        (self.runner / 'torturer-cli' / 'profile').write_text('[[Outline]]\nPassword = "fixture-password-73"\n')
+        # UTF-16 with BOM and BOM-less MSI logs, plus mixed UTF-8/UTF-16 stderr from _emit_file.
+        (root / 'desktop-package-install.msi.log').write_bytes(
+            'MSI (s) Note: fixture-password-73 ok λ\r\n'.encode('utf-16')
+        )
+        (root / 'desktop-package-uninstall.msi.log').write_bytes(
+            'MSI (s) Note: uninstall complete\r\n'.encode('utf-16-le')
+        )
+        (root / 'install-stderr.log').write_bytes(
+            b'[desktop install-log begin]\n'
+            + 'MSI (s) (12:34) Note: Bearer leaked-token-99\r\n'.encode('utf-16')
+            + b'\n[desktop install-log end]\n'
+        )
+        (root / 'android-logcat.txt').write_bytes(b'INFO startup ok\nbad \xff byte in logcat\n')
+        (root / 'partial-receipt.json').write_bytes(b'{"status": "running", "access_token": "truncated-secret')
+        (root / 'disguised-png.log').write_bytes(b'\x89PNG\r\n\x1a\nnot-text')
+        (root / 'embedded-nul.log').write_bytes(b'visible\x00hidden')
+        destination = self.runner / 'bundle-decode'
+        launcher.collect_diagnostics(self.runner, destination, self.environment)
+        out = destination / 'torturer-cli' / 'logs'
+        msi_bom = (out / 'desktop-package-install.msi.log').read_text(encoding='utf-8')
+        self.assertIn('MSI (s) Note:', msi_bom)
+        self.assertIn('ok λ', msi_bom)
+        self.assertNotIn('fixture-password-73', msi_bom)
+        self.assertIn('uninstall complete', (out / 'desktop-package-uninstall.msi.log').read_text(encoding='utf-8'))
+        stderr_text = (out / 'install-stderr.log').read_text(encoding='utf-8')
+        self.assertIn('[desktop install-log begin]', stderr_text)
+        self.assertIn('MSI (s) (12:34) Note: Bearer [redacted]', stderr_text)
+        self.assertNotIn('leaked-token-99', stderr_text)
+        self.assertIn('[desktop install-log end]', stderr_text)
+        logcat = (out / 'android-logcat.txt').read_text(encoding='utf-8')
+        self.assertIn('INFO startup ok', logcat)
+        self.assertIn('\ufffd', logcat)
+        partial = (out / 'partial-receipt.json').read_text(encoding='utf-8')
+        self.assertIn('"status": "running"', partial)
+        self.assertNotIn('truncated-secret', partial)
+        self.assertFalse((out / 'disguised-png.log').exists())
+        self.assertFalse((out / 'embedded-nul.log').exists())
+        exclusions = {
+            row['path']: row['reason']
+            for row in json.loads((destination / 'excluded-diagnostics.json').read_text(encoding='utf-8'))['excluded']
+        }
+        self.assertEqual(exclusions['torturer-cli/logs/disguised-png.log'], 'binary or invalid diagnostic text payload')
+        self.assertEqual(exclusions['torturer-cli/logs/embedded-nul.log'], 'binary or invalid diagnostic text payload')
 
     def test_collector_keeps_evidence_without_traversing_checkouts_or_staged_sources(self):
         evidence = (
@@ -505,7 +560,12 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
         with patch.object(os, 'scandir', scandir):
             launcher.collect_diagnostics(self.runner, destination, self.environment)
         collected = {path.relative_to(destination).as_posix() for path in destination.rglob('*') if path.is_file()}
-        self.assertEqual(collected, {'run.json', *evidence})
+        self.assertEqual(collected, {'run.json', 'excluded-diagnostics.json', *evidence})
+        recorded = {
+            row['path']
+            for row in json.loads((destination / 'excluded-diagnostics.json').read_text(encoding='utf-8'))['excluded']
+        }
+        self.assertEqual(recorded, {'torturer-cli/output/screenshot.png', 'torturer-cli/traces/network.pcapng'})
         for name in evidence:
             self.assertEqual((destination / name).read_bytes(), (self.runner / name).read_bytes())
         for path in visited:
@@ -707,7 +767,7 @@ class FirebaseDiagnosticTests(unittest.TestCase):
         with patch.object(Path, 'read_bytes', read):
             launcher.collect_diagnostics(self.runner, destination, self.environment)
         self.assertEqual({path.relative_to(destination).as_posix() for path in destination.rglob('*') if path.is_file()},
-                         {'run.json', 'torturer-diagnostics/retained.plist'})
+                         {'run.json', 'excluded-diagnostics.json', 'torturer-diagnostics/retained.plist'})
 
     def test_plist_pairs_auth_schemes_and_unicode_escaped_json_keys(self):
         import plistlib
@@ -821,13 +881,13 @@ class FirebaseDiagnosticTests(unittest.TestCase):
         with patch.object(Path, 'read_bytes', read):
             launcher.collect_diagnostics(self.runner, destination, self.environment)
         self.assertEqual({path.relative_to(destination).as_posix() for path in destination.rglob('*') if path.is_file()},
-                         {'run.json', 'torturer-diagnostics/accounting.log'})
+                         {'run.json', 'excluded-diagnostics.json', 'torturer-diagnostics/accounting.log'})
 
     def test_binary_payloads_are_rejected_under_all_admitted_extensions(self):
         binary = [b'visible\x00hidden', b'bplist00binary', b'\x89PNG\r\n\x1a\nimage',
                   b'PK\x03\x04archive', b'\xcf\xfa\xed\xfemach-o', b'\x7fELFexecutable',
                   b'\x30\x82pkcs12', b'\x0a\x0d\x0d\x0apcapng', b'%PDF-1.7\npdf',
-                  b'\x1f\x8bgzip', b'\x01\x02\x03\x04control-data', b'invalid UTF-8 \xff']
+                  b'\x1f\x8bgzip', b'\x01\x02\x03\x04control-data', bytes(range(128, 256))]
         root = self.runner / 'torturer-diagnostics'
         root.mkdir()
         for index, value in enumerate(binary):
@@ -838,7 +898,7 @@ class FirebaseDiagnosticTests(unittest.TestCase):
         destination = self.runner / 'bundle'
         launcher.collect_diagnostics(self.runner, destination, self.environment)
         self.assertEqual({path.relative_to(destination).as_posix() for path in destination.rglob('*') if path.is_file()},
-                         {'run.json', 'torturer-diagnostics/retained.log'})
+                         {'run.json', 'excluded-diagnostics.json', 'torturer-diagnostics/retained.log'})
         self.assertEqual((destination / 'torturer-diagnostics/retained.log').read_bytes(), clean)
 
     def test_pem_inside_pretty_account_json_preserves_diagnostics_and_redacts_key_lines(self):
@@ -913,7 +973,7 @@ class FirebaseDiagnosticTests(unittest.TestCase):
             destination = self.runner/'bundle'
             launcher.collect_diagnostics(self.runner, destination, self.environment)
         self.assertEqual({p.relative_to(destination).as_posix() for p in destination.rglob('*') if p.is_file()},
-                         {'run.json', 'torturer-firebase/logs/device-result.xml'})
+                         {'run.json', 'excluded-diagnostics.json', 'torturer-firebase/logs/device-result.xml'})
 
     def test_firebase_credential_is_only_forwarded_to_candidate_and_malformed_json_is_redacted(self):
         for label in launcher.LABELS:

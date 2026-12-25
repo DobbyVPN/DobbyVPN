@@ -411,10 +411,35 @@ def diagnostic_exclusion(path) -> str | None:
     return None
 
 
-def diagnostic_text_payload(path, payload: bytes) -> bool:
-    """Admit UTF-8 diagnostic text only, regardless of its filename extension."""
-    if b'\x00' in payload:
+_UTF16_LE_RUN = re.compile(rb'(?:\xff\xfe)?(?:[\x09\x0a\x0d\x20-\x7e]\x00){4,}(?:[\x09\x0a\x0d\x20-\xff]\x00)*')
+_UTF16_BE_RUN = re.compile(rb'(?:\xfe\xff)?(?:\x00[\x09\x0a\x0d\x20-\x7e]){4,}(?:\x00[\x09\x0a\x0d\x20-\xff])*')
+
+
+def _is_valid_or_truncated_json(text: str) -> bool:
+    """Admit valid JSON or a genuinely EOF-truncated JSON object/array."""
+    try:
+        json.loads(text)
+        return True
+    except ValueError:
+        pass
+    stripped = text.lstrip()
+    if not stripped or stripped[0] not in '{[':
         return False
+    try:
+        json.JSONDecoder().raw_decode(stripped)
+        return False
+    except json.JSONDecodeError as error:
+        if error.msg.startswith('Unterminated string'):
+            return not any(ord(ch) < 32 for ch in stripped[error.pos:])
+        if error.msg.startswith('Expecting'):
+            tail = stripped[error.pos:]
+            return (not tail or error.pos >= len(stripped) - 1 or tail == '-'
+                    or any(lit.startswith(tail) for lit in ('true', 'false', 'null')))
+        return False
+
+
+def decode_diagnostic_text(path, payload: bytes) -> str | None:
+    """Decode admitted UTF-8/UTF-16 diagnostic text; return None for binary payloads."""
     magic = (
         b'bplist', b'\x89PNG', b'PK\x03\x04', b'PK\x05\x06', b'PK\x07\x08',
         b'\x7fELF', b'\xfe\xed\xfa\xce', b'\xce\xfa\xed\xfe',
@@ -425,28 +450,71 @@ def diagnostic_text_payload(path, payload: bytes) -> bool:
     )
     beginning = payload.removeprefix(b'\xef\xbb\xbf').lstrip(b' \t\r\n')
     if payload.startswith(magic) or beginning.startswith(magic):
-        return False
+        return None
+    if payload.startswith((b'\xff\xfe\x00\x00', b'\x00\x00\xfe\xff')):
+        return None
     try:
-        text = payload.decode('utf-8-sig')
+        if payload.startswith((b'\xff\xfe', b'\xfe\xff')):
+            text = payload.decode('utf-16', errors='replace')
+        elif b'\x00' not in payload:
+            text = payload.decode('utf-8-sig', errors='replace')
+        else:
+            decoded_utf16 = None
+            if len(payload) >= 4 and len(payload) % 2 == 0:
+                pairs = len(payload) // 2
+                even_nuls = payload[0::2].count(0)
+                odd_nuls = payload[1::2].count(0)
+                if odd_nuls * 10 >= pairs * 4 and even_nuls * 10 <= pairs:
+                    decoded_utf16 = payload.decode('utf-16-le', errors='replace')
+                elif even_nuls * 10 >= pairs * 4 and odd_nuls * 10 <= pairs:
+                    decoded_utf16 = payload.decode('utf-16-be', errors='replace')
+            if decoded_utf16 is not None:
+                text = decoded_utf16
+            else:
+                # Decode UTF-16 runs forwarded inline into UTF-8 logs (e.g. msiexec stderr),
+                # while still rejecting ordinary binary files with embedded NUL bytes.
+                mixed = _UTF16_LE_RUN.sub(
+                    lambda m: m[0].removeprefix(b'\xff\xfe').decode('utf-16-le', errors='replace').encode('utf-8'),
+                    payload,
+                )
+                mixed = _UTF16_BE_RUN.sub(
+                    lambda m: m[0].removeprefix(b'\xfe\xff').decode('utf-16-be', errors='replace').encode('utf-8'),
+                    mixed,
+                )
+                if b'\x00' in mixed:
+                    return None
+                text = mixed.decode('utf-8-sig', errors='replace')
+        if '\x00' in text:
+            return None
         # Preserve normal whitespace, terminal backspace, and ANSI log colors.
         controls = sum((ord(char) < 32 or 127 <= ord(char) <= 159) and
                        char not in '\t\n\r\f\b\x1b' for char in text)
         if controls * 100 > len(text):  # More than 1% non-text controls.
-            return False
+            return None
+        if text and text.count('\ufffd') * 10 > len(text):  # More than 10% undecodable bytes.
+            return None
         suffixes = {suffix.casefold() for suffix in Path('artifact' + path.name).suffixes}
         if '.json' in suffixes:
-            json.loads(text)
+            if not _is_valid_or_truncated_json(text):
+                return None
         if '.ndjson' in suffixes:
-            for line in text.splitlines():
-                if line.strip():
-                    json.loads(line)
+            lines = [line for line in text.splitlines() if line.strip()]
+            for line in lines[:-1]:
+                json.loads(line)
+            if lines and not _is_valid_or_truncated_json(lines[-1]):
+                return None
         if '.plist' in suffixes:
             if not text.lstrip().startswith(('<?xml', '<plist')):
-                return False
-            plistlib.loads(payload)
-        return True
+                return None
+            plistlib.loads(text.encode('utf-8'))
+        return text
     except (UnicodeError, ValueError, plistlib.InvalidFileException, ExpatError):
-        return False
+        return None
+
+
+def diagnostic_text_payload(path, payload: bytes) -> bool:
+    """Admit decodable UTF-8/UTF-16 diagnostic text only, regardless of extension."""
+    return decode_diagnostic_text(path, payload) is not None
 
 
 _AUTH_FIELD = (
@@ -689,6 +757,15 @@ def collect_diagnostics(runner_temp: Path, destination: Path, environment) -> No
 
     # Every evidence root uses the same text-only filename admission policy.
     roots = []
+    excluded: dict[str, str] = {}
+
+    def record_exclusion(file_path: Path, reason: str) -> None:
+        try:
+            rel = file_path.relative_to(runner_temp).as_posix()
+        except ValueError:
+            rel = file_path.name
+        excluded.setdefault(rel, reason)
+
     try:
         for root in runner_temp.iterdir():
             if root == destination or not root.name.startswith(("torturer-", "dobbyvpn-")):
@@ -696,10 +773,16 @@ def collect_diagnostics(runner_temp: Path, destination: Path, environment) -> No
             # These are dependency caches, not evidence. Never enumerate them.
             if root.name in {"torturer-go-cache", "torturer-tool-cache"}:
                 continue
-            if root.is_dir():
+            if root.is_symlink():
+                record_exclusion(root, "symlink; excluded from diagnostics")
+            elif root.is_dir():
                 roots.append(root)
-            elif diagnostic_exclusion(root) is None:
-                paths.append(root)
+            else:
+                reason = diagnostic_exclusion(root)
+                if reason is None:
+                    paths.append(root)
+                else:
+                    record_exclusion(root, reason)
     except Exception:
         errors.append(traceback.format_exc())
     for root in roots:
@@ -710,24 +793,46 @@ def collect_diagnostics(runner_temp: Path, destination: Path, environment) -> No
                 # Prune before descent: an interrupted check may leave a full
                 # staged product tree at any depth inside a scratch directory.
                 subdirs[:] = [name for name in subdirs if evidence_directory(Path(directory) / name)]
-                paths.extend(Path(directory) / name for name in files
-                             if diagnostic_exclusion(Path(name)) is None)
+                for name in files:
+                    candidate = Path(directory) / name
+                    if any(parent.is_symlink() for parent in (candidate, *candidate.parents)):
+                        record_exclusion(candidate, "symlink; excluded from diagnostics")
+                        continue
+                    reason = diagnostic_exclusion(candidate)
+                    if reason is None:
+                        paths.append(candidate)
+                    else:
+                        record_exclusion(candidate, reason)
         except Exception:
             errors.append(traceback.format_exc())
     for path in sorted(set(paths)):
         try:
-            if (not path.is_file() or any(parent.is_symlink() for parent in (path, *path.parents))
-                    or diagnostic_exclusion(path) is not None):
+            if any(parent.is_symlink() for parent in (path, *path.parents)):
+                record_exclusion(path, "symlink; excluded from diagnostics")
+                continue
+            if not path.is_file():
+                continue
+            reason = diagnostic_exclusion(path)
+            if reason is not None:
+                record_exclusion(path, reason)
                 continue
             payload = path.read_bytes()
-            if not diagnostic_text_payload(path, payload):
+            text = decode_diagnostic_text(path, payload)
+            if text is None:
+                record_exclusion(path, "binary or invalid diagnostic text payload")
                 continue
-            payload = redact_text(payload.decode("utf-8", errors="strict"), values).encode("utf-8", errors="strict")
+            payload = redact_text(text, values).encode("utf-8", errors="strict")
             target = destination / path.relative_to(runner_temp)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(payload)
         except Exception:
             errors.append(traceback.format_exc())
+    if excluded:
+        report = [{"path": key, "reason": excluded[key]} for key in sorted(excluded)]
+        (destination / "excluded-diagnostics.json").write_text(
+            redact_text(json.dumps({"excluded": report}, indent=2), values) + "\n",
+            encoding="utf-8",
+        )
     if errors:
         details = redact_text("\n".join(errors), values)
         (destination / "collector-errors.log").write_text(details, encoding="utf-8")
