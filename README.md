@@ -274,6 +274,16 @@ workflow path, run ID and attempt. It is null if no such run exists. The compani
 is independent of `test-result.json` and release provenance; its job allows errors, so companion
 generation or upload failures cannot fail the overall `Test` workflow.
 
+A trusted default-branch workflow observes completed `CI` and `Torturer Core` pull-request
+runs. When `Apple development checks` or `Core / macos` is cancelled with the exact
+hosted-runner non-acquisition annotation and no executed steps, it immediately uses the
+single-job rerun API, refreshing dependent merge gates while leaving unrelated jobs alone.
+Each target job in a source run has a budget of ten retries. Stale heads, closed or
+ambiguous pull requests, cancellations without that evidence, executed failures, and mixed
+failures are skipped. Reports and exhaustion or API errors appear in the observer run
+summary and logs. Other automation must defer these retries and use current run and job
+state; protected-main qualification retry policy is unchanged.
+
 Windows Release and Debug installers built from this version cannot be installed
 together; uninstall the installed flavor before switching. Installers built
 before this change do not have the opposite-flavor guard, so uninstall the
