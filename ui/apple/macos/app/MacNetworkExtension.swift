@@ -215,6 +215,117 @@ enum MacNetworkExtension {
         }
     }
 
+    private static func waitForStartupNetworkPath(budget: UInt64) async throws {
+        let monitor = NWPathMonitor()
+        let (paths, updates) = AsyncStream<Network.NWPath.Status>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        monitor.pathUpdateHandler = { updates.yield($0.status) }
+        monitor.start(queue: DispatchQueue(label: "vpn.dobby.desktop.startup-path"))
+        defer {
+            monitor.cancel()
+            updates.finish()
+        }
+        try await waitForStartupPath(paths, budget: budget)
+    }
+
+    static func waitForStartupPath(_ paths: AsyncStream<Network.NWPath.Status>, budget: UInt64) async throws {
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                for await status in paths {
+                    if status == .satisfied { return }
+                }
+                try Task.checkCancellation()
+                throw hostError("Network path observation ended during automatic startup")
+            }
+            group.addTask {
+                try await Task.sleep(nanoseconds: budget)
+                throw hostError("Network path was unavailable during automatic startup")
+            }
+            defer { group.cancelAll() }
+            _ = try await group.next()
+        }
+    }
+
+    // A reply authorizes a single native operation. The service decides if
+    // and when to continue. Keep preferences and the armed filter in place.
+    static func requestStartupDecision(
+        _ error: NSError, remaining: UInt64,
+        input: FileHandle = .standardInput, output: FileHandle = .standardOutput
+    ) async throws -> Bool {
+        let (deadline, overflow) = DispatchTime.now().uptimeNanoseconds.addingReportingOverflow(remaining)
+        guard !overflow, remaining > 0 else { return false }
+        try Task.checkCancellation()
+        let details: [String: Any] = [
+            "domain": error.domain, "code": error.code, "remaining_ns": remaining,
+        ]
+        var record = try JSONSerialization.data(withJSONObject: ["startup_failure": details])
+        record.append(10)
+        try output.write(contentsOf: record)
+        // A missing service response must never strand the preference helper.
+        // This is the only reader of the dedicated command pipe.
+        var descriptor = pollfd(fd: input.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        while true {
+            try Task.checkCancellation()
+            let current = DispatchTime.now().uptimeNanoseconds
+            guard current < deadline else { return false }
+            let ready = poll(&descriptor, 1, 0)
+            if ready != 0 {
+                guard ready > 0, descriptor.revents & Int16(POLLIN) != 0 else { return false }
+                return try input.read(upToCount: 1) == Data([0x31])
+            }
+            try await Task.sleep(nanoseconds: min(20_000_000, deadline - current))
+        }
+    }
+
+    static func startRestoredTunnel(
+        budget: UInt64,
+        waitForPath: (UInt64) async throws -> Void,
+        authorize: (NSError, UInt64) async throws -> Bool = { try await requestStartupDecision($0, remaining: $1) },
+        now: () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+        start: @MainActor () async throws -> Void
+    ) async throws {
+        let (deadline, overflow) = now().addingReportingOverflow(budget)
+        guard !overflow else { throw hostError("Invalid startup budget") }
+        // Admission expires even while waiting for the service. An admitted
+        // transition can complete after the deadline.
+        func admit() async throws {
+            try Task.checkCancellation()
+            let current = now()
+            guard current < deadline else { throw hostError("Network path was unavailable during automatic startup") }
+            try await waitForPath(deadline - current)
+            try Task.checkCancellation()
+            guard now() < deadline else { throw hostError("Network path was unavailable during automatic startup") }
+        }
+        try await admit()
+        do {
+            try await start()
+        } catch {
+            try Task.checkCancellation()
+            let failedAt = now()
+            guard failedAt < deadline,
+                  try await authorize(error as NSError, deadline - failedAt) else { throw error }
+            try await admit()
+            try await start()
+        }
+        try Task.checkCancellation()
+    }
+
+    static func connect(
+        _ args: [String],
+        waitForPath: (UInt64) async throws -> Void,
+        prepare: ([String: String]) async throws -> (@MainActor () async throws -> Void)
+    ) async throws {
+        let budget = args.count == 6 && args[4] == "startup-restore" ? UInt64(args[5]) : nil
+        guard args.first == "connect", args.count == 4 || (budget ?? 0) > 0,
+              args[1].count == 32, args[1].allSatisfy(\.isHexDigit), !args[2].isEmpty,
+              UInt64(args[3]) != nil else { throw hostError("Invalid network generation") }
+        let start = try await prepare(["connection": args[1], "session": args[2], "generation": args[3]])
+        if let budget {
+            try await startRestoredTunnel(budget: budget, waitForPath: waitForPath, start: start)
+        } else {
+            try await start()
+        }
+    }
+
     private static func saveVPN(_ vpn: NETunnelProviderManager, configuration: [String: String]?) async throws {
         let proto = NETunnelProviderProtocol()
         proto.providerBundleIdentifier = tunnelID
@@ -336,17 +447,17 @@ enum MacNetworkExtension {
                     error.code == OSSystemExtensionError.Code.extensionNotFound.rawValue { continue }
             }
         case "connect":
-            guard args.count == 4, args[1].count == 32, args[1].allSatisfy(\.isHexDigit),
-                  !args[2].isEmpty, UInt64(args[3]) != nil else { throw hostError("Invalid network generation") }
-            let reporter: (MacPendingApproval?) -> Void = { reportPendingApproval($0) }
-            try await activateExtensions(ExtensionRequest(reportApproval: reporter))
-            let vpn = try await ownedVPN() ?? NETunnelProviderManager()
-            try await transition(vpn.connection, start: false)
-            try await saveVPN(vpn, configuration: ["connection": args[1], "session": args[2], "generation": args[3]])
-            // Both preference approvals precede traffic interruption. The
-            // packet provider waits for the independently running filter.
-            try await arm(reportApproval: reporter)
-            try await transition(vpn.connection, start: true)
+            try await connect(args, waitForPath: waitForStartupNetworkPath) { configuration in
+                let reporter: (MacPendingApproval?) -> Void = { reportPendingApproval($0) }
+                try await activateExtensions(ExtensionRequest(reportApproval: reporter))
+                let vpn = try await ownedVPN() ?? NETunnelProviderManager()
+                try await transition(vpn.connection, start: false)
+                try await saveVPN(vpn, configuration: configuration)
+                // Both preference approvals precede traffic interruption. The
+                // packet provider waits for the independently running filter.
+                try await arm(reportApproval: reporter)
+                return { try await transition(vpn.connection, start: true) }
+            }
         case "reconnect":
             guard args.count == 2, let vpn = try await ownedVPN(),
                   (vpn.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["connection"] as? String == args[1]
