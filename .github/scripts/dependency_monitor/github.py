@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import io
 from http.client import HTTPException
 import json
 import re
+import signal
+from threading import current_thread, main_thread
+from time import monotonic
 import zipfile
 import zlib
 from urllib.error import URLError
@@ -22,10 +26,17 @@ ARTIFACT = "dependency-monitor-report"
 SCHEMA = 1
 MAX_BYTES = 16 * 1024 * 1024
 MAX_ATTEMPT_LOOKBACK = 5
+REQUEST_SECONDS = 15
+HISTORY_SECONDS = 120
+API_SECONDS = 600
 
 
 class Inconclusive(ValueError):
     """The available evidence cannot establish a result."""
+
+
+class BudgetExhausted(Inconclusive):
+    """No more requests fit in the active deadline."""
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -37,20 +48,45 @@ class NoRedirect(HTTPRedirectHandler):
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
-def get(url, headers):
+@contextmanager
+def request_alarm(timeout):
+    # urllib's socket timeout alone does not bound a slow-drip response.
+    # The Ubuntu workflow runs on the main thread with POSIX timers.
+    if not hasattr(signal, "setitimer") or current_thread() is not main_thread():
+        yield
+        return
+
+    def interrupt(signum, frame):
+        raise TimeoutError
+
+    handler = signal.signal(signal.SIGALRM, interrupt)
+    original = signal.getitimer(signal.ITIMER_REAL)
+    started = monotonic()
     try:
-        # HTTPError is also a response. Read it without following redirects.
-        try:
-            response = build_opener(NoRedirect()).open(Request(url, headers=headers), timeout=15)
-        except URLError as error:
-            if not hasattr(error, "code"):
-                raise
-            response = error
-        with response:
-            data = response.read(MAX_BYTES + 1)
-            if len(data) > MAX_BYTES:
-                raise Inconclusive("API response exceeds size limit")
-            return response.code, response.headers, data
+        signal.setitimer(signal.ITIMER_REAL, timeout)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, handler)
+        if original[0]:
+            signal.setitimer(signal.ITIMER_REAL, max(0.000001, original[0] - (monotonic() - started)), original[1])
+
+
+def get(url, headers, *, timeout):
+    try:
+        with request_alarm(timeout):
+            # HTTPError is also a response. Read it without following redirects.
+            try:
+                response = build_opener(NoRedirect()).open(Request(url, headers=headers), timeout=timeout)
+            except URLError as error:
+                if not hasattr(error, "code"):
+                    raise
+                response = error
+            with response:
+                data = response.read(MAX_BYTES + 1)
+                if len(data) > MAX_BYTES:
+                    raise Inconclusive("API response exceeds size limit")
+                return response.code, response.headers, data
     except (OSError, HTTPException):
         raise Inconclusive("API transport error or timeout") from None
 
@@ -69,11 +105,34 @@ class GitHub:
             self.headers["Authorization"] = f"Bearer {token}"
         self.transport = transport
         self.cache = {}
+        self.deadline = monotonic() + API_SECONDS
+
+    @contextmanager
+    def history_budget(self):
+        total_deadline = self.deadline
+        self.deadline = min(total_deadline, monotonic() + HISTORY_SECONDS)
+        try:
+            yield
+        finally:
+            self.deadline = total_deadline
+
+    def remaining(self):
+        seconds = self.deadline - monotonic()
+        if seconds <= 0:
+            raise BudgetExhausted("GitHub API time budget exhausted")
+        return seconds
+
+    def fetch(self, url, headers):
+        timeout = min(REQUEST_SECONDS, self.remaining())
+        try:
+            return self.transport(url, headers, timeout=timeout)
+        finally:
+            self.remaining()
 
     def request(self, url, *, expected=200):
         if not url.startswith(API + "/"):
             raise Inconclusive("invalid GitHub API URL")
-        status, headers, data = self.transport(url, self.headers)
+        status, headers, data = self.fetch(url, self.headers)
         if status != expected:
             raise Inconclusive(f"GitHub API HTTP {status}")
         return headers, data
@@ -119,7 +178,7 @@ class GitHub:
             raise Inconclusive("invalid Actions artifact redirect") from None
         if location.scheme != "https" or not location.hostname or location.username or location.password:
             raise Inconclusive("invalid Actions artifact redirect")
-        status, _, data = self.transport(url, {})
+        status, _, data = self.fetch(url, {})
         if status != 200:
             raise Inconclusive(f"Actions history download HTTP {status}")
         try:
@@ -183,12 +242,29 @@ def load_seen(api, repo, execution):
         if not match:
             raise Inconclusive("invalid Actions report dedup key")
         seen.add("|".join(match.groups()))
-    status = report["history"]["status"]
+    history = report["history"]
+    status = history["status"]
     if status in ("unavailable", "partial"):
-        return seen, False
+        if "unread_attempts" not in history:
+            # Legacy reports did not record enough evidence to clear a gap.
+            return seen, False, set(), True
+        unread = history["unread_attempts"]
+        unverified = history["unverified"]
+        if (not isinstance(unread, list) or type(unverified) is not bool
+                or not all(isinstance(item, str) and re.fullmatch(r"[1-9][0-9]*:[1-9][0-9]*", item)
+                           for item in unread)):
+            raise Inconclusive("invalid Actions report history gaps")
+        return seen, False, set(unread), unverified
     if status not in ("available", "first_run"):
         raise Inconclusive("invalid Actions report history status")
-    return seen, True
+    return seen, True, set(), False
+
+
+def history_result(status, seen, detail=None, unread=(), *, unverified=False):
+    history = {"status": status, "reason": detail}
+    if status in ("partial", "unavailable"):
+        history.update(unread_attempts=sorted(unread), unverified=unverified)
+    return history, seen
 
 
 def read_history(api, repo, run_id, run_attempt):
@@ -204,14 +280,16 @@ def read_history(api, repo, run_id, run_attempt):
         if len(runs) >= 1000:
             raise Inconclusive("Actions run listing reached the filtered result limit")
     except HISTORY_ERRORS as error:
-        return "unavailable", set(), reason(error)
+        return history_result("unavailable", set(), reason(error))
 
     candidates = []
     gap = None
+    unread = set()
+    unverified = False
     attempt_floors = {}
 
     def queue_previous_attempt(other_id, attempt):
-        nonlocal gap
+        nonlocal gap, unverified
         # Keep the same floor when a recovered attempt later needs its own
         # predecessor. Each run gets one bounded window across the scan.
         floor = attempt_floors.setdefault(other_id, max(1, attempt - MAX_ATTEMPT_LOOKBACK))
@@ -220,9 +298,14 @@ def read_history(api, repo, run_id, run_attempt):
                 candidates.append(completed_attempt(api, repo, other_id, number))
                 return
             except HISTORY_ERRORS as error:
+                unread.add(f"{other_id}:{number}")
+                if isinstance(error, BudgetExhausted):
+                    gap = reason(error)
+                    raise
                 gap = gap or reason(error)
         if floor > 1:
             gap = gap or "Actions attempt history lookback limit reached"
+            unverified = True
 
     for run in runs:
         try:
@@ -236,8 +319,14 @@ def read_history(api, repo, run_id, run_attempt):
                 queue_previous_attempt(other_id, attempt)
         except HISTORY_ERRORS as error:
             gap = gap or reason(error)
+            if isinstance(error, BudgetExhausted):
+                return history_result("unavailable", set(), gap, unread, unverified=unverified)
+            unverified = True
     if run_attempt > 1:
-        queue_previous_attempt(run_id, run_attempt)
+        try:
+            queue_previous_attempt(run_id, run_attempt)
+        except BudgetExhausted:
+            return history_result("unavailable", set(), gap, unread, unverified=unverified)
     if not candidates and gap is None:
         # After a long gap, check existence only. Paging expired history
         # would hit the same filtered-list limit and cannot recover artifacts.
@@ -245,13 +334,16 @@ def read_history(api, repo, run_id, run_attempt):
         try:
             older = api.json(f"{path}?{query}")
             if older["workflow_runs"] != [] or older.get("total_count", 0) != 0:
-                return "unavailable", set(), "Actions history predates the report window"
+                return history_result("unavailable", set(), "Actions history predates the report window",
+                                      unverified=True)
         except HISTORY_ERRORS as error:
-            return "unavailable", set(), reason(error)
-        return "first_run", set(), None
+            return history_result("unavailable", set(), reason(error))
+        return history_result("first_run", set())
 
     seen = set()
     found_report = False
+    complete_baseline = False
+    verified = set()
     tied_time = None
     while candidates:
         # Keep every report at a tied completion time and look for an older
@@ -259,27 +351,46 @@ def read_history(api, repo, run_id, run_attempt):
         candidates.sort(key=lambda entry: entry[0])
         if len(candidates) > 1 and candidates[-1][0] == candidates[-2][0]:
             gap = gap or "ambiguous Actions completion order"
+            unverified = True
             tied_time = candidates[-1][0]
         completed_at, execution = candidates.pop()
+        previous_id, attempt = execution_identity(execution)
+        identity = f"{previous_id}:{attempt}"
         try:
-            recovered, complete = load_seen(api, repo, execution)
+            recovered, complete, previous_unread, previous_unverified = load_seen(api, repo, execution)
             seen.update(recovered)
+            verified.add(identity)
+            unread.update(previous_unread)
+            unverified |= previous_unverified
             found_report = True
-            if complete and completed_at != tied_time:
+            first_execution = attempt == 1 and execution.get("run_number") == 1
+            if (complete or first_execution) and completed_at != tied_time:
+                complete_baseline = True
+            elif not complete:
+                complete_baseline = False
+            if complete_baseline and not unread.difference(verified):
                 break
-            if not complete:
-                gap = gap or "previous Actions report has incomplete dedup history"
         except HISTORY_ERRORS as error:
+            unread.add(identity)
+            if isinstance(error, BudgetExhausted):
+                gap = reason(error)
+                break
             gap = gap or reason(error)
         # A missing or partial rerun artifact may still have an older attempt
         # with observations. Merge it into the same completion order.
-        previous_id, attempt = execution_identity(execution)
         if attempt > 1:
-            queue_previous_attempt(previous_id, attempt)
+            try:
+                queue_previous_attempt(previous_id, attempt)
+            except BudgetExhausted:
+                break
 
+    unread.difference_update(verified)
     if not found_report:
-        return "unavailable", set(), gap
-    return ("partial" if gap else "available"), seen, gap
+        return history_result("unavailable", set(), gap, unread, unverified=unverified)
+    if gap or unread or unverified or not complete_baseline:
+        detail = gap or "previous Actions report has incomplete dedup history"
+        return history_result("partial", seen, detail, unread, unverified=unverified)
+    return history_result("available", seen)
 
 
 def reason(error):

@@ -6,6 +6,7 @@ from http import HTTPStatus
 import io
 import json
 from pathlib import Path
+import runpy
 import tempfile
 import unittest
 from urllib.parse import parse_qs, urlsplit
@@ -34,18 +35,30 @@ XRAY_TAG = "v26.11.9"
 ROOT_TAG = "v0.1.0-dbby.1"
 X_TAG = "x/v0.3.0-dbby.4"
 NOVEMBER_VERSION = "v1.260327.1-0.20261109052709-676eaf66f8f0"
-PRODUCT_GO_MOD = (Path(__file__).resolve().parents[3] / "core/go.mod").read_text()
+FIXTURE_GO_MOD = f"""module example.invalid/product
+
+go 1.27.5
+
+require (
+    {XRAY} {NOVEMBER_VERSION}
+    {OUTLINE} v0.1.0
+    {OUTLINE}/x v0.3.0
+)
+
+replace {OUTLINE} => github.com/{FORK} {ROOT_TAG}
+replace {OUTLINE}/x => github.com/{FORK}/x v0.3.0-dbby.3
+"""
 
 
 class Fixture:
-    """The real product pins with illustrative, not live, upstream Git objects."""
+    """Fixed Go pins and synthetic GitHub responses."""
 
     def __init__(self):
         self.payloads = {}
         self.calls = []
         self.archives = {}
         self.put(self.history_path, {"workflow_runs": []})
-        self.modules = PRODUCT_GO_MOD
+        self.modules = FIXTURE_GO_MOD
 
         self.release(XRAY_REPO, XRAY_TAG)
         self.release(XRAY_REPO, "v26.12.1", prerelease=True)
@@ -140,7 +153,7 @@ class Fixture:
         self.archives[data_url] = output.getvalue()
         return record
 
-    def transport(self, url, headers):
+    def transport(self, url, headers, *, timeout=None):
         if url in self.archives:
             if headers:
                 raise AssertionError("artifact redirect received GitHub headers")
@@ -437,13 +450,13 @@ class MonitorBehavior(unittest.TestCase):
         fixture.tag(FORK, "x/v0.3.0-dbby.2", NEWER)
         fixture.compare(FORK, NEWER, X_NEXT, "ahead")
         fixture.compare(OUTLINE_REPO, NEWER, X_UPSTREAM, "diverged", pin_repo=FORK)
-        fixture.modules = PRODUCT_GO_MOD.replace("v0.3.0-dbby.3", "v0.3.0-dbby.2")
+        fixture.modules = FIXTURE_GO_MOD.replace("v0.3.0-dbby.3", "v0.3.0-dbby.2")
         first = fixture.report()
         self.assertEqual(outline_x(first)["pinned"]["sha"], NEWER)
         self.assertEqual(outline_x(first)["notification"], "first_observation")
 
         fixture.history(first)
-        fixture.modules = PRODUCT_GO_MOD
+        fixture.modules = FIXTURE_GO_MOD
         after_pin_change = outline_x(fixture.report(101))
         self.assertEqual(after_pin_change["pinned"]["sha"], X_PIN)
         self.assertEqual(after_pin_change["candidate"]["sha"], X_NEXT)
@@ -456,7 +469,7 @@ class MonitorBehavior(unittest.TestCase):
         self.assertEqual(outline_x(first)["notification"], "first_observation")
 
         fixture.history(first)
-        fixture.modules = PRODUCT_GO_MOD.replace(f"replace {OUTLINE}/x => github.com/{FORK}/x v0.3.0-dbby.3", "")
+        fixture.modules = FIXTURE_GO_MOD.replace(f"replace {OUTLINE}/x => github.com/{FORK}/x v0.3.0-dbby.3", "")
         fixture.tag(OUTLINE_REPO, "x/v0.3.0", X_PIN)
         fixture.tag(OUTLINE_REPO, "x/v0.5.0", X_NEXT)
         fixture.compare(OUTLINE_REPO, X_PIN, X_NEXT, "ahead")
@@ -558,7 +571,7 @@ class MonitorBehavior(unittest.TestCase):
         recent = fixture.history(fixture.report(100))
         original = fixture.transport
 
-        def transport(url, headers):
+        def transport(url, headers, *, timeout=None):
             route = urlsplit(url)
             if route.path == fixture.history_path:
                 query = parse_qs(route.query)
@@ -586,7 +599,7 @@ class MonitorBehavior(unittest.TestCase):
         fixture = Fixture()
         original = fixture.transport
 
-        def transport(url, headers):
+        def transport(url, headers, *, timeout=None):
             route = urlsplit(url)
             if route.path == fixture.history_path and parse_qs(route.query).get("created", [""])[0].startswith("<"):
                 return 200, {}, b'{"total_count":1200,"workflow_runs":[{"id":42}]}'
@@ -708,7 +721,8 @@ class MonitorBehavior(unittest.TestCase):
 
         current = fixture.report(102)
         self.assertEqual(outline_x(current)["notification"], "repeat")
-        self.assertEqual(current["history"], {"status": "partial", "reason": "invalid Actions artifact redirect"})
+        self.assertEqual(current["history"]["status"], "partial")
+        self.assertEqual(current["history"]["reason"], "invalid Actions artifact redirect")
         self.assertNotIn(location, json.dumps(current))
         self.assertNotIn(location, markdown(current))
 
@@ -734,7 +748,8 @@ class MonitorBehavior(unittest.TestCase):
         with patch.object(HTTPSHandler, "https_open", https_open):
             current = report(GitHub("fixture-token"), PRODUCT_REPO, PRODUCT_SHA, 102, 1, fixture.modules)
         self.assertEqual(outline_x(current)["notification"], "repeat")
-        self.assertEqual(current["history"], {"status": "partial", "reason": "invalid Actions artifact redirect"})
+        self.assertEqual(current["history"]["status"], "partial")
+        self.assertEqual(current["history"]["reason"], "invalid Actions artifact redirect")
         self.assertNotIn(location, json.dumps(current))
         self.assertNotIn(location, markdown(current))
 
@@ -757,7 +772,7 @@ class MonitorBehavior(unittest.TestCase):
                     fixture.put(f"/repos/{XRAY_REPO}/git/ref/tags/{XRAY_TAG}", {}, status=404)
                 real_transport = fixture.transport
 
-                def transport(url, headers):
+                def transport(url, headers, *, timeout=None):
                     if failure == "timeout" and releases in url:
                         raise Inconclusive("API transport error or timeout")
                     return real_transport(url, headers)
@@ -777,7 +792,7 @@ class MonitorBehavior(unittest.TestCase):
         tag_ref = f"/repos/{XRAY_REPO}/git/ref/tags/{XRAY_TAG}"
         reads = 0
 
-        def moved(url, headers):
+        def moved(url, headers, *, timeout=None):
             nonlocal reads
             if url == API + tag_ref:
                 reads += 1
@@ -806,10 +821,12 @@ class MonitorBehavior(unittest.TestCase):
         with tempfile.TemporaryDirectory() as output:
             json_path = Path(output) / "dependency-monitor.json"
             md_path = Path(output) / "dependency-monitor.md"
+            go_mod = Path(output) / "fixture.mod"
+            go_mod.write_text(fixture.modules)
             with patch("monitor.GitHub", return_value=GitHub(transport=fixture.transport)), patch(
                 "sys.argv", ["monitor", "--repository", PRODUCT_REPO, "--sha", PRODUCT_SHA,
                              "--run-id", "100", "--run-attempt", "1",
-                             "--go-mod", str(Path(__file__).resolve().parents[3] / "core/go.mod"),
+                             "--go-mod", str(go_mod),
                              "--json", str(json_path), "--summary", str(md_path)]
             ):
                 main()
@@ -818,6 +835,134 @@ class MonitorBehavior(unittest.TestCase):
             self.assertEqual(md_path.read_text(), markdown(data))
             for expected in (XRAY_TAG, X_TAG, "no-visible-release", "first_observation", "PR #870", "diverged"):
                 self.assertIn(expected, md_path.read_text())
+
+    def test_candidate_metadata_rejects_oversized_unicode_and_keeps_valid_escapes(self):
+        fixture = Fixture()
+        for module, expected in (
+            (r'"\UFFFFFFFF"', "inconclusive"),
+            (r'"\U00110000"', "inconclusive"),
+            (r'"github.com/\U00000078tls/\u0078ray-core"', "current"),
+        ):
+            with self.subTest(module=module):
+                fixture.mod(XRAY_REPO, NOVEMBER, module)
+                result = xray(fixture.report())
+                self.assertEqual(result["status"], expected)
+                if expected == "inconclusive":
+                    self.assertEqual(result["reason"], "unsupported go.mod quoted token")
+
+    def test_offline_fixture_works_beside_different_product_pins(self):
+        with tempfile.TemporaryDirectory() as output:
+            root = Path(output)
+            script = root / ".github/scripts/dependency_monitor/test_monitor.py"
+            script.parent.mkdir(parents=True)
+            script.write_bytes(Path(__file__).read_bytes())
+            (root / "core").mkdir()
+            (root / "core/go.mod").write_text(FIXTURE_GO_MOD.replace(NOVEMBER_VERSION, "v1.260327.1"))
+            fixture = runpy.run_path(str(script))["Fixture"]()
+            data = fixture.report()
+            self.assertEqual(xray(data)["candidate"]["sha"], NOVEMBER)
+            self.assertEqual(outline_x(data)["candidate"]["sha"], X_NEXT)
+
+    def test_history_recovers_after_outage_only_if_prior_evidence_is_available(self):
+        for failure, restored in (("listing", True), ("artifact", True), ("artifact", False)):
+            with self.subTest(failure=failure, restored=restored):
+                fixture = Fixture()
+                baseline_report = fixture.report(98)
+                baseline = fixture.history(baseline_report, updated_at="2026-12-20T12:00:00Z")
+                prior_report = fixture.report(100)
+                prior = fixture.history(prior_report, expired=failure == "artifact",
+                                        updated_at="2026-12-21T12:00:00Z")
+                if failure == "listing":
+                    fixture.put(fixture.history_path, {}, status=503)
+                interrupted_report = fixture.report(101)
+                self.assertEqual(interrupted_report["history"]["status"], "unavailable")
+                interrupted = fixture.history(interrupted_report, updated_at="2026-12-22T12:00:00Z")
+                if restored:
+                    fixture.history(prior_report, updated_at=prior["updated_at"])
+                listing = [interrupted, prior, baseline] if restored else [interrupted, baseline]
+                fixture.put(fixture.history_path, {"workflow_runs": listing})
+                fixture.tag(OUTLINE_REPO, "v0.1.2", JULY)
+                fixture.compare(OUTLINE_REPO, ROOT_PIN, JULY, "diverged", pin_repo=FORK)
+                fixture.mod(OUTLINE_REPO, JULY, OUTLINE)
+                current = fixture.report(102)
+                self.assertEqual(current["history"]["status"], "available" if restored else "partial")
+                self.assertEqual(outline_x(current)["notification"], "repeat")
+                self.assertEqual(row(current, OUTLINE, "upstream")["notification"],
+                                 "new" if restored else "history_unknown")
+                if not restored:
+                    self.assertEqual(current["history"]["unread_attempts"], ["100:1"])
+
+    def test_listing_outage_on_first_execution_can_recover_with_api_evidence(self):
+        fixture = Fixture()
+        fixture.put(fixture.history_path, {}, status=503)
+        first = fixture.report(100)
+        record = fixture.history(first)
+        for run_number, expected in ((2, "partial"), (1, "available")):
+            fixture.put(fixture.history_path, {"workflow_runs": [dict(record, run_number=run_number)]})
+            later = fixture.report(101)
+            self.assertEqual(later["history"]["status"], expected)
+            self.assertEqual(outline_x(later)["notification"], "repeat")
+
+    def test_history_budget_limits_requests_and_reserves_time_for_current_report(self):
+        for budget, latency, expected_timeouts in ((4, 3, [4, 1]), (17, 16, [15, 2])):
+            with self.subTest(budget=budget):
+                fixture = Fixture()
+                now = 0
+                history_timeouts = []
+
+                def clock():
+                    return now
+
+                def slow_history(url, headers, *, timeout=None):
+                    nonlocal now
+                    if urlsplit(url).path == fixture.history_path:
+                        history_timeouts.append(timeout)
+                        now += min(timeout if timeout is not None else latency, latency)
+                    return fixture.transport(url, headers)
+
+                with patch("github.monotonic", clock, create=True), patch(
+                    "github.HISTORY_SECONDS", budget, create=True,
+                ):
+                    data = report(GitHub(transport=slow_history), PRODUCT_REPO, PRODUCT_SHA, 100, 1, fixture.modules)
+                self.assertEqual(history_timeouts, expected_timeouts)
+                self.assertEqual(now, budget)
+                self.assertEqual(data["history"]["status"], "unavailable")
+                self.assertIn("budget", data["history"]["reason"])
+                self.assertEqual(outline_x(data)["status"], "update")
+                self.assertEqual(outline_x(data)["notification"], "history_unknown")
+
+    def test_exhausted_total_budget_stops_http_and_cli_still_writes_both_reports(self):
+        fixture = Fixture()
+        now = 0
+        timeouts = []
+
+        def clock():
+            return now
+
+        def slow(url, headers, *, timeout=None):
+            nonlocal now
+            duration = 1 if urlsplit(url).path == fixture.history_path else 3
+            timeouts.append(timeout)
+            now += min(timeout if timeout is not None else duration, duration)
+            return fixture.transport(url, headers)
+
+        with tempfile.TemporaryDirectory() as output:
+            directory = Path(output)
+            json_path, md_path = directory / "report.json", directory / "report.md"
+            go_mod = directory / "fixture.mod"
+            go_mod.write_text(fixture.modules)
+            with patch("github.monotonic", clock, create=True), patch("github.API_SECONDS", 7, create=True), patch(
+                "monitor.GitHub", side_effect=lambda token: GitHub(token, transport=slow),
+            ), patch("sys.argv", ["monitor", "--repository", PRODUCT_REPO, "--sha", PRODUCT_SHA,
+                                 "--run-id", "100", "--run-attempt", "1", "--go-mod", str(go_mod),
+                                 "--json", str(json_path), "--summary", str(md_path)]):
+                main()
+            data = json.loads(json_path.read_text())
+            self.assertEqual(md_path.read_text(), markdown(data))
+        self.assertEqual(now, 7)
+        self.assertEqual(timeouts, [7, 6, 5, 2])
+        self.assertEqual({row["status"] for row in data["dependencies"]}, {"inconclusive"})
+        self.assertTrue(all("budget" in row["reason"] for row in data["dependencies"]))
 
 
 if __name__ == "__main__":

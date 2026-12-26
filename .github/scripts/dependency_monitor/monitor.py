@@ -304,7 +304,8 @@ class Monitor:
 
 
 def report(api, product_repo, product_sha, run_id, run_attempt, go_mod):
-    history, seen, detail = read_history(api, product_repo, run_id, run_attempt)
+    with api.history_budget():
+        history, seen = read_history(api, product_repo, run_id, run_attempt)
     input_problem = None
     try:
         product = parse(go_mod)
@@ -323,11 +324,11 @@ def report(api, product_repo, product_sha, run_id, run_attempt, go_mod):
                 row["notification"] = "repeat"
             else:
                 row["notification"] = {"available": "new", "first_run": "first_observation",
-                                       "partial": "history_unknown", "unavailable": "history_unknown"}[history]
+                                       "partial": "history_unknown", "unavailable": "history_unknown"}[history["status"]]
                 seen.add(key)
     return {
         "schema": SCHEMA, "product_repository": product_repo, "product_sha": product_sha,
-        "run_id": run_id, "run_attempt": run_attempt, "history": {"status": history, "reason": detail},
+        "run_id": run_id, "run_attempt": run_attempt, "history": history,
         "input_problem": input_problem, "seen": sorted(seen), "dependencies": rows,
     }
 

@@ -20,7 +20,10 @@ def unquote(token):
         if escape.startswith(b"x"):
             return bytes([int(escape[1:], 16)])
         if escape.startswith((b"u", b"U")):
-            return chr(int(escape[1:], 16)).encode()
+            code_point = int(escape[1:], 16)
+            if code_point > 0x10FFFF:
+                raise ValueError("invalid Unicode code point")
+            return chr(code_point).encode()
         return bytes([int(escape, 8)])
 
     try:
