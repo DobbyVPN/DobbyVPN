@@ -226,7 +226,8 @@ enum MacNetworkExtension {
             for await status in statuses {
                 recordPreference("Observed network path before packet tunnel recovery",
                                  fields: ["observation": observation, "path_status": String(describing: status)])
-                if status == .satisfied { return }
+                // A later monitor update can revoke readiness before the main actor drains this event.
+                if status == .satisfied && monitor.currentPath.status == .satisfied { return }
             }
         }
     }
