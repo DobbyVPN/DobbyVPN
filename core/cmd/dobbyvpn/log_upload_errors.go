@@ -128,6 +128,8 @@ func describeUploadFailure(stage logUploadStage, err error) uploadFailure {
 	return failure
 }
 
+const windowsControlAccessHint = "Run dobby-cli as the user Dobby VPN was installed for, without another account."
+
 // Codes and exact known archive refusals select fixed messages. Never echo
 // the service's free-form text.
 func (failure *uploadFailure) describeRejection(remote *controljson.CallError) {
@@ -152,6 +154,9 @@ func (failure *uploadFailure) describeRejection(remote *controljson.CallError) {
 	case controljson.PermissionDeniedCode:
 		failure.exit, failure.code = exitPermission, code
 		failure.message = "The service denied permission to upload logs."
+		if remote.Message == windowsControlAccessHint {
+			failure.message = windowsControlAccessHint
+		}
 	case failurePendingApproval:
 		failure.exit, failure.code = exitApproval, code
 		failure.message = "The VPN service is waiting for system approval."

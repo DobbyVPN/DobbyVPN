@@ -38,7 +38,7 @@ func mapWindowsControlError(err error) error {
 	if errors.As(err, &pathErr) && errors.Is(pathErr.Err, windows.ERROR_ACCESS_DENIED) {
 		return &controljson.CallError{
 			Code:    controljson.PermissionDeniedCode,
-			Message: "Run dobby-cli as the user Dobby VPN was installed for, without another account.",
+			Message: windowsControlAccessHint,
 		}
 	}
 	return err
