@@ -6,8 +6,8 @@ github.com/DobbyVPN/mieru-dbby v0.2.1 h1:GBtOWhTOLglZSM8MGZToEE/tqSPze2SqaPHU4ib
 github.com/DobbyVPN/mieru-dbby v0.2.1/go.mod h1:uBirX3EVW4hwMt9iaIEO4wMC8Y+PowKNP/TVeL5aUS0=
 github.com/DobbyVPN/outline-sdk-dbby v0.1.0-dbby.1 h1:/JfofFnr12KZQ4VIRv7aHsGZoX3g62ul4/CQxBF62jI=
 github.com/DobbyVPN/outline-sdk-dbby v0.1.0-dbby.1/go.mod h1:Ig39Th+hP+5ZADLi+ZAZjHcBtKohljJsBU/pQ6DH1nQ=
-github.com/DobbyVPN/outline-sdk-dbby/x v0.3.0-dbby.3 h1:dxfZ3CLJQlxqGOtpjpcGlWuiHRnXm+m8D4Ec6gPRS48=
-github.com/DobbyVPN/outline-sdk-dbby/x v0.3.0-dbby.3/go.mod h1:TMuiKfiz7l0XqdnCVrryUt9ZfSFR+rNdJJflEfttJCo=
+github.com/DobbyVPN/outline-sdk-dbby/x v0.4.0-dbby.1 h1:1qsv1qAqqzr2bIkH2S4XBdmE4WpRaX/4mmV1xGWjO3U=
+github.com/DobbyVPN/outline-sdk-dbby/x v0.4.0-dbby.1/go.mod h1:/wvZUWdxuPypwr3T2kWAAFJ5lA/pQQb7qtW6Q6HqC4k=
 github.com/Microsoft/go-winio v0.6.4 h1:kJF2pamtYCWXf0xAT8sAkwKC0pMl2HYBrRPHAqyUc+g=
 github.com/Microsoft/go-winio v0.6.4/go.mod h1:1xl5JXG4ze/m74GH6Dc4Mwxfc3VL5siRVQjIAlHH07U=
 github.com/apernet/quic-go v0.61.1-0.20260806010916-184d081eef3e h1:5mgtR5gwIgBKMiGI1QdXldZZ+SNor06Nbu1wCBulQBg=

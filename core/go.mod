@@ -21,7 +21,7 @@ require (
 	github.com/xjasonlyu/tun2socks/v2 v2.6.1-0.20251008121831-8fe75611866e
 	github.com/xtls/xray-core v1.260327.1-0.20261109052709-676eaf66f8f0
 	go.uber.org/zap v1.28.0
-	golang.getoutline.org/sdk v0.1.0
+	golang.getoutline.org/sdk v0.1.1
 	golang.getoutline.org/sdk/x v0.3.0
 	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
@@ -93,4 +93,4 @@ tool golang.org/x/mobile/cmd/gobind
 replace golang.getoutline.org/sdk => github.com/DobbyVPN/outline-sdk-dbby v0.1.0-dbby.1
 
 // Approved SDK/x fork with the HTTP/3 API update required by Xray.
-replace golang.getoutline.org/sdk/x => github.com/DobbyVPN/outline-sdk-dbby/x v0.3.0-dbby.3
+replace golang.getoutline.org/sdk/x => github.com/DobbyVPN/outline-sdk-dbby/x v0.4.0-dbby.1
