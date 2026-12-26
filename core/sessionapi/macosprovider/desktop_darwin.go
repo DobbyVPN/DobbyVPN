@@ -196,6 +196,19 @@ type desktopNetwork struct {
 }
 
 func (d *Desktop) PrepareNetwork(ctx context.Context, ref sessionapi.SessionRef, _ sessionapi.RuntimeProfile) (sessionapi.RuntimeLease, error) {
+	return d.prepareNetwork(ctx, ref, func(setup context.Context, args []string) error {
+		if _, err := host(setup, args...); err != nil {
+			return err
+		}
+		return routing.ReleaseLegacyMacOSGuard(setup)
+	})
+}
+
+func (d *Desktop) prepareNetwork(
+	ctx context.Context,
+	ref sessionapi.SessionRef,
+	connect func(context.Context, []string) error,
+) (sessionapi.RuntimeLease, error) {
 	d.prefs.Lock()
 	defer d.prefs.Unlock()
 	d.mu.Lock()
@@ -223,11 +236,7 @@ func (d *Desktop) PrepareNetwork(ctx context.Context, ref sessionapi.SessionRef,
 	if sessionapi.IsServiceStartupRestore(setup) {
 		args = append(args, "startup-restore")
 	}
-	_, err = host(setup, args...)
-	if err == nil {
-		err = routing.ReleaseLegacyMacOSGuard(setup)
-	}
-	return n, err
+	return n, connect(setup, args)
 }
 
 func (n *desktopNetwork) Stop(ctx context.Context) error {

@@ -245,12 +245,15 @@ enum MacNetworkExtension {
         }
     }
 
-    // Both attempts run under the same activation and armed protection.
+    private static let startupRetryDelay: UInt64 = 1_000_000_000
+
+    // Both starts share an admission deadline under the same armed protection.
+    // Once admitted, the transition can settle past the deadline or be canceled.
     static func startRestoredTunnel(
         waitForPath: (UInt64) async throws -> Void,
-        sleepBeforeRetry: () async throws -> Void = { try await Task.sleep(nanoseconds: 1_000_000_000) },
+        sleepBeforeRetry: () async throws -> Void = { try await Task.sleep(nanoseconds: startupRetryDelay) },
         now: () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
-        start: () async throws -> Void
+        start: @MainActor () async throws -> Void
     ) async throws {
         let deadline = now() + 30_000_000_000
         func startWhenReady() async throws {
@@ -274,8 +277,26 @@ enum MacNetworkExtension {
             error.code == NEVPNConnectionError.noNetworkAvailable.rawValue {
             // A satisfied path can disappear between observation and start.
             try Task.checkCancellation()
+            guard now() < deadline - startupRetryDelay else { throw error }
             try await sleepBeforeRetry()
             try await startWhenReady()
+        }
+    }
+
+    static func connect(
+        _ args: [String],
+        waitForPath: (UInt64) async throws -> Void,
+        prepare: ([String: String]) async throws -> (@MainActor () async throws -> Void)
+    ) async throws {
+        let restoring = args.count == 5 && args[4] == "startup-restore"
+        guard args.first == "connect", args.count == 4 || restoring,
+              args[1].count == 32, args[1].allSatisfy(\.isHexDigit), !args[2].isEmpty,
+              UInt64(args[3]) != nil else { throw hostError("Invalid network generation") }
+        let start = try await prepare(["connection": args[1], "session": args[2], "generation": args[3]])
+        if restoring {
+            try await startRestoredTunnel(waitForPath: waitForPath, start: start)
+        } else {
+            try await start()
         }
     }
 
@@ -400,23 +421,16 @@ enum MacNetworkExtension {
                     error.code == OSSystemExtensionError.Code.extensionNotFound.rawValue { continue }
             }
         case "connect":
-            let restoring = args.count == 5 && args[4] == "startup-restore"
-            guard args.count == 4 || restoring, args[1].count == 32, args[1].allSatisfy(\.isHexDigit),
-                  !args[2].isEmpty, UInt64(args[3]) != nil else { throw hostError("Invalid network generation") }
-            let reporter: (MacPendingApproval?) -> Void = { reportPendingApproval($0) }
-            try await activateExtensions(ExtensionRequest(reportApproval: reporter))
-            let vpn = try await ownedVPN() ?? NETunnelProviderManager()
-            try await transition(vpn.connection, start: false)
-            try await saveVPN(vpn, configuration: ["connection": args[1], "session": args[2], "generation": args[3]])
-            // Both preference approvals precede traffic interruption. The
-            // packet provider waits for the independently running filter.
-            try await arm(reportApproval: reporter)
-            if restoring {
-                try await startRestoredTunnel(waitForPath: waitForStartupNetworkPath) {
-                    try await transition(vpn.connection, start: true)
-                }
-            } else {
-                try await transition(vpn.connection, start: true)
+            try await connect(args, waitForPath: waitForStartupNetworkPath) { configuration in
+                let reporter: (MacPendingApproval?) -> Void = { reportPendingApproval($0) }
+                try await activateExtensions(ExtensionRequest(reportApproval: reporter))
+                let vpn = try await ownedVPN() ?? NETunnelProviderManager()
+                try await transition(vpn.connection, start: false)
+                try await saveVPN(vpn, configuration: configuration)
+                // Both preference approvals precede traffic interruption. The
+                // packet provider waits for the independently running filter.
+                try await arm(reportApproval: reporter)
+                return { try await transition(vpn.connection, start: true) }
             }
         case "reconnect":
             guard args.count == 2, let vpn = try await ownedVPN(),
