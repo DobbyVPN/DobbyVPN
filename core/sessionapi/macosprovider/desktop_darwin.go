@@ -219,7 +219,11 @@ func (d *Desktop) PrepareNetwork(ctx context.Context, ref sessionapi.SessionRef,
 	d.active = n
 	d.mu.Unlock()
 	defer func() { cancel(); d.mu.Lock(); d.pending = nil; d.mu.Unlock() }()
-	_, err = host(setup, "connect", key, ref.SessionID, strconv.FormatUint(ref.Generation, 10))
+	args := []string{"connect", key, ref.SessionID, strconv.FormatUint(ref.Generation, 10)}
+	if sessionapi.IsServiceStartupRestore(setup) {
+		args = append(args, "startup-restore")
+	}
+	_, err = host(setup, args...)
 	if err == nil {
 		err = routing.ReleaseLegacyMacOSGuard(setup)
 	}
