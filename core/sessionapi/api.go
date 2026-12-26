@@ -381,6 +381,7 @@ type session struct {
 	configurationLoads           int
 	offlineAcceptedAt            string
 	offlineRefreshPending        bool
+	offlineRefresh               *offlineRefreshRequest
 	retainedProtection           bool
 	mu                           sync.Mutex
 	closing                      bool
@@ -627,7 +628,7 @@ func (m *Manager) configureSource(ctx context.Context, sessionID string, expecte
 	loaded, parsed, loadErr := m.loadSourceConfiguration(ctx, loader, rawConfig, restoreEpoch != nil, cache)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.configurationLoads--
+	m.finishSourceLoadLocked(s, request)
 	if savedSource && (s.osRestorePending() || s.generation != generation) {
 		return ConfigureResult{}, ErrSavedSourceDeferred
 	}
@@ -646,11 +647,20 @@ func (m *Manager) configureSource(ctx context.Context, sessionID string, expecte
 	if acceptErr := validateConfigureBeforeAccept(ctx, s, request); acceptErr != nil {
 		return ConfigureResult{}, acceptErr
 	}
-	result, acceptErr := m.acceptConfigurationLocked(ctx, s, loaded, parsed, restoreEpoch != nil)
+	result, acceptErr := m.acceptConfigurationLocked(ctx, s, loaded, parsed, configurationAcceptance{restoring: restoreEpoch != nil})
 	if manual && acceptErr != nil {
 		return ConfigureResult{}, withSubscriptionSaveReason(acceptErr)
 	}
 	return result, acceptErr
+}
+
+func (m *Manager) finishSourceLoadLocked(s *session, request uint64) {
+	s.configurationLoads--
+	// A superseded load can outlive Stop and block the next CONNECTED
+	// refresh. Recheck only the current owner, never the stale result.
+	if desktopOfflineRefresh && request != s.configureRequest && s.configurationLoads == 0 {
+		m.scheduleOfflineRefreshLocked(s, connectedRefresh)
+	}
 }
 
 // validateSourceLoadLocked checks admission while the accepted source and
@@ -732,7 +742,11 @@ func (m *Manager) beginSourceLoadLocked(ctx context.Context, s *session, restori
 		loader = freshSubscriptionLoader(loader)
 	}
 	if !restoring {
-		s.offlineRefreshPending = false
+		// Desktop eligibility follows the accepted inventory. Active loads
+		// block refresh until acceptance, failure or Stop resolves ownership.
+		if !desktopOfflineRefresh {
+			s.offlineRefreshPending = false
+		}
 		s.restoreEpoch++
 	}
 	s.configureRequest++
@@ -752,25 +766,37 @@ func (m *Manager) configurationLoaderLocked(ctx context.Context, s *session, res
 
 func (s *session) cancelConfigFetchLocked() {
 	s.cancelRefreshLocked()
+	s.cancelOfflineRefreshLocked()
 	if s.cancelRestoreFetch != nil {
 		s.cancelRestoreFetch()
 		s.cancelRestoreFetch = nil
 	}
 }
 
-func (m *Manager) acceptConfigurationLocked(ctx context.Context, s *session, loaded LoadedConfig, parsed parsedConfig, restoring bool) (ConfigureResult, error) {
+type configurationAcceptance struct {
+	restoring      bool
+	offlineRefresh bool
+}
+
+func (m *Manager) acceptConfigurationLocked(ctx context.Context, s *session, loaded LoadedConfig, parsed parsedConfig, acceptance configurationAcceptance) (ConfigureResult, error) {
 	if err := m.saveConfigurationSourceLocked(ctx, loaded, parsed.digest); err != nil {
 		return ConfigureResult{}, err
 	}
 	s.offlineAcceptedAt = loaded.OfflineAcceptedAt
-	s.restorePrepared = restoring
+	s.restorePrepared = acceptance.restoring
 	s.offlineRefreshPending = loaded.OfflineAcceptedAt != ""
 	s.loaded = profileInventory{profiles: parsed.profiles, digest: parsed.digest, sourceKind: loaded.Kind, sourceURL: loaded.SourceURL}
 	if s.activeInventory.digest != "" && parsed.digest != s.activeInventory.digest {
 		// A changed subscription replaces what a scheduled or running
 		// automatic retry would connect.
 		m.cancelAutoRetryAttemptLocked(s)
+		origin := s.autoRetryOrigin
 		m.resetAutoRetryLocked(s)
+		if acceptance.offlineRefresh {
+			// A refresh changes the inventory in place. The same activation
+			// must still honor Stop from its failed generation.
+			s.autoRetryOrigin = origin
+		}
 	}
 	s.logsEndpoint = parsed.logsEndpoint
 	s.sourceError = ""
@@ -985,11 +1011,15 @@ func (m *Manager) start(requestCtx context.Context, sessionID string, expectedSe
 // An accepted manual start supersedes any pending automatic restore.
 func (s *session) acceptStartLocked(restoreEpoch *uint64) {
 	s.cancelRefreshLocked()
+	s.cancelOfflineRefreshLocked()
 	s.pendingApproval = nil
 	s.restorePrepared = false
 	if restoreEpoch == nil {
 		s.restoreStopGeneration = 0
 		s.restoreEpoch++
+		if desktopOfflineRefresh {
+			s.offlineRefreshPending = s.offlineAcceptedAt != ""
+		}
 	}
 }
 
@@ -1375,9 +1405,10 @@ func (m *Manager) networkEvent(sessionID, reason string, cancelSubscription bool
 		s.cancelRefreshLocked()
 	}
 	state, generation := s.state, s.generation
-	if s.offlineRefreshPending && s.attemptCtx != nil && s.vpnActive && state == StateConnected && !s.stopRequested && !s.closing {
-		s.offlineRefreshPending = false
-		go m.refreshAfterOfflineRestore(s.attemptCtx, s.loaded.sourceURL, s.restoreEpoch, generation)
+	if desktopOfflineRefresh {
+		m.scheduleOfflineRefreshLocked(s, desktopNetworkRefresh)
+	} else {
+		m.scheduleOfflineRefreshLocked(s, mobileNetworkRefresh)
 	}
 	probe := s.prober != nil && s.probeGeneration == generation && state == StateConnected && !s.stopRequested
 	if probe {
@@ -1613,6 +1644,11 @@ func (m *Manager) advanceWithLease(s *session, generation uint64, state State, p
 		s.recoveryOriginGeneration = 0
 	}
 	m.appendLocked(s)
+	// Reserve the refresh before CONNECTED becomes observable to a
+	// concurrent source load finishing or a network path callback.
+	if state == StateConnected && desktopOfflineRefresh {
+		m.scheduleOfflineRefreshLocked(s, connectedRefresh)
+	}
 	s.mu.Unlock()
 	return true
 }
