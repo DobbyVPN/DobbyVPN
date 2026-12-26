@@ -75,10 +75,13 @@ func run(args []string) int {
 		return usage(message)
 	}
 	if err := cleanupAbandonedUploads(); err != nil {
-		fmt.Fprintf(os.Stderr, "dobby-cli: upload temporary cleanup: %v\n", err)
+		reportUploadCleanup(err)
 	}
 	if args[0] == "logs" {
 		if err := prepareCLIHistory(); err != nil {
+			if len(args) == 2 && args[1] == "upload" {
+				return reportLogUploadError(uploadPrepare, err)
+			}
 			return reportFailure(err)
 		}
 		return runLogs(args[1:])

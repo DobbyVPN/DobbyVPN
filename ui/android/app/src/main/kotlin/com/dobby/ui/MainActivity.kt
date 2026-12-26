@@ -31,6 +31,10 @@ import androidx.lifecycle.ViewModelProvider
 import com.dobby.nativebridge.LogUploader
 import com.dobby.nativebridge.NativeGoSession
 import com.dobby.nativebridge.NativeVpnBridge
+import com.dobby.nativebridge.UploadFailure
+import com.dobby.nativebridge.UploadIssue
+import com.dobby.nativebridge.UploadReason
+import com.dobby.nativebridge.UploadStage
 import com.dobby.presentation.AppInUse
 import com.dobby.presentation.AutoConnectFailureNotice
 import com.dobby.presentation.ConsentRecovery
@@ -807,7 +811,7 @@ internal data class ScreenState(
     val logExportError: String = "",
     val exportDialogOwner: LogDialogOwner? = null,
     val uploadDialogOwner: LogDialogOwner? = null,
-    val uploadError: String = "",
+    val uploadIssue: UploadIssue? = null,
     val exportingLogs: Boolean = false,
     val uploadingLogs: Boolean = false,
     val uploadedReference: String = "",
@@ -815,12 +819,13 @@ internal data class ScreenState(
     val pendingImport: String? = null,
 ) {
     val sourceBlocksInventory get() = loading || (sourceDirty && loadError.isEmpty() && confirmedManualRejection == null)
+    val uploadError get() = uploadIssue?.message.orEmpty()
     val logUpload get() = LogUploadPresentation(session.logsUploadAvailable, uploadingLogs)
 
     fun forLogDialog(owner: LogDialogOwner): ScreenState = copy(
         logExportError = logExportError.takeIf { exportDialogOwner == owner }.orEmpty(),
         uploadedReference = uploadedReference.takeIf { uploadDialogOwner == owner }.orEmpty(),
-        uploadError = uploadError.takeIf { uploadDialogOwner == owner }.orEmpty(),
+        uploadIssue = uploadIssue.takeIf { uploadDialogOwner == owner },
         uploadingLogs = uploadingLogs && uploadDialogOwner == owner,
     )
 }
@@ -1851,21 +1856,20 @@ internal class SessionController(
      * Android saves the activity state when it stops, but an upload keeps running in the
      * background; its result is kept here until Close, a new upload or a fresh launch.
      */
-    private val uploadResult = activity.getSharedPreferences("log-upload-result", android.content.Context.MODE_PRIVATE)
+    private val uploadResult = UploadNoticeStore(
+        activity.getSharedPreferences("log-upload-result", android.content.Context.MODE_PRIVATE),
+        NativeVpnBridge::reportUploadNoticeWriteFailure,
+    )
 
-    fun forgetUploadResult() { uploadResult.edit().clear().commit() }
+    fun forgetUploadResult() = uploadResult.clear()
 
     /** Returns false when no upload finished since the last Close, new upload or fresh launch. */
     fun restoreUploadResult(): Boolean {
-        if (!uploadResult.contains("reference")) return false
-        val reference = uploadResult.getString("reference", "").orEmpty()
-        val error = uploadResult.getString("error", "").orEmpty()
-        val errorAnnounced = uploadResult.getBoolean("error_announced", error.isNotEmpty())
+        val saved = uploadResult.restore() ?: return false
         uploadAnnouncements = UploadAnnouncements(
-            reference, errorAnnounced, restoredCleanupError = reference.isNotEmpty() && error.isNotEmpty(),
+            saved.reference, saved.announced, restoredCleanupError = saved.reference.isNotEmpty() && saved.issue != null,
         )
-        val owner = LogDialogOwner.restore(uploadResult.getString("owner_session", null), uploadResult.getString("owner_activation", null))
-        state = state.copy(uploadedReference = reference, uploadError = error, uploadDialogOwner = owner)
+        state = state.copy(uploadedReference = saved.reference, uploadIssue = saved.issue, uploadDialogOwner = saved.owner)
         return true
     }
 
@@ -1875,36 +1879,25 @@ internal class SessionController(
     fun takeUploadAnnouncement(unobscured: Boolean, owner: LogDialogOwner? = null): String? {
         if (!canUseUploadNotices(owner)) return null
         val reference = state.uploadedReference
-        val error = state.uploadError
-        val announcesError = error.isNotEmpty() && !uploadAnnouncements.errorAnnounced
-        val message = uploadAnnouncements.take(reference, error.isNotEmpty(), unobscured) ?: return null
+        val issue = state.uploadIssue
+        val announcesError = issue != null && !uploadAnnouncements.errorAnnounced
+        val message = uploadAnnouncements.take(reference, issue != null, unobscured) ?: return null
         // Some errors only live in the current screen state, such as backend unavailability.
-        if (announcesError && uploadResult.getString("error", null) == error &&
-            uploadResult.getString("reference", null) == reference
-        ) {
-            uploadResult.edit().putBoolean("error_announced", true).apply()
-        }
+        if (announcesError) uploadResult.markAnnounced(reference, issue)
         return message
     }
 
-    private fun finishUpload(reference: String, error: String, owner: LogDialogOwner?) {
+    private fun finishUpload(reference: String, issue: UploadIssue?, owner: LogDialogOwner?) {
         // A cleanup error and the confirmed reference can coexist. Closing one
         // must preserve the other across Activity recreation.
-        if (reference.isEmpty() && error.isEmpty()) {
-            forgetUploadResult()
-            uploadAnnouncements = UploadAnnouncements()
-        } else {
-            uploadResult.edit().putString("reference", reference).putString("error", error)
-                .putString("owner_session", owner?.sessionId).putString("owner_activation", owner?.activationId?.toString())
-                .putBoolean("error_announced", error.isNotEmpty() && uploadAnnouncements.errorAnnounced).commit()
-        }
-        state = state.copy(uploadingLogs = false, uploadedReference = reference, uploadError = error, uploadDialogOwner = owner)
+        uploadResult.save(UploadNoticeStore.Result(reference, issue, owner, issue != null && uploadAnnouncements.errorAnnounced))
+        if (reference.isEmpty() && issue == null) uploadAnnouncements = UploadAnnouncements()
+        state = state.copy(uploadingLogs = false, uploadedReference = reference, uploadIssue = issue, uploadDialogOwner = owner)
     }
 
     fun reportInterruptedUpload(owner: LogDialogOwner?) {
-        finishUpload(state.uploadedReference, "Log upload was interrupted. Upload logs again.", owner)
+        finishUpload(state.uploadedReference, UploadIssue(UploadStage.TRANSFER, UploadReason.INTERRUPTED), owner)
     }
-
 
     private var logStamp: List<Long>? = null
     private var logStampRetained: Any? = null
@@ -1950,7 +1943,7 @@ internal class SessionController(
         if (state.uploadingLogs) return
         if (!backendAvailable) {
             uploadAnnouncements = UploadAnnouncements(state.uploadedReference)
-            state = state.copy(uploadError = backendUnavailableMessage.ifBlank { "Go backend is unavailable" }, uploadDialogOwner = null)
+            state = state.copy(uploadIssue = UploadIssue(UploadStage.PREPARE, UploadReason.BACKEND_UNAVAILABLE), uploadDialogOwner = null)
             return
         }
         val selected = latest
@@ -1963,7 +1956,7 @@ internal class SessionController(
         val owner = LogDialogOwner(target.sessionId, target.activationId)
         uploadLogsTo(target.sessionId, target.digest, owner) {
             val current = readUploadSnapshot(target.sessionId)
-            check(target.matches(current)) { "The provider could not be confirmed. Share logs instead." }
+            if (!target.matches(current)) throw UploadFailure(UploadIssue(UploadStage.PREPARE, UploadReason.CONFLICT))
         }
     }
 
@@ -1979,30 +1972,27 @@ internal class SessionController(
         uploader = attempt
         forgetUploadResult()
         uploadAnnouncements = UploadAnnouncements()
-        state = state.copy(uploadingLogs = true, uploadError = "", uploadedReference = "", uploadDialogOwner = owner)
+        state = state.copy(uploadingLogs = true, uploadIssue = null, uploadedReference = "", uploadDialogOwner = owner)
         uploadWorker.execute {
             val outcome = runCatching { attempt.upload(sessionId, digest, beforePrepare) }
-            NativeVpnBridge.recordDiagnostic(activity.applicationContext, "logs.upload_completed",
-                if (outcome.isSuccess) "Diagnostic upload completed" else "Diagnostic upload failed",
-                outcome.exceptionOrNull())
+            val issue = outcome.exceptionOrNull()?.let { UploadIssue.from(UploadStage.TRANSFER, it) }
+            NativeVpnBridge.recordUploadDiagnostic(activity.applicationContext, "logs.upload_completed", issue)
             post {
                 if (uploader === attempt) {
                     uploader = null
-                    outcome.fold(
-                        onSuccess = { finishUpload(it.reference, it.cleanupError, owner) },
-                        onFailure = { finishUpload("", it.message?.takeIf(String::isNotBlank) ?: it.toString(), owner) },
-                    )
+                    val result = outcome.getOrNull()
+                    finishUpload(result?.reference.orEmpty(), issue ?: result?.cleanupIssue, owner)
                 }
             }
         }
     }
 
     fun dismissUploadSuccess(owner: LogDialogOwner? = null) {
-        if (!state.uploadingLogs && canUseUploadNotices(owner)) finishUpload("", state.uploadError, state.uploadDialogOwner)
+        if (!state.uploadingLogs && canUseUploadNotices(owner)) finishUpload("", state.uploadIssue, state.uploadDialogOwner)
     }
 
     fun dismissUploadError(owner: LogDialogOwner? = null) {
-        if (!state.uploadingLogs && canUseUploadNotices(owner)) finishUpload(state.uploadedReference, "", state.uploadDialogOwner)
+        if (!state.uploadingLogs && canUseUploadNotices(owner)) finishUpload(state.uploadedReference, null, state.uploadDialogOwner)
     }
 
     fun copyUploadText(text: String): Boolean {

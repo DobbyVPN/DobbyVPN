@@ -80,6 +80,10 @@ func logsArgsError(args []string) string {
 }
 
 func runLogs(args []string) int {
+	return runLogsWithUpload(args, uploadDiagnostics)
+}
+
+func runLogsWithUpload(args []string, upload func(context.Context, controljson.Client, []string) error) int {
 	if message := logsArgsError(args); message != "" {
 		return usage(message)
 	}
@@ -90,12 +94,12 @@ func runLogs(args []string) int {
 	if len(args) == 1 && args[0] == "upload" {
 		paths, err := diagnosticPaths()
 		if err != nil {
-			return reportFailure(err)
+			return reportLogUploadError(uploadPrepare, err)
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		if err := uploadDiagnostics(ctx, client, paths); err != nil {
-			return reportLogsFailure(err, paths[0])
+		if err := upload(ctx, client, paths); err != nil {
+			return reportLogUploadError(uploadPrepare, err)
 		}
 		return exitOK
 	}
@@ -572,18 +576,28 @@ func uploadDiagnostics(ctx context.Context, client controljson.Client, paths []s
 }
 
 func uploadDiagnosticsWithHTTP(ctx context.Context, client controljson.Client, paths []string, transport *http.Client) error {
-	return withUploadLock(false, func(dir string) error {
-		return uploadLocked(ctx, client, paths, transport, dir)
-	})
+	return uploadDiagnosticsWithLock(ctx, client, paths, transport, releaseUploadLock, (*os.File).Close)
 }
 
-func uploadLocked(ctx context.Context, client controljson.Client, paths []string, transport *http.Client, tempDir string) (resultErr error) {
+func uploadDiagnosticsWithLock(ctx context.Context, client controljson.Client, paths []string, transport *http.Client, unlock, closeLock func(*os.File) error) error {
+	receiptSaved := false
+	err := withUploadLockOperations(false, unlock, closeLock, func(dir string) error {
+		return uploadLocked(ctx, client, paths, transport, dir, func() { receiptSaved = true })
+	})
+	var staged *stagedUploadError
+	if receiptSaved && errors.As(err, &staged) && staged.stage == uploadCleanup {
+		return &confirmedUploadCleanupError{err}
+	}
+	return err
+}
+
+func uploadLocked(ctx context.Context, client controljson.Client, paths []string, transport *http.Client, tempDir string, onReceiptSaved func()) (resultErr error) {
 	snapshot, snapshotErr := callSnapshot(ctx, client, "")
 	if snapshotErr != nil {
 		return snapshotErr
 	}
 	if err := cleanupUploadTemps(tempDir); err != nil {
-		return err
+		return atUploadStage(uploadCleanup, err)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -592,10 +606,10 @@ func uploadLocked(ctx context.Context, client controljson.Client, paths []string
 	// Flushing therefore happens before capture, and a failure aborts this
 	// attempt instead of uploading an incomplete archive.
 	if err := client.Call(ctx, "FlushDiagnostics", struct{}{}, nil); err != nil {
-		return fmt.Errorf("flush service diagnostics: %w", err)
+		return atUploadStage(uploadArchive, err)
 	}
 	if err := applicationlog.Flush(); err != nil {
-		return fmt.Errorf("flush cli diagnostics: %w", err)
+		return atUploadStage(uploadArchive, err)
 	}
 	inputs, err := captureDiagnosticInputs(ctx, client, paths, nil, false)
 	// The capture may hold readable handles and a service tail even when it
@@ -603,30 +617,30 @@ func uploadLocked(ctx context.Context, client controljson.Client, paths []string
 	// check.
 	defer func() {
 		if inputs.snapshot != nil {
-			resultErr = errors.Join(resultErr, inputs.snapshot.Close())
+			resultErr = errors.Join(resultErr, atUploadStage(uploadCleanup, inputs.snapshot.Close()))
 		}
-		resultErr = errors.Join(resultErr, inputs.close())
+		resultErr = errors.Join(resultErr, atUploadStage(uploadCleanup, inputs.close()))
 	}()
 	if err != nil {
-		return err
+		return atUploadStage(uploadArchive, err)
 	}
 	// The local identity only names the abandoned-upload temporary; the
 	// backend chooses the distinct remote reference after fencing.
 	local, localErr := uuid.NewV7()
 	if localErr != nil {
-		return fmt.Errorf("allocate upload archive: %w", localErr)
+		return atUploadStage(uploadArchive, localErr)
 	}
 	name := filepath.Join(tempDir, local.String()+".gz")
 	if err := diagnostics.ExportGzipContext(ctx, name, inputs.exportInputs(), diagnosticHeader()); err != nil {
-		return fmt.Errorf("create diagnostics archive: %w", err)
+		return atUploadStage(uploadArchive, err)
 	}
-	defer func() { resultErr = errors.Join(resultErr, removeViewTemp(name)) }()
+	defer func() { resultErr = errors.Join(resultErr, atUploadStage(uploadCleanup, removeViewTemp(name))) }()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	info, statErr := os.Stat(name)
 	if statErr != nil {
-		return statErr
+		return atUploadStage(uploadArchive, statErr)
 	}
 	var prepared sessionapi.LogUploadPreparation
 	if err := client.Call(ctx, "PrepareLogUpload", struct {
@@ -643,19 +657,23 @@ func uploadLocked(ctx context.Context, client controljson.Client, paths []string
 	}
 	return sendLogArchive(ctx, transport, name, prepared, func() error {
 		fmt.Println(prepared.Reference)
-		return saveUploadPreference(prepared)
+		if err := saveUploadPreference(prepared); err != nil {
+			return atUploadStage(uploadReceipt, err)
+		}
+		onReceiptSaved()
+		return nil
 	})
 }
 
 func sendLogArchive(ctx context.Context, transport *http.Client, name string, prepared sessionapi.LogUploadPreparation, onCreated func() error) (resultErr error) {
 	file, err := os.Open(name)
 	if err != nil {
-		return err
+		return atUploadStage(uploadArchive, err)
 	}
-	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
+	defer func() { resultErr = errors.Join(resultErr, atUploadStage(uploadCleanup, file.Close())) }()
 	info, err := file.Stat()
 	if err != nil {
-		return err
+		return atUploadStage(uploadArchive, err)
 	}
 	if prepared.TimeoutSeconds <= 0 {
 		return errors.New("log upload returned an invalid transfer duration")
@@ -674,11 +692,11 @@ func sendLogArchive(ctx context.Context, transport *http.Client, name string, pr
 	}
 	response, err := transport.Do(request)
 	if err != nil {
-		return fmt.Errorf("log upload failed: %w", err)
+		return atUploadStage(uploadTransfer, err)
 	}
-	defer func() { resultErr = errors.Join(resultErr, response.Body.Close()) }()
+	defer func() { resultErr = errors.Join(resultErr, atUploadStage(uploadCleanup, response.Body.Close())) }()
 	if response.StatusCode != http.StatusCreated {
-		return fmt.Errorf("log upload returned HTTP %d", response.StatusCode)
+		return atUploadStage(uploadTransfer, uploadHTTPStatus(response.StatusCode))
 	}
 	return onCreated()
 }
@@ -738,7 +756,11 @@ func cleanupAbandonedUploads() error {
 	return withUploadLock(true, cleanupUploadTemps)
 }
 
-func withUploadLock(skipIfBusy bool, action func(string) error) (resultErr error) {
+func withUploadLock(skipIfBusy bool, action func(string) error) error {
+	return withUploadLockOperations(skipIfBusy, releaseUploadLock, (*os.File).Close, action)
+}
+
+func withUploadLockOperations(skipIfBusy bool, unlock, closeLock func(*os.File) error, action func(string) error) (resultErr error) {
 	path, pathErr := cliLogPath()
 	if pathErr != nil {
 		return pathErr
@@ -751,16 +773,16 @@ func withUploadLock(skipIfBusy bool, action func(string) error) (resultErr error
 	if openErr != nil {
 		return openErr
 	}
-	defer func() { resultErr = errors.Join(resultErr, lock.Close()) }()
+	defer func() { resultErr = joinUploadLockCleanup(resultErr, closeLock(lock)) }()
 	if err := tryUploadLock(lock); err != nil {
 		if uploadLockContended(err) {
 			if skipIfBusy {
 				return nil
 			}
-			return fmt.Errorf("another log upload is in progress: %w", err)
+			return errors.Join(errLogUploadBusy, err)
 		}
 		return fmt.Errorf("lock upload directory: %w", err)
 	}
-	defer func() { resultErr = errors.Join(resultErr, releaseUploadLock(lock)) }()
+	defer func() { resultErr = joinUploadLockCleanup(resultErr, unlock(lock)) }()
 	return action(dir)
 }

@@ -499,6 +499,16 @@ object NativeVpnBridge {
     internal fun recordServiceDiagnostic(context: Context, event: String, message: String, failure: Throwable? = null, level: String = "INFO") =
         recordDiagnostic(context, event, message, failure, level, serviceRecord = true)
 
+    internal fun recordUploadDiagnostic(context: Context, event: String, issue: UploadIssue? = null) =
+        recordDiagnostic(
+            context, event, issue?.message ?: "Diagnostic upload completed",
+            level = if (issue == null) "INFO" else "ERROR", uploadEvent = true, uploadIssue = issue,
+        )
+
+    internal fun reportUploadNoticeWriteFailure() {
+        Log.e("DobbyVPN", "logs.upload_notice_write_failed: Could not save the log upload notice.")
+    }
+
     internal fun recordDiagnostic(
         context: Context,
         event: String,
@@ -506,6 +516,8 @@ object NativeVpnBridge {
         failure: Throwable? = null,
         level: String = "INFO",
         serviceRecord: Boolean = false,
+        uploadEvent: Boolean = false,
+        uploadIssue: UploadIssue? = null,
     ) {
         synchronized(diagnosticLock) {
             val record = JSONObject()
@@ -523,6 +535,11 @@ object NativeVpnBridge {
                 .put("message", DiagnosticRedaction.redact(message))
                 .apply {
                     if (failure != null) put("error_detail", DiagnosticRedaction.redactFailure(failure))
+                    uploadIssue?.let { issue ->
+                        put("upload_stage", issue.stage.name.lowercase())
+                        put("upload_reason", issue.reason.name.lowercase())
+                        issue.httpStatus?.let { put("http_status", it) }
+                    }
                 }
                 .toString()
             if (serviceRecord) {
@@ -536,7 +553,7 @@ object NativeVpnBridge {
                 storeNativeDiagnostic(
                     { File(diagnosticsDirectory(context), UI_DIAGNOSTIC_FILE) },
                     record,
-                    ::reportNativeDiagnosticWriteFailure,
+                    { failedRecord, failure -> reportNativeDiagnosticWriteFailure(failedRecord, failure, uploadEvent) },
                 )
             }
         }
@@ -554,11 +571,22 @@ object NativeVpnBridge {
         }
     }
 
-    private fun reportNativeDiagnosticWriteFailure(record: String, error: Exception) {
+    private fun reportNativeDiagnosticWriteFailure(record: String, error: Exception, uploadEvent: Boolean = false) {
         nativeDiagnosticWriteFailed = true
-        Log.e("DobbyVPN", "Native diagnostic file write failed; full record and error follow as base64 chunks")
-        emitNativeDiagnosticChunks("record", record) { Log.e("DobbyVPN", it) }
-        emitNativeDiagnosticChunks("write-error", error.stackTraceToString()) { Log.e("DobbyVPN", it) }
+        if (uploadEvent) {
+            Log.e("DobbyVPN", "Upload diagnostic file write failed; record and error category follow as base64 chunks")
+            emitUploadDiagnosticFallback(record, error) { Log.e("DobbyVPN", it) }
+        } else {
+            Log.e("DobbyVPN", "Native diagnostic file write failed; full record and error follow as base64 chunks")
+            emitNativeDiagnosticChunks("record", record) { Log.e("DobbyVPN", it) }
+            emitNativeDiagnosticChunks("write-error", error.stackTraceToString()) { Log.e("DobbyVPN", it) }
+        }
+    }
+
+    internal fun emitUploadDiagnosticFallback(record: String, error: Exception, emit: (String) -> Unit) {
+        emitNativeDiagnosticChunks("record", record, emit)
+        val issue = UploadIssue.from(UploadStage.DIAGNOSTICS, error)
+        emitNativeDiagnosticChunks("write-error", "upload_stage=diagnostics upload_reason=${issue.reason.name.lowercase()}: ${issue.message}", emit)
     }
 
     internal fun emitNativeDiagnosticChunks(kind: String, content: String, emit: (String) -> Unit) {
