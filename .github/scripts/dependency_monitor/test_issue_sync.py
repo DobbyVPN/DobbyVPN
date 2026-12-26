@@ -32,7 +32,7 @@ class MemoryIssues:
         else:
             self.comments.setdefault(BASE + path, []).append(record)
             self.issues[int(path.split("/")[2])-1]["comments"] += 1
-        return record
+        return dict(record, assignees=[{"login": who} for who in payload.get("assignees", [])])
 
 
 class Publication(unittest.TestCase):
@@ -90,6 +90,30 @@ class Publication(unittest.TestCase):
                           [] if "creator=" in path else self.api.issues):
             sync(self.api, [self.fork], "2")
         self.assertEqual(len(self.api.posts), 1)
+
+    def test_paired_x_pr_does_not_hide_root_update(self):
+        self.api.issues.append(dict(state="open", user={"login": "person"}, number=884,
+                                    title="fix(outline): update SDK/x to v0.4.0-dbby.1", pull_request={}))
+        sync(self.api, [dict(i, related=[884]) for i in self.rows], "1")
+        self.assertEqual(len(self.api.posts), 1)
+        self.assertIn("Outline SDK dependency", self.api.posts[0][1]["title"])
+
+    def test_unrelated_fork_never_links_to_our_fork(self):
+        for row in self.report["dependencies"]:
+            if row["channel"] == "fork":
+                row["candidate"]["repository"] = "elsewhere/sdk"
+        self.assertNotIn("fork", [i["channel"] for i in candidates(self.report)])
+
+    def test_assignment_failure_and_existing_pair_are_reported_once(self):
+        with patch.object(self.api, "write", return_value={"number": 43}) as write:
+            result = sync(self.api, [self.simple], "1")
+            self.assertIn("check assignment manually", result[-1])
+            write.assert_called_once()
+        self.api.issues.append(dict(state="open", user={"login": "person"}, number=884,
+                                    title="fix(outline): update SDK/x to v0.4.0-dbby.1", pull_request={}))
+        result = sync(self.api, [self.simple, dict(self.simple, sha="f"*40)], "2")
+        self.assertEqual(len(result), 1)
+        self.assertFalse(self.api.posts)
 
     def test_risky_or_non_patch_updates_stay_unassigned(self):
         for edit in (dict(stable=False), dict(aligned=False), dict(status="diverged"),

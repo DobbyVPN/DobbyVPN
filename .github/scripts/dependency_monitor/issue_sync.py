@@ -9,10 +9,10 @@ from urllib.error import URLError
 from urllib.request import build_opener, Request
 
 from github import API, GitHub, Inconclusive, NoRedirect, SHA, decode
+from outline_history import FORK
 from monitor import FORK_TAG, OUTLINE, OUTLINE_REPO, STABLE, VERSION, XRAY, XRAY_REPO
 
 PRODUCT = "DobbyVPN/DobbyVPN"
-FORK = "DobbyVPN/outline-sdk-dbby"
 BOT = "github-actions[bot]"
 FIXER = "botherer-from-hell"
 NAMES = {XRAY: "Xray-core", OUTLINE: "Outline SDK", OUTLINE + "/x": "Outline SDK/x"}
@@ -28,6 +28,8 @@ def candidates(report):
         if related["status"] != "complete":
             continue
         pin, new = row["pinned"], row["candidate"]
+        if row["channel"] == "fork" and new["repository"] != FORK:
+            continue
         yield dict(module=row["module"], channel=row["channel"], version=pin["version"],
                    tag=new["tag"], sha=new["sha"], status=row["status"],
                    stable=new["publication"] == "release",
@@ -82,6 +84,22 @@ def tracks_module(title, module):
     return is_x == (module == OUTLINE + "/x")
 
 
+def related_work(issue, item):
+    module = item["module"]
+    title = issue["title"].lower()
+    if tracks_module(title, module):
+        return True
+    if issue["number"] not in item["related"]:
+        return False
+    if module == XRAY:
+        return "xray" in title
+    if "outline" not in title:
+        return False
+    if "sdk/x" in title or "websocket" in title:
+        return module == OUTLINE + "/x"
+    return True
+
+
 def sync(api, items, run):
     if not items:
         return []
@@ -124,9 +142,7 @@ def sync(api, items, run):
                 continue
             # Existing human issues or PRs own their own lifecycle.
             matches = [i["number"] for i in opened if i["number"] not in active_numbers
-                       and (tracks_module(i["title"], module) or
-                            (i["number"] in item["related"] and
-                             ("xray" if module == XRAY else "outline") in i["title"].lower()))]
+                       and related_work(i, item)]
             if matches:
                 results.append(f"{name}: existing work " + ", ".join(f"#{n}" for n in matches))
                 continue
@@ -140,6 +156,9 @@ def sync(api, items, run):
                       f"- {item['channel']}: `{item['version']}` → "
                       f"[`{item['tag']}`](https://github.com/{source(item)}/commit/{sha}) "
                       f"({item['status']})"]
+        if any(i["status"] == "diverged" for i in new):
+            lines.append("Check which upstream changes are already ported. Preserve intentional fork "
+                         "patches and verify any remaining differences before proposing an update.")
         lines += ["", f"[Check the weekly report](https://github.com/{PRODUCT}/actions/runs/{run}) "
                   "for compatibility evidence. Verify upstream changes, licensing and regression tests "
                   "before changing the pin."]
@@ -150,11 +169,13 @@ def sync(api, items, run):
             results.append(f"{name}: updated #{number}")
         else:
             issue = {"title": f"Review {name} dependency updates", "body": marker + "\n" + body}
-            if len(new) == 1 and simple(new[0]):
+            if len(batch) == 1 and simple(new[0]):
                 issue["assignees"] = [FIXER]
             created = api.write("/issues", issue)
             results.append(f"{name}: created #{int(created['number'])}")
-    return results
+            if "assignees" in issue and FIXER not in [u["login"] for u in created.get("assignees", [])]:
+                results.append(f"{name}: check assignment manually")
+    return list(dict.fromkeys(results))
 
 
 def main():

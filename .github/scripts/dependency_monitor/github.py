@@ -35,6 +35,10 @@ class Inconclusive(ValueError):
     """The available evidence cannot establish a result."""
 
 
+class NotFound(Inconclusive):
+    """GitHub could not resolve the requested resource."""
+
+
 class BudgetExhausted(Inconclusive):
     """No more requests fit in the active deadline."""
 
@@ -134,6 +138,8 @@ class GitHub:
             raise Inconclusive("invalid GitHub API URL")
         status, headers, data = self.fetch(url, self.headers)
         if status != expected:
+            if status == 404:
+                raise NotFound("GitHub API HTTP 404")
             raise Inconclusive(f"GitHub API HTTP {status}")
         return headers, data
 

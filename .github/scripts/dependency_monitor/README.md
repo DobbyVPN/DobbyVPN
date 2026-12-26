@@ -19,3 +19,15 @@ chat notifications.
 
 Run offline tests from the repository root with
 `python3 -B -m unittest discover -s .github/scripts/dependency_monitor`.
+
+## Independent Outline histories
+
+Only a 404 from the cross-repository compare endpoint for the known SDK
+pair enables the Git fallback. It fetches the two verified commit IDs over
+HTTPS into a temporary bare repository without a checkout or credentials.
+The report shows commit counts and the number of paths changed since the
+common ancestor whose final content and mode already match the client pin.
+Root comparisons exclude x/. A fully matched upstream delta produces no
+issue. A partially matched or divergent history calls for human review,
+since custom fork patches can change the same files. No shared base,
+multiple merge bases or failed fetches leave the comparison inconclusive.

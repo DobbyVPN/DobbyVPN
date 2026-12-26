@@ -12,7 +12,8 @@ from pathlib import Path
 import re
 from urllib.parse import quote, urlencode
 
-from github import GitHub, Inconclusive, SCHEMA, SHA, read_history, reason
+from outline_history import FORK, outline_compare
+from github import NotFound, GitHub, Inconclusive, SCHEMA, SHA, read_history, reason
 from go_mod import directive, effective, parse
 
 XRAY = "github.com/xtls/xray-core"
@@ -159,7 +160,12 @@ class Monitor:
                 raise Inconclusive("ambiguous cross-repository compare owners")
             base_ref, head_ref = f"{base_owner}:{base}", f"{head_owner}:{head}"
         route = f"{base_ref}...{head_ref}"
-        result = self.repo_json(repo, f"compare/{quote(route, safe=':')}?per_page=1")
+        try:
+            result = self.repo_json(repo, f"compare/{quote(route, safe=':')}?per_page=1")
+        except NotFound:
+            if pin["repository"] == FORK and repo == OUTLINE_REPO:
+                return outline_compare(pin, candidate)
+            raise
         merge_base = revision(result["merge_base_commit"]["sha"])
         ahead, behind = result["ahead_by"], result["behind_by"]
         if (revision(result["base_commit"]["sha"]) != base
@@ -258,6 +264,9 @@ class Monitor:
                 raise Inconclusive("pinned tag changed while collecting evidence")
             relation = row["ancestry"]["relation"]
             status = {"same": "current", "behind": "pin_newer", "diverged": "diverged", "ahead": "update"}[relation]
+            ancestry = row["ancestry"]
+            if ancestry.get("source") == "git" and ancestry["differing"] == 0 and relation in ("diverged", "ahead"):
+                status = "upstream_paths_match"
             if status == "update" and row["compatibility"]["status"] == "mismatch":
                 status = "review"
             row["status"] = status
@@ -370,6 +379,11 @@ def markdown(data):
             a = row["ancestry"]
             relation = f"[{a['relation']}]({a['url']})" if "url" in a else a["relation"]
             lines.append(f"- Ancestry: {relation}, candidate ahead {a['ahead']}, behind {a['behind']}")
+            if a.get("source") == "git":
+                lines.append(f"- Git comparison against common ancestor `{a['merge_base_sha']}`: "
+                             f"{a['matching']}/{a['upstream_changed']} upstream-changed module paths "
+                             f"already identical, {a['differing']} different. "
+                             "Differences can include intentional fork patches.")
         if "compatibility" in row:
             c = row["compatibility"]
             lines.append(f"- [Go module metadata]({c['go_mod_url']}): {c['status']}, "
