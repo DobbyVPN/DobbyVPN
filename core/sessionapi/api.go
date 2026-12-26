@@ -629,6 +629,11 @@ func (m *Manager) configureSource(ctx context.Context, sessionID string, expecte
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.configurationLoads--
+	// A superseded load can outlive Stop and block the next CONNECTED
+	// refresh. Recheck only the current owner, never the stale result.
+	if desktopOfflineRefresh && request != s.configureRequest && s.configurationLoads == 0 {
+		m.scheduleOfflineRefreshLocked(s, false)
+	}
 	if savedSource && (s.osRestorePending() || s.generation != generation) {
 		return ConfigureResult{}, ErrSavedSourceDeferred
 	}
