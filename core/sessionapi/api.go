@@ -647,7 +647,7 @@ func (m *Manager) configureSource(ctx context.Context, sessionID string, expecte
 	if acceptErr := validateConfigureBeforeAccept(ctx, s, request); acceptErr != nil {
 		return ConfigureResult{}, acceptErr
 	}
-	result, acceptErr := m.acceptConfigurationLocked(ctx, s, loaded, parsed, restoreEpoch != nil)
+	result, acceptErr := m.acceptConfigurationLocked(ctx, s, loaded, parsed, configurationAcceptance{restoring: restoreEpoch != nil})
 	if manual && acceptErr != nil {
 		return ConfigureResult{}, withSubscriptionSaveReason(acceptErr)
 	}
@@ -760,19 +760,30 @@ func (s *session) cancelConfigFetchLocked() {
 	}
 }
 
-func (m *Manager) acceptConfigurationLocked(ctx context.Context, s *session, loaded LoadedConfig, parsed parsedConfig, restoring bool) (ConfigureResult, error) {
+type configurationAcceptance struct {
+	restoring      bool
+	offlineRefresh bool
+}
+
+func (m *Manager) acceptConfigurationLocked(ctx context.Context, s *session, loaded LoadedConfig, parsed parsedConfig, acceptance configurationAcceptance) (ConfigureResult, error) {
 	if err := m.saveConfigurationSourceLocked(ctx, loaded, parsed.digest); err != nil {
 		return ConfigureResult{}, err
 	}
 	s.offlineAcceptedAt = loaded.OfflineAcceptedAt
-	s.restorePrepared = restoring
+	s.restorePrepared = acceptance.restoring
 	s.offlineRefreshPending = loaded.OfflineAcceptedAt != ""
 	s.loaded = profileInventory{profiles: parsed.profiles, digest: parsed.digest, sourceKind: loaded.Kind, sourceURL: loaded.SourceURL}
 	if s.activeInventory.digest != "" && parsed.digest != s.activeInventory.digest {
 		// A changed subscription replaces what a scheduled or running
 		// automatic retry would connect.
 		m.cancelAutoRetryAttemptLocked(s)
+		origin := s.autoRetryOrigin
 		m.resetAutoRetryLocked(s)
+		if acceptance.offlineRefresh {
+			// A refresh changes the inventory in place. The same activation
+			// must still honor Stop from its failed generation.
+			s.autoRetryOrigin = origin
+		}
 	}
 	s.logsEndpoint = parsed.logsEndpoint
 	s.sourceError = ""

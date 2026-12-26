@@ -75,7 +75,7 @@ func (m *Manager) refreshAfterOfflineRestore(ctx context.Context, s *session, re
 		err = failure(FailureConflict, "recovered configuration source changed")
 	}
 	if err == nil {
-		_, err = m.acceptConfigurationLocked(ctx, s, loaded, parsed, false)
+		_, err = m.acceptConfigurationLocked(ctx, s, loaded, parsed, configurationAcceptance{offlineRefresh: true})
 	}
 	if err != nil {
 		log.Error("sessionapi", "offline inventory refresh failed", map[string]any{
