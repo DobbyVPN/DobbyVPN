@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"core/log"
 	"core/routing"
@@ -34,10 +35,63 @@ func host(ctx context.Context, args ...string) (string, error) {
 		return "", errors.New("macOS VPN installation owner unavailable")
 	}
 	cmd := exec.CommandContext(ctx, "/bin/launchctl", append([]string{"asuser", uid, "/usr/bin/sudo", "-n", "-H", "-u", "#" + uid, hostPath, "--network-extension"}, args...)...)
+	if args[0] == "connect" && len(args) == 6 && args[4] == "startup-restore" {
+		return runPreferenceHost(ctx, cmd, args[0], true)
+	}
 	return runHost(ctx, cmd, args[0])
 }
 
 func runHost(ctx context.Context, cmd *exec.Cmd, operation string) (string, error) {
+	return runPreferenceHost(ctx, cmd, operation, false)
+}
+
+const (
+	startupAdmissionWindow = 30 * time.Second
+	startupRetryDelay      = time.Second
+)
+
+// The helper reports only a native start failure, never a preference,
+// approval or path error. Its monotonic budget starts after arming.
+type startupFailure struct {
+	Domain    string `json:"domain"`
+	Code      int    `json:"code"`
+	Remaining uint64 `json:"remaining_ns"`
+}
+
+func (f startupFailure) retryable() bool {
+	// NetworkExtension NEVPNConnectionError.noNetworkAvailable.
+	return f.Domain == "NEVPNConnectionErrorDomain" && f.Code == 2 &&
+		f.Remaining > uint64(startupRetryDelay) && f.Remaining <= uint64(startupAdmissionWindow)
+}
+
+func startupDecision(ctx context.Context, failure startupFailure, retried bool, delay func(context.Context) error) (byte, error) {
+	if retried || !failure.retryable() {
+		return '0', nil
+	}
+	if err := ctx.Err(); err != nil {
+		return '0', err
+	}
+	if err := delay(ctx); err != nil {
+		return '0', err
+	}
+	if err := ctx.Err(); err != nil {
+		return '0', err
+	}
+	return '1', nil
+}
+
+func waitStartupRetry(ctx context.Context) error {
+	timer := time.NewTimer(startupRetryDelay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func runPreferenceHost(ctx context.Context, cmd *exec.Cmd, operation string, startup bool) (string, error) {
 	// launchctl and sudo run the signed preference helper as the GUI user.
 	// Stop must retire the whole operation before it reconciles preferences.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -58,6 +112,26 @@ func runHost(ctx context.Context, cmd *exec.Cmd, operation string) (string, erro
 		}
 		return strings.TrimSpace(string(output)), nil
 	}
+	var respond func(startupFailure) error
+	denied := false
+	if startup {
+		input, err := cmd.StdinPipe()
+		if err != nil {
+			return "", err
+		}
+		defer input.Close()
+		retried := false
+		respond = func(f startupFailure) error {
+			decision, err := startupDecision(ctx, f, retried, waitStartupRetry)
+			if err != nil {
+				return err
+			}
+			retried = decision == '1'
+			denied = !retried
+			_, err = input.Write([]byte{decision})
+			return err
+		}
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return "", fmt.Errorf("macOS VPN %s: %w", operation, err)
@@ -76,12 +150,27 @@ func runHost(ctx context.Context, cmd *exec.Cmd, operation string) (string, erro
 			progressErr = errors.New("approval progress exceeds 4096 bytes")
 			break
 		}
+		if denied {
+			progressErr = errors.New("unexpected progress after rejected startup")
+			break
+		}
 		var record struct {
+			Failure         *startupFailure `json:"startup_failure"`
 			PendingApproval json.RawMessage `json:"pending_approval"`
 		}
 		if err := json.Unmarshal(line, &record); err != nil {
 			progressErr = fmt.Errorf("invalid approval progress: %w", err)
 			break
+		}
+		if record.Failure != nil {
+			if respond == nil || record.PendingApproval != nil {
+				progressErr = errors.New("unexpected startup result")
+				break
+			}
+			if progressErr = respond(*record.Failure); progressErr != nil {
+				break
+			}
+			continue
 		}
 		raw := record.PendingApproval
 		if len(raw) == 0 {
@@ -112,6 +201,9 @@ func runHost(ctx context.Context, cmd *exec.Cmd, operation string) (string, erro
 		_ = cmd.Cancel()
 	}
 	waitErr := cmd.Wait()
+	if denied && waitErr == nil {
+		progressErr = errors.New("helper ignored startup rejection")
+	}
 	if err := errors.Join(progressErr, waitErr); err != nil {
 		return "", fmt.Errorf("macOS VPN %s: %w: %s", operation, err, stderr.String())
 	}
@@ -234,7 +326,7 @@ func (d *Desktop) prepareNetwork(
 	defer func() { cancel(); d.mu.Lock(); d.pending = nil; d.mu.Unlock() }()
 	args := []string{"connect", key, ref.SessionID, strconv.FormatUint(ref.Generation, 10)}
 	if sessionapi.IsServiceStartupRestore(setup) {
-		args = append(args, "startup-restore")
+		args = append(args, "startup-restore", strconv.FormatInt(int64(startupAdmissionWindow), 10))
 	}
 	return n, connect(setup, args)
 }

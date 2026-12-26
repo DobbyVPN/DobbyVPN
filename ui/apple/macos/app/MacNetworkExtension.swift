@@ -245,42 +245,68 @@ enum MacNetworkExtension {
         }
     }
 
-    private static let startupRetryDelay: UInt64 = 1_000_000_000
+    // A reply authorizes a single native operation. The service decides if
+    // and when to continue. Keep preferences and the armed filter in place.
+    static func requestStartupDecision(
+        _ error: NSError, remaining: UInt64,
+        input: FileHandle = .standardInput, output: FileHandle = .standardOutput
+    ) async throws -> Bool {
+        let (deadline, overflow) = DispatchTime.now().uptimeNanoseconds.addingReportingOverflow(remaining)
+        guard !overflow, remaining > 0 else { return false }
+        try Task.checkCancellation()
+        let details: [String: Any] = [
+            "domain": error.domain, "code": error.code, "remaining_ns": remaining,
+        ]
+        var record = try JSONSerialization.data(withJSONObject: ["startup_failure": details])
+        record.append(10)
+        try output.write(contentsOf: record)
+        // A missing service response must never strand the preference helper.
+        // This is the only reader of the dedicated command pipe.
+        var descriptor = pollfd(fd: input.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        while true {
+            try Task.checkCancellation()
+            let current = DispatchTime.now().uptimeNanoseconds
+            guard current < deadline else { return false }
+            let ready = poll(&descriptor, 1, 0)
+            if ready != 0 {
+                guard ready > 0, descriptor.revents & Int16(POLLIN) != 0 else { return false }
+                return try input.read(upToCount: 1) == Data([0x31])
+            }
+            try await Task.sleep(nanoseconds: min(20_000_000, deadline - current))
+        }
+    }
 
-    // Both starts share an admission deadline under the same armed protection.
-    // Once admitted, the transition can settle past the deadline or be canceled.
     static func startRestoredTunnel(
+        budget: UInt64,
         waitForPath: (UInt64) async throws -> Void,
-        sleepBeforeRetry: () async throws -> Void = { try await Task.sleep(nanoseconds: startupRetryDelay) },
+        authorize: (NSError, UInt64) async throws -> Bool = { try await requestStartupDecision($0, remaining: $1) },
         now: () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
         start: @MainActor () async throws -> Void
     ) async throws {
-        let deadline = now() + 30_000_000_000
-        func startWhenReady() async throws {
+        let (deadline, overflow) = now().addingReportingOverflow(budget)
+        guard !overflow else { throw hostError("Invalid startup budget") }
+        // Admission expires even while waiting for the service. An admitted
+        // transition can complete after the deadline.
+        func admit() async throws {
             try Task.checkCancellation()
             let current = now()
-            guard current < deadline else {
-                throw hostError("Network path was unavailable during automatic startup")
-            }
+            guard current < deadline else { throw hostError("Network path was unavailable during automatic startup") }
             try await waitForPath(deadline - current)
             try Task.checkCancellation()
-            guard now() < deadline else {
-                throw hostError("Network path was unavailable during automatic startup")
-            }
-            try await start()
-            try Task.checkCancellation()
+            guard now() < deadline else { throw hostError("Network path was unavailable during automatic startup") }
         }
-
+        try await admit()
         do {
-            try await startWhenReady()
-        } catch let error as NSError where error.domain == NEVPNConnectionErrorDomain &&
-            error.code == NEVPNConnectionError.noNetworkAvailable.rawValue {
-            // A satisfied path can disappear between observation and start.
+            try await start()
+        } catch {
             try Task.checkCancellation()
-            guard now() < deadline - startupRetryDelay else { throw error }
-            try await sleepBeforeRetry()
-            try await startWhenReady()
+            let failedAt = now()
+            guard failedAt < deadline,
+                  try await authorize(error as NSError, deadline - failedAt) else { throw error }
+            try await admit()
+            try await start()
         }
+        try Task.checkCancellation()
     }
 
     static func connect(
@@ -288,13 +314,13 @@ enum MacNetworkExtension {
         waitForPath: (UInt64) async throws -> Void,
         prepare: ([String: String]) async throws -> (@MainActor () async throws -> Void)
     ) async throws {
-        let restoring = args.count == 5 && args[4] == "startup-restore"
-        guard args.first == "connect", args.count == 4 || restoring,
+        let budget = args.count == 6 && args[4] == "startup-restore" ? UInt64(args[5]) : nil
+        guard args.first == "connect", args.count == 4 || (budget ?? 0) > 0,
               args[1].count == 32, args[1].allSatisfy(\.isHexDigit), !args[2].isEmpty,
               UInt64(args[3]) != nil else { throw hostError("Invalid network generation") }
         let start = try await prepare(["connection": args[1], "session": args[2], "generation": args[3]])
-        if restoring {
-            try await startRestoredTunnel(waitForPath: waitForPath, start: start)
+        if let budget {
+            try await startRestoredTunnel(budget: budget, waitForPath: waitForPath, start: start)
         } else {
             try await start()
         }
