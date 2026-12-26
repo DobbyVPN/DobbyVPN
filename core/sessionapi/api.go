@@ -628,12 +628,7 @@ func (m *Manager) configureSource(ctx context.Context, sessionID string, expecte
 	loaded, parsed, loadErr := m.loadSourceConfiguration(ctx, loader, rawConfig, restoreEpoch != nil, cache)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.configurationLoads--
-	// A superseded load can outlive Stop and block the next CONNECTED
-	// refresh. Recheck only the current owner, never the stale result.
-	if desktopOfflineRefresh && request != s.configureRequest && s.configurationLoads == 0 {
-		m.scheduleOfflineRefreshLocked(s, false)
-	}
+	m.finishSourceLoadLocked(s, request)
 	if savedSource && (s.osRestorePending() || s.generation != generation) {
 		return ConfigureResult{}, ErrSavedSourceDeferred
 	}
@@ -657,6 +652,15 @@ func (m *Manager) configureSource(ctx context.Context, sessionID string, expecte
 		return ConfigureResult{}, withSubscriptionSaveReason(acceptErr)
 	}
 	return result, acceptErr
+}
+
+func (m *Manager) finishSourceLoadLocked(s *session, request uint64) {
+	s.configurationLoads--
+	// A superseded load can outlive Stop and block the next CONNECTED
+	// refresh. Recheck only the current owner, never the stale result.
+	if desktopOfflineRefresh && request != s.configureRequest && s.configurationLoads == 0 {
+		m.scheduleOfflineRefreshLocked(s, false)
+	}
 }
 
 // validateSourceLoadLocked checks admission while the accepted source and
