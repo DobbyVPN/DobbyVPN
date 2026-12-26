@@ -72,35 +72,62 @@ class Tracker(GitHub):
             return decode(result.read(1024 * 1024))
 
 
-def tracks_module(title, module):
-    title = title.lower()
-    if not re.search(r"\b(update|upgrade|bump|refresh)\b", title):
-        return False
-    if module == XRAY:
-        return "xray" in title
-    if "outline" not in title or "sdk" not in title:
-        return False
-    is_x = bool(re.search(r"sdk/x\b|\bwebsocket\b|\bx/v[0-9]", title))
-    return is_x == (module == OUTLINE + "/x")
+UPDATE = re.compile(
+    r"(?:(?:fix|chore|build|ci)\((?P<scope>outline|deps)\):\s*)?"
+    r"(?:update|upgrade|bump|refresh)\s+(?:the\s+)?"
+    r"(?P<name>xray(?:-core)?|(?:outline\s+)?sdk(?:/x| websocket(?: module)?)?)"
+    r"(?:\s+(?:from\s+(?P<previous>\S+)\s+to\s+|to\s+)?(?P<target>\S+))?", re.I)
 
 
 def related_work(issue, item):
-    module = item["module"]
-    title = issue["title"].lower()
-    if tracks_module(title, module):
+    # A search hit is only a hint. Parse a complete update title, rejecting
+    # incidental mentions, documentation work and source-only versions.
+    match = UPDATE.fullmatch(issue["title"].strip())
+    if not match:
+        return False
+    name = match["name"].lower()
+    target = (match["target"] or "").strip("`")
+    if name.startswith("xray"):
+        module = XRAY
+    else:
+        if not name.startswith("outline ") and (match["scope"] or "").lower() != "outline":
+            return False
+        previous = (match["previous"] or "").strip("`")
+        if previous.startswith("x/v") and not (target.startswith("x/v") or name.endswith("/x") or "websocket" in name):
+            return False
+        nested = name.endswith("/x") or "websocket" in name or target.startswith("x/v")
+        module = OUTLINE + "/x" if nested else OUTLINE
+    if module != item["module"]:
+        return False
+    if not target:
+        if issue["number"] not in item["related"]:
+            return False
+        fields = re.findall(r"^target(?: revision| version)?:[ \t]*(.*)$",
+                            issue.get("body") or "", re.I | re.M)
+        if len(fields) != 1:
+            return False
+        target = fields[0].strip(" `\r")
+    tags = {item["tag"], item["sha"], item["sha"][:12]}
+    if module == OUTLINE + "/x":
+        tags.add(item["tag"].removeprefix("x/"))
+    return target in tags
+
+
+def check_main(api, expected):
+    if api.json(BASE + "/commits/main", fresh=True)["sha"] != expected:
+        raise SystemExit("Stale report. Run again on the current main branch.")
+
+
+def recorded(ticket, comment):
+    if ticket["state"] == "open":
         return True
-    if issue["number"] not in item["related"]:
-        return False
-    if module == XRAY:
-        return "xray" in title
-    if "outline" not in title:
-        return False
-    if "sdk/x" in title or "websocket" in title:
-        return module == OUTLINE + "/x"
-    return True
+    # GitHub uses UTC timestamps with second precision. A tie cannot prove
+    # that the maintainer saw this revision before closing the issue.
+    return (ticket["state"] == "closed" and ticket.get("closed_at")
+            and comment["created_at"] < ticket["closed_at"])
 
 
-def sync(api, items, run):
+def sync(api, items, run, expected):
     if not items:
         return []
     if not re.fullmatch(r"[1-9][0-9]*", run) or len(items) > 5:
@@ -132,7 +159,7 @@ def sync(api, items, run):
             texts = [ticket["body"]]
             if ticket["comments"]:
                 comments = api.pages(BASE + f"/issues/{int(ticket['number'])}/comments?per_page=100")
-                texts.extend(c["body"] for c in comments if c["user"]["login"] == BOT)
+                texts.extend(c["body"] for c in comments if c["user"]["login"] == BOT and recorded(ticket, c))
             for text in texts:
                 seen.update(re.findall(r"<!-- revision:(" + SHA + r") -->", text))
         active_numbers = {i["number"] for i in active}
@@ -165,12 +192,21 @@ def sync(api, items, run):
         body = "\n".join(lines)
         if active:
             number = int(active[0]["number"])
-            api.write(f"/issues/{number}/comments", {"body": body})
+            path = f"/issues/{number}"
+            ticket = api.json(BASE + path, fresh=True)
+            if (ticket["state"] != "open" or ticket["user"]["login"] != BOT
+                    or not (ticket.get("body") or "").startswith(marker)):
+                raise Inconclusive("Tracking issue closed or changed before publication")
+            check_main(api, expected)
+            comment = api.write(path + "/comments", {"body": body})
+            if not recorded(api.json(BASE + path, fresh=True), comment):
+                raise Inconclusive("Tracking issue closed during publication. Rerun to track late revisions.")
             results.append(f"{name}: updated #{number}")
         else:
             issue = {"title": f"Review {name} dependency updates", "body": marker + "\n" + body}
             if len(batch) == 1 and simple(new[0]):
                 issue["assignees"] = [FIXER]
+            check_main(api, expected)
             created = api.write("/issues", issue)
             results.append(f"{name}: created #{int(created['number'])}")
             if "assignees" in issue and FIXER not in [u["login"] for u in created.get("assignees", [])]:
@@ -190,9 +226,9 @@ def main():
         raise SystemExit("Unexpected issue publisher context")
     api = Tracker(os.environ["GH_TOKEN"])
     try:
-        if api.json(BASE + "/commits/main")["sha"] != os.environ["GITHUB_SHA"]:
-            raise SystemExit("Stale report. Run again on the current main branch.")
-        results = sync(api, json.loads(os.environ["FINDINGS"]), os.environ["GITHUB_RUN_ID"])
+        expected = os.environ["GITHUB_SHA"]
+        check_main(api, expected)
+        results = sync(api, json.loads(os.environ["FINDINGS"]), os.environ["GITHUB_RUN_ID"], expected)
     except (Inconclusive, URLError, OSError, ValueError, KeyError, TypeError):
         raise SystemExit("Issue synchronization failed. Check permissions and the report.") from None
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:

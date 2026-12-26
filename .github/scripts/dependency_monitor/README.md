@@ -5,10 +5,14 @@ the same policy. The report job reads GitHub metadata for Xray-core, Outline
 SDK and SDK/x, writes a summary and retains JSON for 35 days.
 
 Only the separate issues job in DobbyVPN/DobbyVPN can write issues. It
-rejects stale main revisions. It skips incomplete searches and groups
-candidates by module and commit. Existing manual work is linked in the
-summary. New revisions go into comments on an open bot issue. Closing an
-issue dismisses the recorded revisions. Retain the hidden markers in bot
+rechecks main without caching immediately before each write. GitHub does
+not offer an atomic branch check with an issue write. A subsequent change
+to main cannot retract a completed write. It skips incomplete searches and groups
+candidates by module and commit. Existing manual work suppresses publication only for a matching
+module and target (explicit update title or one linked Target field).
+Search hits alone do not count as coverage. New revisions go into comments on an open bot issue. Closing an
+issue dismisses revisions recorded before closure. Comments at or after
+the closure timestamp remain eligible on a rerun. Retain the hidden markers in bot
 issues and comments for deduplication.
 
 Only a single stable fork packaging increment on the same Outline version
