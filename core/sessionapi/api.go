@@ -1603,15 +1603,7 @@ func (m *Manager) advance(s *session, generation uint64, state State, profile *P
 }
 
 func (m *Manager) advanceConnected(s *session, generation uint64, profile *ProfileSummary, lease RuntimeLease) bool {
-	connected := m.advanceWithLease(s, generation, StateConnected, profile, lease)
-	if connected && desktopOfflineRefresh {
-		s.mu.Lock()
-		if s.generation == generation {
-			m.scheduleOfflineRefreshLocked(s, false)
-		}
-		s.mu.Unlock()
-	}
-	return connected
+	return m.advanceWithLease(s, generation, StateConnected, profile, lease)
 }
 
 func (m *Manager) advanceWithLease(s *session, generation uint64, state State, profile *ProfileSummary, lease RuntimeLease) bool {
@@ -1640,6 +1632,11 @@ func (m *Manager) advanceWithLease(s *session, generation uint64, state State, p
 		s.recoveryOriginGeneration = 0
 	}
 	m.appendLocked(s)
+	// Reserve the refresh before CONNECTED becomes observable to a
+	// concurrent source load finishing or a network path callback.
+	if state == StateConnected && desktopOfflineRefresh {
+		m.scheduleOfflineRefreshLocked(s, false)
+	}
 	s.mu.Unlock()
 	return true
 }
