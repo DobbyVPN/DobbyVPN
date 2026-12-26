@@ -16,6 +16,8 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 12
+    outputs:
+      findings: ${{ steps.export.outputs.findings }}
     continue-on-error: true
     permissions:
       contents: read
@@ -27,6 +29,8 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Check monitor and issue publisher offline
+        run: python3 -B -m unittest discover -s .github/scripts/dependency_monitor
       - name: Report dependency revisions
         env:
           GH_TOKEN: ${{ github.token }}
@@ -42,3 +46,28 @@ jobs:
           path: ${{ runner.temp }}/dependency-monitor.json
           if-no-files-found: error
           retention-days: 35
+
+      - name: Export issue candidates
+        id: export
+        run: python3 .github/scripts/dependency_monitor/issue_sync.py export
+
+  issues:
+    needs: report
+    if: >-
+      github.repository == 'DobbyVPN/DobbyVPN' && github.ref == 'refs/heads/main' &&
+      needs.report.outputs.findings != '' && needs.report.outputs.findings != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Track dependency updates in GitHub Issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FINDINGS: ${{ needs.report.outputs.findings }}
+        run: python3 .github/scripts/dependency_monitor/issue_sync.py sync
