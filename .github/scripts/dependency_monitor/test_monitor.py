@@ -903,6 +903,69 @@ class MonitorBehavior(unittest.TestCase):
             self.assertEqual(later["history"]["status"], expected)
             self.assertEqual(outline_x(later)["notification"], "repeat")
 
+    def test_transient_failure_does_not_scan_expired_history_behind_complete_report(self):
+        fixture = Fixture()
+        first = fixture.report(95)
+        fixture.history(first, updated_at="2026-11-18T12:00:00Z")
+        second_report = fixture.report(96)
+        second = fixture.history(second_report, updated_at="2026-11-24T12:00:00Z")
+        third_report = fixture.report(97)
+        third = fixture.history(third_report, updated_at="2026-12-10T12:00:00Z")
+        self.assertEqual(second_report["history"]["status"], "available")
+        self.assertEqual(third_report["history"]["status"], "available")
+        self.assertEqual(first["seen"], second_report["seen"])
+        self.assertEqual(second_report["seen"], third_report["seen"])
+
+        expired = fixture.history(first, expired=True, updated_at="2026-11-18T12:00:00Z")
+        artifacts = f"/repos/{PRODUCT_REPO}/actions/runs"
+        fixture.put(f"{artifacts}/97/artifacts", {}, status=503, query=f"{ARTIFACT}-1")
+        fixture.put(fixture.history_path, {"workflow_runs": [third, second, expired]})
+        fixture.calls.clear()
+        interrupted = fixture.report(98)
+        interrupted_calls = fixture.calls.copy()
+
+        fixture.history(third_report, updated_at=third["updated_at"])
+        fourth = fixture.history(interrupted, updated_at="2026-12-25T12:00:00Z")
+        fixture.put(fixture.history_path, {"workflow_runs": [fourth, third, second, expired]})
+        restored = fixture.report(99)
+        with self.subTest(run=98):
+            self.assertEqual(interrupted["history"]["status"], "partial")
+            self.assertEqual(interrupted["history"]["unread_attempts"], ["97:1"])
+            self.assertIn(f"{artifacts}/97/artifacts", interrupted_calls)
+            self.assertIn(f"{artifacts}/96/artifacts", interrupted_calls)
+            self.assertNotIn(f"{artifacts}/95/artifacts", interrupted_calls)
+        with self.subTest(run=99):
+            self.assertEqual(restored["history"], {"status": "available", "reason": None})
+            self.assertEqual(restored["seen"], third_report["seen"])
+        for data in (interrupted, restored):
+            self.assertEqual({row["notification"] for row in data["dependencies"] if "notification" in row}, {"repeat"})
+
+    def test_inherited_gap_can_be_checked_past_complete_baseline_without_covered_artifacts(self):
+        fixture = Fixture()
+        first = fixture.report(95)
+        older = fixture.history(first, updated_at="2026-11-18T12:00:00Z")
+        second_report = fixture.report(96)
+        fixture.history(second_report, updated_at="2026-11-20T12:00:00Z")
+        third = fixture.history(fixture.report(97), updated_at="2026-12-10T12:00:00Z")
+        fixture.history(first, expired=True, updated_at=older["updated_at"])
+        interrupted = fixture.report(98)
+        self.assertEqual(interrupted["history"]["unread_attempts"], ["95:1"])
+        fourth = fixture.history(interrupted, updated_at="2026-12-25T12:00:00Z")
+        expired = fixture.history(second_report, expired=True, updated_at="2026-11-20T12:00:00Z")
+        artifacts = f"/repos/{PRODUCT_REPO}/actions/runs"
+
+        for restored in (False, True):
+            with self.subTest(restored=restored):
+                fixture.history(first, expired=not restored, updated_at=older["updated_at"])
+                fixture.put(fixture.history_path, {"workflow_runs": [fourth, third, expired, older]})
+                fixture.calls.clear()
+                current = fixture.report(99)
+                self.assertIn(f"{artifacts}/95/artifacts", fixture.calls)
+                self.assertNotIn(f"{artifacts}/96/artifacts", fixture.calls)
+                self.assertEqual(current["history"]["status"], "available" if restored else "partial")
+                self.assertEqual(current["history"].get("unread_attempts", []), [] if restored else ["95:1"])
+                self.assertEqual(outline_x(current)["notification"], "repeat")
+
     def test_history_budget_limits_requests_and_reserves_time_for_current_report(self):
         for budget, latency, expected_timeouts in ((4, 3, [4, 1]), (17, 16, [15, 2])):
             with self.subTest(budget=budget):

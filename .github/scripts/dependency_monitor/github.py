@@ -284,7 +284,7 @@ def read_history(api, repo, run_id, run_attempt):
 
     candidates = []
     gap = None
-    unread = set()
+    failed = set()
     unverified = False
     attempt_floors = {}
 
@@ -298,7 +298,7 @@ def read_history(api, repo, run_id, run_attempt):
                 candidates.append(completed_attempt(api, repo, other_id, number))
                 return
             except HISTORY_ERRORS as error:
-                unread.add(f"{other_id}:{number}")
+                failed.add(f"{other_id}:{number}")
                 if isinstance(error, BudgetExhausted):
                     gap = reason(error)
                     raise
@@ -320,13 +320,13 @@ def read_history(api, repo, run_id, run_attempt):
         except HISTORY_ERRORS as error:
             gap = gap or reason(error)
             if isinstance(error, BudgetExhausted):
-                return history_result("unavailable", set(), gap, unread, unverified=unverified)
+                return history_result("unavailable", set(), gap, failed, unverified=unverified)
             unverified = True
     if run_attempt > 1:
         try:
             queue_previous_attempt(run_id, run_attempt)
         except BudgetExhausted:
-            return history_result("unavailable", set(), gap, unread, unverified=unverified)
+            return history_result("unavailable", set(), gap, failed, unverified=unverified)
     if not candidates and gap is None:
         # After a long gap, check existence only. Paging expired history
         # would hit the same filtered-list limit and cannot recover artifacts.
@@ -344,47 +344,58 @@ def read_history(api, repo, run_id, run_attempt):
     found_report = False
     complete_baseline = False
     verified = set()
+    inherited_unread = set()
     tied_time = None
     while candidates:
+        pending = inherited_unread.difference(verified, failed)
+        if complete_baseline and not pending:
+            break
         # Keep every report at a tied completion time and look for an older
         # baseline. The tie leaves ordering uncertain even if all are readable.
         candidates.sort(key=lambda entry: entry[0])
-        if len(candidates) > 1 and candidates[-1][0] == candidates[-2][0]:
+        if not complete_baseline and len(candidates) > 1 and candidates[-1][0] == candidates[-2][0]:
             gap = gap or "ambiguous Actions completion order"
             unverified = True
             tied_time = candidates[-1][0]
         completed_at, execution = candidates.pop()
         previous_id, attempt = execution_identity(execution)
         identity = f"{previous_id}:{attempt}"
-        try:
-            recovered, complete, previous_unread, previous_unverified = load_seen(api, repo, execution)
-            seen.update(recovered)
-            verified.add(identity)
-            unread.update(previous_unread)
-            unverified |= previous_unverified
-            found_report = True
-            first_execution = attempt == 1 and execution.get("run_number") == 1
-            if (complete or first_execution) and completed_at != tied_time:
-                complete_baseline = True
-            elif not complete:
-                complete_baseline = False
-            if complete_baseline and not unread.difference(verified):
-                break
-        except HISTORY_ERRORS as error:
-            unread.add(identity)
-            if isinstance(error, BudgetExhausted):
-                gap = reason(error)
-                break
-            gap = gap or reason(error)
+        # A complete report already covers older attempts. Only an inherited
+        # gap warrants reading an older artifact past that baseline.
+        if not complete_baseline or identity in pending:
+            try:
+                recovered, complete, previous_unread, previous_unverified = load_seen(api, repo, execution)
+                seen.update(recovered)
+                verified.add(identity)
+                inherited_unread.update(previous_unread)
+                unverified |= previous_unverified
+                found_report = True
+                first_execution = attempt == 1 and execution.get("run_number") == 1
+                if (complete or first_execution) and completed_at != tied_time:
+                    complete_baseline = True
+                elif not complete:
+                    complete_baseline = False
+            except HISTORY_ERRORS as error:
+                failed.add(identity)
+                if isinstance(error, BudgetExhausted):
+                    gap = reason(error)
+                    break
+                gap = gap or reason(error)
         # A missing or partial rerun artifact may still have an older attempt
         # with observations. Merge it into the same completion order.
         if attempt > 1:
+            pending = inherited_unread.difference(verified, failed)
+            if complete_baseline and not any(
+                f"{previous_id}:{number}" in pending
+                for number in range(max(1, attempt - MAX_ATTEMPT_LOOKBACK), attempt)
+            ):
+                continue
             try:
                 queue_previous_attempt(previous_id, attempt)
             except BudgetExhausted:
                 break
 
-    unread.difference_update(verified)
+    unread = (failed | inherited_unread) - verified
     if not found_report:
         return history_result("unavailable", set(), gap, unread, unverified=unverified)
     if gap or unread or unverified or not complete_baseline:
