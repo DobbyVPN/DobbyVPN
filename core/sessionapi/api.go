@@ -381,6 +381,7 @@ type session struct {
 	configurationLoads           int
 	offlineAcceptedAt            string
 	offlineRefreshPending        bool
+	offlineRefresh               *offlineRefreshRequest
 	retainedProtection           bool
 	mu                           sync.Mutex
 	closing                      bool
@@ -752,6 +753,7 @@ func (m *Manager) configurationLoaderLocked(ctx context.Context, s *session, res
 
 func (s *session) cancelConfigFetchLocked() {
 	s.cancelRefreshLocked()
+	s.cancelOfflineRefreshLocked()
 	if s.cancelRestoreFetch != nil {
 		s.cancelRestoreFetch()
 		s.cancelRestoreFetch = nil
@@ -985,11 +987,15 @@ func (m *Manager) start(requestCtx context.Context, sessionID string, expectedSe
 // An accepted manual start supersedes any pending automatic restore.
 func (s *session) acceptStartLocked(restoreEpoch *uint64) {
 	s.cancelRefreshLocked()
+	s.cancelOfflineRefreshLocked()
 	s.pendingApproval = nil
 	s.restorePrepared = false
 	if restoreEpoch == nil {
 		s.restoreStopGeneration = 0
 		s.restoreEpoch++
+		if desktopOfflineRefresh {
+			s.offlineRefreshPending = s.offlineAcceptedAt != ""
+		}
 	}
 }
 
@@ -1375,10 +1381,7 @@ func (m *Manager) networkEvent(sessionID, reason string, cancelSubscription bool
 		s.cancelRefreshLocked()
 	}
 	state, generation := s.state, s.generation
-	if s.offlineRefreshPending && s.attemptCtx != nil && s.vpnActive && state == StateConnected && !s.stopRequested && !s.closing {
-		s.offlineRefreshPending = false
-		go m.refreshAfterOfflineRestore(s.attemptCtx, s.loaded.sourceURL, s.restoreEpoch, generation)
-	}
+	m.scheduleOfflineRefreshLocked(s, true)
 	probe := s.prober != nil && s.probeGeneration == generation && state == StateConnected && !s.stopRequested
 	if probe {
 		s.prober.ProbeNow(reason)
@@ -1584,7 +1587,15 @@ func (m *Manager) advance(s *session, generation uint64, state State, profile *P
 }
 
 func (m *Manager) advanceConnected(s *session, generation uint64, profile *ProfileSummary, lease RuntimeLease) bool {
-	return m.advanceWithLease(s, generation, StateConnected, profile, lease)
+	connected := m.advanceWithLease(s, generation, StateConnected, profile, lease)
+	if connected && desktopOfflineRefresh {
+		s.mu.Lock()
+		if s.generation == generation {
+			m.scheduleOfflineRefreshLocked(s, false)
+		}
+		s.mu.Unlock()
+	}
+	return connected
 }
 
 func (m *Manager) advanceWithLease(s *session, generation uint64, state State, profile *ProfileSummary, lease RuntimeLease) bool {
