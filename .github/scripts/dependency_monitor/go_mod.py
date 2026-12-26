@@ -4,7 +4,7 @@ import re
 
 from github import Inconclusive
 
-TOKEN = re.compile(r'//.*$|"(?:[^"\\]|\\.)*"|=>|[()]|[^\s()"`]+')
+TOKEN = re.compile(r'//.*$|"(?:[^"\\]|\\.)*"|=>|[()]|(?:[^\s()"/`]|/(?!/))+')
 ESCAPE = re.compile(rb"\\(?:x[0-9a-fA-F]{2}|[0-7]{3}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)")
 SIMPLE_ESCAPES = {
     b"a": b"\a", b"b": b"\b", b"f": b"\f", b"n": b"\n", b"r": b"\r",

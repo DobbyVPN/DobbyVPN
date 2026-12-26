@@ -351,6 +351,16 @@ class MonitorBehavior(unittest.TestCase):
                 self.assertEqual(result["candidate"]["sha"], X_NEXT)
                 self.assertEqual(result["status"], "update")
 
+    def test_adjacent_comments_end_unquoted_tokens_but_not_quoted_strings(self):
+        from go_mod import parse
+
+        fixture = Fixture()
+        fixture.mod(XRAY_REPO, NOVEMBER, XRAY, go='1.26.0//note "')
+        self.assertEqual(xray(fixture.report())["status"], "current")
+        parsed = parse('require org/pkg v1.2.3//indirect\nreplace org/pkg => "./one//two"//note')
+        self.assertEqual(parsed["require"], [["org/pkg", "v1.2.3"]])
+        self.assertEqual(parsed["replace"], [["org/pkg", "=>", "./one//two"]])
+
     def test_candidate_go_mod_rejects_unmatched_quote_but_accepts_comments_and_space(self):
         fixture = Fixture()
         for suffix, expected in (('"', "inconclusive"), ("  \t", "current"),
@@ -542,6 +552,50 @@ class MonitorBehavior(unittest.TestCase):
                 self.assertEqual(row(current, OUTLINE, "fork")["notification"], "history_unknown")
                 self.assertEqual(current["history"]["status"], "partial")
                 self.assertIn("ambiguous Actions completion order", current["history"]["reason"])
+
+    def test_recent_report_survives_thousand_historical_runs(self):
+        fixture = Fixture()
+        recent = fixture.history(fixture.report(100))
+        original = fixture.transport
+
+        def transport(url, headers):
+            route = urlsplit(url)
+            if route.path == fixture.history_path:
+                query = parse_qs(route.query)
+                if "created" not in query:
+                    return 200, {}, json.dumps({"total_count": 1001, "workflow_runs": [recent]}).encode()
+                self.assertEqual(query["branch"], ["main"])
+                self.assertRegex(query["created"][0], r"^>=\d{4}-\d{2}-\d{2}$")
+            return original(url, headers)
+
+        fixture.transport = transport
+        current = fixture.report(101)
+        self.assertEqual(current["history"]["status"], "available")
+        self.assertEqual(outline_x(current)["notification"], "repeat")
+
+    def test_saturated_recent_window_keeps_history_unknown(self):
+        fixture = Fixture()
+        recent = fixture.history(fixture.report(100))
+        fixture.put(fixture.history_path, {"total_count": 1000, "workflow_runs": [recent] * 1000})
+        current = fixture.report(101)
+        self.assertEqual(current["history"]["status"], "unavailable")
+        self.assertIn("filtered result limit", current["history"]["reason"])
+        self.assertEqual(outline_x(current)["notification"], "history_unknown")
+
+    def test_empty_recent_window_does_not_imply_first_run_after_long_gap(self):
+        fixture = Fixture()
+        original = fixture.transport
+
+        def transport(url, headers):
+            route = urlsplit(url)
+            if route.path == fixture.history_path and parse_qs(route.query).get("created", [""])[0].startswith("<"):
+                return 200, {}, b'{"total_count":1200,"workflow_runs":[{"id":42}]}'
+            return original(url, headers)
+
+        fixture.transport = transport
+        current = fixture.report()
+        self.assertEqual(current["history"]["status"], "unavailable")
+        self.assertEqual(outline_x(current)["notification"], "history_unknown")
 
     def test_adjacent_rerun_can_read_its_own_previous_attempt(self):
         fixture = Fixture()

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import io
 from http.client import HTTPException
 import json
@@ -195,9 +195,12 @@ def read_history(api, repo, run_id, run_attempt):
     """Recover known observations while preserving gaps in execution history."""
     try:
         # The completed filter hides old attempts while their run is being retried.
-        query = urlencode({"branch": "main", "per_page": 100})
-        path = f"/repos/{repo}/actions/workflows/{WORKFLOW}/runs?{query}"
-        runs = api.pages(path, "workflow_runs")
+        # Limit the filtered listing to recent runs. 90 days covers the
+        # 30-day rerun window plus 35-day artifact retention with margin.
+        cutoff = (datetime.now(timezone.utc).date() - timedelta(days=90)).isoformat()
+        path = f"/repos/{repo}/actions/workflows/{WORKFLOW}/runs"
+        query = urlencode({"branch": "main", "created": f">={cutoff}", "per_page": 100})
+        runs = api.pages(f"{path}?{query}", "workflow_runs")
         if len(runs) >= 1000:
             raise Inconclusive("Actions run listing reached the filtered result limit")
     except HISTORY_ERRORS as error:
@@ -236,6 +239,15 @@ def read_history(api, repo, run_id, run_attempt):
     if run_attempt > 1:
         queue_previous_attempt(run_id, run_attempt)
     if not candidates and gap is None:
+        # After a long gap, check existence only. Paging expired history
+        # would hit the same filtered-list limit and cannot recover artifacts.
+        query = urlencode({"branch": "main", "created": f"<{cutoff}", "per_page": 1})
+        try:
+            older = api.json(f"{path}?{query}")
+            if older["workflow_runs"] != [] or older.get("total_count", 0) != 0:
+                return "unavailable", set(), "Actions history predates the report window"
+        except HISTORY_ERRORS as error:
+            return "unavailable", set(), reason(error)
         return "first_run", set(), None
 
     seen = set()
