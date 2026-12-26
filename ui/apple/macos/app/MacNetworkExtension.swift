@@ -199,19 +199,35 @@ enum MacNetworkExtension {
 
     // Recovery can begin while the physical interface is still down. macOS
     // rejects a tunnel start in that interval, before the provider can run.
-    private static func waitForNetworkPath() async {
-        let monitor = NWPathMonitor()
-        let (statuses, continuation) = AsyncStream<Network.NWPath.Status>.makeStream()
-        monitor.pathUpdateHandler = { continuation.yield($0.status) }
-        monitor.start(queue: DispatchQueue(label: "vpn.dobby.desktop.reconnect-path"))
-        defer {
-            monitor.cancel()
-            continuation.finish()
-        }
-        for await status in statuses {
-            recordPreference("Observed network path before packet tunnel recovery",
-                             fields: ["path_status": String(describing: status)])
-            if status == .satisfied { return }
+    private static func waitForNetworkPath() async throws {
+        let queue = DispatchQueue(label: "vpn.dobby.desktop.reconnect-path")
+        var observation = 0
+        while true {
+            try Task.checkCancellation()
+            observation += 1
+            let monitor = NWPathMonitor()
+            let (statuses, continuation) = AsyncStream<Network.NWPath.Status>.makeStream()
+            let refresh = DispatchSource.makeTimerSource(queue: queue)
+            // End only this observation. A silent or outdated monitor must not
+            // hide a usable path, and a fresh observation can still be offline.
+            // Finishing the stream also rejects subsequently queued updates.
+            refresh.schedule(deadline: .now() + .seconds(60), leeway: .seconds(5))
+            refresh.setEventHandler { continuation.finish() }
+            monitor.pathUpdateHandler = { continuation.yield($0.status) }
+            recordPreference("Waiting for network path before packet tunnel recovery",
+                             fields: ["observation": observation])
+            monitor.start(queue: queue)
+            refresh.activate()
+            defer {
+                continuation.finish()
+                refresh.cancel()
+                monitor.cancel()
+            }
+            for await status in statuses {
+                recordPreference("Observed network path before packet tunnel recovery",
+                                 fields: ["observation": observation, "path_status": String(describing: status)])
+                if status == .satisfied { return }
+            }
         }
     }
 
@@ -467,7 +483,8 @@ enum MacNetworkExtension {
             // The control service confirmed this provider's socket disappeared.
             // macOS can still report connected or disconnecting for that process.
             try await transition(vpn.connection, start: false)
-            await waitForNetworkPath()
+            try await waitForNetworkPath()
+            try Task.checkCancellation()
             try await transition(vpn.connection, start: true)
         default: throw hostError("Unknown Network Extension operation")
         }
