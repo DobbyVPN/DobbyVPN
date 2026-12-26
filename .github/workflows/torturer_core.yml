@@ -52,12 +52,12 @@ jobs:
           candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
           approved = {
               'ci_scope.py': 'f4654303e468ad06f1a57fd4d769866eed49c96f42f65d63e5e8d7b34fe80808',
-              'run_private_torturer.py': 'f9f4d4f253673e91a08ff1cd041ca95f072bcc9d2897abdb931f4417723e01fb',
+              'run_private_torturer.py': '6610db7590de57bd700a1802205de49c86d3b944152062d78ab25e8f3f33d6d5',
           }
           for name, digest in approved.items():
               target = trusted / name
               # Main always wins when it contains the compatible helper.
-              marker = 'TORTURER_CORE_SCOPE_VERSION = 5' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 3'
+              marker = 'TORTURER_CORE_SCOPE_VERSION = 5' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 9'
               compatible = target.is_file() and marker in target.read_text()
               if compatible:
                   continue
@@ -92,7 +92,7 @@ jobs:
               'linux': ('ubuntu-24.04', 'go-tests python-tests local-protocol'),
               'linux-arm': ('ubuntu-24.04-arm', 'go-native-runtime'),
               'windows': ('windows-2022', 'go-native-runtime windows-mutations'),
-              'macos': ('macos-15', 'go-native-runtime swift-unit swift-mutations'),
+              'macos': ('macos-26', 'go-native-runtime swift-unit swift-mutations'),
               'android': ('ubuntu-24.04', 'android-unit android-mutations'),
           }
           selected = [] if scope == 'light' else list(platforms)
@@ -136,12 +136,12 @@ jobs:
           candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
           approved = {
               'ci_scope.py': 'f4654303e468ad06f1a57fd4d769866eed49c96f42f65d63e5e8d7b34fe80808',
-              'run_private_torturer.py': 'f9f4d4f253673e91a08ff1cd041ca95f072bcc9d2897abdb931f4417723e01fb',
+              'run_private_torturer.py': '6610db7590de57bd700a1802205de49c86d3b944152062d78ab25e8f3f33d6d5',
           }
           for name, digest in approved.items():
               target = trusted / name
               # Main always wins when it contains the compatible helper.
-              marker = 'TORTURER_CORE_SCOPE_VERSION = 5' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 3'
+              marker = 'TORTURER_CORE_SCOPE_VERSION = 5' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 9'
               compatible = target.is_file() and marker in target.read_text()
               if compatible:
                   continue
@@ -165,8 +165,19 @@ jobs:
         run: |
           set -euo pipefail
           ref=refs/heads/main
-          if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ -n "$GITHUB_HEAD_REF" ] && git show-ref --verify --quiet "refs/remotes/origin/$GITHUB_HEAD_REF"; then
-            ref="refs/heads/$GITHUB_HEAD_REF"
+          branch=
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            branch="${GITHUB_HEAD_REF:-}"
+          elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [[ "${GITHUB_REF:-}" == refs/heads/* ]]; then
+            branch="${GITHUB_REF#refs/heads/}"
+          fi
+          if [ -n "$branch" ]; then
+            if git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+              ref="refs/heads/$branch"
+            else
+              status=$?
+              if [ "$status" -ne 1 ]; then exit "$status"; fi
+            fi
           fi
           git checkout --detach "refs/remotes/origin/${ref#refs/heads/}"
           echo "Torturer resolved ref: $ref"

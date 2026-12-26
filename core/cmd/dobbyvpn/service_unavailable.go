@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"core/clientserver/controljson"
+	"core/clientserver/controlplane"
 )
 
 // failureServiceUnavailable is the machine-readable code written to stdout when
@@ -52,6 +53,10 @@ func serviceHint(goos string) string {
 // is refused, or access is denied. Timeouts, a busy pipe and other failures say
 // nothing about the service being absent and stay ordinary operation errors.
 func serviceAbsent(err error) bool {
+	var verificationErr *controlplane.DesktopControlVerificationError
+	if errors.As(err, &verificationErr) {
+		return false
+	}
 	return errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.ECONNREFUSED)
 }
 

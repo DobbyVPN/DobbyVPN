@@ -1,14 +1,15 @@
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 
 namespace DobbyVPN.Windows;
 
-internal sealed class DesktopControlClient(NativeDiagnostics diagnostics)
+internal sealed class DesktopControlClient(NativeDiagnostics diagnostics, string pipeName = "DobbyVPN.Control",
+    string? clientExecutablePath = null)
 {
-    private const string PipeName = "DobbyVPN.Control";
     private readonly DesktopControlDiagnostics _requests = new();
 
     internal async Task<T> CallAsync<T>(string method, object parameters, CancellationToken cancellationToken,
@@ -27,11 +28,15 @@ internal sealed class DesktopControlClient(NativeDiagnostics diagnostics)
         var startWritten = false;
         try
         {
-            await using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+            await using var pipe = new NamedPipeClientStream(".", pipeName, DesktopControlServer.ClientAccess,
+                PipeOptions.Asynchronous, TokenImpersonationLevel.Anonymous, HandleInheritability.None);
             // Edited Refresh owns this pipe through the service's commit check.
             using var closeOnCancel = closePipeOnCancellation ? timeout.Token.Register(pipe.Dispose) : default;
             if (method == "Configure") diagnostics.RecordInfo("subscription.configure-pipe-connect-start", "Started connecting the Configure named pipe", new { method, identity = operation.Identity });
             await pipe.ConnectAsync(3000, timeout.Token);
+            var executable = clientExecutablePath ?? Environment.ProcessPath
+                ?? throw new IOException("Desktop control client executable is unavailable.");
+            DesktopControlServer.Verify(pipe.SafePipeHandle, executable);
             if (method == "Configure") diagnostics.RecordInfo("subscription.configure-pipe-connect-end", "Connected the Configure named pipe", new { method, identity = operation.Identity });
             await using var writer = new StreamWriter(pipe, new UTF8Encoding(false), 1024, leaveOpen: true) { AutoFlush = true };
             using var reader = new StreamReader(pipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);

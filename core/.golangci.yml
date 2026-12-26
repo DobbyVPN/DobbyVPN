@@ -106,6 +106,12 @@ linters:
         text: "is unused"
         linters:
           - unused
+      # The desktop control identity boundary is consumed by Windows adapters on
+      # desktop builds and exercised on Linux through portable private tests.
+      - path: ^clientserver/controlplane/pipe_security\.go$
+        text: "is unused"
+        linters:
+          - unused
       # Captured-server DNS is the Windows resolver adapter. Linux production
       # uses systemd-resolved; platform-neutral receiver tests cover this helper.
       - path: ^dnscache/resolver_wire\.go$

@@ -1,0 +1,37 @@
+name: Retry hosted macOS allocation
+
+on:
+  workflow_run:
+    workflows:
+      - CI
+      - Torturer Core
+    types:
+      - completed
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hosted-macos-retry-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    if: ${{ github.event.workflow_run.event == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      actions: write
+      checks: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Retry confirmed hosted macOS allocation failure
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -I .github/scripts/hosted_macos_retry.py

@@ -99,7 +99,7 @@ jobs:
   app_store:
     name: Submit the selected TestFlight build to App Review
     needs: resolve_publish
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 30
     environment: release
     permissions:
