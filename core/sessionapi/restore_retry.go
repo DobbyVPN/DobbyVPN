@@ -70,7 +70,16 @@ func (m *Manager) PrepareRestoreAtServiceStart() func(context.Context) error {
 	}
 }
 
+type serviceStartupRestoreKey struct{}
+
+// IsServiceStartupRestore reports whether network acquisition belongs to
+// the saved activation restored when the service started.
+func IsServiceStartupRestore(ctx context.Context) bool {
+	return ctx.Value(serviceStartupRestoreKey{}) == true
+}
+
 func (m *Manager) restoreWithRetries(ctx context.Context, epoch uint64, clock restoreClock) (StartResult, error) {
+	ctx = context.WithValue(ctx, serviceStartupRestoreKey{}, true)
 	deadline := clock.now().Add(restoreRetryWindow)
 	for attempt := 1; ; attempt++ {
 		result, err := m.restoreAttempt(ctx, true, &epoch)
