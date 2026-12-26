@@ -54,7 +54,7 @@ func (m *Manager) RefreshSubscription(ctx context.Context, sessionID string, seq
 	if parsed.digest == digest && s.offlineAcceptedAt == "" {
 		return ConfigureResult{Digest: digest, Sequence: sequence, Profiles: summaries(s.loaded.profiles), SourceKind: ConfigSourceURL}, nil
 	}
-	result, err := m.acceptConfigurationLocked(ctx, s, loaded, parsed, false)
+	result, err := m.acceptConfigurationLocked(ctx, s, loaded, parsed, configurationAcceptance{})
 	if err != nil {
 		return ConfigureResult{}, &Error{Code: CodeOf(err), Reason: SubscriptionSaveFailureReason,
 			Message: "Could not save the subscription. Saved profiles are still available."}
