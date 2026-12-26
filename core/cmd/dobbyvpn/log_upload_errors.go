@@ -94,7 +94,8 @@ func describeUploadFailure(stage logUploadStage, err error) uploadFailure {
 	switch {
 	case errors.As(err, &unavailable):
 		failure.category, failure.exit = "service_unavailable", exitConnect
-		failure.message = "The VPN service is unavailable. Try again, or export logs to share them."
+		reason, hint := unavailable.guidance()
+		failure.message = reason + "; " + hint
 	case errors.As(err, &remote):
 		failure.describeRejection(remote)
 	case errors.As(err, &status) && status >= 100 && status <= 599:
