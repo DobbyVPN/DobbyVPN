@@ -659,7 +659,7 @@ func (m *Manager) finishSourceLoadLocked(s *session, request uint64) {
 	// A superseded load can outlive Stop and block the next CONNECTED
 	// refresh. Recheck only the current owner, never the stale result.
 	if desktopOfflineRefresh && request != s.configureRequest && s.configurationLoads == 0 {
-		m.scheduleOfflineRefreshLocked(s, false)
+		m.scheduleOfflineRefreshLocked(s, connectedRefresh)
 	}
 }
 
@@ -742,7 +742,11 @@ func (m *Manager) beginSourceLoadLocked(ctx context.Context, s *session, restori
 		loader = freshSubscriptionLoader(loader)
 	}
 	if !restoring {
-		s.offlineRefreshPending = false
+		// Desktop eligibility follows the accepted inventory. Active loads
+		// block refresh until acceptance, failure or Stop resolves ownership.
+		if !desktopOfflineRefresh {
+			s.offlineRefreshPending = false
+		}
 		s.restoreEpoch++
 	}
 	s.configureRequest++
@@ -1401,7 +1405,11 @@ func (m *Manager) networkEvent(sessionID, reason string, cancelSubscription bool
 		s.cancelRefreshLocked()
 	}
 	state, generation := s.state, s.generation
-	m.scheduleOfflineRefreshLocked(s, true)
+	if desktopOfflineRefresh {
+		m.scheduleOfflineRefreshLocked(s, desktopNetworkRefresh)
+	} else {
+		m.scheduleOfflineRefreshLocked(s, mobileNetworkRefresh)
+	}
 	probe := s.prober != nil && s.probeGeneration == generation && state == StateConnected && !s.stopRequested
 	if probe {
 		s.prober.ProbeNow(reason)
@@ -1639,7 +1647,7 @@ func (m *Manager) advanceWithLease(s *session, generation uint64, state State, p
 	// Reserve the refresh before CONNECTED becomes observable to a
 	// concurrent source load finishing or a network path callback.
 	if state == StateConnected && desktopOfflineRefresh {
-		m.scheduleOfflineRefreshLocked(s, false)
+		m.scheduleOfflineRefreshLocked(s, connectedRefresh)
 	}
 	s.mu.Unlock()
 	return true
