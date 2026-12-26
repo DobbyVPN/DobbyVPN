@@ -70,12 +70,27 @@ jobs:
         uses: ./.github/actions/dependency-cache
 
       - name: Verify exact source checkout
+        id: verify_source
         shell: bash
+        env:
+          RELEASE_BUILD: ${{ inputs.release }}
         run: |
           set -euo pipefail
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(uname -m)" = arm64
+          if [[ "$RELEASE_BUILD" == true ]]; then
+            test "$GITHUB_REF" = refs/heads/main
+            test "$GITHUB_EVENT_NAME" = workflow_dispatch
+            if [[ "$SOURCE_SHA" != "$GITHUB_SHA" ]]; then
+              if [[ "$(git rev-parse --is-shallow-repository)" == true ]]; then
+                git fetch --no-tags --unshallow origin
+              fi
+              git fetch --no-tags origin "$GITHUB_SHA"
+              git merge-base --is-ancestor "$SOURCE_SHA" FETCH_HEAD
+            fi
+            echo "main_ancestor=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Select Xcode 26.3
         run: |
@@ -154,7 +169,7 @@ jobs:
       # and the local development identity provides debugger entitlement.
       - name: Prepare macOS Developer ID signing
         id: macos_signing
-        if: ${{ inputs.release && github.repository == 'DobbyVPN/DobbyVPN' && github.workflow_ref == 'DobbyVPN/DobbyVPN/.github/workflows/build.yml@refs/heads/main' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.source_sha == github.sha }}
+        if: ${{ inputs.release && github.repository == 'DobbyVPN/DobbyVPN' && github.workflow_ref == 'DobbyVPN/DobbyVPN/.github/workflows/build.yml@refs/heads/main' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && steps.verify_source.outputs.main_ancestor == 'true' }}
         env:
           MACOS_DEVELOPER_ID_APP_P12: ${{ secrets.MACOS_DEVELOPER_ID_APP_P12 }}
           MACOS_HOST_PROFILE: ${{ secrets.MACOS_HOST_PROFILE }}

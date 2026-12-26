@@ -172,7 +172,24 @@ def _run(repository: str, run_id: int, *, require_main: bool = False) -> dict[st
     return run
 
 
+def _build_run_matches_source(repository: str, run: dict[str, Any], source_sha: str) -> bool:
+    if not isinstance(source_sha, str) or not SHA_RE.fullmatch(source_sha):
+        return False
+    if run.get("head_sha") == source_sha:
+        return True
+    if (
+        run.get("event") != "workflow_dispatch"
+        or run.get("head_branch") != "main"
+        or run.get("display_title") != f"Build ({source_sha})"
+    ):
+        return False
+    from product_tree import is_main_ancestor
+    return is_main_ancestor(repository, source_sha, head_sha=run.get("head_sha"))
+
+
 def _current_build_run(repository: str, run_id: int, run_number: int, source_sha: str) -> dict[str, Any]:
+    if not isinstance(source_sha, str) or not SHA_RE.fullmatch(source_sha):
+        raise BuildManifestError("source commit must be a full lowercase Git identity")
     run = _json_command(["gh", "api", f"repos/{repository}/actions/runs/{run_id}"])
     repo = run.get("repository") if isinstance(run, dict) else None
     if not isinstance(repo, dict) or repo.get("full_name") != repository:
@@ -183,7 +200,7 @@ def _current_build_run(repository: str, run_id: int, run_number: int, source_sha
         type(run.get("id")) is not int or run["id"] != run_id
         or type(run.get("run_number")) is not int or run["run_number"] != run_number
         or type(run.get("run_attempt")) is not int or run["run_attempt"] < 1
-        or run.get("head_sha") != source_sha
+        or not _build_run_matches_source(repository, run, source_sha)
     ):
         raise BuildManifestError("current Build identity does not match its source revision or attempt")
     if run.get("status") not in {"queued", "in_progress"}:
@@ -264,7 +281,9 @@ def resolve_build_with_inventory(
         or manifest.get("workflow_path") != BUILD_WORKFLOW_PATH
         or manifest.get("run_id") != run_id
         or manifest.get("run_number") != run.get("run_number")
-        or manifest.get("source_sha") != run.get("head_sha")
+        or not isinstance(manifest.get("source_sha"), str)
+        or not SHA_RE.fullmatch(manifest["source_sha"])
+        or not _build_run_matches_source(repository, run, manifest["source_sha"])
         or manifest.get("run_attempt", 1) != run.get("run_attempt")
     ):
         raise BuildManifestError("Build manifest does not match the selected GitHub run")

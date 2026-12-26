@@ -5,6 +5,12 @@ on:
     - cron: '37 4 * * *'
   workflow_dispatch:
   workflow_call:
+    inputs:
+      source_sha:
+        description: Optional merged commit SHA to scan.
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -17,7 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
 
       - name: Restore dependency archives
@@ -54,7 +60,7 @@ jobs:
 
       - name: Check candidate revision and scan fresh advisory data
         env:
-          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          EXPECTED_SHA: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"

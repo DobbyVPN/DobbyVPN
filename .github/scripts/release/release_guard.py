@@ -327,6 +327,36 @@ def _latest_status(statuses: list[dict[str, Any]]) -> dict[str, Any] | None:
     return statuses[-1] if statuses else None
 
 
+def _run_matches_product_sha(
+    api: Any | None, repository: str, run: Mapping[str, Any], product_sha: str,
+) -> bool:
+    if not isinstance(product_sha, str) or not SHA_RE.fullmatch(product_sha):
+        return False
+    if run.get("head_sha") == product_sha:
+        return True
+    if api is None:
+        return False
+    if (
+        run.get("event") != "workflow_dispatch"
+        or run.get("head_branch") != "main"
+        or run.get("display_title") != f"Test ({product_sha})"
+    ):
+        return False
+    head_sha = run.get("head_sha")
+    if not isinstance(head_sha, str) or not SHA_RE.fullmatch(head_sha):
+        return False
+    for target in (head_sha, "main"):
+        compare = _api_request(api, "GET", f"repos/{repository}/compare/{product_sha}...{target}")
+        if (
+            not isinstance(compare, dict)
+            or compare.get("status") not in {"identical", "ahead"}
+            or not isinstance(compare.get("merge_base_commit"), dict)
+            or compare["merge_base_commit"].get("sha") != product_sha
+        ):
+            return False
+    return True
+
+
 def _validate_run(
     run: Any,
     *,
@@ -334,6 +364,7 @@ def _validate_run(
     run_id: int,
     candidate: dict[str, Any],
     allow_retried: bool = False,
+    api: Any | None = None,
 ) -> dict[str, Any]:
     if not isinstance(run, dict):
         raise ReleaseGuardError("GitHub returned an invalid Test workflow run")
@@ -350,7 +381,7 @@ def _validate_run(
     attempt = run.get("run_attempt")
     if type(attempt) is not int or attempt < 1 or (attempt != 1 and not allow_retried):
         raise ReleaseGuardError("linked Test must be its first workflow attempt")
-    if run.get("head_sha") != candidate["product_sha"]:
+    if not _run_matches_product_sha(api, repository, run, candidate["product_sha"]):
         raise ReleaseGuardError("linked Test product SHA does not match the reservation")
     # GitHub can report the aggregate run queued while its jobs execute;
     # claim accepts that state only after the exact identity checks above.
@@ -367,7 +398,7 @@ def _validate_run(
 def _get_run(api: Any, repository: str, run_id: int, candidate: dict[str, Any], *, allow_retried: bool = False) -> dict[str, Any]:
     run_id = _positive_int(run_id, "Test run ID")
     run = _api_request(api, "GET", f"repos/{repository}/actions/runs/{run_id}")
-    return _validate_run(run, repository=repository, run_id=run_id, candidate=candidate, allow_retried=allow_retried)
+    return _validate_run(run, repository=repository, run_id=run_id, candidate=candidate, allow_retried=allow_retried, api=api)
 
 
 def _active_test_runs(api: Any, repository: str) -> list[dict[str, Any]]:

@@ -1,7 +1,14 @@
 name: Build
+run-name: ${{ inputs.source_sha && format('Build ({0})', inputs.source_sha) || 'Build' }}
 
 on:
   workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Optional merged main commit SHA to build (defaults to current main HEAD).
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -14,6 +21,7 @@ jobs:
       contents: read
       actions: read
     outputs:
+      source_sha: ${{ steps.target.outputs.source_sha }}
       major: ${{ steps.version.outputs.major }}
       minor: ${{ steps.version.outputs.minor }}
       maintenance: ${{ steps.version.outputs.maintenance }}
@@ -27,19 +35,38 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Resolve and verify target main commit
+        id: target
+        env:
+          INPUT_SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          target_sha="${INPUT_SOURCE_SHA:-$GITHUB_SHA}"
+          [[ "$target_sha" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$target_sha" "$GITHUB_SHA"
+          if [[ "$target_sha" != "$GITHUB_SHA" ]]; then
+            git checkout --detach "$target_sha"
+          fi
+          test "$(git rev-parse HEAD)" = "$target_sha"
+          echo "source_sha=$target_sha" >> "$GITHUB_OUTPUT"
+
       - name: Validate this Build attempt
         env:
           GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ steps.target.outputs.source_sha }}
         run: |
           python3 .github/scripts/release/build_manifest.py verify-run \
             --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" \
-            --run-number "$GITHUB_RUN_NUMBER" --source-sha "$GITHUB_SHA"
+            --run-number "$GITHUB_RUN_NUMBER" --source-sha "$SOURCE_SHA"
 
       - name: Read VERSION
         id: version
+        env:
+          SOURCE_SHA: ${{ steps.target.outputs.source_sha }}
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           python3 .github/scripts/release/version_metadata.py \
             --version-file VERSION \
             --github-output "$GITHUB_OUTPUT"
@@ -61,7 +88,7 @@ jobs:
     needs: prepare_version
     uses: ./.github/workflows/android_build.yml
     with:
-      source_sha: ${{ github.sha }}
+      source_sha: ${{ needs.prepare_version.outputs.source_sha }}
       retention_days: 7
       app_major_version: ${{ needs.prepare_version.outputs.major }}
       app_minor_version: ${{ needs.prepare_version.outputs.minor }}
@@ -74,7 +101,7 @@ jobs:
     with:
       platform: linux
       architecture: amd64
-      source_sha: ${{ github.sha }}
+      source_sha: ${{ needs.prepare_version.outputs.source_sha }}
       version_name: ${{ needs.prepare_version.outputs.version_name }}
       retention_days: 7
 
@@ -84,7 +111,7 @@ jobs:
     with:
       platform: windows
       architecture: amd64
-      source_sha: ${{ github.sha }}
+      source_sha: ${{ needs.prepare_version.outputs.source_sha }}
       version_name: ${{ needs.prepare_version.outputs.version_name }}
       retention_days: 7
 
@@ -94,7 +121,7 @@ jobs:
     with:
       release: true
       apple_build_number: ${{ needs.prepare_version.outputs.apple_build_number }}
-      source_sha: ${{ github.sha }}
+      source_sha: ${{ needs.prepare_version.outputs.source_sha }}
       version_name: ${{ needs.prepare_version.outputs.version_name }}
       retention_days: 7
     secrets:
@@ -112,7 +139,7 @@ jobs:
     needs: prepare_version
     uses: ./.github/workflows/debug_packages.yml
     with:
-      source_sha: ${{ github.sha }}
+      source_sha: ${{ needs.prepare_version.outputs.source_sha }}
       version_name: ${{ needs.prepare_version.outputs.version_name }}
       retention_days: 7
 
@@ -126,11 +153,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.prepare_version.outputs.source_sha }}
           persist-credentials: false
       - name: Create Build artifact inventory
         env:
           GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.prepare_version.outputs.source_sha }}
           APPLE_PRODUCER_ATTEMPT: ${{ needs.build_apple.outputs.producer_attempt }}
         run: |
           set -euo pipefail
@@ -140,7 +168,7 @@ jobs:
           source_tree="$(git rev-parse --verify 'HEAD^{tree}')"
           python3 .github/scripts/release/build_manifest.py create \
             --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" \
-            --run-number "$GITHUB_RUN_NUMBER" --source-sha "$GITHUB_SHA" \
+            --run-number "$GITHUB_RUN_NUMBER" --source-sha "$SOURCE_SHA" \
             --source-tree "$source_tree" --version "$version" \
             --android-version-code "$android_code" --apple-build-number "$apple_build_number" \
             --apple-producer-attempt "$APPLE_PRODUCER_ATTEMPT" --output "$RUNNER_TEMP/build.json"

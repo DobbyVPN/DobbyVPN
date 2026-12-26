@@ -57,11 +57,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
-      - name: Require exact-commit release checks
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/release/require_ci.py --repository "$GITHUB_REPOSITORY" --source-sha "$GITHUB_SHA" --release
       - name: Resolve and verify the selected Build manifest
         env:
           GH_TOKEN: ${{ github.token }}
@@ -86,13 +83,23 @@ jobs:
             --download-dir "$RUNNER_TEMP/selected-test-result" \
             --output "$RUNNER_TEMP/test.json"
           python3 - "$RUNNER_TEMP/build.json" "$RUNNER_TEMP/test.json" "$GITHUB_OUTPUT" <<'PYTHON'
-          import json, os, sys
+          import json, os, subprocess, sys
           build = json.loads(open(sys.argv[1], encoding="utf-8").read())
           test = json.loads(open(sys.argv[2], encoding="utf-8").read())
-          if test["source_sha"] != os.environ["GITHUB_SHA"]:
-              raise SystemExit("Release revision differs from the qualified Test")
+          if test["source_sha"] != build["source_sha"]:
+              from pathlib import Path
+              sys.path.insert(0, str(Path(".github/scripts/release")))
+              from product_tree import require_same_product
+              require_same_product(os.environ["GITHUB_REPOSITORY"], build["source_sha"], test["source_sha"])
+          ancestor = subprocess.run(
+              ["git", "merge-base", "--is-ancestor", test["source_sha"], os.environ["GITHUB_SHA"]],
+              check=False,
+          )
+          if ancestor.returncode != 0:
+              raise SystemExit("Selected qualified Test commit is not on main")
           values = {
               "source_sha": build["source_sha"],
+              "test_source_sha": test["source_sha"],
               "build_run_number": build["run_number"],
               "test_run_number": test["run_number"],
               "version_name": build["version"],
@@ -106,6 +113,11 @@ jobs:
               for key, value in values.items():
                   output.write(f"{key}={value}\n")
           PYTHON
+      - name: Require exact-commit release checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ steps.selection.outputs.test_source_sha }}
+        run: python3 .github/scripts/release/require_ci.py --repository "$GITHUB_REPOSITORY" --source-sha "$SOURCE_SHA" --release
       - name: Check selected source version and stable tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

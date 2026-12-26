@@ -14,11 +14,26 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+from product_tree import is_main_ancestor
 from require_hosted_suites import is_trusted_hosted_run
 from version_metadata import parse_version
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
+TEST_TITLE_RE = re.compile(r"Test \(([0-9a-f]{40})\)\Z")
+
+
+def _effective_test_sha(run):
+    if (
+        isinstance(run, dict)
+        and run.get("event") == "workflow_dispatch"
+        and run.get("head_branch") == "main"
+        and isinstance(run.get("display_title"), str)
+    ):
+        match = TEST_TITLE_RE.fullmatch(run["display_title"])
+        if match:
+            return match.group(1)
+    return run.get("head_sha") if isinstance(run, dict) else None
 
 
 def github_json(endpoint):
@@ -98,15 +113,23 @@ def previous_integration(api, repository, head, current, root):
     # GitHub returns workflow runs newest first. Stop at the first qualifying
     # ancestor rather than exhaust the API's search cap on old green history.
     for run in runs:
-        if (not is_trusted_hosted_run(run, repository, run.get("head_sha"), "test.yml")
-                or run["id"] >= current["id"] or run["head_sha"] == head
+        prev_sha = _effective_test_sha(run)
+        if not isinstance(prev_sha, str) or not SHA.fullmatch(prev_sha):
+            if run.get("status") == "completed" and run.get("conclusion") == "success" and is_trusted_hosted_run(run, repository, run.get("head_sha"), "test.yml"):
+                raise ValueError("invalid previous Test head SHA")
+            continue
+        pinned_ok = (
+            prev_sha != run.get("head_sha")
+            and git(root, "merge-base", "--is-ancestor", prev_sha, run.get("head_sha", ""), ancestor=True)
+            and is_main_ancestor(repository, prev_sha, api, head_sha=run.get("head_sha"))
+        )
+        if (not is_trusted_hosted_run(run, repository, prev_sha, "test.yml", main_ancestor_verified=pinned_ok)
+                or run["id"] >= current["id"] or prev_sha == head
                 or run.get("status") != "completed" or run.get("conclusion") != "success"):
             continue
-        if not SHA.fullmatch(run["head_sha"]):
-            raise ValueError("invalid previous Test head SHA")
         if (timestamp(run["updated_at"]) < timestamp(current["run_started_at"])
-                and git(root, "merge-base", "--is-ancestor", run["head_sha"], head, ancestor=True)):
-            return run["head_sha"], run["id"]
+                and git(root, "merge-base", "--is-ancestor", prev_sha, head, ancestor=True)):
+            return prev_sha, run["id"]
     return None, None
 
 
@@ -118,6 +141,23 @@ def successful_cli_run(api, repository, head):
         if (is_trusted_hosted_run(run, repository, head, "torturer_cli.yml")
                 and run.get("status") == "completed" and run.get("conclusion") == "success"):
             return run["id"]
+    if not is_main_ancestor(repository, head, api):
+        return None
+    for page in range(1, 4):
+        value = api(
+            f"repos/{repository}/actions/workflows/torturer_cli.yml/runs"
+            f"?branch=main&event=workflow_dispatch&per_page=100&page={page}"
+        )
+        page_runs = value.get("workflow_runs") if isinstance(value, dict) else None
+        if not isinstance(page_runs, list) or any(not isinstance(item, dict) for item in page_runs):
+            raise ValueError("invalid GitHub list response")
+        for run in page_runs:
+            pinned_ok = is_main_ancestor(repository, head, api, head_sha=run.get("head_sha"))
+            if (is_trusted_hosted_run(run, repository, head, "torturer_cli.yml", main_ancestor_verified=pinned_ok)
+                    and run.get("status") == "completed" and run.get("conclusion") == "success"):
+                return run["id"]
+        if len(page_runs) < 100:
+            break
     return None
 
 
@@ -196,7 +236,12 @@ def build_summary(*, repository, head_sha, version, test_run_id, test_run_attemp
     if repo.get("private") is not False or repo.get("visibility") != "public" or repo.get("full_name") != repository:
         raise ValueError("change-summary requires a public GitHub repository")
     current = api(f"repos/{repository}/actions/runs/{test_run_id}")
-    if (not is_trusted_hosted_run(current, repository, head_sha, "test.yml")
+    pinned_ok = (
+        isinstance(current, dict)
+        and current.get("head_sha") != head_sha
+        and is_main_ancestor(repository, head_sha, api, head_sha=current.get("head_sha"))
+    )
+    if (not is_trusted_hosted_run(current, repository, head_sha, "test.yml", main_ancestor_verified=pinned_ok)
             or current.get("id") != test_run_id or current.get("run_attempt") != test_run_attempt):
         raise ValueError("change-summary does not match the current main Test identity")
     version = parse_version(version).version_name

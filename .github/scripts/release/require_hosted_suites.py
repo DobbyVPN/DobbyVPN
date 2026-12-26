@@ -4,7 +4,9 @@ from __future__ import annotations
 import re
 
 
-def is_trusted_hosted_run(run, repository, source_sha, workflow, merged_pr_heads=()):
+def is_trusted_hosted_run(
+    run, repository, source_sha, workflow, merged_pr_heads=(), *, main_ancestor_verified=False,
+):
     """Check hosted-run identity; callers check completion and required jobs."""
     if not isinstance(run, dict):
         return False
@@ -13,8 +15,16 @@ def is_trusted_hosted_run(run, repository, source_sha, workflow, merged_pr_heads
         (event == 'workflow_dispatch' or (event == 'push' and run.get('head_branch') == 'main'))
         if workflow == 'torturer_core.yml' else
         (event == 'workflow_dispatch' and run.get('head_branch') == 'main')))
+    title_prefix = {'torturer_cli.yml': 'Torturer CLI', 'test.yml': 'Test'}.get(workflow)
+    pinned = (
+        main_ancestor_verified
+        and title_prefix is not None
+        and event == 'workflow_dispatch'
+        and run.get('head_branch') == 'main'
+        and run.get('display_title') == f'{title_prefix} ({source_sha})'
+    )
     pr = event == 'pull_request' and run.get('head_sha') in merged_pr_heads
-    return (bool(exact or pr)
+    return (bool(exact or pinned or pr)
             and run.get('path', '').split('@')[0] in {
                 f'.github/workflows/{workflow}', f'{repository}/.github/workflows/{workflow}'}
             and (run.get('repository') or {}).get('full_name') == repository
@@ -25,10 +35,11 @@ def is_trusted_hosted_run(run, repository, source_sha, workflow, merged_pr_heads
 
 def require_hosted_suites(repository, source_sha, api):
     from ci_reuse import merged_pr_head_shas, missing_or_failed_required_jobs
+    from product_tree import is_main_ancestor
 
     selected = {}
     for workflow in ('torturer_core.yml', 'torturer_cli.yml'):
-        eligible = []
+        eligible_by_id = {}
         for merged_pr in ((False, True) if workflow == 'torturer_core.yml' else (False,)):
             heads = merged_pr_head_shas(
                 repository, source_sha, lambda path: api(f'repos/{repository}/{path}'),
@@ -42,12 +53,32 @@ def require_hosted_suites(repository, source_sha, api):
                         raise ValueError(f'{workflow}: workflow list unavailable')
                     for run in runs:
                         if is_trusted_hosted_run(run, repository, source_sha, workflow, heads):
-                            eligible.append(run)
+                            eligible_by_id[run['id']] = run
                     if len(runs) < 100:
                         break
                     page += 1
-            if eligible:
+            if eligible_by_id:
                 break
+        if workflow == 'torturer_cli.yml' and (
+            not eligible_by_id or max(eligible_by_id.values(), key=lambda r: r['id']).get('conclusion') != 'success'
+        ) and is_main_ancestor(repository, source_sha, api):
+            for page in range(1, 4):
+                value = api(
+                    f'repos/{repository}/actions/workflows/{workflow}/runs'
+                    f'?branch=main&event=workflow_dispatch&per_page=100&page={page}'
+                )
+                runs = value.get('workflow_runs') if isinstance(value, dict) else None
+                if not isinstance(runs, list):
+                    raise ValueError(f'{workflow}: workflow list unavailable')
+                for run in runs:
+                    if is_trusted_hosted_run(
+                        run, repository, source_sha, workflow,
+                        main_ancestor_verified=is_main_ancestor(repository, source_sha, api, head_sha=run.get('head_sha')),
+                    ):
+                        eligible_by_id[run['id']] = run
+                if len(runs) < 100:
+                    break
+        eligible = list(eligible_by_id.values())
         if not eligible:
             raise ValueError(f'{workflow}: no trusted run for the selected commit')
         run = max(eligible, key=lambda r: r['id'])

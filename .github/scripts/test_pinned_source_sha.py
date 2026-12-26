@@ -1,0 +1,429 @@
+"""Tests for pinned main-ancestor workflow dispatches across release helpers."""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+import build_change_summary
+import build_manifest
+import package_readiness
+import product_tree
+import require_hosted_suites
+import test_manifest
+
+REPO = "DobbyVPN/DobbyVPN"
+SHA0 = "0" * 40
+SHA1 = "1" * 40
+SHA2 = "2" * 40
+TREE = "a" * 40
+TREE_SHA256 = "b" * 64
+
+
+def _compare_ok(sha):
+    return {"status": "ahead", "merge_base_commit": {"sha": sha}}
+
+
+class PinnedSourceShaTests(unittest.TestCase):
+    def test_is_and_require_main_ancestor(self):
+        calls = []
+
+        def api(endpoint):
+            calls.append(endpoint)
+            if endpoint == f"repos/{REPO}/compare/{SHA1}...{SHA2}":
+                return _compare_ok(SHA1)
+            if endpoint == f"repos/{REPO}/compare/{SHA1}...main":
+                return {"status": "identical", "merge_base_commit": {"sha": SHA1}}
+            if endpoint == f"repos/{REPO}/compare/{SHA0}...main":
+                return {"status": "diverged", "merge_base_commit": {"sha": SHA2}}
+            raise RuntimeError("api error")
+
+        self.assertTrue(product_tree.is_main_ancestor(REPO, SHA1, api=api, head_sha=SHA2))
+        self.assertEqual(
+            calls,
+            [f"repos/{REPO}/compare/{SHA1}...{SHA2}", f"repos/{REPO}/compare/{SHA1}...main"],
+        )
+        self.assertFalse(product_tree.is_main_ancestor(REPO, SHA0, api=api))
+        self.assertFalse(product_tree.is_main_ancestor(REPO, "bad-sha", api=api))
+        self.assertFalse(product_tree.is_main_ancestor(REPO, SHA2, api=api, head_sha="bad"))
+        with self.assertRaises(ValueError):
+            product_tree.require_main_ancestor(REPO, SHA0, api=api)
+
+    def test_build_manifest_matches_pinned_main_ancestor(self):
+        pinned_run = {
+            "id": 101,
+            "run_number": 5,
+            "run_attempt": 1,
+            "repository": {"full_name": REPO},
+            "head_repository": {"full_name": REPO},
+            "path": ".github/workflows/build.yml@refs/heads/main",
+            "event": "workflow_dispatch",
+            "head_branch": "main",
+            "head_sha": SHA2,
+            "display_title": f"Build ({SHA1})",
+            "status": "in_progress",
+        }
+        with mock.patch.object(build_manifest, "_json_command", return_value=pinned_run), \
+                mock.patch.object(product_tree, "is_main_ancestor", return_value=True) as anc:
+            found = build_manifest._current_build_run(REPO, 101, 5, SHA1)
+        self.assertEqual(found["id"], 101)
+        anc.assert_called_once_with(REPO, SHA1, head_sha=SHA2)
+
+        with mock.patch.object(build_manifest, "_json_command", return_value={**pinned_run, "display_title": "Build"}), \
+                mock.patch.object(product_tree, "is_main_ancestor", return_value=True):
+            with self.assertRaises(build_manifest.BuildManifestError):
+                build_manifest._current_build_run(REPO, 101, 5, SHA1)
+
+        with mock.patch.object(build_manifest, "_json_command", return_value=pinned_run), \
+                mock.patch.object(product_tree, "is_main_ancestor", return_value=False):
+            with self.assertRaises(build_manifest.BuildManifestError):
+                build_manifest._current_build_run(REPO, 101, 5, SHA1)
+
+    def test_package_readiness_allows_pinned_workflow_run_head_sha(self):
+        version = "1.6.0"
+        required = set(build_manifest.required_artifacts(version))
+        inventory = {}
+        jobs_by_attempt = {1: []}
+        job_id = 10
+        seen_jobs = set()
+        for group, mapping in package_readiness.PACKAGES.items():
+            for logical, producer in mapping.items():
+                artifact_name = logical
+                inventory[artifact_name] = {
+                    "id": job_id * 100,
+                    "name": artifact_name,
+                    "digest": "sha256:" + ("c" * 64),
+                    "expired": False,
+                    "size_in_bytes": 123,
+                    "workflow_run": {"id": 55, "head_sha": SHA2},
+                }
+                if producer not in seen_jobs:
+                    seen_jobs.add(producer)
+                    jobs_by_attempt[1].append({
+                        "id": job_id,
+                        "name": producer,
+                        "status": "completed",
+                        "conclusion": "success",
+                    })
+                    job_id += 1
+        for missing in required - set(inventory):
+            inventory[missing] = {
+                "id": 9999,
+                "name": missing,
+                "digest": "sha256:" + ("d" * 64),
+                "expired": False,
+                "size_in_bytes": 1,
+                "workflow_run": {"id": 55, "head_sha": SHA2},
+            }
+        if build_manifest.APPLE_PRODUCER not in seen_jobs:
+            jobs_by_attempt[1].append({
+                "id": 88,
+                "name": build_manifest.APPLE_PRODUCER,
+                "status": "completed",
+                "conclusion": "success",
+            })
+
+        build = {"run_id": 55, "run_attempt": 1, "source_sha": SHA1}
+        with self.assertRaisesRegex(ValueError, "invalid package identity"):
+            package_readiness.select_group(build, inventory, jobs_by_attempt, "linux")
+        selected = package_readiness.select_group(build, inventory, jobs_by_attempt, "linux", run_head_sha=SHA2)
+        self.assertEqual(selected["dobbyVPN-linux.deb"]["source_sha"], SHA1)
+
+    def test_release_guard_standalone_and_pinned_product_sha(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            standalone = Path(tmp) / "release_guard.py"
+            source = Path(__file__).resolve().parent / "release" / "release_guard.py"
+            shutil.copyfile(source, standalone)
+            guard = runpy.run_path(str(standalone))
+
+        candidate = {
+            "schema": guard["PUBLIC_SCHEMA"],
+            "build_run_id": 55,
+            "build_manifest_sha256": TREE_SHA256,
+            "product_sha": SHA1,
+        }
+        run = {
+            "id": 202,
+            "repository": {"full_name": REPO},
+            "path": ".github/workflows/test.yml@refs/heads/main",
+            "event": "workflow_dispatch",
+            "head_branch": "main",
+            "run_attempt": 1,
+            "head_sha": SHA2,
+            "display_title": f"Test ({SHA1})",
+            "status": "completed",
+            "conclusion": "success",
+        }
+
+        class FakeAPI:
+            def __init__(self, compare_status="ahead", merge_base=SHA1):
+                self.compare_status = compare_status
+                self.merge_base = merge_base
+
+            def request(self, method, path, payload=None):
+                if path == f"repos/{REPO}/actions/runs/202":
+                    return run
+                if path.startswith(f"repos/{REPO}/compare/{SHA1}..."):
+                    return {
+                        "status": self.compare_status,
+                        "merge_base_commit": {"sha": self.merge_base},
+                    }
+                raise AssertionError(path)
+
+        checked = guard["_get_run"](FakeAPI(), REPO, 202, candidate)
+        self.assertEqual(checked["id"], 202)
+        with self.assertRaisesRegex(Exception, "product SHA does not match"):
+            guard["_get_run"](FakeAPI(compare_status="diverged", merge_base=SHA0), REPO, 202, candidate)
+
+    def test_test_manifest_resolves_pinned_test_with_reused_build(self):
+        build = {
+            "run_id": 55,
+            "run_number": 9,
+            "source_sha": SHA0,
+            "version": "1.6.0",
+            "manifest_sha256": TREE_SHA256,
+        }
+        run = {
+            "id": 303,
+            "run_number": 12,
+            "run_attempt": 1,
+            "repository": {"full_name": REPO},
+            "path": ".github/workflows/test.yml@refs/heads/main",
+            "event": "workflow_dispatch",
+            "head_branch": "main",
+            "head_sha": SHA2,
+            "display_title": f"Test ({SHA1})",
+            "status": "completed",
+            "conclusion": "success",
+        }
+        result_payload = {
+            "schema": 4,
+            "repository": REPO,
+            "workflow_path": ".github/workflows/test.yml",
+            "run_id": 303,
+            "run_attempt": 1,
+            "build_run_id": 55,
+            "source_sha": SHA1,
+            "build_manifest_sha256": TREE_SHA256,
+            "release_attempt_id": 77,
+            "android_pairing": {
+                "build_run_id": 55,
+                "build_manifest_sha256": TREE_SHA256,
+                "product_sha": SHA1,
+                "unsigned_product_apk_sha256": "e" * 64,
+            },
+            "checks": {name: "success" for name in test_manifest.PUBLIC_CHECKS},
+        }
+        raw = json.dumps(result_payload, sort_keys=True, separators=(",", ":")).encode()
+        guard_candidate = {
+            "schema": 2,
+            "build_run_id": 55,
+            "build_manifest_sha256": TREE_SHA256,
+            "product_sha": SHA1,
+        }
+
+        def fake_download(cmd, **kwargs):
+            dst = Path(cmd[-1])
+            (dst / "test-result.json").write_bytes(raw)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(test_manifest, "_selected_test_run", return_value=run), \
+                mock.patch.object(product_tree, "require_main_ancestor") as req_anc, \
+                mock.patch.object(product_tree, "require_same_product") as same_prod, \
+                mock.patch.object(test_manifest, "_artifact_inventory", return_value={
+                    "test-result-attempt-1": {
+                        "name": "test-result-attempt-1",
+                        "expired": False,
+                        "size_in_bytes": len(raw),
+                        "digest": "sha256:" + hashlib.sha256(raw).hexdigest(),
+                    },
+                }), \
+                mock.patch.object(test_manifest.subprocess, "run", side_effect=fake_download), \
+                mock.patch.object(test_manifest.release_guard, "require_success", return_value={
+                    "state": "success",
+                    "candidate": guard_candidate,
+                    "test_run_id": 303,
+                    "run_attempt": 1,
+                    "deployment_id": 77,
+                }):
+            resolved = test_manifest.resolve_test(REPO, 303, build, Path(tmp) / "out")
+
+        req_anc.assert_called_once_with(REPO, SHA1, head_sha=SHA2)
+        self.assertGreaterEqual(same_prod.call_count, 1)
+        self.assertEqual(resolved["source_sha"], SHA1)
+
+    def test_require_hosted_suites_finds_pinned_cli_run_after_failed_exact_run(self):
+        failed_exact_cli = {
+            "id": 400,
+            "repository": {"full_name": REPO},
+            "head_repository": {"full_name": REPO},
+            "path": ".github/workflows/torturer_cli.yml@refs/heads/main",
+            "event": "workflow_dispatch",
+            "head_branch": "main",
+            "head_sha": SHA1,
+            "display_title": "Torturer CLI",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "failure",
+        }
+        pinned_cli = {
+            "id": 401,
+            "repository": {"full_name": REPO},
+            "head_repository": {"full_name": REPO},
+            "path": ".github/workflows/torturer_cli.yml@refs/heads/main",
+            "event": "workflow_dispatch",
+            "head_branch": "main",
+            "head_sha": SHA2,
+            "display_title": f"Torturer CLI ({SHA1})",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+        }
+        core_run = {
+            "id": 300,
+            "repository": {"full_name": REPO},
+            "head_repository": {"full_name": REPO},
+            "path": ".github/workflows/torturer_core.yml@refs/heads/main",
+            "event": "workflow_dispatch",
+            "head_branch": "main",
+            "head_sha": SHA1,
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+        }
+
+        def api(endpoint):
+            if f"torturer_core.yml/runs?head_sha={SHA1}" in endpoint:
+                return {"workflow_runs": [core_run]}
+            if f"torturer_cli.yml/runs?head_sha={SHA1}" in endpoint:
+                return {"workflow_runs": [failed_exact_cli]}
+            if "torturer_cli.yml/runs?branch=main&event=workflow_dispatch" in endpoint:
+                return {"workflow_runs": [pinned_cli]}
+            if endpoint.startswith(f"repos/{REPO}/compare/{SHA1}..."):
+                return _compare_ok(SHA1)
+            if endpoint.startswith("repos/DobbyVPN/DobbyVPN/actions/runs/300/jobs"):
+                return {"jobs": [
+                    {"name": name, "status": "completed", "conclusion": "success"}
+                    for name in (
+                        "Core / linux", "Core / linux-arm", "Core / windows",
+                        "Core / macos", "Core / android", "Fast behavioral tests",
+                    )
+                ]}
+            if endpoint.startswith("repos/DobbyVPN/DobbyVPN/actions/runs/401/jobs"):
+                return {"jobs": [
+                    {"name": name, "status": "completed", "conclusion": "success"}
+                    for name in (
+                        "start_vpn", "stop_vpn", "cli / linux",
+                        "cli / android", "cli / windows", "Live CLI behavioral tests",
+                    )
+                ]}
+            raise AssertionError(endpoint)
+
+        selected = require_hosted_suites.require_hosted_suites(REPO, SHA1, api)
+        self.assertEqual(selected, {"torturer_core.yml": 300, "torturer_cli.yml": 401})
+
+    def test_change_summary_handles_pinned_test_and_cli_runs(self):
+        current_test = {
+            "id": 502,
+            "repository": {"full_name": REPO},
+            "head_repository": {"full_name": REPO},
+            "path": ".github/workflows/test.yml@refs/heads/main",
+            "event": "workflow_dispatch",
+            "head_branch": "main",
+            "head_sha": SHA2,
+            "display_title": f"Test ({SHA1})",
+            "run_attempt": 1,
+            "run_started_at": "2026-12-26T02:00:00Z",
+        }
+        prev_test = {
+            "id": 500,
+            "repository": {"full_name": REPO},
+            "head_repository": {"full_name": REPO},
+            "path": ".github/workflows/test.yml@refs/heads/main",
+            "event": "workflow_dispatch",
+            "head_branch": "main",
+            "head_sha": SHA2,
+            "display_title": f"Test ({SHA0})",
+            "run_attempt": 1,
+            "updated_at": "2026-12-26T01:00:00Z",
+            "status": "completed",
+            "conclusion": "success",
+        }
+        pinned_cli = {
+            "id": 601,
+            "repository": {"full_name": REPO},
+            "head_repository": {"full_name": REPO},
+            "path": ".github/workflows/torturer_cli.yml@refs/heads/main",
+            "event": "workflow_dispatch",
+            "head_branch": "main",
+            "head_sha": SHA2,
+            "display_title": f"Torturer CLI ({SHA1})",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+        }
+
+        def api(endpoint):
+            if endpoint == f"repos/{REPO}":
+                return {"private": False, "visibility": "public", "full_name": REPO}
+            if endpoint == f"repos/{REPO}/actions/runs/502":
+                return current_test
+            if endpoint.startswith(f"repos/{REPO}/releases"):
+                return []
+            if endpoint.startswith(f"repos/{REPO}/tags"):
+                return []
+            if endpoint.startswith(f"repos/{REPO}/actions/workflows/test.yml/runs"):
+                return {"workflow_runs": [prev_test]}
+            if endpoint.startswith(f"repos/{REPO}/actions/workflows/torturer_cli.yml/runs?head_sha={SHA1}"):
+                return {"workflow_runs": []}
+            if endpoint.startswith(f"repos/{REPO}/actions/workflows/torturer_cli.yml/runs?branch=main&event=workflow_dispatch"):
+                return {"workflow_runs": [pinned_cli]}
+            if endpoint.startswith(f"repos/{REPO}/compare/{SHA1}..."):
+                return _compare_ok(SHA1)
+            if endpoint.startswith(f"repos/{REPO}/compare/{SHA0}..."):
+                return _compare_ok(SHA0)
+            if endpoint.startswith(f"repos/{REPO}/commits/"):
+                return []
+            raise AssertionError(endpoint)
+
+        def fake_git(_root, *args, ancestor=False):
+            if args[:2] == ("merge-base", "--is-ancestor"):
+                return True
+            if args[0] == "show":
+                return "1.6.0\n"
+            if args == ("rev-parse", "--is-shallow-repository"):
+                return "false\n"
+            if args[0] == "log":
+                return f"{SHA1}\x1fchange subject\0"
+            if args[:5] == ("diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z"):
+                return "1\t0\tREADME.md\0"
+            if args[:5] == ("diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z"):
+                return "M\0README.md\0"
+            raise AssertionError(args)
+
+        with mock.patch.object(build_change_summary, "git", side_effect=fake_git):
+            summary = build_change_summary.build_summary(
+                repository=REPO,
+                head_sha=SHA1,
+                version="1.6.0",
+                test_run_id=502,
+                test_run_attempt=1,
+                build_run_id=499,
+                root=Path("."),
+                api=api,
+            )
+
+        self.assertEqual(summary["cli_run_id"], 601)
+        self.assertEqual(summary["since_previous_integration"]["base_run_id"], 500)
+        self.assertEqual(summary["since_previous_integration"]["base_sha"], SHA0)
+
+
+if __name__ == "__main__":
+    unittest.main()

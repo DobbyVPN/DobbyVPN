@@ -1,8 +1,15 @@
 name: Torturer CLI
+run-name: ${{ inputs.source_sha && format('Torturer CLI ({0})', inputs.source_sha) || 'Torturer CLI' }}
 on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Optional merged main commit SHA to test (defaults to current main HEAD).
+        required: false
+        default: ''
+        type: string
   schedule:
     - cron: '17 3 * * *'
 permissions:
@@ -38,8 +45,20 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && inputs.source_sha != '' && 0 || 1 }}
           path: candidate
           persist-credentials: false
+      - name: Resolve and verify target main commit
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.source_sha != '' }}
+        env:
+          INPUT_SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$INPUT_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git -C candidate merge-base --is-ancestor "$INPUT_SOURCE_SHA" "$GITHUB_SHA"
+          git -C candidate checkout --detach "$INPUT_SOURCE_SHA"
+          test "$(git -C candidate rev-parse HEAD)" = "$INPUT_SOURCE_SHA"
       - name: Select trusted helpers with digest-checked bootstrap
         env:
           TRUSTED_CI: ${{ runner.temp }}/trusted-ci
@@ -133,7 +152,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/private-torturer
         with:
@@ -187,7 +206,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/private-torturer
         with:
@@ -359,7 +378,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/private-torturer
         with:
