@@ -50,8 +50,9 @@ def _carried_forward(original, current):
     )
 
 
-def select_group(build, inventory, jobs_by_attempt, group):
+def select_group(build, inventory, jobs_by_attempt, group, *, run_head_sha=None):
     """Bind each package to its original successful producer, including carried-forward jobs."""
+    expected_head_sha = build["source_sha"] if run_head_sha is None else run_head_sha
     required = PACKAGES[group]
     current_attempt = build.get("run_attempt", 1)
     if group in {"macos", "ios"} and any(
@@ -82,12 +83,13 @@ def select_group(build, inventory, jobs_by_attempt, group):
         if (type(artifact.get("id")) is not int or artifact["id"] <= 0
                 or not build_manifest.DIGEST_RE.fullmatch(artifact.get("digest", ""))
                 or artifact.get("workflow_run", {}).get("id") != build["run_id"]
-                or artifact.get("workflow_run", {}).get("head_sha") != build["source_sha"]):
+                or artifact.get("workflow_run", {}).get("head_sha") != expected_head_sha):
             raise ValueError(f"invalid package identity: {logical}")
         result[logical] = {
             "id": artifact["id"], "name": artifact["name"], "digest": artifact["digest"],
             "producer_attempt": attempt, "producer_job_id": job["id"],
             "build_run_id": build["run_id"], "source_sha": build["source_sha"],
+            "run_head_sha": expected_head_sha,
         }
     return result
 
@@ -95,6 +97,7 @@ def select_group(build, inventory, jobs_by_attempt, group):
 def package_snapshot(repository, run_id, destination):
     # Keep the whole validated inventory. The combined Apple producer owns six
     # artifacts even though the public checks consume only a subset of them.
+    run = build_manifest._run(repository, run_id, require_main=True)
     build, inventory = build_manifest.resolve_build_with_inventory(repository, run_id, destination, require_main=True)
     attempt = build.get("run_attempt", 1)
     jobs_by_attempt = {}
@@ -106,7 +109,10 @@ def package_snapshot(repository, run_id, destination):
         if not isinstance(pages, list) or any(not isinstance(p, dict) or not isinstance(p.get("jobs"), list) for p in pages):
             raise ValueError("invalid GitHub jobs response")
         jobs_by_attempt[number] = [job for page in pages for job in page["jobs"]]
-    selections = {group: select_group(build, inventory, jobs_by_attempt, group) for group in PACKAGES}
+    selections = {
+        group: select_group(build, inventory, jobs_by_attempt, group, run_head_sha=run["head_sha"])
+        for group in PACKAGES
+    }
     return build, selections
 
 
@@ -134,7 +140,7 @@ def main():
     build, packages = package_snapshot(repository, run_id, scratch / "final-build-manifest")
     version = parse_version(Path("VERSION").read_text())
     from product_tree import require_same_product
-    require_same_product(repository, build["source_sha"], os.environ["GITHUB_SHA"])
+    require_same_product(repository, build["source_sha"], os.environ.get("SOURCE_SHA") or os.environ["GITHUB_SHA"])
     if build["version"] != version.version_name:
         raise ValueError("Build and Test source revisions or versions differ")
     if (build["android_version_code"] != version.android_version_code

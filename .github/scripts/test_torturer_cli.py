@@ -23,7 +23,7 @@ class PhysicalWorkflowTests(unittest.TestCase):
     def test_cli_workflow_has_no_firebase_jobs_or_inputs(self):
         self.assertNotIn('firebase_android', self.cli_workflow['jobs'])
         self.assertNotIn('firebase_ios', self.cli_workflow['jobs'])
-        self.assertFalse(self.cli_workflow['on']['workflow_dispatch'])
+        self.assertLessEqual(set((self.cli_workflow['on']['workflow_dispatch'] or {}).get('inputs') or {}), {'source_sha'})
         self.assertEqual(self.cli_workflow['jobs']['stop_vpn']['needs'], ['start_vpn', 'cli'])
         self.assertEqual(self.cli_workflow['jobs']['required']['needs'],
                          ['scope', 'start_vpn', 'cli', 'stop_vpn'])

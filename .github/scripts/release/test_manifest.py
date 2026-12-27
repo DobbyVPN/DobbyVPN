@@ -220,8 +220,18 @@ def resolve_test(
     repository: str, run_id: int, build: dict[str, Any], destination: Path,
 ) -> dict[str, Any]:
     run = _selected_test_run(repository, run_id)
-    from product_tree import require_same_product
-    require_same_product(repository, build["source_sha"], run.get("head_sha", ""))
+    from product_tree import require_main_ancestor, require_same_product
+    expected_sha = run.get("head_sha", "")
+    title = run.get("display_title")
+    title_match = re.fullmatch(r"Test \(([0-9a-f]{40})\)\Z", title) if isinstance(title, str) else None
+    if title_match and title_match.group(1) != expected_sha:
+        pinned_sha = title_match.group(1)
+        try:
+            require_main_ancestor(repository, pinned_sha, head_sha=expected_sha)
+        except ValueError as error:
+            raise TestManifestError(str(error)) from error
+        expected_sha = pinned_sha
+    require_same_product(repository, build["source_sha"], expected_sha)
     inventory = _artifact_inventory(repository, run_id)
     artifact = inventory.get(f"{RESULT_ARTIFACT}-attempt-{run['run_attempt']}") or inventory.get(RESULT_ARTIFACT)
     if artifact is None or artifact.get("expired") is not False:
@@ -245,7 +255,7 @@ def resolve_test(
     result = json.loads(raw.decode("utf-8"))
     validate_result(
         result, repository=repository, run_id=run_id, build=build,
-        source_sha=run["head_sha"],
+        source_sha=expected_sha,
     )
     if result.get("run_attempt", 1) != run["run_attempt"]:
         raise TestManifestError("Test result attempt does not match the selected GitHub attempt")

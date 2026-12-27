@@ -48,7 +48,13 @@ jobs:
           if [[ "$PRODUCTION_BUILD" == true ]]; then
             test "$GITHUB_REF" = refs/heads/main
             test "$GITHUB_EVENT_NAME" = workflow_dispatch
-            test "$SOURCE_SHA" = "$GITHUB_SHA"
+            if [[ "$SOURCE_SHA" != "$GITHUB_SHA" ]]; then
+              if [[ "$(git rev-parse --is-shallow-repository)" == true ]]; then
+                git fetch --no-tags --unshallow origin
+              fi
+              git fetch --no-tags origin "$GITHUB_SHA"
+              git merge-base --is-ancestor "$SOURCE_SHA" FETCH_HEAD
+            fi
           fi
 
       - name: Restore Go modules and verified tool archives

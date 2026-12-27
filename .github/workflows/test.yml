@@ -1,4 +1,5 @@
 name: Test
+run-name: ${{ inputs.source_sha && format('Test ({0})', inputs.source_sha) || 'Test' }}
 
 on:
   workflow_dispatch:
@@ -11,6 +12,11 @@ on:
         description: Existing public Build-verification reservation.
         type: string
         required: true
+      source_sha:
+        description: Optional merged main commit SHA matching the selected Build (defaults to current main HEAD).
+        type: string
+        required: false
+        default: ''
 
 concurrency:
   group: release-verification
@@ -31,6 +37,7 @@ jobs:
       deployments: write
     outputs:
       source_sha: ${{ steps.resolve.outputs.source_sha }}
+      target_source_sha: ${{ steps.target.outputs.source_sha }}
       version_name: ${{ steps.resolve.outputs.version_name }}
       major: ${{ steps.resolve.outputs.major }}
       minor: ${{ steps.resolve.outputs.minor }}
@@ -52,22 +59,41 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
+      - name: Resolve and verify target main commit
+        id: target
+        env:
+          INPUT_SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          target_sha="${INPUT_SOURCE_SHA:-$GITHUB_SHA}"
+          [[ "$target_sha" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$target_sha" "$GITHUB_SHA"
+          if [[ "$target_sha" != "$GITHUB_SHA" ]]; then
+            git checkout --detach "$target_sha"
+          fi
+          test "$(git rev-parse HEAD)" = "$target_sha"
+          echo "source_sha=$target_sha" >> "$GITHUB_OUTPUT"
       - name: Pin packages from the completed Build
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
           BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          SOURCE_SHA: ${{ steps.target.outputs.source_sha }}
         run: python3 .github/scripts/release/package_readiness.py
       - name: Require Complete CI for the selected commit
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/release/require_ci.py --repository "$GITHUB_REPOSITORY" --source-sha "$GITHUB_SHA"
+          SOURCE_SHA: ${{ steps.target.outputs.source_sha }}
+        run: python3 .github/scripts/release/require_ci.py --repository "$GITHUB_REPOSITORY" --source-sha "$SOURCE_SHA"
       - name: Claim the exact reserved release verification
         id: claim
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_ATTEMPT_ID: ${{ inputs.release_attempt_id }}
+          SOURCE_SHA: ${{ steps.target.outputs.source_sha }}
         run: |
           python3 - "$RUNNER_TEMP/build.json" <<'PY'
           import json, os, sys
@@ -75,11 +101,11 @@ jobs:
           import release_guard
           build = json.load(open(sys.argv[1], encoding="utf-8"))
           from product_tree import require_same_product
-          require_same_product(os.environ["GITHUB_REPOSITORY"], build["source_sha"], os.environ["GITHUB_SHA"])
+          require_same_product(os.environ["GITHUB_REPOSITORY"], build["source_sha"], os.environ["SOURCE_SHA"])
           candidate = {
               "schema": release_guard.PUBLIC_SCHEMA, "build_run_id": build["run_id"],
               "build_manifest_sha256": build["manifest_sha256"],
-              "product_sha": os.environ["GITHUB_SHA"],
+              "product_sha": os.environ["SOURCE_SHA"],
           }
           deployment_id = release_guard.reservation_for_test(
               release_guard.GitHubAPI(), os.environ["GITHUB_REPOSITORY"],
@@ -124,7 +150,10 @@ jobs:
       retention_days: 7
 
   dependency_scan:
+    needs: resolve_build
     uses: ./.github/workflows/dependency_scan.yml
+    with:
+      source_sha: ${{ needs.resolve_build.outputs.target_source_sha }}
     permissions:
       contents: read
 
@@ -141,7 +170,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.resolve_build.outputs.target_source_sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Generate change-summary companion
@@ -149,9 +178,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BUILD_RUN_ID: ${{ inputs.build_run_id }}
           RELEASE_VERSION: ${{ needs.resolve_build.outputs.version_name }}
+          HEAD_SHA: ${{ needs.resolve_build.outputs.target_source_sha }}
         run: |
           python3 .github/scripts/release/build_change_summary.py \
-            --repository "$GITHUB_REPOSITORY" --head-sha "$GITHUB_SHA" \
+            --repository "$GITHUB_REPOSITORY" --head-sha "$HEAD_SHA" \
             --version "$RELEASE_VERSION" --test-run-id "$GITHUB_RUN_ID" \
             --test-run-attempt "$GITHUB_RUN_ATTEMPT" --build-run-id "$BUILD_RUN_ID" \
             --output "$RUNNER_TEMP/change-summary.json"
@@ -178,10 +208,11 @@ jobs:
       BUILD_RUN_ID: ${{ inputs.build_run_id }}
       RELEASE_ATTEMPT_ID: ${{ needs.resolve_build.outputs.release_attempt_id }}
       BUILD_JSON: ${{ needs.resolve_build.outputs.build_manifest }}
+      SOURCE_SHA: ${{ needs.resolve_build.outputs.target_source_sha || github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.resolve_build.outputs.target_source_sha || github.sha }}
           persist-credentials: false
       - name: Download selected Android package for pairing verification
         if: needs.resolve_build.result == 'success'
@@ -224,11 +255,11 @@ jobs:
               "run_id": int(os.environ["GITHUB_RUN_ID"]),
               "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
               "build_run_id": int(os.environ["BUILD_RUN_ID"]),
-              "source_sha": os.environ["GITHUB_SHA"],
+              "source_sha": os.environ["SOURCE_SHA"],
               "build_manifest_sha256": build.get("manifest_sha256", ""),
               "release_attempt_id": int(os.environ["RELEASE_ATTEMPT_ID"]),
               "android_pairing": {
-                  "build_run_id": build["run_id"], "product_sha": os.environ["GITHUB_SHA"],
+                  "build_run_id": build["run_id"], "product_sha": os.environ["SOURCE_SHA"],
                   "build_manifest_sha256": build["manifest_sha256"],
                   "unsigned_product_apk_sha256": apk_sha,
               },
@@ -238,7 +269,7 @@ jobs:
           if os.environ["GITHUB_REF"] != "refs/heads/main":
               raise SystemExit("Only main Test runs can qualify")
           test_manifest.validate_result(result, repository=os.environ["GITHUB_REPOSITORY"],
-                                        run_id=result["run_id"], build=build, source_sha=os.environ["GITHUB_SHA"])
+                                        run_id=result["run_id"], build=build, source_sha=os.environ["SOURCE_SHA"])
           test_manifest.validate_android_pairing(result, apk_sha)
           PYTHON
       - name: Upload Test result
