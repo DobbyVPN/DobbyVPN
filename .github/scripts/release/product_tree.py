@@ -70,13 +70,11 @@ def is_main_ancestor(repository: str, source_sha: str, api=None, head_sha: str |
         api = lambda endpoint: _json_command(['gh', 'api', endpoint])
     targets = (head_sha, 'main') if head_sha and head_sha != source_sha else ('main',)
     for target in targets:
-        try:
-            compare = api(f'repos/{repository}/compare/{source_sha}...{target}')
-        except Exception:
-            return False
+        compare = api(f'repos/{repository}/compare/{source_sha}...{target}')
+        if not isinstance(compare, dict) or compare.get('status') not in {'identical', 'ahead', 'behind', 'diverged'}:
+            raise ValueError('invalid GitHub compare response')
         if (
-            not isinstance(compare, dict)
-            or compare.get('status') not in {'identical', 'ahead'}
+            compare.get('status') not in {'identical', 'ahead'}
             or not isinstance(compare.get('merge_base_commit'), dict)
             or compare['merge_base_commit'].get('sha') != source_sha
         ):

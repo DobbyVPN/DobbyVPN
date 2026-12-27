@@ -15,7 +15,7 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 from product_tree import is_main_ancestor
-from require_hosted_suites import is_trusted_hosted_run
+from require_hosted_suites import _pinned_title_sha, is_trusted_hosted_run
 from version_metadata import parse_version
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
@@ -134,31 +134,34 @@ def previous_integration(api, repository, head, current, root):
 
 
 def successful_cli_run(api, repository, head):
+    eligible_by_id = {}
     runs = pages(api, f"repos/{repository}/actions/workflows/torturer_cli.yml/runs?head_sha={head}", "workflow_runs")
     # GitHub returns newest runs first. Verify the response rather than trusting
     # the SHA filter or treating a still-running/failed CLI matrix as evidence.
     for run in runs:
         if (is_trusted_hosted_run(run, repository, head, "torturer_cli.yml")
                 and run.get("status") == "completed" and run.get("conclusion") == "success"):
-            return run["id"]
-    if not is_main_ancestor(repository, head, api):
-        return None
-    for page in range(1, 4):
-        value = api(
-            f"repos/{repository}/actions/workflows/torturer_cli.yml/runs"
-            f"?branch=main&event=workflow_dispatch&per_page=100&page={page}"
-        )
-        page_runs = value.get("workflow_runs") if isinstance(value, dict) else None
-        if not isinstance(page_runs, list) or any(not isinstance(item, dict) for item in page_runs):
-            raise ValueError("invalid GitHub list response")
-        for run in page_runs:
-            pinned_ok = is_main_ancestor(repository, head, api, head_sha=run.get("head_sha"))
-            if (is_trusted_hosted_run(run, repository, head, "torturer_cli.yml", main_ancestor_verified=pinned_ok)
-                    and run.get("status") == "completed" and run.get("conclusion") == "success"):
-                return run["id"]
-        if len(page_runs) < 100:
-            break
-    return None
+            eligible_by_id[run["id"]] = run
+    if is_main_ancestor(repository, head, api):
+        for page in range(1, 4):
+            value = api(
+                f"repos/{repository}/actions/workflows/torturer_cli.yml/runs"
+                f"?branch=main&event=workflow_dispatch&per_page=100&page={page}"
+            )
+            page_runs = value.get("workflow_runs") if isinstance(value, dict) else None
+            if not isinstance(page_runs, list) or any(not isinstance(item, dict) for item in page_runs):
+                raise ValueError("invalid GitHub list response")
+            for run in page_runs:
+                pinned_ok = (
+                    _pinned_title_sha(run, "Torturer CLI") == head
+                    and is_main_ancestor(repository, head, api, head_sha=run.get("head_sha"))
+                )
+                if (is_trusted_hosted_run(run, repository, head, "torturer_cli.yml", main_ancestor_verified=pinned_ok)
+                        and run.get("status") == "completed" and run.get("conclusion") == "success"):
+                    eligible_by_id[run["id"]] = run
+            if len(page_runs) < 100:
+                break
+    return max(eligible_by_id) if eligible_by_id else None
 
 
 def changed_files(root, base, head):

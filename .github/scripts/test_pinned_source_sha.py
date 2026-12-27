@@ -57,6 +57,10 @@ class PinnedSourceShaTests(unittest.TestCase):
         self.assertFalse(product_tree.is_main_ancestor(REPO, SHA0, api=api))
         self.assertFalse(product_tree.is_main_ancestor(REPO, "bad-sha", api=api))
         self.assertFalse(product_tree.is_main_ancestor(REPO, SHA2, api=api, head_sha="bad"))
+        with self.assertRaisesRegex(RuntimeError, "api error"):
+            product_tree.is_main_ancestor(REPO, "3" * 40, api=api)
+        with self.assertRaisesRegex(ValueError, "invalid GitHub compare response"):
+            product_tree.is_main_ancestor(REPO, SHA1, api=lambda _e: {})
         with self.assertRaises(ValueError):
             product_tree.require_main_ancestor(REPO, SHA0, api=api)
 
@@ -690,6 +694,90 @@ class PinnedSourceShaTests(unittest.TestCase):
             require_hosted_suites.require_hosted_suites(REPO, SHA1, api),
             {"torturer_core.yml": 300, "torturer_cli.yml": 402},
         )
+
+    def test_require_hosted_suites_fails_closed_when_compare_errors_with_older_green_exact_run(self):
+        core_run = {
+            "id": 300,
+            "repository": {"full_name": REPO},
+            "head_repository": {"full_name": REPO},
+            "path": ".github/workflows/torturer_core.yml@refs/heads/main",
+            "event": "workflow_dispatch",
+            "head_branch": "main",
+            "head_sha": SHA1,
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+        }
+        exact_cli = {
+            "id": 400,
+            "repository": {"full_name": REPO},
+            "head_repository": {"full_name": REPO},
+            "path": ".github/workflows/torturer_cli.yml@refs/heads/main",
+            "event": "workflow_dispatch",
+            "head_branch": "main",
+            "head_sha": SHA1,
+            "display_title": "Torturer CLI",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+        }
+        failed_pinned_cli = {
+            "id": 401,
+            "repository": {"full_name": REPO},
+            "head_repository": {"full_name": REPO},
+            "path": ".github/workflows/torturer_cli.yml@refs/heads/main",
+            "event": "workflow_dispatch",
+            "head_branch": "main",
+            "head_sha": SHA2,
+            "display_title": f"Torturer CLI ({SHA1})",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "failure",
+        }
+
+        def make_api(compare_response):
+            def api(endpoint):
+                if f"torturer_core.yml/runs?head_sha={SHA1}" in endpoint:
+                    return {"workflow_runs": [core_run]}
+                if f"torturer_cli.yml/runs?head_sha={SHA1}" in endpoint:
+                    return {"workflow_runs": [exact_cli]}
+                if "torturer_cli.yml/runs?branch=main&event=workflow_dispatch" in endpoint:
+                    return {"workflow_runs": [exact_cli, failed_pinned_cli]}
+                if endpoint.startswith(f"repos/{REPO}/compare/"):
+                    return compare_response(endpoint)
+                if endpoint.startswith(f"repos/{REPO}/actions/runs/300/jobs"):
+                    return {"jobs": [
+                        {"name": name, "status": "completed", "conclusion": "success"}
+                        for name in (
+                            "Core / linux", "Core / linux-arm", "Core / windows",
+                            "Core / macos", "Core / android", "Fast behavioral tests",
+                        )
+                    ]}
+                if endpoint.startswith(f"repos/{REPO}/actions/runs/400/jobs"):
+                    return {"jobs": [
+                        {"name": name, "status": "completed", "conclusion": "success"}
+                        for name in (
+                            "start_vpn", "stop_vpn", "cli / linux",
+                            "cli / android", "cli / windows", "Live CLI behavioral tests",
+                        )
+                    ]}
+                raise AssertionError(endpoint)
+            return api
+
+        def fail_main(_endpoint):
+            raise OSError("compare outage")
+
+        def fail_head(endpoint):
+            if endpoint.endswith(f"...{SHA2}"):
+                raise OSError("compare outage")
+            return _compare_ok(SHA1)
+
+        with self.assertRaisesRegex(OSError, "compare outage"):
+            require_hosted_suites.require_hosted_suites(REPO, SHA1, make_api(fail_main))
+        with self.assertRaisesRegex(OSError, "compare outage"):
+            require_hosted_suites.require_hosted_suites(REPO, SHA1, make_api(fail_head))
+        with self.assertRaisesRegex(ValueError, "invalid GitHub compare response"):
+            require_hosted_suites.require_hosted_suites(REPO, SHA1, make_api(lambda _e: {}))
 
 
 if __name__ == "__main__":
