@@ -46,6 +46,12 @@ class PinnedSourceShaTests(unittest.TestCase):
         for job in ("resolve_build", "change_summary", "qualification_result"):
             checkout = next(step for step in jobs[job]["steps"] if step.get("uses", "").startswith("actions/checkout@"))
             self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
+        summary_checkout = jobs["change_summary"]["steps"][0]
+        self.assertEqual(summary_checkout["with"], {
+            "ref": "${{ github.sha }}", "fetch-depth": "0", "persist-credentials": "false",
+        })
+        summary = next(step for step in jobs["change_summary"]["steps"] if "run" in step)
+        self.assertEqual(summary["env"]["HEAD_SHA"], "${{ needs.resolve_build.outputs.target_source_sha }}")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
 
