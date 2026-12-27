@@ -71,10 +71,8 @@ jobs:
           target_sha="${INPUT_SOURCE_SHA:-$GITHUB_SHA}"
           [[ "$target_sha" =~ ^[0-9a-f]{40}$ ]]
           git merge-base --is-ancestor "$target_sha" "$GITHUB_SHA"
-          if [[ "$target_sha" != "$GITHUB_SHA" ]]; then
-            git checkout --detach "$target_sha"
-          fi
-          test "$(git rev-parse HEAD)" = "$target_sha"
+          # Keep release helpers at the workflow revision, including source_sha support.
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           echo "source_sha=$target_sha" >> "$GITHUB_OUTPUT"
       - name: Pin packages from the completed Build
         id: resolve
@@ -170,7 +168,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.resolve_build.outputs.target_source_sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Generate change-summary companion
@@ -212,7 +210,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.resolve_build.outputs.target_source_sha || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Download selected Android package for pairing verification
         if: needs.resolve_build.result == 'success'

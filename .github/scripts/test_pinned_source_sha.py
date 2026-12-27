@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import shutil
@@ -36,6 +37,63 @@ def _compare_ok(sha):
 
 
 class PinnedSourceShaTests(unittest.TestCase):
+    def test_test_workflow_keeps_helpers_while_reading_pinned_product_version(self):
+        workflow_path = Path(__file__).resolve().parents[1] / "workflows" / "test.yml"
+        jobs = yaml.load(workflow_path.read_text(), Loader=yaml.BaseLoader)["jobs"]
+        resolve = jobs["resolve_build"]["steps"]
+        target_step = next(step for step in resolve if step.get("id") == "target")
+        # All three jobs execute release helpers, including final guard validation.
+        for job in ("resolve_build", "change_summary", "qualification_result"):
+            checkout = next(step for step in jobs[job]["steps"] if step.get("uses", "").startswith("actions/checkout@"))
+            self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def git(*args):
+                return subprocess.check_output(["git", "-C", tmp, *args], text=True).strip()
+
+            git("init", "-q")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.invalid")
+            (root / "VERSION").write_text("1.6.1\n")
+            git("add", ".")
+            git("commit", "-qm", "Product before pinned workflow support")
+            pinned = git("rev-parse", "HEAD")
+            (root / "VERSION").write_text("1.6.2\n")
+            helper = root / ".github/scripts/release/workflow-helper"
+            helper.parent.mkdir(parents=True)
+            helper.write_text("current helper\n")
+            git("add", ".")
+            git("commit", "-qm", "Workflow with pinned source support")
+            head = git("rev-parse", "HEAD")
+            output = root / "outputs"
+            env = {**os.environ, "GITHUB_REF": "refs/heads/main", "GITHUB_SHA": head,
+                   "GITHUB_OUTPUT": str(output), "GITHUB_REPOSITORY": REPO,
+                   "BUILD_RUN_ID": "55", "RUNNER_TEMP": tmp}
+            for requested, selected, version, code in (
+                (pinned, pinned, "1.6.1", 1006001),
+                ("", head, "1.6.2", 1006002),
+            ):
+                with self.subTest(source_sha=requested):
+                    subprocess.run(["bash", "-c", target_step["run"]], cwd=tmp,
+                                   env={**env, "INPUT_SOURCE_SHA": requested}, check=True)
+                    self.assertIn(f"source_sha={selected}\n", output.read_text())
+                    self.assertEqual(git("rev-parse", "HEAD"), head)
+                    self.assertEqual(helper.read_text(), "current helper\n")
+                    build = {"source_sha": selected, "version": version,
+                             "android_version_code": code, "apple_build_number": code + 90,
+                             "run_number": 90}
+                    with mock.patch.dict(os.environ, {**env, "SOURCE_SHA": selected}), \
+                            mock.patch.object(package_readiness, "package_snapshot", return_value=(build, {})):
+                        previous = Path.cwd()
+                        try:
+                            os.chdir(tmp)
+                            package_readiness.main()
+                        finally:
+                            os.chdir(previous)
+                    self.assertEqual(json.loads((root / "build.json").read_text()), build)
+                    self.assertIn(f"version_name={version}\n", output.read_text())
+
     def test_is_and_require_main_ancestor(self):
         calls = []
 

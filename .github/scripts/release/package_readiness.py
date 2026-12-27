@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import subprocess
 
 from artifact_attempts import parse_artifact_name
 import build_manifest
@@ -138,9 +139,14 @@ def main():
     run_id = int(os.environ["BUILD_RUN_ID"])
     scratch = Path(os.environ["RUNNER_TEMP"])
     build, packages = package_snapshot(repository, run_id, scratch / "final-build-manifest")
-    version = parse_version(Path("VERSION").read_text())
     from product_tree import require_same_product
-    require_same_product(repository, build["source_sha"], os.environ.get("SOURCE_SHA") or os.environ["GITHUB_SHA"])
+    source_sha = os.environ.get("SOURCE_SHA") or os.environ["GITHUB_SHA"]
+    require_same_product(repository, build["source_sha"], source_sha)
+    # Release helpers belong to the workflow revision. Read product metadata
+    # without checking out an ancestor that may predate those helpers.
+    version = parse_version(subprocess.check_output(
+        ["git", "show", f"{source_sha}:VERSION"], text=True,
+    ))
     if build["version"] != version.version_name:
         raise ValueError("Build and Test source revisions or versions differ")
     if (build["android_version_code"] != version.android_version_code
