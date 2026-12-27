@@ -19,4 +19,9 @@
     <string name="vpn_notification_restore_not_configured">No saved VPN configuration is available. Open the app to configure a connection.</string>
     <string name="vpn_notification_restore_hint">Open the app to check your connection and configuration.</string>
     <string name="vpn_notification_open_app">Open app</string>
+    <string name="subscription_saved_profiles">Saved profiles</string>
+    <string name="displayed_profiles_last_updated">Displayed profiles last updated</string>
+    <string name="subscription_last_updated">Last updated</string>
+    <string name="subscription_last_updated_value">%1$s %2$s</string>
+    <string name="subscription_last_updated_unavailable">Unavailable</string>
 </resources>

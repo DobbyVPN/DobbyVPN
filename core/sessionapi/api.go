@@ -186,6 +186,9 @@ type StateChange struct {
 }
 
 type SnapshotResult struct {
+	// SavedProfilesVisible is presentation state, independent of Sequence.
+	SavedProfilesVisible bool
+
 	OfflineAcceptedAt   string
 	SessionID           string
 	Sequence            uint64
@@ -380,6 +383,7 @@ type session struct {
 	subscriptionPathRevision     int64
 	configurationLoads           int
 	offlineAcceptedAt            string
+	savedProfiles                *savedProfilesUse
 	offlineRefreshPending        bool
 	offlineRefresh               *offlineRefreshRequest
 	retainedProtection           bool
@@ -782,6 +786,7 @@ func (m *Manager) acceptConfigurationLocked(ctx context.Context, s *session, loa
 	if err := m.saveConfigurationSourceLocked(ctx, loaded, parsed.digest); err != nil {
 		return ConfigureResult{}, err
 	}
+	s.acceptSavedProfilesLocked(loaded, parsed.digest)
 	s.offlineAcceptedAt = loaded.OfflineAcceptedAt
 	s.restorePrepared = acceptance.restoring
 	s.offlineRefreshPending = loaded.OfflineAcceptedAt != ""
@@ -1870,13 +1875,17 @@ func (config profileInventory) retainPolicy(keepDetails ...string) {
 	}
 }
 
+func (s *session) notifySnapshotLocked() {
+	close(s.changed)
+	s.changed = make(chan struct{})
+}
+
 func (m *Manager) appendLocked(s *session) {
 	if s.state != StateProbing && s.state != StatePreparing {
 		s.pendingApproval = nil
 	}
-	close(s.changed)
-	s.changed = make(chan struct{})
 	s.sequence++
+	s.notifySnapshotLocked()
 	now := m.now()
 	digest := s.activeInventory.digest
 	if digest == "" {
@@ -1933,7 +1942,8 @@ func snapshotLocked(s *session) SnapshotResult {
 		FailureAcknowledged: acknowledged, FailureProfile: cloneSummaryPtr(s.failureProfile),
 		Recovering: s.recovering, PrimaryAction: primaryActionLocked(s),
 		ServiceRestorePending: s.restorePendingLocked(), OfflineAcceptedAt: s.offlineAcceptedAt,
-		NextRetryAt: s.autoRetryAt, PublicIP: snapshotPublicIP(s),
+		SavedProfilesVisible: s.savedProfilesVisibleLocked(),
+		NextRetryAt:          s.autoRetryAt, PublicIP: snapshotPublicIP(s),
 	}
 }
 

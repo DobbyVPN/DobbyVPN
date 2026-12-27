@@ -81,3 +81,47 @@ struct DialogButton: View {
         .buttonStyle(.plain)
     }
 }
+
+extension Color {
+    static let paper = Color(DobbyPalette.paper)
+    static let ink = Color(DobbyPalette.ink)
+    static let surface = Color(DobbyPalette.surface)
+    static let muted = Color(DobbyPalette.muted)
+    static let rule = Color(DobbyPalette.rule)
+    static let tray = Color(DobbyPalette.tray)
+}
+
+#if os(macOS)
+// The mockup is drawn for phones; desktop text and controls are smaller.
+private let textScale: CGFloat = 0.85
+private let sizeScale: CGFloat = 0.75
+#else
+private let textScale: CGFloat = 1
+private let sizeScale: CGFloat = 1
+#endif
+
+/// A mockup length in points, scaled for the platform.
+func pt(_ value: CGFloat) -> CGFloat { value * sizeScale }
+
+/// Mockup font sizes that still follow the system text size on iOS.
+private struct ScaledFont: ViewModifier {
+    @ScaledMetric private var size: CGFloat
+    private let weight: Font.Weight
+    private let design: Font.Design
+
+    init(size: CGFloat, weight: Font.Weight, design: Font.Design) {
+        _size = ScaledMetric(wrappedValue: size * textScale)
+        self.weight = weight
+        self.design = design
+    }
+
+    func body(content: Content) -> some View {
+        content.font(.system(size: size, weight: weight, design: design))
+    }
+}
+
+extension View {
+    func dobbyFont(_ size: CGFloat, _ weight: Font.Weight = .regular, design: Font.Design = .default) -> some View {
+        modifier(ScaledFont(size: size, weight: weight, design: design))
+    }
+}

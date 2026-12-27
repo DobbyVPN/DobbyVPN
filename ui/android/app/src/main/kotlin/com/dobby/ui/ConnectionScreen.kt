@@ -1,4 +1,5 @@
 package com.dobby.ui
+import android.text.format.DateFormat
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ScrollState
@@ -76,10 +77,12 @@ import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
@@ -98,6 +101,7 @@ import androidx.compose.ui.semantics.text
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -112,6 +116,7 @@ import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.offset
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
@@ -120,6 +125,8 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import androidx.core.view.ViewCompat
+import java.time.Instant
+import java.util.Date
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.dobby.presentation.LogUploadPresentation
@@ -223,10 +230,6 @@ internal fun DobbyApp(controller: SessionController, controlsInsets: WindowInset
                         MainActions(controller)
                         InlineConnectionFailure(controller)
                         PublicIPLine(controller)
-                        if (controller.state.session.offlineAcceptedAt.isNotEmpty()) {
-                            Text("Using saved profiles from " + controller.state.session.offlineAcceptedAt,
-                                color = Muted, fontSize = 12.sp, modifier = Modifier.testTag("configuration.offline"))
-                        }
                         Connections(controller, trayHeight, controlsScroll, stackScroll,
                             Modifier.onSizeChanged { trayPx = it.height })
                     }
@@ -267,67 +270,154 @@ private fun SubscriptionField(controller: SessionController) {
     }
     val masked = remember(state.source) { TextFieldValue(SubscriptionSourcePresentation.masked(state.source)) }
     val acceptsEdits = focused
-    BasicTextField(
-        value = if (focused) rawValue else masked,
-        onValueChange = { next ->
-            if (acceptsEdits) {
-                val changed = next.text != rawValue.text
-                rawValue = next
-                if (changed) controller.sourceChanged(next.text)
-            }
-        },
-        modifier = Modifier.fillMaxWidth()
-            .onFocusChanged {
-                if (it.isFocused != focused) {
-                    rawValue = if (it.isFocused) {
-                        TextFieldValue(controller.state.source, TextRange(controller.state.source.length))
-                    } else {
-                        rawValue.copy(composition = null)
+    val savedAt = state.session.offlineAcceptedAt.takeIf {
+        it.isNotEmpty() && state.session.savedProfilesVisible && state.session.configured &&
+            state.session.profiles.isNotEmpty() && state.session.sourceUrl.isNotBlank()
+    }
+    // The badge belongs to the displayed inventory, never to an unaccepted draft.
+    val editingAnotherSource = state.source.trim() != state.session.sourceUrl
+    val caption = stringResource(R.string.subscription_saved_profiles)
+    val captionStyle = TextStyle(color = Muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+    val editorStyle = TextStyle(color = Ink, fontSize = 15.sp)
+    val textMeasurer = rememberTextMeasurer()
+    val captionHeight = textMeasurer.measure(caption, style = captionStyle, maxLines = 1).size.height
+    val editorLineHeight = textMeasurer.measure("Mg", style = editorStyle, maxLines = 1).size.height
+    val outlineHeight = with(LocalDensity.current) { (editorLineHeight + captionHeight).toDp() + 4.dp }
+    // The controls column already provides 8 dp above the outline. Add only
+    // the clearance needed for this font scale, in either inventory state.
+    val extraTop = with(LocalDensity.current) { (captionHeight / 2).toDp() - 7.dp }.coerceAtLeast(0.dp)
+    SubscriptionFieldFrame(savedAt, caption, captionStyle, extraTop, editingAnotherSource) {
+        BasicTextField(
+            value = if (focused) rawValue else masked,
+            onValueChange = { next ->
+                if (acceptsEdits) {
+                    val changed = next.text != rawValue.text
+                    rawValue = next
+                    if (changed) controller.sourceChanged(next.text)
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+                .onFocusChanged {
+                    if (it.isFocused != focused) {
+                        rawValue = if (it.isFocused) {
+                            TextFieldValue(controller.state.source, TextRange(controller.state.source.length))
+                        } else {
+                            rawValue.copy(composition = null)
+                        }
+                        focused = it.isFocused
                     }
-                    focused = it.isFocused
                 }
-            }
-            .testTag("subscription.url")
-            .semantics { contentDescription = "Connection configuration" },
-        singleLine = true,
-        textStyle = TextStyle(color = Ink, fontSize = 15.sp),
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
-        keyboardActions = KeyboardActions(onDone = { focus.clearFocus() }),
-        decorationBox = { input ->
-            Row(
-                Modifier.heightIn(min = if (showRefresh) 48.dp else 44.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Surface)
-                    .border(1.5.dp, Ink, RoundedCornerShape(8.dp))
-                    .padding(start = 12.dp, end = if (showRefresh) 0.dp else if (showPaste) 5.dp else 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Box(Modifier.weight(1f)) {
-                    if (state.source.isEmpty()) Text("Subscription URL", color = Muted, fontSize = 15.sp, maxLines = 1)
-                    input()
-                }
-                if (showRefresh) {
-                    RefreshSubscriptionButton(state.refreshingSubscription) {
-                        focus.clearFocus()
-                        controller.refreshSubscription()
+                .testTag("subscription.url")
+                .semantics { contentDescription = "Connection configuration" },
+            singleLine = true,
+            textStyle = editorStyle,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { focus.clearFocus() }),
+            decorationBox = { input ->
+                Row(
+                    Modifier.heightIn(min = maxOf(outlineHeight, if (showRefresh) 48.dp else 44.dp))
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Surface)
+                        .border(1.5.dp, Ink, RoundedCornerShape(8.dp))
+                        .padding(start = 12.dp, end = if (showRefresh) 0.dp else if (showPaste) 5.dp else 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(Modifier.weight(1f).testTag("subscription.url.editor")) {
+                        if (state.source.isEmpty()) Text("Subscription URL", color = Muted, fontSize = 15.sp, maxLines = 1)
+                        input()
                     }
-                } else if (state.loading && !state.refreshingSubscription) {
-                    Text("Loading…", color = Muted, fontSize = 13.sp)
-                } else if (showPaste) {
-                    Box(
-                        Modifier.height(34.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(Ink)
-                            .clickable(role = Role.Button) { focus.clearFocus(); controller.paste() }
-                            .testTag("subscription.paste")
-                            .padding(horizontal = 14.dp),
-                        contentAlignment = Alignment.Center,
-                    ) { Text("Paste", color = Surface, fontSize = 14.sp, fontWeight = FontWeight.SemiBold) }
+                    if (showRefresh) {
+                        RefreshSubscriptionButton(state.refreshingSubscription) {
+                            focus.clearFocus()
+                            controller.refreshSubscription()
+                        }
+                    } else if (state.loading && !state.refreshingSubscription) {
+                        Text("Loading…", color = Muted, fontSize = 13.sp)
+                    } else if (showPaste) {
+                        Box(
+                            Modifier.height(34.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(Ink)
+                                .clickable(role = Role.Button) { focus.clearFocus(); controller.paste() }
+                                .testTag("subscription.paste")
+                                .padding(horizontal = 14.dp),
+                            contentAlignment = Alignment.Center,
+                        ) { Text("Paste", color = Surface, fontSize = 14.sp, fontWeight = FontWeight.SemiBold) }
+                    }
                 }
+            },
+        )
+    }
+}
+
+/** Measure the badge independently so its notch never takes width from the editor. */
+@Composable
+private fun SubscriptionFieldFrame(
+    savedAt: String?,
+    caption: String,
+    captionStyle: TextStyle,
+    extraTop: Dp,
+    editingAnotherSource: Boolean,
+    field: @Composable () -> Unit,
+) {
+    Layout(modifier = Modifier.padding(top = extraTop).testTag("subscription.outline"), content = {
+        field()
+        if (savedAt != null) SavedProfilesBorderButton(savedAt, caption, captionStyle, editingAnotherSource)
+    }) { children, constraints ->
+        val leading = 10.dp.roundToPx()
+        val editor = children[0].measure(constraints)
+        val badge = children.getOrNull(1)?.measure(
+            constraints.offset(horizontal = -2 * leading).copy(minWidth = 0, minHeight = 0),
+        )
+        layout(editor.width, editor.height) {
+            editor.placeRelative(0, 0)
+            if (badge != null)
+                badge.placeRelative(leading, -(badge.height / 2), zIndex = 1f)
+        }
+    }
+}
+
+@Composable
+private fun SavedProfilesBorderButton(
+    savedAt: String,
+    caption: String,
+    captionStyle: TextStyle,
+    editingAnotherSource: Boolean,
+) {
+    val title = stringResource(if (editingAnotherSource) R.string.displayed_profiles_last_updated else R.string.subscription_last_updated)
+    var showDetails by remember { mutableStateOf(false) }
+    Text(
+        caption,
+        style = captionStyle,
+        maxLines = 1,
+        modifier = Modifier.clip(RoundedCornerShape(3.dp))
+            .background(Surface)
+            .clickable(role = Role.Button, onClickLabel = title) {
+                showDetails = true
             }
-        },
+            .testTag("configuration.offline")
+            .semantics { liveRegion = LiveRegionMode.Polite }
+            .padding(horizontal = 5.dp),
     )
+    if (showDetails) {
+        val context = LocalContext.current
+        val date = remember(savedAt) { runCatching { Date.from(Instant.parse(savedAt)) }.getOrNull() }
+        val value = if (date == null) {
+            stringResource(R.string.subscription_last_updated_unavailable)
+        } else {
+            stringResource(R.string.subscription_last_updated_value,
+                DateFormat.getDateFormat(context).format(date), DateFormat.getTimeFormat(context).format(date))
+        }
+        AlertDialog(
+            onDismissRequest = { showDetails = false },
+            title = { Text(title) },
+            text = { Text(value, modifier = Modifier.testTag("subscription.last-updated")) },
+            confirmButton = {
+                TextButton(onClick = { showDetails = false }) { Text(stringResource(android.R.string.ok)) }
+            },
+        )
+    }
 }
 
 @Composable

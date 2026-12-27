@@ -740,6 +740,7 @@ internal data class SessionData(
     val failureCode: String = "",
     val sourceError: String = "",
     val offlineAcceptedAt: String = "",
+    val savedProfilesVisible: Boolean = false,
     val publicIPPresent: Boolean = false,
     val publicIPBefore: PublicIPMeasurement = PublicIPMeasurement(),
     val publicIPAfter: PublicIPMeasurement = PublicIPMeasurement(),
@@ -2093,7 +2094,12 @@ internal class SessionController(
         if (!sameObservation && !sameDisplaySession) acceptedSequence = 0
         observedSessionId = current.sessionId
         observedSequence = current.sequence
-        latest = current
+        val noticeObserved = current.savedProfilesVisible ||
+            (latest.savedProfilesVisible && latest.sessionId == current.sessionId &&
+                latest.sequence == current.sequence && latest.sourceUrl == current.sourceUrl &&
+                latest.digest == current.digest && latest.offlineAcceptedAt == current.offlineAcceptedAt &&
+                current.offlineAcceptedAt.isNotEmpty())
+        latest = current.copy(savedProfilesVisible = noticeObserved)
         autoFailure = AutoConnectFailureStore.observe(activity, current)
             .takeIf { it.matches(current.sessionId, current.activationId) } ?: AutoConnectFailureNotice()
         retainedAutoFailureOwner = if (autoFailure.open) LogDialogOwner(autoFailure.sessionId, autoFailure.activationId) else null
@@ -2110,15 +2116,17 @@ internal class SessionController(
         }
         val sourceDirty = state.sourceDirty && !reconciledManual
         val displayedSession = if (sourceDirty && current.sessionId == state.session.sessionId) {
+            val sameInventory = current.sourceUrl == state.session.sourceUrl && current.digest == state.session.digest
             current.copy(
                 configured = state.session.configured,
                 sourceUrl = state.session.sourceUrl,
-                offlineAcceptedAt = state.session.offlineAcceptedAt,
+                offlineAcceptedAt = if (sameInventory) current.offlineAcceptedAt else state.session.offlineAcceptedAt,
+                savedProfilesVisible = sameInventory && noticeObserved,
                 digest = state.session.digest,
                 profiles = state.session.profiles,
             )
         } else {
-            current
+            latest
         }
         val pendingRead = retainedSubscription.delivery.awaitingReadBack()
         retainedSubscription.delivery.readBack(manualRead, current.refreshOwner())

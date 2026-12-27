@@ -7,6 +7,9 @@ import DobbyDiagnosticFiles
 
 final class IOSSessionClient: DobbyDisconnectObserving, DobbySavedInventoryProviding,
     DobbyEditedSubscriptionClient, DobbySavedConnectPreparing, DobbySourceConfigureClient, @unchecked Sendable {
+    @MainActor private static let savedProfilesUse = DobbySavedProfilesUse()
+    @MainActor var sharedSavedProfilesUse: DobbySavedProfilesUse? { Self.savedProfilesUse }
+
     private let shell = IOSAppCompositionRoot.sessionShell
     private let networkLock = NSLock()
     private var networkHandler: (@Sendable () -> Void)?

@@ -20,7 +20,8 @@ internal sealed class Snapshot : IJsonOnDeserialized
     [JsonRequired, JsonPropertyName("source_kind")] public string SourceKind { get; init; } = "";
     [JsonRequired, JsonPropertyName("configured")] public bool Configured { get; set; }
     [JsonPropertyName("source_url")] public string SourceUrl { get; set; } = "";
-    [JsonPropertyName("offline_accepted_at")] public string OfflineAcceptedAt { get; init; } = "";
+    [JsonPropertyName("offline_accepted_at")] public string OfflineAcceptedAt { get; set; } = "";
+    [JsonPropertyName("saved_profiles_visible")] public bool SavedProfilesVisible { get; set; }
     [JsonPropertyName("source_error")] public string SourceError { get; init; } = "";
     [JsonPropertyName("active_profile")] public Profile? ActiveProfile { get; init; }
     [JsonPropertyName("last_failure")] public Failure? LastFailure { get; init; }
@@ -40,15 +41,38 @@ internal sealed class Snapshot : IJsonOnDeserialized
     [JsonPropertyName("public_ip")] public PublicIP? PublicIP { get; init; }
 
     private string? _backendDigest;
+    private bool _legacySavedProfilesNotice;
 
     internal string BackendDigest => _backendDigest ?? Digest;
 
     internal bool CanUploadDisplayedInventory =>
         LogsUploadAvailable && Digest.Length > 0 && Digest == BackendDigest;
 
+    internal void ObserveSavedProfiles(Snapshot previous)
+    {
+        if (previous.SavedProfilesVisible && !previous._legacySavedProfilesNotice &&
+            previous.SessionId == SessionId && previous.Sequence == Sequence &&
+            previous.SourceUrl == SourceUrl && previous.Digest == Digest &&
+            previous.OfflineAcceptedAt == OfflineAcceptedAt && OfflineAcceptedAt.Length > 0)
+            SavedProfilesVisible = true;
+    }
+
+    internal bool TryReconcileManualSnapshot(Snapshot displayed)
+    {
+        if (Sequence < displayed.Sequence) return false;
+        // A poll can reveal the notice while the manual read is in flight.
+        ObserveSavedProfiles(displayed);
+        return true;
+    }
+
     internal void RetainDisplayedInventory(Snapshot previous)
     {
         _backendDigest ??= Digest;
+        if (SourceUrl != previous.SourceUrl || Digest != previous.Digest)
+        {
+            OfflineAcceptedAt = previous.OfflineAcceptedAt;
+            SavedProfilesVisible = false;
+        }
         Configured = previous.Configured;
         SourceUrl = previous.SourceUrl;
         Digest = previous.Digest;
@@ -67,7 +91,15 @@ internal sealed class Snapshot : IJsonOnDeserialized
     {
         int version = payload.TryGetProperty("protocol_version", out var field) ? field.GetInt32() : 0;
         SessionProtocol.RequireCompatible(version);
-        return payload.Deserialize<Snapshot>(Options) ?? throw new JsonException("Missing snapshot.");
+        var snapshot = payload.Deserialize<Snapshot>(Options) ?? throw new JsonException("Missing snapshot.");
+        // Older v1 services only sent the timestamp. Never carry this inferred
+        // notice into a current service's explicit delay for the same inventory.
+        if (snapshot.OfflineAcceptedAt.Length > 0 && !payload.TryGetProperty("saved_profiles_visible", out _))
+        {
+            snapshot._legacySavedProfilesNotice = true;
+            snapshot.SavedProfilesVisible = true;
+        }
+        return snapshot;
     }
 
     internal void RequireUnchangedConnection(Snapshot latest)

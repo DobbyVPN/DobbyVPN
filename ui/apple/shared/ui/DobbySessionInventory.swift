@@ -93,16 +93,42 @@ extension DobbySessionViewModel {
 
     var inventoryIsOffline: Bool { networkAvailable == false || providerOffline }
 
+    var savedProfilesInventory: DobbySavedInventory? {
+        guard let inventory = displayedInventory, !inventory.profiles.isEmpty,
+              sourceText.trimmingCharacters(in: .whitespacesAndNewlines) == inventory.sourceURL else { return nil }
+        if snapshot.configured && inventory.acceptedAt.isEmpty { return nil }
+        let visible = snapshot.configured ? snapshot.savedProfilesVisible : savedProfilesUse?.visible == true
+        guard visible else { return nil }
+        return inventory
+    }
+
+    func savedProfilesDate(for inventory: DobbySavedInventory) async -> Date? {
+        var timestamp = inventory.acceptedAt
+        if timestamp.isEmpty, let provider = client as? DobbySavedInventoryProviding {
+            // A live inventory remembered before the provider went away has no offline timestamp.
+            // Read only the accepted record for the same source and inventory.
+            let stored = await Task.detached { try? provider.readSavedInventory() }.value
+            if let stored, stored.sourceURL == inventory.sourceURL, stored.digest == inventory.digest {
+                timestamp = stored.acceptedAt
+            }
+        }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions.insert(.withFractionalSeconds)
+        if let date = formatter.date(from: timestamp) { return date }
+        formatter.formatOptions.remove(.withFractionalSeconds)
+        return formatter.date(from: timestamp)
+    }
+
     public var inventoryNotice: String {
         guard client is DobbyVPNSetupProviding else { return "" }
         if pendingSavedSelection != nil && inventoryIsOffline { return "Waiting for network" }
         if let inventory = displayedInventory, !inventory.profiles.isEmpty {
-            if inventoryIsOffline { return "No network — showing saved profiles" }
+            if inventoryIsOffline { return NSLocalizedString("No network", comment: "Subscription network status") }
             if snapshot.configured { return "" }
             if networkAvailable == nil && client is DobbySavedInventoryProviding {
-                return "Checking network — showing saved profiles"
+                return NSLocalizedString("Checking network", comment: "Subscription network status")
             }
-            return "Showing saved profiles — reconnecting to the VPN service"
+            return NSLocalizedString("Reconnecting to the VPN service", comment: "Subscription service status")
         }
         if inventoryIsOffline && !(displayedInventory?.sourceURL ?? sourceText).isEmpty {
             return "No network — saved subscription will load when online"
@@ -492,11 +518,20 @@ extension DobbySessionViewModel {
             self.clearSubscriptionNotice()
         }
         var displayedValue = value
+        let previous = liveSubscriptionInventory ?? snapshot
+        if sameSession && !previous.inferredSavedProfilesNotice && previous.sequence == value.sequence &&
+            previous.sourceURL == value.sourceURL && previous.digest == value.digest &&
+            previous.offlineAcceptedAt == value.offlineAcceptedAt && !value.offlineAcceptedAt.isEmpty {
+            displayedValue.savedProfilesVisible = displayedValue.savedProfilesVisible || previous.savedProfilesVisible
+        }
         if sameSession && sourceIsDirty && preserveManualInventory {
-            liveSubscriptionInventory = value
+            liveSubscriptionInventory = displayedValue
             displayedValue.configured = self.snapshot.configured
             displayedValue.sourceURL = self.snapshot.sourceURL
-            displayedValue.offlineAcceptedAt = self.snapshot.offlineAcceptedAt
+            if value.sourceURL != self.snapshot.sourceURL || value.digest != self.snapshot.digest {
+                displayedValue.offlineAcceptedAt = self.snapshot.offlineAcceptedAt
+                displayedValue.savedProfilesVisible = false
+            }
             displayedValue.digest = self.snapshot.digest
             displayedValue.profiles = self.snapshot.profiles
         } else {

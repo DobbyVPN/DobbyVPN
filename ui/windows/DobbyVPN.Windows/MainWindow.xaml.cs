@@ -1,4 +1,6 @@
+using System.Globalization;
 using System.Reflection;
+using System.Resources;
 using System.IO;
 using System.Diagnostics;
 using Windows.ApplicationModel.DataTransfer;
@@ -22,6 +24,8 @@ namespace DobbyVPN.Windows;
 
 public sealed partial class MainWindow : Window
 {
+    private static readonly ResourceManager SubscriptionStrings =
+        new("DobbyVPN.Windows.SubscriptionStrings", typeof(MainWindow).Assembly);
     private readonly PeriodicTimer _pollTimer = new(TimeSpan.FromMilliseconds(750));
     private readonly WindowLifetime _lifetime = new();
     private readonly long _loadClockOrigin = Stopwatch.GetTimestamp();
@@ -84,6 +88,8 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        SavedProfilesMeasure.Text = SubscriptionStrings.GetString("SavedProfiles")!;
+        AutomationProperties.SetName(SavedProfilesButton, SavedProfilesMeasure.Text);
         try
         {
             // Local builds publish beside the EXE. The installer keeps the icon in the sibling app directory.
@@ -404,6 +410,7 @@ public sealed partial class MainWindow : Window
                 : null;
             if (previous is not null)
             {
+                result.ObserveSavedProfiles(previous);
                 if (!SubscriptionRefresh.SameOwner(previous, result))
                     _manualRefresh?.Cancel();
                 if (confirmation?.Verified != false && subscriptionNoticeWasVisible &&
@@ -642,15 +649,56 @@ public sealed partial class MainWindow : Window
 
     private void Render()
     {
-        var acceptedAt = _snapshot?.OfflineAcceptedAt;
-        OfflineConfigurationText.Visibility = string.IsNullOrEmpty(acceptedAt) ? Visibility.Collapsed : Visibility.Visible;
-        OfflineConfigurationText.Text = string.IsNullOrEmpty(acceptedAt) ? "" : "Using saved profiles from " + acceptedAt;
         if (_lifetime.IsClosing) return;
         RenderSourceField();
+        RenderSavedProfilesBadge();
         RenderMainButton();
         RenderTray();
         RenderError();
         AnnounceSubscriptionNotice();
+    }
+
+    private void RenderSavedProfilesBadge()
+    {
+        var visible = _snapshot is { Configured: true, SavedProfilesVisible: true, Profiles.Length: > 0 } &&
+            !string.IsNullOrEmpty(_snapshot.OfflineAcceptedAt) && _sourceText.Trim() == _snapshot.SourceUrl;
+        var wasVisible = SavedProfilesButton.Visibility == Visibility.Visible;
+        if (visible == wasVisible) return;
+        if (visible)
+        {
+            AutomationProperties.SetHelpText(SavedProfilesButton, SubscriptionStrings.GetString("LastUpdated")!);
+        }
+        else
+        {
+            SavedProfilesFlyout.Hide();
+        }
+        SavedProfilesButton.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+        if (visible && CanAnnounceUpload)
+        {
+            var peer = FrameworkElementAutomationPeer.CreatePeerForElement(SavedProfilesButton);
+            peer?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+        }
+    }
+
+    private void SubscriptionTextMeasure_SizeChanged(object sender, SizeChangedEventArgs args)
+    {
+        var captionHeight = SavedProfilesMeasure.ActualHeight;
+        var editorHeight = SubscriptionEditorMeasure.ActualHeight;
+        var outset = Math.Floor(captionHeight / 2);
+        // Keep the text at its native size. The Canvas badge is out of flow;
+        // the font-based clearance is shared by the visible and hidden states.
+        Canvas.SetTop(SavedProfilesButton, -outset);
+        SubscriptionOutline.Margin = new Thickness(0, Math.Max(0, outset + 1 - 6), 0, 0);
+        SourceField.MinHeight = Math.Max(33, Math.Ceiling(captionHeight + editorHeight + 12));
+    }
+
+    private void SavedProfilesFlyout_Opening(object sender, object args)
+    {
+        SavedProfilesTitle.Text = SubscriptionStrings.GetString("LastUpdated")!;
+        SavedProfilesDate.Text = DateTimeOffset.TryParse(_snapshot?.OfflineAcceptedAt, CultureInfo.InvariantCulture,
+            DateTimeStyles.None, out var updated)
+            ? updated.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)
+            : SubscriptionStrings.GetString("LastUpdatedUnavailable")!;
     }
 
     private void RenderSourceField()
