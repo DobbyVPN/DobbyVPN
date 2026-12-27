@@ -118,51 +118,78 @@
         <RowDefinition x:Name="VersionRow" Height="Auto" />
       </Grid.RowDefinitions>
       <StackPanel x:Name="ConnectionControlsPanel" Padding="9,6,9,0" Spacing="6">
-        <Border x:Name="SourceField" MinHeight="33" Padding="9,0,9,0" CornerRadius="6" BorderThickness="1.5"
-                BorderBrush="{StaticResource Ink}" Background="{StaticResource Surface}">
-          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
-            <TextBox x:Name="SourceEditor" PlaceholderText="Subscription URL" FontSize="12.75" InputScope="Url"
-                     IsSpellCheckEnabled="False" IsTextPredictionEnabled="False"
-                     VerticalAlignment="Center" MinHeight="0" Padding="0,4,0,4" BorderThickness="0"
-                     Foreground="{StaticResource Ink}"
-                     AutomationProperties.AutomationId="Connection configuration" AutomationProperties.Name="Subscription URL">
-              <TextBox.Resources>
-                <SolidColorBrush x:Key="TextControlBackground" Color="Transparent" />
-                <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="Transparent" />
-                <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="Transparent" />
-                <SolidColorBrush x:Key="TextControlBorderBrush" Color="Transparent" />
-                <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="Transparent" />
-                <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="Transparent" />
-                <SolidColorBrush x:Key="TextControlForeground" Color="#141414" />
-                <SolidColorBrush x:Key="TextControlForegroundPointerOver" Color="#141414" />
-                <SolidColorBrush x:Key="TextControlForegroundFocused" Color="#141414" />
-                <SolidColorBrush x:Key="TextControlPlaceholderForeground" Color="#55504A" />
-                <SolidColorBrush x:Key="TextControlPlaceholderForegroundPointerOver" Color="#55504A" />
-                <SolidColorBrush x:Key="TextControlPlaceholderForegroundFocused" Color="#55504A" />
-                <Thickness x:Key="TextControlBorderThemeThicknessFocused">0</Thickness>
-              </TextBox.Resources>
-            </TextBox>
-            <Button x:Name="RefreshSubscriptionButton" Grid.Column="1" Style="{StaticResource PlainButton}"
-                    Width="32" MinHeight="30" Visibility="Collapsed" ToolTipService.ToolTip="Refresh subscription"
-                    AutomationProperties.Name="Refresh subscription" AutomationProperties.AutomationId="subscription.refresh">
-              <Grid Width="24" Height="24" RenderTransformOrigin="0.5,0.5" AutomationProperties.AccessibilityView="Raw">
-                <Grid.RenderTransform><RotateTransform x:Name="RefreshRotation" /></Grid.RenderTransform>
-                <Path Data="M20,10 A8.3,8.3 0 1 0 19.2,16 M20,4 V10 H14" Stroke="{StaticResource Ink}" StrokeThickness="2.1"
-                      StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
-                      AutomationProperties.AccessibilityView="Raw" />
-              </Grid>
+        <UserControl x:Name="SubscriptionOutline" IsTabStop="False" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
+                     AutomationProperties.AutomationId="subscription.outline">
+        <Grid>
+          <Border x:Name="SourceField" MinHeight="33" Padding="9,0,9,0" CornerRadius="6" BorderThickness="1.5"
+                  BorderBrush="{StaticResource Ink}" Background="{StaticResource Surface}">
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
+              <TextBox x:Name="SourceEditor" PlaceholderText="Subscription URL" FontSize="12.75" InputScope="Url"
+                       IsSpellCheckEnabled="False" IsTextPredictionEnabled="False"
+                       VerticalAlignment="Center" MinHeight="0" Padding="0,4,0,4" BorderThickness="0"
+                       Foreground="{StaticResource Ink}"
+                       AutomationProperties.AutomationId="Connection configuration" AutomationProperties.Name="Subscription URL">
+                <TextBox.Resources>
+                  <SolidColorBrush x:Key="TextControlBackground" Color="Transparent" />
+                  <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="Transparent" />
+                  <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="Transparent" />
+                  <SolidColorBrush x:Key="TextControlBorderBrush" Color="Transparent" />
+                  <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="Transparent" />
+                  <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="Transparent" />
+                  <SolidColorBrush x:Key="TextControlForeground" Color="#141414" />
+                  <SolidColorBrush x:Key="TextControlForegroundPointerOver" Color="#141414" />
+                  <SolidColorBrush x:Key="TextControlForegroundFocused" Color="#141414" />
+                  <SolidColorBrush x:Key="TextControlPlaceholderForeground" Color="#55504A" />
+                  <SolidColorBrush x:Key="TextControlPlaceholderForegroundPointerOver" Color="#55504A" />
+                  <SolidColorBrush x:Key="TextControlPlaceholderForegroundFocused" Color="#55504A" />
+                  <Thickness x:Key="TextControlBorderThemeThicknessFocused">0</Thickness>
+                </TextBox.Resources>
+              </TextBox>
+              <Button x:Name="RefreshSubscriptionButton" Grid.Column="1" Style="{StaticResource PlainButton}"
+                      Width="32" MinHeight="30" Visibility="Collapsed" ToolTipService.ToolTip="Refresh subscription"
+                      AutomationProperties.Name="Refresh subscription" AutomationProperties.AutomationId="subscription.refresh">
+                <Grid Width="24" Height="24" RenderTransformOrigin="0.5,0.5" AutomationProperties.AccessibilityView="Raw">
+                  <Grid.RenderTransform><RotateTransform x:Name="RefreshRotation" /></Grid.RenderTransform>
+                  <Path Data="M20,10 A8.3,8.3 0 1 0 19.2,16 M20,4 V10 H14" Stroke="{StaticResource Ink}" StrokeThickness="2.1"
+                        StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                        AutomationProperties.AccessibilityView="Raw" />
+                </Grid>
+              </Button>
+              <TextBlock x:Name="LoadingText" Grid.Column="1" Text="Loading…" FontSize="11.05" VerticalAlignment="Center"
+                         Foreground="{StaticResource Muted}" Visibility="Collapsed" />
+              <Button x:Name="PasteButton" Grid.Column="1" Content="Paste" Style="{StaticResource FilledButton}"
+                      HorizontalAlignment="Right" VerticalAlignment="Center" MinHeight="25.5" Padding="10.5,0"
+                      CornerRadius="4.5" FontSize="11.9" Click="Paste_Click" Visibility="Collapsed"
+                      AutomationProperties.AutomationId="Paste" />
+            </Grid>
+          </Border>
+          <Canvas>
+            <TextBlock x:Name="SavedProfilesMeasure" Opacity="0" IsHitTestVisible="False"
+                       FontSize="11.9" FontWeight="SemiBold" SizeChanged="SubscriptionTextMeasure_SizeChanged"
+                       AutomationProperties.AccessibilityView="Raw" />
+            <TextBlock x:Name="SubscriptionEditorMeasure" Text="Mg" Opacity="0" IsHitTestVisible="False"
+                       FontSize="{Binding FontSize, ElementName=SourceEditor}"
+                       SizeChanged="SubscriptionTextMeasure_SizeChanged" AutomationProperties.AccessibilityView="Raw" />
+            <Button x:Name="SavedProfilesButton" Style="{StaticResource PlainButton}" Canvas.Left="10"
+                    Background="{StaticResource Surface}" Foreground="{StaticResource Muted}"
+                    Padding="5,0" CornerRadius="3" Visibility="Collapsed"
+                    AutomationProperties.AutomationId="configuration.offline" AutomationProperties.LiveSetting="Polite">
+              <TextBlock Text="{Binding Text, ElementName=SavedProfilesMeasure}" FontSize="11.9" FontWeight="SemiBold"
+                         Foreground="{StaticResource Muted}" AutomationProperties.AccessibilityView="Raw" />
+              <Button.Flyout>
+                <Flyout x:Name="SavedProfilesFlyout" Opening="SavedProfilesFlyout_Opening" Placement="Top">
+                  <StackPanel Spacing="4">
+                    <TextBlock x:Name="SavedProfilesTitle" FontWeight="SemiBold" TextWrapping="Wrap"
+                               AutomationProperties.AutomationId="subscription.last-updated" />
+                    <TextBlock x:Name="SavedProfilesDate" TextWrapping="Wrap"
+                               AutomationProperties.AutomationId="subscription.last-updated.value" />
+                  </StackPanel>
+                </Flyout>
+              </Button.Flyout>
             </Button>
-            <TextBlock x:Name="LoadingText" Grid.Column="1" Text="Loading…" FontSize="11.05" VerticalAlignment="Center"
-                       Foreground="{StaticResource Muted}" Visibility="Collapsed" />
-            <Button x:Name="PasteButton" Grid.Column="1" Content="Paste" Style="{StaticResource FilledButton}"
-                    HorizontalAlignment="Right" VerticalAlignment="Center" MinHeight="25.5" Padding="10.5,0"
-                    CornerRadius="4.5" FontSize="11.9" Click="Paste_Click" Visibility="Collapsed"
-                    AutomationProperties.AutomationId="Paste" />
-          </Grid>
-        </Border>
-
-        <TextBlock x:Name="OfflineConfigurationText" Foreground="{StaticResource Muted}"
-                   TextWrapping="Wrap" Visibility="Collapsed" AutomationProperties.AutomationId="configuration.offline" />
+          </Canvas>
+        </Grid>
+        </UserControl>
 
         <Button x:Name="ConnectionButton" Content="Auto connect" Style="{StaticResource PlainButton}" MinHeight="45"
                 CornerRadius="7.5" FontSize="17" FontWeight="SemiBold" Click="ConnectionButton_Click" IsEnabled="False" KeyboardAcceleratorPlacementMode="Hidden"

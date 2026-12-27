@@ -6,50 +6,6 @@ import UniformTypeIdentifiers
 import AppKit
 #endif
 
-extension Color {
-    static let paper = Color(DobbyPalette.paper)
-    static let ink = Color(DobbyPalette.ink)
-    static let surface = Color(DobbyPalette.surface)
-    static let muted = Color(DobbyPalette.muted)
-    static let rule = Color(DobbyPalette.rule)
-    static let tray = Color(DobbyPalette.tray)
-}
-
-#if os(macOS)
-// The mockup is drawn for phones; desktop text and controls are smaller.
-private let textScale: CGFloat = 0.85
-private let sizeScale: CGFloat = 0.75
-#else
-private let textScale: CGFloat = 1
-private let sizeScale: CGFloat = 1
-#endif
-
-/// A mockup length in points, scaled for the platform.
-func pt(_ value: CGFloat) -> CGFloat { value * sizeScale }
-
-/// Mockup font sizes that still follow the system text size on iOS.
-private struct ScaledFont: ViewModifier {
-    @ScaledMetric private var size: CGFloat
-    private let weight: Font.Weight
-    private let design: Font.Design
-
-    init(size: CGFloat, weight: Font.Weight, design: Font.Design) {
-        _size = ScaledMetric(wrappedValue: size * textScale)
-        self.weight = weight
-        self.design = design
-    }
-
-    func body(content: Content) -> some View {
-        content.font(.system(size: size, weight: weight, design: design))
-    }
-}
-
-extension View {
-    func dobbyFont(_ size: CGFloat, _ weight: Font.Weight = .regular, design: Font.Design = .default) -> some View {
-        modifier(ScaledFont(size: size, weight: weight, design: design))
-    }
-}
-
 #if os(iOS)
 private struct DobbyErrorDetailView: UIViewRepresentable {
     let text: String
@@ -96,6 +52,8 @@ public struct DobbyRootView: View {
     @State private var logBottomRowsHeight: CGFloat = 0
 #if os(iOS)
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @ScaledMetric(relativeTo: .caption) private var savedProfilesCaptionSize: CGFloat = 12
+    @ScaledMetric(relativeTo: .body) private var subscriptionEditorFontSize: CGFloat = 15
     @State private var logActionsHeight: CGFloat = 0
     @State private var logTailExtension: CGFloat = 0
     @State private var uploadLayoutSpace = UploadLayoutSpace()
@@ -116,11 +74,6 @@ public struct DobbyRootView: View {
                             .font(.caption)
                             .multilineTextAlignment(.center)
                             .accessibilityIdentifier("subscription.inventory-status")
-                    }
-                    if !model.snapshot.offlineAcceptedAt.isEmpty {
-                        Text("Using saved profiles from \(model.snapshot.offlineAcceptedAt)")
-                            .font(.caption)
-                            .accessibilityIdentifier("configuration.offline")
                     }
                     if model.vpnPermissionNeeded {
                         DobbyPermissionNotice(text: "DobbyVPN needs VPN permission to connect.", identifier: "vpn.permission") {
@@ -150,15 +103,25 @@ public struct DobbyRootView: View {
                 .padding(.horizontal, pt(12))
                 .padding(.top, controlsVerticalPadding)
                 .padding(.bottom, controlsVerticalPadding)
+#if os(iOS)
+                .modifier(CompactAX5ControlsViewport(scrolls: usesCompactAX5Layout))
+#endif
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("Connection controls")
                 // The controls, with the profile list up to its four rows, take
                 // their height first; the log below gets what is left, so the
                 // public IP line costs log height, not profile rows.
+#if os(iOS)
+                .layoutPriority(usesCompactAX5Layout ? 0 : 1)
+#else
                 .layoutPriority(1)
+#endif
 #if os(iOS)
                 let footerOffset = sizeCategory == .large && geometry.safeAreaInsets.bottom >= pt(34) ? pt(5) : 0
-                logs(footerOffset: footerOffset).frame(maxHeight: .infinity)
+                logs(footerOffset: footerOffset)
+                    .fixedSize(horizontal: false, vertical: usesCompactAX5Layout)
+                    .frame(maxHeight: usesCompactAX5Layout ? nil : .infinity)
+                    .layoutPriority(usesCompactAX5Layout ? 1 : 0)
 #else
                 logs().frame(maxHeight: .infinity)
 #endif
@@ -205,6 +168,12 @@ public struct DobbyRootView: View {
         }
         .onChange(of: model.subscriptionNotice?.id) { _ in
             model.announceSubscription(audible: canAnnounce, post: announce)
+        }
+        .onChange(of: model.savedProfilesInventory != nil) { visible in
+            if visible, canAnnounce {
+                postAccessibilityAnnouncement(
+                    NSLocalizedString("Saved profiles", comment: "Subscription cache badge"), polite: true)
+            }
         }
         .onChange(of: model.status) { announceStatus($0) }
         .onChange(of: model.logsShareError(inDialog: showingAutoFailure)) { message in
@@ -286,6 +255,10 @@ public struct DobbyRootView: View {
     }
 
 #if os(iOS)
+    private var usesCompactAX5Layout: Bool {
+        verticalSizeClass == .compact && sizeCategory == .accessibilityExtraExtraExtraLarge
+    }
+
     private var usesCompactUploadNotices: Bool {
         verticalSizeClass == .compact && DobbyLogAreaHeight.hasNotices(for: model, usesQueue: sizeCategory == .large)
     }
@@ -306,10 +279,31 @@ public struct DobbyRootView: View {
                                                                    minimumLog: DobbyLogAreaHeight.minimumJournal)
     }
 #endif
+}
 
-    private var subscriptionField: some View {
+extension DobbyRootView {
+    // Use the same clearance for both states. The caption sits across the
+    // stroke even with compact controls, leaving the full editor line below it.
+#if os(iOS)
+    private var savedProfilesCaptionHeight: CGFloat {
+        ceil(UIFont.systemFont(ofSize: savedProfilesCaptionSize, weight: .semibold).lineHeight)
+    }
+    private var savedProfilesOutset: CGFloat { floor(savedProfilesCaptionHeight / 2) }
+    private var subscriptionOutlineHeight: CGFloat {
+        let editorLineHeight = ceil(UIFont.systemFont(ofSize: subscriptionEditorFontSize).lineHeight)
+        return max(pt(44), editorLineHeight + savedProfilesCaptionHeight + 8)
+    }
+    private var subscriptionExtraTop: CGFloat { max(0, savedProfilesOutset + 1 - controlsVerticalPadding) }
+#else
+    private var savedProfilesOutset: CGFloat { max(0, min(pt(6), controlsVerticalPadding - 1)) }
+    private var subscriptionOutlineHeight: CGFloat { pt(44) }
+    private var subscriptionExtraTop: CGFloat { 0 }
+#endif
+
+    var subscriptionField: some View {
         let showPaste = model.sourceText.isEmpty && !model.loading
         let showRefresh = model.showsSubscriptionRefresh
+        let saved = model.savedProfilesInventory
         return HStack(spacing: pt(8)) {
             ZStack(alignment: .leading) {
                 if model.sourceText.isEmpty {
@@ -336,9 +330,27 @@ public struct DobbyRootView: View {
         }
         .padding(.leading, pt(12))
         .padding(.trailing, showRefresh ? 0 : showPaste ? pt(5) : pt(12))
-        .frame(minHeight: pt(44))
+        .frame(minHeight: subscriptionOutlineHeight)
         .background(Color.surface, in: RoundedRectangle(cornerRadius: pt(8)))
         .overlay(RoundedRectangle(cornerRadius: pt(8)).strokeBorder(Color.ink, lineWidth: 1.5).allowsHitTesting(false))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("subscription.outline")
+        .overlay(alignment: .topLeading) {
+            if let saved {
+#if os(iOS)
+                SavedProfilesBorderButton(captionSize: savedProfilesCaptionSize, captionHeight: savedProfilesCaptionHeight) {
+                    await model.savedProfilesDate(for: saved)
+                }
+                .padding(.leading, pt(10))
+                .offset(y: -savedProfilesOutset)
+#else
+                SavedProfilesBorderButton { await model.savedProfilesDate(for: saved) }
+                    .padding(.leading, pt(10))
+                    .offset(y: -savedProfilesOutset)
+#endif
+            }
+        }
+        .padding(.top, subscriptionExtraTop)
     }
 
     @ViewBuilder
@@ -772,19 +784,43 @@ extension DobbyRootView {
     }
 
     private func announce(_ text: String) {
+        postAccessibilityAnnouncement(text, polite: false)
+    }
+
+    private func postAccessibilityAnnouncement(_ text: String, polite: Bool) {
 #if os(iOS)
-        UIAccessibility.post(notification: .announcement, argument: text)
+        if polite {
+            let announcement = NSAttributedString(string: text, attributes: [.accessibilitySpeechQueueAnnouncement: true])
+            UIAccessibility.post(notification: .announcement, argument: announcement)
+        } else {
+            UIAccessibility.post(notification: .announcement, argument: text)
+        }
 #elseif os(macOS)
         // Without a main or key window the app itself carries the announcement.
         let element: Any = NSApp.mainWindow ?? NSApp.keyWindow ?? NSApp
         NSAccessibility.post(element: element, notification: .announcementRequested, userInfo: [
-            .announcement: text, .priority: NSAccessibilityPriorityLevel.medium.rawValue,
+            .announcement: text,
+            .priority: (polite ? NSAccessibilityPriorityLevel.low : .medium).rawValue,
         ])
 #endif
     }
 }
 
 #if os(iOS)
+// At AX5 the subscription field and the action row can exhaust the height
+// budget. Let the controls scroll while the journal floor and footer fit below.
+private struct CompactAX5ControlsViewport: ViewModifier {
+    let scrolls: Bool
+
+    func body(content: Content) -> some View {
+        if scrolls {
+            ScrollView { content }
+        } else {
+            content
+        }
+    }
+}
+
 private extension DobbyRootView {
     var logClearButton: some View {
         // The double-tap panel holds only Clear.
@@ -852,57 +888,6 @@ private extension DobbyRootView {
     }
 }
 #endif
-
-private struct SubscriptionRefreshButton: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let running: Bool
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !running || reduceMotion)) { tick in
-                let turn = tick.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1)
-                Image(systemName: "arrow.clockwise")
-#if os(iOS)
-                    .font(.system(size: 21, weight: .semibold))
-                    .frame(width: 46, height: 44)
-#else
-                    .font(.system(size: 18, weight: .semibold))
-                    .frame(width: 38, height: 34)
-#endif
-                    .rotationEffect(.degrees(running && !reduceMotion ? turn * 360 : 0))
-                    .foregroundColor(.ink)
-                    .opacity(running && reduceMotion ? 0.5 : 1)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(running)
-        .accessibilityLabel("Refresh subscription")
-        .accessibilityValue(running ? "In progress" : "")
-        .accessibilityIdentifier("subscription.refresh")
-#if os(macOS)
-        .help("Refresh subscription")
-#endif
-    }
-}
-
-
-private struct PlainPasteButton: View {
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Text("Paste")
-                .dobbyFont(14, .semibold)
-                .foregroundColor(.surface)
-                .padding(.horizontal, pt(14))
-                .frame(minHeight: pt(34))
-                .background(Color.ink, in: RoundedRectangle(cornerRadius: pt(6)))
-        }
-        .buttonStyle(.plain)
-    }
-}
 
 private struct ErrorDetailHeight: PreferenceKey {
     static var defaultValue: CGFloat = 0

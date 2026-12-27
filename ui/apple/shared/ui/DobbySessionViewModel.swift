@@ -35,32 +35,6 @@ private struct DobbySourceErrorIdentity: Equatable {
     let message: String
 }
 
-struct DobbySourceReceipt {
-    let revision: Int
-    let sessionID: String
-    let source: String
-    let sequence: Int64
-    let typed: Bool
-}
-
-struct DobbySourceLoadFailure: Sendable {
-    let revision: Int
-    let sessionID: String
-    let sequence: Int64
-    let configured: Bool
-    let sourceURL: String
-    let digest: String
-
-    init(revision: Int, snapshot: DobbySessionSnapshot) {
-        self.revision = revision
-        sessionID = snapshot.sessionID
-        sequence = snapshot.sequence
-        configured = snapshot.configured
-        sourceURL = snapshot.sourceURL
-        digest = snapshot.digest
-    }
-}
-
 public enum DobbyProfileStatus: String {
     case connecting, connected, reconnecting, stopping, failed
 }
@@ -72,11 +46,14 @@ public final class DobbySessionViewModel: ObservableObject {
             reconnect.observe(snapshot, busy: busy)
             if let switchConflict, !switchConflict.belongs(to: snapshot) { self.switchConflict = nil }
             observeAutoFailure()
+            reconcileSavedProfilesUse()
         }
     }
     @Published var autoFailureNotice = DobbyAutoFailureNotice()
     @Published private(set) var switchConflict: DobbySwitchConflict?
     @Published public internal(set) var savedInventory: DobbySavedInventory?
+    private var savedProfilesUseObservation: AnyCancellable?
+    var savedProfilesUse: DobbySavedProfilesUse?
     @Published public internal(set) var networkAvailable: Bool?
     @Published var savedInventoryLoading = false
     @Published var savedInventoryError = ""
@@ -124,6 +101,7 @@ public final class DobbySessionViewModel: ObservableObject {
     @Published public var sourceText = "" {
         didSet {
             sourceIsDirty = sourceText != acceptedSource
+            reconcileSavedProfilesUse()
         }
     }
 
@@ -192,6 +170,7 @@ public final class DobbySessionViewModel: ObservableObject {
         automaticallyPoll: Bool = true,
         logEventQueue: DobbyLogEventQueue? = .platformDefault,
         noticeScheduler: (any DobbySessionDebounceScheduling)? = nil,
+        savedProfilesUse: DobbySavedProfilesUse? = nil,
         removeUploadDirectory: @escaping (DobbyUploadDirectory) throws -> Void = { try $0.remove() }
     ) {
         self.client = client
@@ -208,6 +187,9 @@ public final class DobbySessionViewModel: ObservableObject {
         recordLogViewSize(logEntries)
         if !uploadError.isEmpty { recordError(uploadError) }
         if let saved = client as? DobbySavedInventoryProviding {
+            let use = savedProfilesUse ?? saved.sharedSavedProfilesUse ?? DobbySavedProfilesUse()
+            self.savedProfilesUse = use
+            savedProfilesUseObservation = use.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
             bootstrapSavedInventory(saved)
         } else {
             savedInventoryRead = true
@@ -218,6 +200,17 @@ public final class DobbySessionViewModel: ObservableObject {
                 Task { @MainActor in self?.refreshForTimerTick() }
             }
         }
+    }
+
+    private func reconcileSavedProfilesUse() {
+        guard let use = savedProfilesUse else { return }
+        let current = displayedInventory.flatMap { inventory -> DobbySavedInventory? in
+            guard !inventory.profiles.isEmpty,
+                  !snapshot.configured || !inventory.acceptedAt.isEmpty,
+                  sourceText.trimmingCharacters(in: .whitespacesAndNewlines) == inventory.sourceURL else { return nil }
+            return inventory
+        }
+        use.observe(current, visibleInSnapshot: current != nil && snapshot.savedProfilesVisible)
     }
 
     @MainActor
