@@ -25,8 +25,8 @@ const (
 	// maxResponseBytes bounds a response body; IPv4 and IPv6 text plus the usual
 	// trailing newline fit within 64 bytes.
 	maxResponseBytes = 64
-	// maxEndpointTimeout bounds each attempt while reserving part of the caller's
-	// remaining deadline for endpoints not yet tried.
+	// maxEndpointTimeout bounds non-final attempts while reserving part of the
+	// caller's remaining deadline for endpoints not yet tried.
 	maxEndpointTimeout = time.Second
 )
 
@@ -40,14 +40,20 @@ func Lookup(ctx context.Context, client *http.Client, endpoints []string) (strin
 			failures = append(failures, err)
 			break
 		}
-		timeout := maxEndpointTimeout
-		if deadline, ok := ctx.Deadline(); ok {
-			remainingEndpoints := len(endpoints) - index
-			if share := time.Until(deadline) / time.Duration(remainingEndpoints); share < timeout {
-				timeout = share
+		var attemptCtx context.Context
+		var cancel context.CancelFunc
+		if index == len(endpoints)-1 {
+			attemptCtx, cancel = context.WithCancel(ctx)
+		} else {
+			timeout := maxEndpointTimeout
+			if deadline, ok := ctx.Deadline(); ok {
+				remainingEndpoints := len(endpoints) - index
+				if share := time.Until(deadline) / time.Duration(remainingEndpoints); share < timeout {
+					timeout = share
+				}
 			}
+			attemptCtx, cancel = context.WithTimeout(ctx, timeout)
 		}
-		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
 		value, err := lookupEndpoint(attemptCtx, client, endpoint)
 		cancel()
 		if err != nil {
