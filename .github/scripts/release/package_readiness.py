@@ -89,6 +89,7 @@ def select_group(build, inventory, jobs_by_attempt, group, *, run_head_sha=None)
             "id": artifact["id"], "name": artifact["name"], "digest": artifact["digest"],
             "producer_attempt": attempt, "producer_job_id": job["id"],
             "build_run_id": build["run_id"], "source_sha": build["source_sha"],
+            "run_head_sha": expected_head_sha,
         }
     return result
 

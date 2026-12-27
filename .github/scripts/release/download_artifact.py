@@ -111,11 +111,19 @@ def download_artifact(run_id, name, destination, repository, expected_digest=Non
         selected = selections.get(name)
         if not isinstance(selected, dict):
             raise SystemExit(f"artifact {name!r} is absent from package readiness selection")
+        expected_run_head_sha = (
+            selected["run_head_sha"] if "run_head_sha" in selected else selected.get("source_sha")
+        )
+        if (not isinstance(selected.get("source_sha"), str)
+                or not re.fullmatch(r"[0-9a-f]{40}", selected["source_sha"])
+                or not isinstance(expected_run_head_sha, str)
+                or not re.fullmatch(r"[0-9a-f]{40}", expected_run_head_sha)):
+            raise SystemExit(f"artifact {name!r} differs from package readiness selection")
         if (str(selected.get("build_run_id")) != str(run_id)
                 or selected.get("id") != artifact["id"]
                 or selected.get("name") != artifact["name"]
                 or selected.get("digest") != artifact.get("digest")
-                or selected.get("source_sha") != artifact.get("workflow_run", {}).get("head_sha")):
+                or expected_run_head_sha != artifact.get("workflow_run", {}).get("head_sha")):
             raise SystemExit(f"artifact {name!r} differs from package readiness selection")
     digest = artifact.get("digest") or ""
     if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):

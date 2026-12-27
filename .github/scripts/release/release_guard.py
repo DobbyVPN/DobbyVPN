@@ -332,6 +332,13 @@ def _run_matches_product_sha(
 ) -> bool:
     if not isinstance(product_sha, str) or not SHA_RE.fullmatch(product_sha):
         return False
+    title = run.get("display_title")
+    if title is not None:
+        if not isinstance(title, str):
+            return False
+        title_match = re.fullmatch(r"Test \((.+)\)\Z", title)
+        if title_match and title_match.group(1) != product_sha:
+            return False
     if run.get("head_sha") == product_sha:
         return True
     if api is None:

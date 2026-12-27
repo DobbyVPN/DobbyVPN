@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 from pathlib import Path
 import runpy
@@ -10,13 +11,17 @@ import subprocess
 import tempfile
 import unittest
 from unittest import mock
+import zipfile
 
 import build_change_summary
 import build_manifest
+import download_artifact
 import package_readiness
 import product_tree
+import release_guard
 import require_hosted_suites
 import test_manifest
+import yaml
 
 REPO = "DobbyVPN/DobbyVPN"
 SHA0 = "0" * 40
@@ -423,6 +428,181 @@ class PinnedSourceShaTests(unittest.TestCase):
         self.assertEqual(summary["cli_run_id"], 601)
         self.assertEqual(summary["since_previous_integration"]["base_run_id"], 500)
         self.assertEqual(summary["since_previous_integration"]["base_sha"], SHA0)
+
+    def test_pinned_run_for_other_commit_does_not_satisfy_head_sha(self):
+        pinned_cli = {
+            "id": 701,
+            "repository": {"full_name": REPO},
+            "head_repository": {"full_name": REPO},
+            "path": ".github/workflows/torturer_cli.yml@refs/heads/main",
+            "event": "workflow_dispatch",
+            "head_branch": "main",
+            "head_sha": SHA2,
+            "display_title": f"Torturer CLI ({SHA1})",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+        }
+        pinned_test = {
+            **pinned_cli,
+            "id": 702,
+            "path": ".github/workflows/test.yml@refs/heads/main",
+            "display_title": f"Test ({SHA1})",
+        }
+        pinned_build = {
+            **pinned_cli,
+            "id": 703,
+            "path": ".github/workflows/build.yml@refs/heads/main",
+            "display_title": f"Build ({SHA1})",
+        }
+        self.assertFalse(require_hosted_suites.is_trusted_hosted_run(pinned_cli, REPO, SHA2, "torturer_cli.yml"))
+        self.assertTrue(require_hosted_suites.is_trusted_hosted_run(
+            pinned_cli, REPO, SHA1, "torturer_cli.yml", main_ancestor_verified=True))
+        self.assertFalse(require_hosted_suites.is_trusted_hosted_run(pinned_test, REPO, SHA2, "test.yml"))
+        self.assertFalse(release_guard._run_matches_product_sha(None, REPO, pinned_test, SHA2))
+        self.assertFalse(build_manifest._build_run_matches_source(REPO, pinned_build, SHA2))
+
+        core_run = {
+            "id": 700,
+            "repository": {"full_name": REPO},
+            "head_repository": {"full_name": REPO},
+            "path": ".github/workflows/torturer_core.yml@refs/heads/main",
+            "event": "workflow_dispatch",
+            "head_branch": "main",
+            "head_sha": SHA2,
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+        }
+
+        def api(endpoint):
+            if f"torturer_core.yml/runs?head_sha={SHA2}" in endpoint:
+                return {"workflow_runs": [core_run]}
+            if f"torturer_cli.yml/runs?head_sha={SHA2}" in endpoint:
+                return {"workflow_runs": [pinned_cli]}
+            if "torturer_cli.yml/runs?branch=main&event=workflow_dispatch" in endpoint:
+                return {"workflow_runs": [pinned_cli]}
+            if endpoint.startswith(f"repos/{REPO}/compare/{SHA2}..."):
+                return _compare_ok(SHA2)
+            if endpoint.startswith(f"repos/{REPO}/actions/runs/700/jobs"):
+                return {"jobs": [
+                    {"name": name, "status": "completed", "conclusion": "success"}
+                    for name in (
+                        "Core / linux", "Core / linux-arm", "Core / windows",
+                        "Core / macos", "Core / android", "Fast behavioral tests",
+                    )
+                ]}
+            raise AssertionError(endpoint)
+
+        with self.assertRaisesRegex(ValueError, "no trusted run"):
+            require_hosted_suites.require_hosted_suites(REPO, SHA2, api)
+        self.assertIsNone(build_change_summary.successful_cli_run(api, REPO, SHA2))
+
+    def test_download_artifact_accepts_pinned_selection_and_rejects_mismatched_run_head(self):
+        archive_buffer = io.BytesIO()
+        with zipfile.ZipFile(archive_buffer, "w") as zipped:
+            zipped.writestr("package.deb", b"deb bytes")
+        archive_bytes = archive_buffer.getvalue()
+        digest = "sha256:" + hashlib.sha256(archive_bytes).hexdigest()
+
+        version = "1.6.0"
+        required = set(build_manifest.required_artifacts(version))
+        inventory = {}
+        jobs_by_attempt = {1: []}
+        job_id = 10
+        seen_jobs = set()
+        for group, mapping in package_readiness.PACKAGES.items():
+            for logical, producer in mapping.items():
+                inventory[logical] = {
+                    "id": job_id * 100,
+                    "name": logical,
+                    "digest": digest if logical == "dobbyVPN-linux.deb" else "sha256:" + ("c" * 64),
+                    "expired": False,
+                    "size_in_bytes": 123,
+                    "workflow_run": {"id": 55, "head_sha": SHA2},
+                }
+                if producer not in seen_jobs:
+                    seen_jobs.add(producer)
+                    jobs_by_attempt[1].append({
+                        "id": job_id,
+                        "name": producer,
+                        "status": "completed",
+                        "conclusion": "success",
+                    })
+                    job_id += 1
+        for missing in required - set(inventory):
+            inventory[missing] = {
+                "id": 9999,
+                "name": missing,
+                "digest": "sha256:" + ("d" * 64),
+                "expired": False,
+                "size_in_bytes": 1,
+                "workflow_run": {"id": 55, "head_sha": SHA2},
+            }
+        if build_manifest.APPLE_PRODUCER not in seen_jobs:
+            jobs_by_attempt[1].append({
+                "id": 88,
+                "name": build_manifest.APPLE_PRODUCER,
+                "status": "completed",
+                "conclusion": "success",
+            })
+
+        build = {"run_id": 55, "run_attempt": 1, "source_sha": SHA1}
+        selected = package_readiness.select_group(build, inventory, jobs_by_attempt, "linux", run_head_sha=SHA2)
+        deb_id = selected["dobbyVPN-linux.deb"]["id"]
+        self.assertEqual(selected["dobbyVPN-linux.deb"]["run_head_sha"], SHA2)
+
+        def run_download(head_sha, destination, selection_override=None):
+            attempt_payload = json.dumps({"id": 55, "run_attempt": 1}).encode("utf-8")
+            metadata_payload = json.dumps([{
+                "artifacts": [{
+                    "id": deb_id,
+                    "name": "dobbyVPN-linux.deb",
+                    "expired": False,
+                    "digest": digest,
+                    "workflow_run": {"head_sha": head_sha},
+                }],
+            }]).encode("utf-8")
+            calls = 0
+
+            def fake_run(command, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    return subprocess.CompletedProcess(command, 0, stdout=attempt_payload, stderr=b"")
+                if calls == 2:
+                    return subprocess.CompletedProcess(command, 0, stdout=metadata_payload, stderr=b"")
+                if calls == 3:
+                    kwargs["stdout"].write(archive_bytes)
+                    return subprocess.CompletedProcess(command, 0)
+                raise AssertionError(command)
+
+            packages = selection_override if selection_override is not None else selected
+            with mock.patch.dict("os.environ", {"DOBBY_BUILD_PACKAGES": json.dumps(packages)}), \
+                    mock.patch.object(download_artifact.subprocess, "run", side_effect=fake_run):
+                download_artifact.download_artifact("55", "dobbyVPN-linux.deb", str(destination), REPO)
+            return calls
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = Path(tmp) / "ok"
+            self.assertEqual(run_download(SHA2, dst), 3)
+            self.assertEqual((dst / "package.deb").read_bytes(), b"deb bytes")
+            for bad_head in (SHA1, SHA0):
+                with self.subTest(bad_head=bad_head), \
+                        self.assertRaisesRegex(SystemExit, "differs from package readiness selection"):
+                    run_download(bad_head, Path(tmp) / f"bad-{bad_head[:6]}")
+
+    def test_torturer_cli_scope_checkout_uses_truthy_depth_for_pinned_dispatch(self):
+        workflow_path = Path(__file__).resolve().parents[1] / "workflows" / "torturer_cli.yml"
+        workflow = yaml.load(workflow_path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+        checkout = next(
+            step for step in workflow["jobs"]["scope"]["steps"]
+            if step.get("name") == "Check out candidate"
+        )
+        self.assertEqual(
+            checkout["with"]["fetch-depth"],
+            "${{ github.event_name == 'workflow_dispatch' && inputs.source_sha != '' && '0' || '1' }}",
+        )
 
 
 if __name__ == "__main__":

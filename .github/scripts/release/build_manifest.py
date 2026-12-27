@@ -175,6 +175,13 @@ def _run(repository: str, run_id: int, *, require_main: bool = False) -> dict[st
 def _build_run_matches_source(repository: str, run: dict[str, Any], source_sha: str) -> bool:
     if not isinstance(source_sha, str) or not SHA_RE.fullmatch(source_sha):
         return False
+    title = run.get("display_title")
+    if title is not None:
+        if not isinstance(title, str):
+            return False
+        title_match = re.fullmatch(r"Build \((.+)\)\Z", title)
+        if title_match and title_match.group(1) != source_sha:
+            return False
     if run.get("head_sha") == source_sha:
         return True
     if (

@@ -3,6 +3,21 @@ from __future__ import annotations
 
 import re
 
+TITLE_PREFIXES = {'torturer_cli.yml': 'Torturer CLI', 'test.yml': 'Test'}
+_INVALID_TITLE = object()
+
+
+def _pinned_title_sha(run, title_prefix):
+    if title_prefix is None:
+        return None
+    title = run.get('display_title')
+    if title is None:
+        return None
+    if not isinstance(title, str):
+        return _INVALID_TITLE
+    match = re.fullmatch(rf'{re.escape(title_prefix)} \((.+)\)\Z', title)
+    return match.group(1) if match else None
+
 
 def is_trusted_hosted_run(
     run, repository, source_sha, workflow, merged_pr_heads=(), *, main_ancestor_verified=False,
@@ -11,17 +26,19 @@ def is_trusted_hosted_run(
     if not isinstance(run, dict):
         return False
     event = run.get('event')
-    exact = (run.get('head_sha') == source_sha and (
+    title_prefix = TITLE_PREFIXES.get(workflow)
+    pinned_sha = _pinned_title_sha(run, title_prefix)
+    exact = ((pinned_sha is None or pinned_sha == source_sha)
+             and run.get('head_sha') == source_sha and (
         (event == 'workflow_dispatch' or (event == 'push' and run.get('head_branch') == 'main'))
         if workflow == 'torturer_core.yml' else
         (event == 'workflow_dispatch' and run.get('head_branch') == 'main')))
-    title_prefix = {'torturer_cli.yml': 'Torturer CLI', 'test.yml': 'Test'}.get(workflow)
     pinned = (
         main_ancestor_verified
         and title_prefix is not None
         and event == 'workflow_dispatch'
         and run.get('head_branch') == 'main'
-        and run.get('display_title') == f'{title_prefix} ({source_sha})'
+        and pinned_sha == source_sha
     )
     pr = event == 'pull_request' and run.get('head_sha') in merged_pr_heads
     return (bool(exact or pinned or pr)
