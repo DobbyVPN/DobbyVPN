@@ -29,9 +29,9 @@ func (e *serviceUnavailableError) Error() string {
 }
 
 // guidance excludes the underlying error, which may contain a private path.
-func (e *serviceUnavailableError) guidance() (string, string) {
-	reason := "the Dobby VPN service is not running or not reachable"
-	hint := serviceHint(runtime.GOOS)
+func (e *serviceUnavailableError) guidance() (reason, hint string) {
+	reason = "the Dobby VPN service is not running or not reachable"
+	hint = serviceHint(runtime.GOOS)
 	if errors.Is(e.cause, os.ErrPermission) {
 		reason = "access to the Dobby VPN service was denied"
 		hint = "run dobby-cli as the user Dobby VPN was installed for, without sudo or another account"

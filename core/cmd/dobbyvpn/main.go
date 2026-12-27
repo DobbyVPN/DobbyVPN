@@ -79,7 +79,7 @@ func run(args []string) int {
 	}
 	if args[0] == "logs" {
 		if err := prepareCLIHistory(); err != nil {
-			if len(args) == 2 && args[1] == "upload" {
+			if len(args) == 2 && args[1] == logsUploadCommand {
 				return reportLogUploadError(uploadPrepare, err)
 			}
 			return reportFailure(err)
@@ -377,7 +377,7 @@ func waitForConnection(ctx context.Context, client controljson.Client, sessionID
 		snapshot, snapshotErr := callSnapshot(ctx, client, sessionID)
 		if snapshotErr != nil {
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				reason = "timeout"
+				reason = reasonTimeout
 			} else if ctx.Err() != nil {
 				reason = "cancelled"
 			}
@@ -414,7 +414,7 @@ func waitForConnection(ctx context.Context, client controljson.Client, sessionID
 		case <-ctx.Done():
 			reason = "cancelled"
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				reason = "timeout"
+				reason = reasonTimeout
 			}
 			return writeJSONFailure(fmt.Errorf("wait for connection: %w", ctx.Err()))
 		case <-ticker.C:
@@ -897,7 +897,7 @@ func reportFailure(err error) int {
 		}
 	}
 	if applicationlog.IsInitialized() {
-		applicationlog.Error("CLI", "operation failed", map[string]any{"errorType": fmt.Sprintf("%T", err), "error": err.Error()})
+		applicationlog.Error("CLI", "operation failed", map[string]any{"errorType": fmt.Sprintf("%T", err), logErrorField: err.Error()})
 	}
 	fmt.Fprintf(os.Stderr, "dobby-cli: operation failed errorType=%T error=%v\n", err, err)
 	return exitRuntime
@@ -908,7 +908,7 @@ func reportCLIError(operation string, err error) {
 		fields := map[string]any{}
 		if err != nil {
 			fields["errorType"] = fmt.Sprintf("%T", err)
-			fields["error"] = err.Error()
+			fields[logErrorField] = err.Error()
 		}
 		applicationlog.Error("CLI", operation, fields)
 	}

@@ -26,6 +26,12 @@ import (
 	"github.com/google/uuid"
 )
 
+const (
+	logsUploadCommand = "upload"
+	logErrorField     = "error"
+	reasonTimeout     = "timeout"
+)
+
 const windowsPlatform = "windows"
 const darwinPlatform = "darwin"
 
@@ -72,7 +78,7 @@ func diagnosticPaths() ([]string, error) {
 }
 
 func logsArgsError(args []string) string {
-	if len(args) == 0 || (len(args) == 1 && (args[0] == "--follow" || args[0] == "clear" || args[0] == "upload")) ||
+	if len(args) == 0 || (len(args) == 1 && (args[0] == "--follow" || args[0] == "clear" || args[0] == logsUploadCommand)) ||
 		(len(args) == 2 && args[0] == "export") {
 		return ""
 	}
@@ -91,7 +97,7 @@ func runLogsWithUpload(args []string, upload func(context.Context, controljson.C
 	if len(args) == 1 && args[0] == "clear" {
 		return clearApplicationLog(client)
 	}
-	if len(args) == 1 && args[0] == "upload" {
+	if len(args) == 1 && args[0] == logsUploadCommand {
 		paths, err := diagnosticPaths()
 		if err != nil {
 			return reportLogUploadError(uploadPrepare, err)
@@ -352,7 +358,7 @@ func flushServiceDiagnostics(client controljson.Client) {
 		(errors.As(err, &command) && command.Code == string(sessionapi.FailureInvalidArgument) && command.Message == "unknown command") {
 		return
 	}
-	applicationlog.Warn("DIAGNOSTICS", "Service diagnostics could not be flushed for export", map[string]any{"error": err.Error()})
+	applicationlog.Warn("DIAGNOSTICS", "Service diagnostics could not be flushed for export", map[string]any{logErrorField: err.Error()})
 }
 
 // Clear stores stable file identities and lengths; it never changes producer
@@ -617,9 +623,9 @@ func uploadLocked(ctx context.Context, client controljson.Client, paths []string
 	// check.
 	defer func() {
 		if inputs.snapshot != nil {
-			resultErr = errors.Join(resultErr, atUploadStage(uploadCleanup, inputs.snapshot.Close()))
+			resultErr = joinUploadCleanup(resultErr, inputs.snapshot.Close())
 		}
-		resultErr = errors.Join(resultErr, atUploadStage(uploadCleanup, inputs.close()))
+		resultErr = joinUploadCleanup(resultErr, inputs.close())
 	}()
 	if err != nil {
 		return atUploadStage(uploadArchive, err)
@@ -634,7 +640,7 @@ func uploadLocked(ctx context.Context, client controljson.Client, paths []string
 	if err := diagnostics.ExportGzipContext(ctx, name, inputs.exportInputs(), diagnosticHeader()); err != nil {
 		return atUploadStage(uploadArchive, err)
 	}
-	defer func() { resultErr = errors.Join(resultErr, atUploadStage(uploadCleanup, removeViewTemp(name))) }()
+	defer func() { resultErr = joinUploadCleanup(resultErr, removeViewTemp(name)) }()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -670,7 +676,7 @@ func sendLogArchive(ctx context.Context, transport *http.Client, name string, pr
 	if err != nil {
 		return atUploadStage(uploadArchive, err)
 	}
-	defer func() { resultErr = errors.Join(resultErr, atUploadStage(uploadCleanup, file.Close())) }()
+	defer func() { resultErr = joinUploadCleanup(resultErr, file.Close()) }()
 	info, err := file.Stat()
 	if err != nil {
 		return atUploadStage(uploadArchive, err)
@@ -694,7 +700,7 @@ func sendLogArchive(ctx context.Context, transport *http.Client, name string, pr
 	if err != nil {
 		return atUploadStage(uploadTransfer, err)
 	}
-	defer func() { resultErr = errors.Join(resultErr, atUploadStage(uploadCleanup, response.Body.Close())) }()
+	defer func() { resultErr = joinUploadCleanup(resultErr, response.Body.Close()) }()
 	if response.StatusCode != http.StatusCreated {
 		return atUploadStage(uploadTransfer, uploadHTTPStatus(response.StatusCode))
 	}
@@ -713,7 +719,7 @@ func saveUploadPreference(prepared sessionapi.LogUploadPreparation) (resultErr e
 	if tempErr != nil {
 		return tempErr
 	}
-	defer func() { resultErr = errors.Join(resultErr, removeViewTemp(temp.Name())) }()
+	defer func() { resultErr = joinUploadCleanupAt(uploadReceipt, resultErr, removeViewTemp(temp.Name())) }()
 	metadata := struct {
 		Reference string    `json:"reference"`
 		Time      time.Time `json:"time"`
@@ -721,7 +727,7 @@ func saveUploadPreference(prepared sessionapi.LogUploadPreparation) (resultErr e
 	}{prepared.Reference, time.Now().UTC(), prepared.Provider}
 	writeErr := json.NewEncoder(temp).Encode(metadata)
 	closeErr := temp.Close()
-	if err := errors.Join(writeErr, closeErr); err != nil {
+	if err := joinUploadCleanupAt(uploadReceipt, writeErr, closeErr); err != nil {
 		return err
 	}
 	if err := replaceUploadPreference(temp.Name(), path+".upload"); err != nil {
@@ -773,7 +779,12 @@ func withUploadLockOperations(skipIfBusy bool, unlock, closeLock func(*os.File) 
 	if openErr != nil {
 		return openErr
 	}
-	defer func() { resultErr = joinUploadLockCleanup(resultErr, closeLock(lock)) }()
+	// The non-blocking startup pass only cleans abandoned files.
+	stage := uploadPrepare
+	if skipIfBusy {
+		stage = uploadCleanup
+	}
+	defer func() { resultErr = joinUploadCleanupAt(stage, resultErr, closeLock(lock)) }()
 	if err := tryUploadLock(lock); err != nil {
 		if uploadLockContended(err) {
 			if skipIfBusy {
@@ -783,6 +794,6 @@ func withUploadLockOperations(skipIfBusy bool, unlock, closeLock func(*os.File) 
 		}
 		return fmt.Errorf("lock upload directory: %w", err)
 	}
-	defer func() { resultErr = joinUploadLockCleanup(resultErr, unlock(lock)) }()
+	defer func() { resultErr = joinUploadCleanupAt(stage, resultErr, unlock(lock)) }()
 	return action(dir)
 }

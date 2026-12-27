@@ -56,17 +56,41 @@ func atUploadStage(stage logUploadStage, err error) error {
 	return &stagedUploadError{stage: stage, cause: err, site: site, line: line}
 }
 
-func joinUploadLockCleanup(primary, cleanup error) error {
+// Keep cleanup causes discoverable for diagnostics, but never let their
+// stages or errno values determine the primary failure's user-facing message.
+type uploadWithCleanup struct {
+	primary error
+	cleanup error
+}
+
+func (e *uploadWithCleanup) Error() string   { return e.primary.Error() }
+func (e *uploadWithCleanup) Unwrap() []error { return []error{e.primary, e.cleanup} }
+
+func joinUploadCleanup(primary, cleanup error) error {
+	return joinUploadCleanupAt(uploadPrepare, primary, cleanup)
+}
+
+func joinUploadCleanupAt(stage logUploadStage, primary, cleanup error) error {
 	if cleanup == nil {
 		return primary
 	}
-	// Unstaged failures normally default to prepare. Preserve that default
-	// when lock cleanup also fails so the first failure still takes precedence.
-	var staged *stagedUploadError
-	if primary != nil && !errors.As(primary, &staged) {
-		primary = atUploadStage(uploadPrepare, primary)
+	secondary := atUploadStage(uploadCleanup, cleanup)
+	if primary == nil {
+		return secondary
 	}
-	return errors.Join(primary, atUploadStage(uploadCleanup, cleanup))
+	var staged *stagedUploadError
+	if !errors.As(primary, &staged) {
+		primary = atUploadStage(stage, primary)
+	}
+	return &uploadWithCleanup{primary: primary, cleanup: secondary}
+}
+
+func primaryUploadError(err error) error {
+	var combined *uploadWithCleanup
+	for errors.As(err, &combined) {
+		err = combined.primary
+	}
+	return err
 }
 
 type confirmedUploadCleanupError struct{ error }
@@ -99,13 +123,12 @@ func describeUploadFailure(stage logUploadStage, err error) uploadFailure {
 		failure.message = "Logs were uploaded, but temporary diagnostic cleanup failed."
 		return failure
 	}
+	err = primaryUploadError(err)
 	var unavailable *serviceUnavailableError
 	var remote *controljson.CallError
 	var status uploadHTTPStatus
 	var tlsError *tls.CertificateVerificationError
 	var timeout net.Error
-	var dns *net.DNSError
-	cause := uploadPlatformCause(err)
 	switch {
 	case errors.As(err, &unavailable):
 		failure.category, failure.exit = "service_unavailable", exitConnect
@@ -119,13 +142,26 @@ func describeUploadFailure(stage logUploadStage, err error) uploadFailure {
 	case errors.Is(err, context.Canceled):
 		failure.category, failure.message = "canceled", "Log upload was canceled."
 	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &timeout) && timeout.Timeout():
-		failure.category = "timeout"
+		failure.category = reasonTimeout
 		failure.message = "Log upload timed out. Try again, or export logs to share them."
 	case errors.As(err, &tlsError):
 		failure.category = "tls"
 		failure.message = "Log upload could not verify the server certificate. Export logs to share them."
 	case errors.Is(err, errLogUploadBusy):
 		failure.category, failure.message = "busy", "Another log upload is in progress."
+	default:
+		failure.describeLocalCause(err)
+	}
+	if failure.stage == uploadReceipt {
+		failure.message = strings.TrimSpace("Logs were uploaded, but the latest upload number could not be saved. " + failure.message)
+	}
+	return failure
+}
+
+func (failure *uploadFailure) describeLocalCause(err error) {
+	var dns *net.DNSError
+	cause := uploadPlatformCause(err)
+	switch {
 	case errors.As(err, &dns):
 		failure.category, failure.message = "dns", "DNS lookup for the log upload server failed."
 	case errors.Is(cause, syscall.ECONNREFUSED):
@@ -145,21 +181,19 @@ func describeUploadFailure(stage logUploadStage, err error) uploadFailure {
 	case errors.Is(err, fs.ErrPermission):
 		failure.category, failure.message = "permission", "Permission denied."
 	default:
+		// Prepare and archive share the safe fallback for unknown stages.
+		failure.message = "Could not prepare logs for upload. Export logs to share them."
 		switch failure.stage {
+		case uploadPrepare, uploadArchive:
+			return
 		case uploadTransfer:
 			failure.message = "Log upload did not finish. Try again, or export logs to share them."
 		case uploadCleanup:
 			failure.message = "Could not clean up temporary diagnostic files."
 		case uploadReceipt:
 			failure.message = ""
-		default:
-			failure.message = "Could not prepare logs for upload. Export logs to share them."
 		}
 	}
-	if failure.stage == uploadReceipt {
-		failure.message = strings.TrimSpace("Logs were uploaded, but the latest upload number could not be saved. " + failure.message)
-	}
-	return failure
 }
 
 const windowsControlAccessHint = "Run dobby-cli as the user Dobby VPN was installed for, without another account."
@@ -202,6 +236,25 @@ func (failure *uploadFailure) describeRejection(remote *controljson.CallError) {
 	}
 }
 
+// Name only this node. Searching its children here would mislabel each
+// wrapper with the first matching stage or errno from a different level.
+func uploadCauseName(node any) string {
+	switch value := node.(type) {
+	case syscall.Errno:
+		return fmt.Sprintf("errno=%d", value)
+	case *stagedUploadError:
+		return string(value.stage)
+	}
+	typ := reflect.TypeOf(node)
+	if typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
+	if name := typ.Name(); name != "" {
+		return name
+	}
+	return "error"
+}
+
 // Record types and numeric codes, never error strings, paths or request data.
 func uploadCauseChain(err error) string {
 	var chain []string
@@ -210,20 +263,7 @@ func uploadCauseChain(err error) string {
 		if e == nil || len(chain) >= 16 {
 			return
 		}
-		typ := reflect.TypeOf(e)
-		if typ.Kind() == reflect.Pointer {
-			typ = typ.Elem()
-		}
-		name := typ.Name()
-		if name == "" {
-			name = "error"
-		}
-		if n, ok := e.(syscall.Errno); ok {
-			name = fmt.Sprintf("errno=%d", n)
-		}
-		if staged, ok := e.(*stagedUploadError); ok {
-			name = string(staged.stage)
-		}
+		name := uploadCauseName(e)
 		chain = append(chain, name)
 		if group, ok := e.(interface{ Unwrap() []error }); ok {
 			for _, child := range group.Unwrap() {
@@ -273,5 +313,5 @@ func reportLogUploadError(stage logUploadStage, err error) int {
 
 func reportUploadCleanup(err error) {
 	failure := describeUploadFailure(uploadCleanup, err)
-	fmt.Fprintf(os.Stderr, "dobby-cli: upload temporary cleanup: %s\n", failure.message)
+	fmt.Fprintf(os.Stderr, "dobby-cli: upload temporary cleanup: %s cause_chain=%s\n", failure.message, uploadCauseChain(err))
 }
