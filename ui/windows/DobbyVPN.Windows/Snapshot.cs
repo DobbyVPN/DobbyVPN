@@ -41,6 +41,7 @@ internal sealed class Snapshot : IJsonOnDeserialized
     [JsonPropertyName("public_ip")] public PublicIP? PublicIP { get; init; }
 
     private string? _backendDigest;
+    private bool _legacySavedProfilesNotice;
 
     internal string BackendDigest => _backendDigest ?? Digest;
 
@@ -49,7 +50,8 @@ internal sealed class Snapshot : IJsonOnDeserialized
 
     internal void ObserveSavedProfiles(Snapshot previous)
     {
-        if (previous.SavedProfilesVisible && previous.SessionId == SessionId && previous.Sequence == Sequence &&
+        if (previous.SavedProfilesVisible && !previous._legacySavedProfilesNotice &&
+            previous.SessionId == SessionId && previous.Sequence == Sequence &&
             previous.SourceUrl == SourceUrl && previous.Digest == Digest &&
             previous.OfflineAcceptedAt == OfflineAcceptedAt && OfflineAcceptedAt.Length > 0)
             SavedProfilesVisible = true;
@@ -78,7 +80,15 @@ internal sealed class Snapshot : IJsonOnDeserialized
     {
         int version = payload.TryGetProperty("protocol_version", out var field) ? field.GetInt32() : 0;
         SessionProtocol.RequireCompatible(version);
-        return payload.Deserialize<Snapshot>(Options) ?? throw new JsonException("Missing snapshot.");
+        var snapshot = payload.Deserialize<Snapshot>(Options) ?? throw new JsonException("Missing snapshot.");
+        // Older v1 services only sent the timestamp. Never carry this inferred
+        // notice into a current service's explicit delay for the same inventory.
+        if (snapshot.OfflineAcceptedAt.Length > 0 && !payload.TryGetProperty("saved_profiles_visible", out _))
+        {
+            snapshot._legacySavedProfilesNotice = true;
+            snapshot.SavedProfilesVisible = true;
+        }
+        return snapshot;
     }
 
     internal void RequireUnchangedConnection(Snapshot latest)

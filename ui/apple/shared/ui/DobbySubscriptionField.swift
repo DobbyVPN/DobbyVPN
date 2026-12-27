@@ -234,3 +234,92 @@ struct DobbySubscriptionField: NSViewRepresentable {
 }
 #endif
 
+struct SavedProfilesBorderButton: View {
+    var captionSize: CGFloat? = nil
+    var captionHeight: CGFloat? = nil
+    var lastUpdatedDate: () async -> Date?
+    @Environment(\.locale) private var locale
+    @Environment(\.timeZone) private var timeZone
+    @State private var showingDetails = false
+    @State private var date: Date?
+
+    var body: some View {
+        Button {
+            Task {
+                date = await lastUpdatedDate()
+                showingDetails = true
+            }
+        } label: {
+            Text("Saved profiles")
+                .font(captionSize.map { .system(size: $0, weight: .semibold) } ?? .caption.weight(.semibold))
+                .lineLimit(1)
+                .frame(height: captionHeight)
+                .foregroundColor(.muted)
+                .padding(.horizontal, pt(5))
+                .background(Color.surface, in: RoundedRectangle(cornerRadius: pt(3)))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("configuration.offline")
+        .accessibilityHint("Shows when the subscription was last updated")
+        .alert("Last updated", isPresented: $showingDetails) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            if let date {
+                Text(date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened,
+                                                      locale: locale, timeZone: timeZone)))
+            } else {
+                Text("Unavailable")
+            }
+        }
+    }
+}
+
+struct SubscriptionRefreshButton: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let running: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !running || reduceMotion)) { tick in
+                let turn = tick.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1)
+                Image(systemName: "arrow.clockwise")
+#if os(iOS)
+                    .font(.system(size: 21, weight: .semibold))
+                    .frame(width: 46, height: 44)
+#else
+                    .font(.system(size: 18, weight: .semibold))
+                    .frame(width: 38, height: 34)
+#endif
+                    .rotationEffect(.degrees(running && !reduceMotion ? turn * 360 : 0))
+                    .foregroundColor(.ink)
+                    .opacity(running && reduceMotion ? 0.5 : 1)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(running)
+        .accessibilityLabel("Refresh subscription")
+        .accessibilityValue(running ? "In progress" : "")
+        .accessibilityIdentifier("subscription.refresh")
+#if os(macOS)
+        .help("Refresh subscription")
+#endif
+    }
+}
+
+struct PlainPasteButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text("Paste")
+                .dobbyFont(14, .semibold)
+                .foregroundColor(.surface)
+                .padding(.horizontal, pt(14))
+                .frame(minHeight: pt(34))
+                .background(Color.ink, in: RoundedRectangle(cornerRadius: pt(6)))
+        }
+        .buttonStyle(.plain)
+    }
+}

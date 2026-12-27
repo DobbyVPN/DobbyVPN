@@ -6,50 +6,6 @@ import UniformTypeIdentifiers
 import AppKit
 #endif
 
-extension Color {
-    static let paper = Color(DobbyPalette.paper)
-    static let ink = Color(DobbyPalette.ink)
-    static let surface = Color(DobbyPalette.surface)
-    static let muted = Color(DobbyPalette.muted)
-    static let rule = Color(DobbyPalette.rule)
-    static let tray = Color(DobbyPalette.tray)
-}
-
-#if os(macOS)
-// The mockup is drawn for phones; desktop text and controls are smaller.
-private let textScale: CGFloat = 0.85
-private let sizeScale: CGFloat = 0.75
-#else
-private let textScale: CGFloat = 1
-private let sizeScale: CGFloat = 1
-#endif
-
-/// A mockup length in points, scaled for the platform.
-func pt(_ value: CGFloat) -> CGFloat { value * sizeScale }
-
-/// Mockup font sizes that still follow the system text size on iOS.
-private struct ScaledFont: ViewModifier {
-    @ScaledMetric private var size: CGFloat
-    private let weight: Font.Weight
-    private let design: Font.Design
-
-    init(size: CGFloat, weight: Font.Weight, design: Font.Design) {
-        _size = ScaledMetric(wrappedValue: size * textScale)
-        self.weight = weight
-        self.design = design
-    }
-
-    func body(content: Content) -> some View {
-        content.font(.system(size: size, weight: weight, design: design))
-    }
-}
-
-extension View {
-    func dobbyFont(_ size: CGFloat, _ weight: Font.Weight = .regular, design: Font.Design = .default) -> some View {
-        modifier(ScaledFont(size: size, weight: weight, design: design))
-    }
-}
-
 #if os(iOS)
 private struct DobbyErrorDetailView: UIViewRepresentable {
     let text: String
@@ -323,7 +279,9 @@ public struct DobbyRootView: View {
                                                                    minimumLog: DobbyLogAreaHeight.minimumJournal)
     }
 #endif
+}
 
+extension DobbyRootView {
     // Use the same clearance for both states. The caption sits across the
     // stroke even with compact controls, leaving the full editor line below it.
 #if os(iOS)
@@ -930,97 +888,6 @@ private extension DobbyRootView {
     }
 }
 #endif
-
-private struct SavedProfilesBorderButton: View {
-    var captionSize: CGFloat? = nil
-    var captionHeight: CGFloat? = nil
-    var lastUpdatedDate: () async -> Date?
-    @Environment(\.locale) private var locale
-    @Environment(\.timeZone) private var timeZone
-    @State private var showingDetails = false
-    @State private var date: Date?
-
-    var body: some View {
-        Button {
-            Task {
-                date = await lastUpdatedDate()
-                showingDetails = true
-            }
-        } label: {
-            Text("Saved profiles")
-                .font(captionSize.map { .system(size: $0, weight: .semibold) } ?? .caption.weight(.semibold))
-                .lineLimit(1)
-                .frame(height: captionHeight)
-                .foregroundColor(.muted)
-                .padding(.horizontal, pt(5))
-                .background(Color.surface, in: RoundedRectangle(cornerRadius: pt(3)))
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("configuration.offline")
-        .accessibilityHint("Shows when the subscription was last updated")
-        .alert("Last updated", isPresented: $showingDetails) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            if let date {
-                Text(date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened,
-                                                      locale: locale, timeZone: timeZone)))
-            } else {
-                Text("Unavailable")
-            }
-        }
-    }
-}
-
-private struct SubscriptionRefreshButton: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let running: Bool
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !running || reduceMotion)) { tick in
-                let turn = tick.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1)
-                Image(systemName: "arrow.clockwise")
-#if os(iOS)
-                    .font(.system(size: 21, weight: .semibold))
-                    .frame(width: 46, height: 44)
-#else
-                    .font(.system(size: 18, weight: .semibold))
-                    .frame(width: 38, height: 34)
-#endif
-                    .rotationEffect(.degrees(running && !reduceMotion ? turn * 360 : 0))
-                    .foregroundColor(.ink)
-                    .opacity(running && reduceMotion ? 0.5 : 1)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(running)
-        .accessibilityLabel("Refresh subscription")
-        .accessibilityValue(running ? "In progress" : "")
-        .accessibilityIdentifier("subscription.refresh")
-#if os(macOS)
-        .help("Refresh subscription")
-#endif
-    }
-}
-
-
-private struct PlainPasteButton: View {
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Text("Paste")
-                .dobbyFont(14, .semibold)
-                .foregroundColor(.surface)
-                .padding(.horizontal, pt(14))
-                .frame(minHeight: pt(34))
-                .background(Color.ink, in: RoundedRectangle(cornerRadius: pt(6)))
-        }
-        .buttonStyle(.plain)
-    }
-}
 
 private struct ErrorDetailHeight: PreferenceKey {
     static var defaultValue: CGFloat = 0

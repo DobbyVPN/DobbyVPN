@@ -591,3 +591,29 @@ extension DobbySessionViewModel {
         return reason + (saved ? " Saved profiles are still available." : " Try again.")
     }
 }
+
+struct DobbySourceReceipt {
+    let revision: Int
+    let sessionID: String
+    let source: String
+    let sequence: Int64
+    let typed: Bool
+}
+
+struct DobbySourceLoadFailure: Sendable {
+    let revision: Int
+    let sessionID: String
+    let sequence: Int64
+    let configured: Bool
+    let sourceURL: String
+    let digest: String
+
+    init(revision: Int, snapshot: DobbySessionSnapshot) {
+        self.revision = revision
+        sessionID = snapshot.sessionID
+        sequence = snapshot.sequence
+        configured = snapshot.configured
+        sourceURL = snapshot.sourceURL
+        digest = snapshot.digest
+    }
+}

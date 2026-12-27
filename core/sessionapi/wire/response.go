@@ -54,7 +54,7 @@ type PendingApproval struct {
 }
 
 type Snapshot struct {
-	SavedProfilesVisible bool `json:"saved_profiles_visible,omitempty"`
+	SavedProfilesVisible *bool `json:"saved_profiles_visible,omitempty"`
 
 	OfflineAcceptedAt   string           `json:"offline_accepted_at,omitempty"`
 	ProtocolVersion     int              `json:"protocol_version"`
@@ -168,7 +168,11 @@ func SnapshotFrom(in sessionapi.SnapshotResult) Snapshot {
 		PrimaryAction:       in.PrimaryAction,
 
 		ServiceRestorePending: in.ServiceRestorePending, OfflineAcceptedAt: in.OfflineAcceptedAt,
-		SavedProfilesVisible: in.SavedProfilesVisible,
+	}
+	// During fallback explicit false means the notice is still delayed.
+	// Older protocol-v1 producers only sent the acceptance timestamp.
+	if in.OfflineAcceptedAt != "" {
+		out.SavedProfilesVisible = &in.SavedProfilesVisible
 	}
 	if in.PendingApproval != nil {
 		out.PendingApproval = &PendingApproval{Kind: string(in.PendingApproval.Kind)}
