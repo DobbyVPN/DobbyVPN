@@ -76,9 +76,7 @@ def require_hosted_suites(repository, source_sha, api):
                     page += 1
             if eligible_by_id:
                 break
-        if workflow == 'torturer_cli.yml' and (
-            not eligible_by_id or max(eligible_by_id.values(), key=lambda r: r['id']).get('conclusion') != 'success'
-        ) and is_main_ancestor(repository, source_sha, api):
+        if workflow == 'torturer_cli.yml' and is_main_ancestor(repository, source_sha, api):
             for page in range(1, 4):
                 value = api(
                     f'repos/{repository}/actions/workflows/{workflow}/runs'
@@ -88,9 +86,14 @@ def require_hosted_suites(repository, source_sha, api):
                 if not isinstance(runs, list):
                     raise ValueError(f'{workflow}: workflow list unavailable')
                 for run in runs:
+                    pinned_ok = (
+                        isinstance(run, dict)
+                        and _pinned_title_sha(run, TITLE_PREFIXES.get(workflow)) == source_sha
+                        and is_main_ancestor(repository, source_sha, api, head_sha=run.get('head_sha'))
+                    )
                     if is_trusted_hosted_run(
                         run, repository, source_sha, workflow,
-                        main_ancestor_verified=is_main_ancestor(repository, source_sha, api, head_sha=run.get('head_sha')),
+                        main_ancestor_verified=pinned_ok,
                     ):
                         eligible_by_id[run['id']] = run
                 if len(runs) < 100:
