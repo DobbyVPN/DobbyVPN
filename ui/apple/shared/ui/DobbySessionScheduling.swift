@@ -91,8 +91,8 @@ enum DobbyNoticeDismissal {
 }
 
 /// Tracks the iOS copy displayed when an authoritative provider snapshot is
-/// unavailable. Its owner outlives the view model and carries elapsed use across
-/// the handoff to a provider displaying the same cached inventory.
+/// unavailable. Keep elapsed time and a visible notice for a return to the
+/// same local record. Only the provider controls its own configured snapshot.
 @MainActor
 public final class DobbySavedProfilesUse: ObservableObject {
     @Published private(set) var visible = false

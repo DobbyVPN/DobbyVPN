@@ -97,7 +97,8 @@ extension DobbySessionViewModel {
         guard let inventory = displayedInventory, !inventory.profiles.isEmpty,
               sourceText.trimmingCharacters(in: .whitespacesAndNewlines) == inventory.sourceURL else { return nil }
         if snapshot.configured && inventory.acceptedAt.isEmpty { return nil }
-        guard snapshot.savedProfilesVisible || savedProfilesUse?.visible == true else { return nil }
+        let visible = snapshot.configured ? snapshot.savedProfilesVisible : savedProfilesUse?.visible == true
+        guard visible else { return nil }
         return inventory
     }
 
@@ -518,7 +519,7 @@ extension DobbySessionViewModel {
         }
         var displayedValue = value
         let previous = liveSubscriptionInventory ?? snapshot
-        if sameSession && previous.sequence == value.sequence &&
+        if sameSession && !previous.inferredSavedProfilesNotice && previous.sequence == value.sequence &&
             previous.sourceURL == value.sourceURL && previous.digest == value.digest &&
             previous.offlineAcceptedAt == value.offlineAcceptedAt && !value.offlineAcceptedAt.isEmpty {
             displayedValue.savedProfilesVisible = displayedValue.savedProfilesVisible || previous.savedProfilesVisible
@@ -527,9 +528,10 @@ extension DobbySessionViewModel {
             liveSubscriptionInventory = displayedValue
             displayedValue.configured = self.snapshot.configured
             displayedValue.sourceURL = self.snapshot.sourceURL
-            displayedValue.offlineAcceptedAt = self.snapshot.offlineAcceptedAt
-            displayedValue.savedProfilesVisible = displayedValue.savedProfilesVisible &&
-                value.sourceURL == self.snapshot.sourceURL && value.digest == self.snapshot.digest
+            if value.sourceURL != self.snapshot.sourceURL || value.digest != self.snapshot.digest {
+                displayedValue.offlineAcceptedAt = self.snapshot.offlineAcceptedAt
+                displayedValue.savedProfilesVisible = false
+            }
             displayedValue.digest = self.snapshot.digest
             displayedValue.profiles = self.snapshot.profiles
         } else {

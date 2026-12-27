@@ -2116,12 +2116,12 @@ internal class SessionController(
         }
         val sourceDirty = state.sourceDirty && !reconciledManual
         val displayedSession = if (sourceDirty && current.sessionId == state.session.sessionId) {
+            val sameInventory = current.sourceUrl == state.session.sourceUrl && current.digest == state.session.digest
             current.copy(
                 configured = state.session.configured,
                 sourceUrl = state.session.sourceUrl,
-                offlineAcceptedAt = state.session.offlineAcceptedAt,
-                savedProfilesVisible = noticeObserved &&
-                    current.sourceUrl == state.session.sourceUrl && current.digest == state.session.digest,
+                offlineAcceptedAt = if (sameInventory) current.offlineAcceptedAt else state.session.offlineAcceptedAt,
+                savedProfilesVisible = sameInventory && noticeObserved,
                 digest = state.session.digest,
                 profiles = state.session.profiles,
             )

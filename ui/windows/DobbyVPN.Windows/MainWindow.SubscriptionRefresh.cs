@@ -72,7 +72,7 @@ public sealed partial class MainWindow
 
             if (result.Observed is { } current)
             {
-                if (_snapshot!.Sequence > current.Sequence) return;
+                if (!current.TryReconcileManualSnapshot(_snapshot!)) return;
                 // Do not allow a poll already on the pipe to overwrite the reconciled snapshot.
                 _refreshVersion++;
                 _snapshot = current;

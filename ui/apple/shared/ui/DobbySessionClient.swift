@@ -310,6 +310,7 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
     public internal(set) var sourceURL: String
     public var offlineAcceptedAt = ""
     public var savedProfilesVisible = false
+    private(set) var inferredSavedProfilesNotice = false
     public let sourceError: String
     public let activeProfile: DobbyProfile?
     public let lastFailure: DobbyFailure?
@@ -397,7 +398,10 @@ public struct DobbySessionSnapshot: Decodable, Sendable {
         configured = try values.decode(Bool.self, forKey: .configured)
         sourceURL = values.contains(.sourceURL) ? try values.decode(String.self, forKey: .sourceURL) : ""
         offlineAcceptedAt = values.contains(.offlineAcceptedAt) ? try values.decode(String.self, forKey: .offlineAcceptedAt) : ""
-        savedProfilesVisible = values.contains(.savedProfilesVisible) ? try values.decode(Bool.self, forKey: .savedProfilesVisible) : false
+        // Protocol v1 services before the notice delay only sent the timestamp.
+        inferredSavedProfilesNotice = !values.contains(.savedProfilesVisible) && !offlineAcceptedAt.isEmpty
+        savedProfilesVisible = values.contains(.savedProfilesVisible)
+            ? try values.decode(Bool.self, forKey: .savedProfilesVisible) : inferredSavedProfilesNotice
         sourceError = values.contains(.sourceError) ? try values.decode(String.self, forKey: .sourceError) : ""
         activeProfile = try values.decodeIfPresent(DobbyProfile.self, forKey: .activeProfile)
         lastFailure = try values.decodeIfPresent(DobbyFailure.self, forKey: .lastFailure)

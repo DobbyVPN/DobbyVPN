@@ -272,8 +272,10 @@ private fun SubscriptionField(controller: SessionController) {
     val acceptsEdits = focused
     val savedAt = state.session.offlineAcceptedAt.takeIf {
         it.isNotEmpty() && state.session.savedProfilesVisible && state.session.configured &&
-            state.session.profiles.isNotEmpty() && state.source.trim() == state.session.sourceUrl
+            state.session.profiles.isNotEmpty() && state.session.sourceUrl.isNotBlank()
     }
+    // The badge belongs to the displayed inventory, never to an unaccepted draft.
+    val editingAnotherSource = state.source.trim() != state.session.sourceUrl
     val caption = stringResource(R.string.subscription_saved_profiles)
     val captionStyle = TextStyle(color = Muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
     val editorStyle = TextStyle(color = Ink, fontSize = 15.sp)
@@ -284,7 +286,7 @@ private fun SubscriptionField(controller: SessionController) {
     // The controls column already provides 8 dp above the outline. Add only
     // the clearance needed for this font scale, in either inventory state.
     val extraTop = with(LocalDensity.current) { (captionHeight / 2).toDp() - 7.dp }.coerceAtLeast(0.dp)
-    SubscriptionFieldFrame(savedAt, caption, captionStyle, extraTop) {
+    SubscriptionFieldFrame(savedAt, caption, captionStyle, extraTop, editingAnotherSource) {
         BasicTextField(
             value = if (focused) rawValue else masked,
             onValueChange = { next ->
@@ -356,11 +358,12 @@ private fun SubscriptionFieldFrame(
     caption: String,
     captionStyle: TextStyle,
     extraTop: Dp,
+    editingAnotherSource: Boolean,
     field: @Composable () -> Unit,
 ) {
     Layout(modifier = Modifier.padding(top = extraTop).testTag("subscription.outline"), content = {
         field()
-        if (savedAt != null) SavedProfilesBorderButton(savedAt, caption, captionStyle)
+        if (savedAt != null) SavedProfilesBorderButton(savedAt, caption, captionStyle, editingAnotherSource)
     }) { children, constraints ->
         val leading = 10.dp.roundToPx()
         val editor = children[0].measure(constraints)
@@ -376,7 +379,13 @@ private fun SubscriptionFieldFrame(
 }
 
 @Composable
-private fun SavedProfilesBorderButton(savedAt: String, caption: String, captionStyle: TextStyle) {
+private fun SavedProfilesBorderButton(
+    savedAt: String,
+    caption: String,
+    captionStyle: TextStyle,
+    editingAnotherSource: Boolean,
+) {
+    val title = stringResource(if (editingAnotherSource) R.string.displayed_profiles_last_updated else R.string.subscription_last_updated)
     var showDetails by remember { mutableStateOf(false) }
     Text(
         caption,
@@ -384,7 +393,7 @@ private fun SavedProfilesBorderButton(savedAt: String, caption: String, captionS
         maxLines = 1,
         modifier = Modifier.clip(RoundedCornerShape(3.dp))
             .background(Surface)
-            .clickable(role = Role.Button, onClickLabel = stringResource(R.string.subscription_last_updated)) {
+            .clickable(role = Role.Button, onClickLabel = title) {
                 showDetails = true
             }
             .testTag("configuration.offline")
@@ -402,7 +411,7 @@ private fun SavedProfilesBorderButton(savedAt: String, caption: String, captionS
         }
         AlertDialog(
             onDismissRequest = { showDetails = false },
-            title = { Text(stringResource(R.string.subscription_last_updated)) },
+            title = { Text(title) },
             text = { Text(value, modifier = Modifier.testTag("subscription.last-updated")) },
             confirmButton = {
                 TextButton(onClick = { showDetails = false }) { Text(stringResource(android.R.string.ok)) }

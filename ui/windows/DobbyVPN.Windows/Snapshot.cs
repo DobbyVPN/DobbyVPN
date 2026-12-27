@@ -57,13 +57,24 @@ internal sealed class Snapshot : IJsonOnDeserialized
             SavedProfilesVisible = true;
     }
 
+    internal bool TryReconcileManualSnapshot(Snapshot displayed)
+    {
+        if (Sequence < displayed.Sequence) return false;
+        // A poll can reveal the notice while the manual read is in flight.
+        ObserveSavedProfiles(displayed);
+        return true;
+    }
+
     internal void RetainDisplayedInventory(Snapshot previous)
     {
         _backendDigest ??= Digest;
-        SavedProfilesVisible = SavedProfilesVisible && SourceUrl == previous.SourceUrl && Digest == previous.Digest;
+        if (SourceUrl != previous.SourceUrl || Digest != previous.Digest)
+        {
+            OfflineAcceptedAt = previous.OfflineAcceptedAt;
+            SavedProfilesVisible = false;
+        }
         Configured = previous.Configured;
         SourceUrl = previous.SourceUrl;
-        OfflineAcceptedAt = previous.OfflineAcceptedAt;
         Digest = previous.Digest;
         Profiles = previous.Profiles;
     }
