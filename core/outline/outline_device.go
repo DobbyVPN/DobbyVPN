@@ -209,7 +209,9 @@ func (d *OutlineDevice) handleDial(ctx context.Context, network, addr string) (n
 		ctx = context.WithValue(ctx, streamConnScopeContextKey{}, scope)
 		defer scope.discard()
 
+		ctx = dnscache.DiagStart(ctx)
 		conn, err := d.streamDialer.DialStream(ctx, addr)
+		dnscache.DiagMark(ctx, "outline_stream", err == nil)
 		if err == nil && !scope.handoff() {
 			_ = conn.Close()
 			err = ctx.Err()

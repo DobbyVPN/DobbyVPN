@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -133,7 +134,9 @@ func resolvedDialAddresses(ctx context.Context, cache *dnscache.Cache, address s
 }
 
 func DialContextWithProtect(ctx context.Context, cache *dnscache.Cache, network, address string) (net.Conn, error) {
+	ctx = dnscache.DiagStart(ctx)
 	addresses, err := resolvedDialAddresses(ctx, cache, address)
+	dnscache.DiagMark(ctx, "resolution", err == nil)
 	if err != nil {
 		return nil, err
 	}
@@ -178,9 +181,12 @@ func dialResolvedTCP(ctx context.Context, network, address string) (net.Conn, er
 		return conn, nil
 	}
 
+	var protection atomic.Int64
 	d := &net.Dialer{
 		Control: func(network, address string, c syscall.RawConn) error {
+			t := time.Now()
 			protectErr := ProtectRawConnContext(ctx, realNet, address, c)
+			protection.Add(time.Since(t).Microseconds())
 			if protectErr != nil {
 				log.Errorf(Category, "[Protect] TCP protection failed network=%s dest=%s err=%v", realNet, address, protectErr)
 			}
@@ -188,7 +194,9 @@ func dialResolvedTCP(ctx context.Context, network, address string) (net.Conn, er
 		},
 	}
 
+	t := time.Now()
 	conn, err := d.DialContext(ctx, realNet, dialAddress)
+	dnscache.DiagTCP(ctx, conn, t, protection.Load())
 	if err != nil {
 		log.Debugf(Category, "[Protect] TCP dial FAILED dest=%s dialDest=%s elapsed=%s err=%v", address, dialAddress, time.Since(start), err)
 		return nil, err

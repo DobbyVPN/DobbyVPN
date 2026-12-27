@@ -132,7 +132,7 @@ func (d *XrayDevice) Open() error {
 		return fmt.Errorf("failed to generate xray config: %w", err)
 	}
 
-	d.xrayInstance, err = core.New(xrayConfig)
+	d.xrayInstance, err = core.NewWithContext(dnscache.DiagXray(context.Background()), xrayConfig)
 	if err != nil {
 		return fmt.Errorf("failed to create xray instance: %w", err)
 	}

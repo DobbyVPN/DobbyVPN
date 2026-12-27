@@ -3,6 +3,7 @@ package protected_dialer
 import (
 	"bytes"
 	"context"
+	"core/dnscache"
 	"errors"
 	"fmt"
 	"io"
@@ -59,6 +60,7 @@ func dialWebsocketStream(ctx context.Context, stream transport.StreamDialer, add
 	var wire *packetWebsocketWire
 	dialer := websocket.Dialer{NetDialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		conn, err := stream.DialStream(ctx, address)
+		dnscache.DiagMark(ctx, "outline_ws_base", err == nil)
 		if err != nil {
 			return nil, err
 		}
@@ -71,6 +73,7 @@ func dialWebsocketStream(ctx context.Context, stream transport.StreamDialer, add
 	endpoint := url.URL{Scheme: "ws", Host: address, Path: path}
 	headers := http.Header{"User-Agent": {fmt.Sprintf("Outline (%s; %s; %s)", runtime.GOOS, runtime.GOARCH, runtime.Version())}}
 	conn, response, err := dialer.DialContext(ctx, endpoint.String(), headers)
+	dnscache.DiagMark(ctx, "outline_upgrade", err == nil)
 	if err != nil {
 		if response != nil && response.Body != nil {
 			_ = response.Body.Close()

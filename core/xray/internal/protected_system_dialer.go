@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/xtls/xray-core/transport/internet"
 )
 
+type protectTimerKey struct{}
 type socketProtector func(network, destination string, rawConn syscall.RawConn) error
 type outboundSocketOptions func(network, address string, fd uintptr, config *internet.SocketConfig) error
 
@@ -173,6 +175,9 @@ func (d *protectedSystemDialer) dialResolved(ctx context.Context, source xraynet
 }
 
 func (d *protectedSystemDialer) dialStream(ctx context.Context, source xraynet.Address, destination xraynet.Destination, address string, sockopt *internet.SocketConfig) (net.Conn, error) {
+	ctx = dnscache.DiagStart(ctx)
+	var protection atomic.Int64
+	ctx = context.WithValue(ctx, protectTimerKey{}, &protection)
 	keepAliveConfig := net.KeepAliveConfig{
 		Enable:   true,
 		Idle:     45 * time.Second,
@@ -206,7 +211,9 @@ func (d *protectedSystemDialer) dialStream(ctx context.Context, source xraynet.A
 	if sockopt != nil && sockopt.TcpMptcp {
 		dialer.SetMultipathTCP(true)
 	}
+	started := time.Now()
 	conn, err := dialer.DialContext(ctx, destination.Network.SystemString(), address)
+	dnscache.DiagTCP(ctx, conn, started, protection.Load())
 	if err != nil {
 		return nil, err
 	}
@@ -287,7 +294,12 @@ func (d *protectedSystemDialer) control(ctx context.Context, destination xraynet
 		}
 		// Apply app-owned routing protection last; accepted custom options must
 		// never remove the mark/interface binding that keeps transport off TUN.
-		if err := d.protect(network, destination.NetAddr(), rawConn); err != nil {
+		started := time.Now()
+		protectErr := d.protect(network, destination.NetAddr(), rawConn)
+		if timer, ok := ctx.Value(protectTimerKey{}).(*atomic.Int64); ok {
+			timer.Add(time.Since(started).Microseconds())
+		}
+		if err := protectErr; err != nil {
 			return fmt.Errorf("failed to protect Xray outbound socket for %s: %w", destination.String(), err)
 		}
 		return nil

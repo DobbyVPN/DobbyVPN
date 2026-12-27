@@ -2,6 +2,7 @@ package protected_dialer
 
 import (
 	"context"
+	"core/dnscache"
 
 	"golang.getoutline.org/sdk/transport"
 	"golang.getoutline.org/sdk/x/configurl"
@@ -16,6 +17,11 @@ type outlineVerifiedTLSStreamDialer struct {
 	transport.StreamDialer
 }
 
+func (d outlineVerifiedTLSStreamDialer) DialStream(ctx context.Context, addr string) (transport.StreamConn, error) {
+	c, err := d.StreamDialer.DialStream(ctx, addr)
+	dnscache.DiagMark(ctx, "outline_tls", err == nil)
+	return c, err
+}
 func registerOutlineVerifiedTLS(registry configurl.MutableRegistry) {
 	parseTLS, lookupErr := configurl.Lookup[transport.StreamDialer](registry, "tls")
 	configurl.Register(registry, "tls", func(ctx context.Context, r configurl.Registry, config *configurl.Config) (transport.StreamDialer, error) {
