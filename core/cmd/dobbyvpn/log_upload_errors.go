@@ -5,9 +5,14 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
+	"reflect"
+	"runtime"
+	"strings"
+	"syscall"
 
 	"core/clientserver/controljson"
 	applicationlog "core/log"
@@ -31,6 +36,8 @@ var errLogUploadBusy = errors.New("another log upload is in progress")
 type stagedUploadError struct {
 	stage logUploadStage
 	cause error
+	site  string
+	line  int
 }
 
 func (err *stagedUploadError) Error() string { return err.cause.Error() }
@@ -40,7 +47,13 @@ func atUploadStage(stage logUploadStage, err error) error {
 	if err == nil {
 		return nil
 	}
-	return &stagedUploadError{stage: stage, cause: err}
+	pc, _, line, _ := runtime.Caller(1)
+	site := ""
+	if fn := runtime.FuncForPC(pc); fn != nil {
+		_, site, _ = strings.Cut(fn.Name(), ".")
+		site, _, _ = strings.Cut(site, ".")
+	}
+	return &stagedUploadError{stage: stage, cause: err, site: site, line: line}
 }
 
 func joinUploadLockCleanup(primary, cleanup error) error {
@@ -91,6 +104,8 @@ func describeUploadFailure(stage logUploadStage, err error) uploadFailure {
 	var status uploadHTTPStatus
 	var tlsError *tls.CertificateVerificationError
 	var timeout net.Error
+	var dns *net.DNSError
+	cause := uploadPlatformCause(err)
 	switch {
 	case errors.As(err, &unavailable):
 		failure.category, failure.exit = "service_unavailable", exitConnect
@@ -109,10 +124,26 @@ func describeUploadFailure(stage logUploadStage, err error) uploadFailure {
 	case errors.As(err, &tlsError):
 		failure.category = "tls"
 		failure.message = "Log upload could not verify the server certificate. Export logs to share them."
-	case errors.Is(err, fs.ErrPermission):
-		failure.category, failure.message = "permission", "Permission denied."
 	case errors.Is(err, errLogUploadBusy):
 		failure.category, failure.message = "busy", "Another log upload is in progress."
+	case errors.As(err, &dns):
+		failure.category, failure.message = "dns", "DNS lookup for the log upload server failed."
+	case errors.Is(cause, syscall.ECONNREFUSED):
+		failure.category, failure.message = "connection_refused", "The log upload server refused the connection."
+	case errors.Is(cause, syscall.ECONNRESET):
+		failure.category, failure.message = "connection_reset", "The log upload connection was reset."
+	case errors.Is(cause, syscall.ENETUNREACH), errors.Is(cause, syscall.EHOSTUNREACH):
+		failure.category, failure.message = "unreachable", "The log upload server is unreachable."
+	case errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, io.EOF):
+		failure.category, failure.message = "unexpected_eof", "The log upload stream ended unexpectedly."
+	case errors.Is(cause, syscall.ENOSPC):
+		failure.category, failure.message = "disk_full", "Not enough disk space for log upload."
+	case errors.Is(cause, syscall.EROFS):
+		failure.category, failure.message = "read_only", "The file system is read-only."
+	case errors.Is(cause, syscall.EIO):
+		failure.category, failure.message = "io", "An I/O error occurred during log upload."
+	case errors.Is(err, fs.ErrPermission):
+		failure.category, failure.message = "permission", "Permission denied."
 	default:
 		switch failure.stage {
 		case uploadTransfer:
@@ -120,10 +151,13 @@ func describeUploadFailure(stage logUploadStage, err error) uploadFailure {
 		case uploadCleanup:
 			failure.message = "Could not clean up temporary diagnostic files."
 		case uploadReceipt:
-			failure.message = "Logs were uploaded, but the latest upload number could not be saved."
+			failure.message = ""
 		default:
 			failure.message = "Could not prepare logs for upload. Export logs to share them."
 		}
+	}
+	if failure.stage == uploadReceipt {
+		failure.message = strings.TrimSpace("Logs were uploaded, but the latest upload number could not be saved. " + failure.message)
 	}
 	return failure
 }
@@ -168,10 +202,51 @@ func (failure *uploadFailure) describeRejection(remote *controljson.CallError) {
 	}
 }
 
+// Record types and numeric codes, never error strings, paths or request data.
+func uploadCauseChain(err error) string {
+	var chain []string
+	var visit func(error)
+	visit = func(e error) {
+		if e == nil || len(chain) >= 16 {
+			return
+		}
+		typ := reflect.TypeOf(e)
+		if typ.Kind() == reflect.Pointer {
+			typ = typ.Elem()
+		}
+		name := typ.Name()
+		if name == "" {
+			name = "error"
+		}
+		if n, ok := e.(syscall.Errno); ok {
+			name = fmt.Sprintf("errno=%d", n)
+		}
+		if staged, ok := e.(*stagedUploadError); ok {
+			name = string(staged.stage)
+		}
+		chain = append(chain, name)
+		if group, ok := e.(interface{ Unwrap() []error }); ok {
+			for _, child := range group.Unwrap() {
+				visit(child)
+			}
+		} else {
+			visit(errors.Unwrap(e))
+		}
+	}
+	visit(err)
+	return strings.Join(chain, " -> ")
+}
+
 func reportLogUploadError(stage logUploadStage, err error) int {
 	failure := describeUploadFailure(stage, err)
 	if applicationlog.IsInitialized() {
 		fields := map[string]any{"stage": string(failure.stage), "reason": failure.category}
+		fields["cause_chain"] = uploadCauseChain(err)
+		var staged *stagedUploadError
+		if errors.As(err, &staged) && staged.site != "" {
+			fields["upload_site"] = staged.site
+			fields["upload_line"] = staged.line
+		}
 		if failure.code != "" {
 			fields["failure_code"] = failure.code
 		}
@@ -184,6 +259,14 @@ func reportLogUploadError(stage logUploadStage, err error) int {
 		fmt.Fprintf(os.Stderr, "dobby-cli: log upload %s: %s (%s)\n", failure.stage, failure.message, failure.code)
 	} else {
 		fmt.Fprintf(os.Stderr, "dobby-cli: log upload %s: %s\n", failure.stage, failure.message)
+	}
+	if !applicationlog.IsInitialized() {
+		fmt.Fprintf(os.Stderr, "dobby-cli: reason=%s cause_chain=%s", failure.category, uploadCauseChain(err))
+		var staged *stagedUploadError
+		if errors.As(err, &staged) && staged.site != "" {
+			fmt.Fprintf(os.Stderr, " upload_site=%s:%d", staged.site, staged.line)
+		}
+		fmt.Fprintln(os.Stderr)
 	}
 	return failure.exit
 }

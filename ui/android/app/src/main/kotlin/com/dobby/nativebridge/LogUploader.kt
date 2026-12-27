@@ -127,8 +127,8 @@ internal class LogUploader(
         } catch (failure: Exception) {
             val issue = when {
                 failure is UploadFailure -> failure.issue
-                timedOut.get() -> UploadIssue(UploadStage.TRANSFER, UploadReason.TIMEOUT)
-                cancelled.get() -> UploadIssue(stage, UploadReason.CANCELED)
+                timedOut.get() -> UploadIssue.from(UploadStage.TRANSFER, failure, UploadReason.TIMEOUT)
+                cancelled.get() -> UploadIssue.from(stage, failure, UploadReason.CANCELED)
                 else -> UploadIssue.from(stage, failure)
             }
             throw UploadFailure(issue, failure)

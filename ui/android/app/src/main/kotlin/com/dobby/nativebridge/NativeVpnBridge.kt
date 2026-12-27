@@ -539,6 +539,7 @@ object NativeVpnBridge {
                         put("upload_stage", issue.stage.name.lowercase())
                         put("upload_reason", issue.reason.name.lowercase())
                         issue.httpStatus?.let { put("http_status", it) }
+                        issue.diagnosticCause?.let { put("upload_causes", it) }
                     }
                 }
                 .toString()
@@ -586,7 +587,7 @@ object NativeVpnBridge {
     internal fun emitUploadDiagnosticFallback(record: String, error: Exception, emit: (String) -> Unit) {
         emitNativeDiagnosticChunks("record", record, emit)
         val issue = UploadIssue.from(UploadStage.DIAGNOSTICS, error)
-        emitNativeDiagnosticChunks("write-error", "upload_stage=diagnostics upload_reason=${issue.reason.name.lowercase()}: ${issue.message}", emit)
+        emitNativeDiagnosticChunks("write-error", "upload_stage=diagnostics upload_reason=${issue.reason.name.lowercase()}: ${issue.message} ${issue.diagnosticCause.orEmpty()}", emit)
     }
 
     internal fun emitNativeDiagnosticChunks(kind: String, content: String, emit: (String) -> Unit) {
