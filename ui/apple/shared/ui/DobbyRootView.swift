@@ -96,6 +96,8 @@ public struct DobbyRootView: View {
     @State private var logBottomRowsHeight: CGFloat = 0
 #if os(iOS)
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @ScaledMetric(relativeTo: .caption) private var savedProfilesCaptionSize: CGFloat = 12
+    @ScaledMetric(relativeTo: .body) private var subscriptionEditorFontSize: CGFloat = 15
     @State private var logActionsHeight: CGFloat = 0
     @State private var logTailExtension: CGFloat = 0
     @State private var uploadLayoutSpace = UploadLayoutSpace()
@@ -116,11 +118,6 @@ public struct DobbyRootView: View {
                             .font(.caption)
                             .multilineTextAlignment(.center)
                             .accessibilityIdentifier("subscription.inventory-status")
-                    }
-                    if !model.snapshot.offlineAcceptedAt.isEmpty {
-                        Text("Using saved profiles from \(model.snapshot.offlineAcceptedAt)")
-                            .font(.caption)
-                            .accessibilityIdentifier("configuration.offline")
                     }
                     if model.vpnPermissionNeeded {
                         DobbyPermissionNotice(text: "DobbyVPN needs VPN permission to connect.", identifier: "vpn.permission") {
@@ -205,6 +202,12 @@ public struct DobbyRootView: View {
         }
         .onChange(of: model.subscriptionNotice?.id) { _ in
             model.announceSubscription(audible: canAnnounce, post: announce)
+        }
+        .onChange(of: model.savedProfilesInventory != nil) { visible in
+            if visible, canAnnounce {
+                postAccessibilityAnnouncement(
+                    NSLocalizedString("Saved profiles", comment: "Subscription cache badge"), polite: true)
+            }
         }
         .onChange(of: model.status) { announceStatus($0) }
         .onChange(of: model.logsShareError(inDialog: showingAutoFailure)) { message in
@@ -307,9 +310,28 @@ public struct DobbyRootView: View {
     }
 #endif
 
-    private var subscriptionField: some View {
+    // Use the same clearance for both states. The caption sits across the
+    // stroke even with compact controls, leaving the full editor line below it.
+#if os(iOS)
+    private var savedProfilesCaptionHeight: CGFloat {
+        ceil(UIFont.systemFont(ofSize: savedProfilesCaptionSize, weight: .semibold).lineHeight)
+    }
+    private var savedProfilesOutset: CGFloat { floor(savedProfilesCaptionHeight / 2) }
+    private var subscriptionOutlineHeight: CGFloat {
+        let editorLineHeight = ceil(UIFont.systemFont(ofSize: subscriptionEditorFontSize).lineHeight)
+        return max(pt(44), editorLineHeight + savedProfilesCaptionHeight + 8)
+    }
+    private var subscriptionExtraTop: CGFloat { max(0, savedProfilesOutset + 1 - controlsVerticalPadding) }
+#else
+    private var savedProfilesOutset: CGFloat { max(0, min(pt(6), controlsVerticalPadding - 1)) }
+    private var subscriptionOutlineHeight: CGFloat { pt(44) }
+    private var subscriptionExtraTop: CGFloat { 0 }
+#endif
+
+    var subscriptionField: some View {
         let showPaste = model.sourceText.isEmpty && !model.loading
         let showRefresh = model.showsSubscriptionRefresh
+        let saved = model.savedProfilesInventory
         return HStack(spacing: pt(8)) {
             ZStack(alignment: .leading) {
                 if model.sourceText.isEmpty {
@@ -336,9 +358,27 @@ public struct DobbyRootView: View {
         }
         .padding(.leading, pt(12))
         .padding(.trailing, showRefresh ? 0 : showPaste ? pt(5) : pt(12))
-        .frame(minHeight: pt(44))
+        .frame(minHeight: subscriptionOutlineHeight)
         .background(Color.surface, in: RoundedRectangle(cornerRadius: pt(8)))
         .overlay(RoundedRectangle(cornerRadius: pt(8)).strokeBorder(Color.ink, lineWidth: 1.5).allowsHitTesting(false))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("subscription.outline")
+        .overlay(alignment: .topLeading) {
+            if let saved {
+#if os(iOS)
+                SavedProfilesBorderButton(captionSize: savedProfilesCaptionSize, captionHeight: savedProfilesCaptionHeight) {
+                    await model.savedProfilesDate(for: saved)
+                }
+                .padding(.leading, pt(10))
+                .offset(y: -savedProfilesOutset)
+#else
+                SavedProfilesBorderButton { await model.savedProfilesDate(for: saved) }
+                    .padding(.leading, pt(10))
+                    .offset(y: -savedProfilesOutset)
+#endif
+            }
+        }
+        .padding(.top, subscriptionExtraTop)
     }
 
     @ViewBuilder
@@ -772,13 +812,23 @@ extension DobbyRootView {
     }
 
     private func announce(_ text: String) {
+        postAccessibilityAnnouncement(text, polite: false)
+    }
+
+    private func postAccessibilityAnnouncement(_ text: String, polite: Bool) {
 #if os(iOS)
-        UIAccessibility.post(notification: .announcement, argument: text)
+        if polite {
+            let announcement = NSAttributedString(string: text, attributes: [.accessibilitySpeechQueueAnnouncement: true])
+            UIAccessibility.post(notification: .announcement, argument: announcement)
+        } else {
+            UIAccessibility.post(notification: .announcement, argument: text)
+        }
 #elseif os(macOS)
         // Without a main or key window the app itself carries the announcement.
         let element: Any = NSApp.mainWindow ?? NSApp.keyWindow ?? NSApp
         NSAccessibility.post(element: element, notification: .announcementRequested, userInfo: [
-            .announcement: text, .priority: NSAccessibilityPriorityLevel.medium.rawValue,
+            .announcement: text,
+            .priority: (polite ? NSAccessibilityPriorityLevel.low : .medium).rawValue,
         ])
 #endif
     }
@@ -852,6 +902,46 @@ private extension DobbyRootView {
     }
 }
 #endif
+
+private struct SavedProfilesBorderButton: View {
+    var captionSize: CGFloat? = nil
+    var captionHeight: CGFloat? = nil
+    var lastUpdatedDate: () async -> Date?
+    @Environment(\.locale) private var locale
+    @Environment(\.timeZone) private var timeZone
+    @State private var showingDetails = false
+    @State private var date: Date?
+
+    var body: some View {
+        Button {
+            Task {
+                date = await lastUpdatedDate()
+                showingDetails = true
+            }
+        } label: {
+            Text("Saved profiles")
+                .font(captionSize.map { .system(size: $0, weight: .semibold) } ?? .caption.weight(.semibold))
+                .lineLimit(1)
+                .frame(height: captionHeight)
+                .foregroundColor(.muted)
+                .padding(.horizontal, pt(5))
+                .background(Color.surface, in: RoundedRectangle(cornerRadius: pt(3)))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("configuration.offline")
+        .accessibilityHint("Shows when the subscription was last updated")
+        .alert("Last updated", isPresented: $showingDetails) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            if let date {
+                Text(date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened,
+                                                      locale: locale, timeZone: timeZone)))
+            } else {
+                Text("Unavailable")
+            }
+        }
+    }
+}
 
 private struct SubscriptionRefreshButton: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

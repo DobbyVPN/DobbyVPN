@@ -87,6 +87,7 @@ internal fun decodeSessionSnapshot(response: JSONObject, envelope: String): Sess
         sourceUrl = snapshot.optionalText("source_url"),
         sourceError = snapshot.optionalText("source_error"),
         offlineAcceptedAt = snapshot.optionalText("offline_accepted_at"),
+        savedProfilesVisible = if (snapshot.has("saved_profiles_visible")) snapshot.field("saved_profiles_visible") else false,
         digest = snapshot.field("digest"),
         profiles = (0 until profiles.length()).map { profiles.getJSONObject(it).profile() },
         activeDigest = snapshot.field("active_digest"),

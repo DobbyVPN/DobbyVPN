@@ -97,5 +97,8 @@ func (m *Manager) refreshAfterOfflineRestore(ctx context.Context, s *session, re
 		if request.retryOnFailure && (isUnreachableLoad(err) || CodeOf(err) == FailureNoNetwork) {
 			m.scheduleOfflineRefreshLocked(s, connectedRefresh)
 		}
+		if s.offlineRefresh == nil {
+			s.revealSavedProfilesLocked()
+		}
 	}
 }

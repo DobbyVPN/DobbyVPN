@@ -89,3 +89,46 @@ enum DobbyNoticeDismissal {
         }
     }
 }
+
+/// Tracks the iOS copy displayed when an authoritative provider snapshot is
+/// unavailable. Its owner outlives the view model and carries elapsed use across
+/// the handoff to a provider displaying the same cached inventory.
+@MainActor
+public final class DobbySavedProfilesUse: ObservableObject {
+    @Published private(set) var visible = false
+    private var inventory: DobbySavedInventory?
+    private var scheduled: (any DobbySessionScheduledWork)?
+    private var owner = UUID()
+    private let scheduler: any DobbySessionDebounceScheduling
+
+    public convenience init() {
+        self.init(scheduler: SystemSessionDebounceScheduler())
+    }
+
+    init(scheduler: any DobbySessionDebounceScheduling) {
+        self.scheduler = scheduler
+    }
+
+    func observe(_ current: DobbySavedInventory?, visibleInSnapshot: Bool) {
+        let previousDate = inventory?.acceptedAt ?? ""
+        let currentDate = current?.acceptedAt ?? ""
+        let replacedRecord = !previousDate.isEmpty && !currentDate.isEmpty && previousDate != currentDate
+        if current?.sourceURL != inventory?.sourceURL || current?.digest != inventory?.digest || replacedRecord {
+            scheduled?.cancel()
+            owner = UUID()
+            visible = false
+            if current != nil && !visibleInSnapshot {
+                let currentOwner = owner
+                scheduled = scheduler.schedule(afterNanoseconds: 30_000_000_000) { [weak self] in
+                    guard let self, self.owner == currentOwner else { return }
+                    self.visible = true
+                }
+            }
+        }
+        inventory = current
+        if visibleInSnapshot && !visible {
+            scheduled?.cancel()
+            visible = true
+        }
+    }
+}
