@@ -282,6 +282,7 @@ jobs:
         run: echo "127.0.0.1 $(hostname)" | sudo tee -a /etc/hosts > /dev/null
       - name: Fetch the shared profile over pinned SSH
         env:
+          DIAG384_PLATFORM: ${{ matrix.platform }}
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
           HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
           FIXTURE_RUN_ID: ${{ github.run_id }}
@@ -339,12 +340,17 @@ jobs:
       - name: Collect cli diagnostics
         if: always()
         env:
+          DIAG384_PLATFORM: ${{ matrix.platform }}
+          FIXTURE_RUN_ID: ${{ github.run_id }}
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
           HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
           TORTURER_READ_KEY: ${{ secrets.TORTURER_READ_KEY }}
         run: |
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
+          if [ "$RUNNER_OS" = Linux ] && [ "${{ matrix.platform }}" = linux ] && [ -f "$RUNNER_TEMP/torturer-profile.toml" ]; then
+            "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-fetch -- "$python" -m disposable_vpn_server.hetzner fetch-profile --run-id "$FIXTURE_RUN_ID" --output "$RUNNER_TEMP/torturer-profile.toml" --finish-pair || echo "::warning::Additional handshake comparison unavailable"
+          fi
           "$python" -I - <<'PYTHON'
           import os, runpy
           from pathlib import Path
