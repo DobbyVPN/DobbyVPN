@@ -671,6 +671,27 @@ class PinnedSourceShaTests(unittest.TestCase):
             checkout["with"]["fetch-depth"],
             "${{ github.event_name == 'workflow_dispatch' && inputs.source_sha != '' && '0' || '1' }}",
         )
+        for job_name in ("start_vpn", "stop_vpn"):
+            job_checkout = workflow["jobs"][job_name]["steps"][0]
+            self.assertEqual(
+                job_checkout["with"]["ref"],
+                "${{ github.event.pull_request.head.sha || github.sha }}",
+                job_name,
+            )
+        cli_steps = workflow["jobs"]["cli"]["steps"]
+        self.assertEqual(
+            cli_steps[0]["with"]["ref"],
+            "${{ github.event.pull_request.head.sha || github.sha }}",
+        )
+        self.assertEqual(
+            cli_steps[0]["with"]["fetch-depth"],
+            "${{ github.event_name == 'workflow_dispatch' && inputs.source_sha != '' && '0' || '1' }}",
+        )
+        private_idx = next(i for i, s in enumerate(cli_steps) if s.get("uses") == "./.github/actions/private-torturer")
+        stage_idx = next(i for i, s in enumerate(cli_steps) if s.get("name") == "Stage verified launcher outside candidate checkout")
+        detach_idx = next(i for i, s in enumerate(cli_steps) if s.get("name") == "Resolve and verify target main commit")
+        self.assertLess(private_idx, stage_idx)
+        self.assertLess(stage_idx, detach_idx)
 
     def test_require_hosted_suites_rejects_newer_failed_or_running_pinned_cli_over_older_green_exact_run(self):
         core_run = {

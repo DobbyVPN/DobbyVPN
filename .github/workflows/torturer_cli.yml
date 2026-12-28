@@ -167,7 +167,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/private-torturer
         with:
@@ -221,12 +221,29 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && inputs.source_sha != '' && '0' || '1' }}
           persist-credentials: false
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
           launcher-sha256: 52dccf364cb8b946079e28e28e4dfd672ecea1f5b66e0366dd5f42e15615de43
+      - name: Stage verified launcher outside candidate checkout
+        run: |
+          umask 077
+          mkdir -p "$RUNNER_TEMP/trusted-ci/.github/scripts"
+          cp .github/scripts/run_private_torturer.py "$RUNNER_TEMP/trusted-ci/.github/scripts/run_private_torturer.py"
+      - name: Resolve and verify target main commit
+        if: github.event_name == 'workflow_dispatch' && inputs.source_sha != ''
+        env:
+          INPUT_SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$INPUT_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$INPUT_SOURCE_SHA" "$GITHUB_SHA"
+          git checkout --detach "$INPUT_SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$INPUT_SOURCE_SHA"
       - name: Prepare private CLI scratch
         run: |
           umask 077
@@ -239,7 +256,7 @@ jobs:
         run: |
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
-          "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-fetch -- "$python" -m disposable_vpn_server.hetzner fetch-profile --run-id "$FIXTURE_RUN_ID" --output "$RUNNER_TEMP/torturer-profile.toml"
+          "$python" -I "$RUNNER_TEMP/trusted-ci/.github/scripts/run_private_torturer.py" --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-fetch -- "$python" -m disposable_vpn_server.hetzner fetch-profile --run-id "$FIXTURE_RUN_ID" --output "$RUNNER_TEMP/torturer-profile.toml"
       - name: Switch private checks to standalone Torturer candidate
         if: github.event_name == 'workflow_dispatch' && inputs.torturer_sha != ''
         working-directory: torturer
@@ -297,8 +314,8 @@ jobs:
         env:
           INPUT_TORTURER_SHA: ${{ inputs.torturer_sha }}
         run: |
-          python3 .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate -- python3 -m torturer_runner.ci_cli device-permissions --platform android --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli"
-          python3 .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate -- python3 -m torturer_runner.ci_cli device-launcher --platform android --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-emulator"
+          python3 -I "$RUNNER_TEMP/trusted-ci/.github/scripts/run_private_torturer.py" --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate -- python3 -m torturer_runner.ci_cli device-permissions --platform android --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli"
+          python3 -I "$RUNNER_TEMP/trusted-ci/.github/scripts/run_private_torturer.py" --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate -- python3 -m torturer_runner.ci_cli device-launcher --platform android --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-emulator"
       - name: Start Android test device
         id: emulator_start
         if: matrix.platform == 'android'
@@ -326,7 +343,7 @@ jobs:
         run: |
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
-          "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate --timeout-seconds 2700 -- "$python" -m torturer_runner.ci_cli prepare --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli" --profile "$RUNNER_TEMP/torturer-profile.toml"
+          "$python" -I "$RUNNER_TEMP/trusted-ci/.github/scripts/run_private_torturer.py" --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate --timeout-seconds 2700 -- "$python" -m torturer_runner.ci_cli prepare --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli" --profile "$RUNNER_TEMP/torturer-profile.toml"
       - name: Run the platform candidate
         id: cli_run
         env:
@@ -338,7 +355,7 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
           shard=()
           if [ -n "$WINDOWS_SHARD" ]; then shard=(--windows-shard "$WINDOWS_SHARD"); fi
-          "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label cli --timeout-seconds 2700 -- "$python" -m torturer_runner.ci_cli run "${shard[@]}" --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli" --profile "$RUNNER_TEMP/torturer-profile.toml"
+          "$python" -I "$RUNNER_TEMP/trusted-ci/.github/scripts/run_private_torturer.py" --torturer-root "$GITHUB_WORKSPACE/torturer" --label cli --timeout-seconds 2700 -- "$python" -m torturer_runner.ci_cli run "${shard[@]}" --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli" --profile "$RUNNER_TEMP/torturer-profile.toml"
       - name: Clean installed candidate
         id: candidate_cleanup
         if: always()
@@ -350,7 +367,7 @@ jobs:
           unset DOBBYVPN_COMMAND_DEADLINE_MONOTONIC
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
-          "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate --timeout-seconds 180 -- "$python" -m torturer_runner.ci_cli cleanup --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli"
+          "$python" -I "$RUNNER_TEMP/trusted-ci/.github/scripts/run_private_torturer.py" --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate --timeout-seconds 180 -- "$python" -m torturer_runner.ci_cli cleanup --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli"
       - name: Stop Android emulator
         id: emulator_stop
         if: always() && matrix.platform == 'android'
@@ -380,8 +397,9 @@ jobs:
           "$python" -I - <<'PYTHON'
           import os, runpy
           from pathlib import Path
-          launcher = runpy.run_path(".github/scripts/run_private_torturer.py")
           temporary = Path(os.environ["RUNNER_TEMP"])
+          staged = temporary / "trusted-ci/.github/scripts/run_private_torturer.py"
+          launcher = runpy.run_path(str(staged if staged.is_file() else Path(".github/scripts/run_private_torturer.py")))
           launcher["collect_diagnostics"](temporary, temporary / "cli-diagnostics", os.environ)
           PYTHON
       - name: Upload cli diagnostics
@@ -397,9 +415,9 @@ jobs:
         if: always()
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            sudo -n rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
+            sudo -n rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-* "$RUNNER_TEMP"/trusted-ci
           else
-            rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
+            rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-* "$RUNNER_TEMP"/trusted-ci
           fi
   stop_vpn:
     needs: [start_vpn, cli]
@@ -410,7 +428,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/private-torturer
         with:
