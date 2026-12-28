@@ -40,14 +40,14 @@ func prepareDesktopControl() (net.Listener, error) {
 			} // Open the pipe so the operator sees the retained policy failure.
 			return recoverInterruptedState()
 		},
-		platform_engine.RecoverStaleWindowsIPv6FirewallRules,
+		platform_engine.RecoverWindowsNetworkState,
 	)
 }
 
 func prepareDesktopControlWith(
 	listen func() (net.Listener, error),
 	recoverInterrupted func() error,
-	recoverStaleIPv6Rules func() error,
+	recoverNetworkState func() error,
 ) (net.Listener, error) {
 	listener, err := listen()
 	if err != nil {
@@ -56,8 +56,8 @@ func prepareDesktopControlWith(
 	if err := recoverInterrupted(); err != nil {
 		return nil, closePipeAfterStartupFailure(listener, fmt.Errorf("recover interrupted product state: %w", err))
 	}
-	if err := recoverStaleIPv6Rules(); err != nil {
-		return nil, closePipeAfterStartupFailure(listener, fmt.Errorf("recover stale Windows IPv6 firewall rules: %w", err))
+	if err := recoverNetworkState(); err != nil {
+		return nil, closePipeAfterStartupFailure(listener, fmt.Errorf("recover Windows network state: %w", err))
 	}
 	return listener, nil
 }

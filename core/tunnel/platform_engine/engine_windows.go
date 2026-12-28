@@ -38,6 +38,8 @@ type windowsAdapterState struct {
 	prevDNSStatic    bool
 	dnsKnown         bool
 	dnsMutated       bool
+	priority         windowsPriority
+	metricKey        string
 	prevDAD          uint32
 	dadMutated       bool
 	tunnelIPv4       netip.Prefix
@@ -96,8 +98,8 @@ func startPlatformEngine(c EngineConfig, handler stackAdapter.TransportHandler) 
 	}
 	adapter.luidKnown = true
 	routing.SetWindowsOwnedLUID(uint64(adapter.lastLUID))
-	if err := acquireWindowsNetworkGuard(uint64(adapter.lastLUID)); err != nil {
-		return true, err
+	if guardErr := acquireWindowsNetworkGuard(uint64(adapter.lastLUID)); guardErr != nil {
+		return true, guardErr
 	}
 
 	// This is an application-owned adapter, but it can survive a crash. Never
@@ -118,8 +120,8 @@ func startPlatformEngine(c EngineConfig, handler stackAdapter.TransportHandler) 
 	adapter.prevDAD = previousDAD
 	if previousDAD != 0 {
 		adapter.dadMutated = true // Restore conservatively if IP Helper reports a partial failure.
-		if err := setInterfaceDADTransmits(adapter.lastLUID, 0); err != nil {
-			return true, err
+		if dadErr := setInterfaceDADTransmits(adapter.lastLUID, 0); dadErr != nil {
+			return true, dadErr
 		}
 	}
 
@@ -147,6 +149,9 @@ func startPlatformEngine(c EngineConfig, handler stackAdapter.TransportHandler) 
 	if err := waitForPreferredIPv4(ifName, adapter.tunnelIPv4.Addr(), adapter.lastLUID.IPAddress, 5*time.Second); err != nil {
 		return true, err
 	}
+	if err := adapter.priority.apply(adapter.readMetric, adapter.writeMetric, adapter.saveMetric); err != nil {
+		return true, err
+	}
 	adapter.dnsMutated = true // SetDNS may have changed state before returning an error.
 	requestedDNS := common.VPNDNSServers()
 	servers := make([]netip.Addr, 0, len(requestedDNS))
@@ -171,6 +176,10 @@ func resetTun2SocksInterfaceBinding() {
 func stopPlatformEngine(ctx context.Context, stopDevice func(context.Context) error) error {
 	adapterName := adapter.ownedAdapterName
 	configurationErr := cleanupWindowsState()
+	metricErr := adapter.priority.restore(adapter.readMetric, adapter.restoreMetric)
+	if metricErr != nil {
+		log.Errorf(Category, "[Engine][Windows] metric restoration failed: %v", metricErr)
+	}
 	stopErr := stopDevice(ctx)
 	removalErr := waitForWindowsAdapterRemoval(ctx, adapterName)
 	var guardCloseErr error
@@ -186,14 +195,19 @@ func stopPlatformEngine(ctx context.Context, stopDevice func(context.Context) er
 	} else if removalErr != nil && adapter.networkGuard != nil {
 		log.Errorf(Category, "[Engine][Windows] retaining network guard until owned adapter removal is confirmed iface=%s err=%v", adapter.lastIface, removalErr)
 	}
-	err := errors.Join(configurationErr, stopErr, removalErr, guardCloseErr)
+	err := windowsStopResult(metricErr, configurationErr, stopErr, removalErr, guardCloseErr)
 	if err != nil {
 		log.Errorf(Category, "[Engine][Windows] platform cleanup: %v", err)
 	}
-	// DNS, DAD, and the tunnel address belong to this uniquely named adapter.
+	// DNS, metric, DAD, and the tunnel address belong to this uniquely named adapter.
 	// Once Windows removes it and the leak guard closes, failed per-adapter
 	// restoration no longer needs a retry. Keep ownership state if closing the
 	// guard fails so the next Stop can retry that cleanup.
+	if adapter.metricKey != "" && (metricErr == nil || removalErr == nil) {
+		if clearErr := clearWindowsMetric(adapter.metricKey); clearErr != nil {
+			log.Warnf(Category, "[Engine][Windows] remove saved metric: %v", clearErr)
+		}
+	}
 	if removalErr == nil && adapter.networkGuard == nil {
 		resetWindowsState()
 	}
@@ -257,13 +271,13 @@ func prepareWindowsStateForStart() error {
 	return nil
 }
 
-// RecoverStaleWindowsIPv6FirewallRules runs at backend startup, before it
+// RecoverWindowsNetworkState runs at backend startup, before it
 // accepts desktop control requests.
-func RecoverStaleWindowsIPv6FirewallRules() error {
+func RecoverWindowsNetworkState() error {
 	if adapter.ownedAdapterName != "" || adapter.lastIface != "" || adapter.networkGuard != nil {
 		return fmt.Errorf("cannot run Windows startup recovery while adapter %q is active", adapter.ownedAdapterName)
 	}
-	return routing.CleanupStaleWindowsIPv6FirewallRules()
+	return windowsRecoveryResult(routing.CleanupStaleWindowsIPv6FirewallRules(), recoverWindowsMetrics())
 }
 
 func cleanupWindowsState() error {
@@ -340,6 +354,11 @@ func waitForWintun(name string, timeout time.Duration) (string, error) {
 var listWindowsInterfaces = net.Interfaces
 
 func windowsAdapterPresent(name string) (bool, error) {
+	// An alias can change during teardown. Once we have the stable GUID,
+	// a missing alias alone cannot release the guard or erase the journal.
+	if adapter.metricKey != "" {
+		return metricAdapterPresent(adapter.metricKey)
+	}
 	interfaces, err := listWindowsInterfaces()
 	if err != nil {
 		return false, err
@@ -379,6 +398,39 @@ func waitForWindowsAdapterRemoval(ctx context.Context, name string) error {
 }
 
 func platformInterfaceName() string { return adapter.lastIface }
+
+func (a *windowsAdapterState) readMetric() (windowsMetric, error) {
+	row, err := a.lastLUID.IPInterface(windows.AF_INET)
+	if err != nil {
+		return windowsMetric{}, err
+	}
+	return windowsMetric{value: row.Metric, automatic: row.UseAutomaticMetric}, nil
+}
+
+func (a *windowsAdapterState) writeMetric(metric windowsMetric) error {
+	return a.setMetric(metric, false)
+}
+
+func (a *windowsAdapterState) restoreMetric(metric windowsMetric) error {
+	return a.setMetric(metric, true)
+}
+
+func (a *windowsAdapterState) setMetric(metric windowsMetric, restoring bool) error {
+	// Read a fresh row so cleanup never replays unrelated interface settings.
+	row, err := a.lastLUID.IPInterface(windows.AF_INET)
+	if err != nil {
+		return err
+	}
+	// Check the same fresh row we will submit, including changes since readMetric.
+	live := windowsMetric{value: row.Metric, automatic: row.UseAutomaticMetric}
+	if restoring && !live.owned() {
+		return errMetricReplaced
+	}
+	row.SitePrefixLength = 0 // Required by SetIpInterfaceEntry for IPv4.
+	row.UseAutomaticMetric = metric.automatic
+	row.Metric = metric.value
+	return row.Set()
+}
 
 func getInterfaceDADTransmits(luid winipcfg.LUID) (uint32, error) {
 	row, err := luid.IPInterface(windows.AF_INET)
