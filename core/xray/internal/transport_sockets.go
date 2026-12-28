@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"core/log"
+	"core/tunnel/protected_dialer"
 	"core/xray/common"
 )
 
@@ -132,10 +133,21 @@ func (s *transportSocket) Close() error {
 // Embedding the native sockets preserves half-close, RawConn and UDP message
 // APIs used by QUIC, including ancillary ECN and packet-info handling.
 type ownedTCPConn struct {
+	timing *protected_dialer.Timing
 	*net.TCPConn
 	socket *transportSocket
 }
 
+func (c *ownedTCPConn) Read(b []byte) (int, error) {
+	n, err := c.TCPConn.Read(b)
+	c.timing.First(true, n, err)
+	return n, err
+}
+func (c *ownedTCPConn) Write(b []byte) (int, error) {
+	n, err := c.TCPConn.Write(b)
+	c.timing.First(false, n, err)
+	return n, err
+}
 func (c *ownedTCPConn) Close() error { return c.socket.Close() }
 
 type ownedUDPConn struct {

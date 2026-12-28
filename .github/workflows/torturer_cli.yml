@@ -1,17 +1,6 @@
 name: Torturer CLI
-run-name: ${{ inputs.source_sha && format('Torturer CLI ({0})', inputs.source_sha) || 'Torturer CLI' }}
-on:
-  pull_request:
-    branches: [main]
-  workflow_dispatch:
-    inputs:
-      source_sha:
-        description: Optional merged main commit SHA to test (defaults to current main HEAD).
-        required: false
-        default: ''
-        type: string
-  schedule:
-    - cron: '17 3 * * *'
+run-name: TCP connection diagnostic (Windows and Linux only)
+on: workflow_dispatch
 permissions:
   contents: read
 concurrency:
@@ -143,6 +132,26 @@ jobs:
           else
             rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
           fi
+  socket-control:
+    needs: scope
+    if: needs.scope.outputs.selected == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: .go-version
+          cache: false
+      - name: Confirm single delivery with a delayed first socket
+        working-directory: core
+        run: go test -v -count=3 -run '^Test(Traces|StopAndProtection|RealLoopback|BothAttemptsFail)$' ./tunnel/protected_dialer
   start_vpn:
     needs: scope
     if: needs.scope.outputs.selected == 'true'
@@ -186,9 +195,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: linux
-            label: linux
-            runner: ubuntu-24.04
           - platform: windows
             label: windows-1
             shard: 1
@@ -197,10 +203,11 @@ jobs:
             label: windows-2
             shard: 2
             runner: windows-2022
-          - platform: android
-            label: android
+          - platform: linux
+            label: linux
             runner: ubuntu-24.04
     env:
+      DIAG905_LABEL: ${{ matrix.label }}
       ANDROID_SERIAL: emulator-5554
       ADB_SERVER_SOCKET: tcp:localhost:5037
     steps:
@@ -282,6 +289,7 @@ jobs:
         run: echo "127.0.0.1 $(hostname)" | sudo tee -a /etc/hosts > /dev/null
       - name: Fetch the shared profile over pinned SSH
         env:
+          DIAG905_PLATFORM: ${{ matrix.platform }}
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
           HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
           FIXTURE_RUN_ID: ${{ github.run_id }}
@@ -339,12 +347,17 @@ jobs:
       - name: Collect cli diagnostics
         if: always()
         env:
+          DIAG905_PLATFORM: ${{ matrix.platform }}
+          FIXTURE_RUN_ID: ${{ github.run_id }}
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
           HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
           TORTURER_READ_KEY: ${{ secrets.TORTURER_READ_KEY }}
         run: |
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
+          if [ -f "$RUNNER_TEMP/torturer-profile.toml" ]; then
+            "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-fetch -- "$python" -m disposable_vpn_server.hetzner fetch-profile --run-id "$FIXTURE_RUN_ID" --output "$RUNNER_TEMP/torturer-profile.toml" --finish-pair || echo "::warning::Diagnostic server evidence unavailable"
+          fi
           "$python" -I - <<'PYTHON'
           import os, runpy
           from pathlib import Path

@@ -196,17 +196,30 @@ func (d *protectedSystemDialer) dialStream(ctx context.Context, source xraynet.A
 		}
 	}
 
-	dialer := &net.Dialer{
-		Timeout:         16 * time.Second,
-		LocalAddr:       sourceAddr(destination.Network, source),
-		KeepAlive:       keepAlive,
-		KeepAliveConfig: keepAliveConfig,
-		Control:         d.control(ctx, destination, sockopt),
+	var trace *protected_dialer.Timing
+	if isServerOutboundEndpoint(ctx) {
+		trace = protected_dialer.NewTiming()
 	}
-	if sockopt != nil && sockopt.TcpMptcp {
-		dialer.SetMultipathTCP(true)
+	build := func(ctx context.Context) *net.Dialer {
+		dialer := &net.Dialer{
+			Timeout:         16 * time.Second,
+			LocalAddr:       sourceAddr(destination.Network, source),
+			KeepAlive:       keepAlive,
+			KeepAliveConfig: keepAliveConfig,
+			Control:         d.control(ctx, destination, sockopt),
+		}
+		if sockopt != nil && sockopt.TcpMptcp {
+			dialer.SetMultipathTCP(true)
+		}
+		return dialer
 	}
-	conn, err := dialer.DialContext(ctx, destination.Network.SystemString(), address)
+	// Share the original timeout even for a late secondary connect.
+	if trace != nil {
+		bounded, cancel := context.WithTimeout(ctx, 16*time.Second)
+		defer cancel()
+		ctx = bounded
+	}
+	conn, err := trace.Dial(ctx, destination.Network.SystemString(), address, build)
 	if err != nil {
 		return nil, err
 	}
@@ -214,7 +227,7 @@ func (d *protectedSystemDialer) dialStream(ctx context.Context, source xraynet.A
 	if err != nil {
 		return nil, err
 	}
-	return &ownedTCPConn{TCPConn: conn.(*net.TCPConn), socket: socket}, nil
+	return &ownedTCPConn{timing: trace, TCPConn: conn.(*net.TCPConn), socket: socket}, nil
 }
 
 func (d *protectedSystemDialer) dialPacket(ctx context.Context, source xraynet.Address, destination xraynet.Destination, address string, sockopt *internet.SocketConfig) (net.Conn, error) {

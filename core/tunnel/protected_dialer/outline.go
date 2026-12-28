@@ -19,6 +19,9 @@ type outlineStreamDialer struct {
 }
 
 func (d outlineStreamDialer) DialStream(ctx context.Context, addr string) (transport.StreamConn, error) {
+	if ctx.Value(outlineServerKey{}) == nil {
+		ctx = WithOutlineTiming(ctx, NewTiming())
+	}
 	conn, err := DialContextWithProtect(WithServerEndpoint(withSocketScope(ctx, d.owner)), d.dnsCache, "tcp", addr)
 	if err != nil {
 		return nil, err

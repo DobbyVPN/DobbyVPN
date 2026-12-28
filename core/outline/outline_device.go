@@ -209,7 +209,10 @@ func (d *OutlineDevice) handleDial(ctx context.Context, network, addr string) (n
 		ctx = context.WithValue(ctx, streamConnScopeContextKey{}, scope)
 		defer scope.discard()
 
+		trace := protected_dialer.NewTiming()
+		ctx = protected_dialer.WithOutlineTiming(ctx, trace)
 		conn, err := d.streamDialer.DialStream(ctx, addr)
+		trace.Mark("outline_stream")
 		if err == nil && !scope.handoff() {
 			_ = conn.Close()
 			err = ctx.Err()
@@ -230,7 +233,7 @@ func (d *OutlineDevice) handleDial(ctx context.Context, network, addr string) (n
 			return nil, fmt.Errorf("StreamDialer failed for %s: %w", addr, err)
 		}
 
-		return d.track(&proxyLegConn{Conn: conn, dst: addr, noticed: d.legNotice})
+		return d.track(&proxyLegConn{timing: trace, Conn: conn, dst: addr, noticed: d.legNotice})
 
 	case "udp":
 		// Some platform resolvers did not receive replies through otherwise

@@ -178,17 +178,22 @@ func dialResolvedTCP(ctx context.Context, network, address string) (net.Conn, er
 		return conn, nil
 	}
 
-	d := &net.Dialer{
-		Control: func(network, address string, c syscall.RawConn) error {
-			protectErr := ProtectRawConnContext(ctx, realNet, address, c)
-			if protectErr != nil {
-				log.Errorf(Category, "[Protect] TCP protection failed network=%s dest=%s err=%v", realNet, address, protectErr)
-			}
-			return protectErr
-		},
+	var trace *Timing
+	if isServerEndpoint(ctx) {
+		trace, _ = ctx.Value(outlineServerKey{}).(*Timing)
 	}
-
-	conn, err := d.DialContext(ctx, realNet, dialAddress)
+	build := func(ctx context.Context) *net.Dialer {
+		return &net.Dialer{
+			Control: func(network, address string, c syscall.RawConn) error {
+				protectErr := ProtectRawConnContext(ctx, realNet, address, c)
+				if protectErr != nil {
+					log.Errorf(Category, "[Protect] TCP protection failed network=%s dest=%s err=%v", realNet, address, protectErr)
+				}
+				return protectErr
+			},
+		}
+	}
+	conn, err := trace.Dial(ctx, realNet, dialAddress, build)
 	if err != nil {
 		log.Debugf(Category, "[Protect] TCP dial FAILED dest=%s dialDest=%s elapsed=%s err=%v", address, dialAddress, time.Since(start), err)
 		return nil, err
