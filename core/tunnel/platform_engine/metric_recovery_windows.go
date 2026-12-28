@@ -1,0 +1,178 @@
+//go:build windows && !(android || ios)
+
+package platform_engine
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
+	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
+)
+
+// Keep a single record on the exact interface's HKLM key. The interface GUID
+// and random adapter alias must both match before replaying a snapshot.
+const metricMarker = "DobbyVPNPreviousIPv4MetricV1"
+
+const metricKeyRoot = `SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\`
+
+var metricInterfaces = winipcfg.GetIfTable2Ex
+
+func metricAdapterPresent(key string) (bool, error) {
+	rows, err := metricInterfaces(winipcfg.MibIfEntryNormal)
+	if err != nil {
+		return false, err
+	}
+	for i := range rows {
+		if metricKeyRoot+rows[i].InterfaceGUID.String() == key {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func metricKeyFor(luid winipcfg.LUID) (string, error) {
+	guid, err := luid.GUID()
+	if err != nil {
+		return "", err
+	}
+	return metricKeyRoot + guid.String(), nil
+}
+
+func processCreationTime(h windows.Handle) (int64, error) {
+	var created, exit, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(h, &created, &exit, &kernel, &user); err != nil {
+		return 0, err
+	}
+	return created.Nanoseconds(), nil
+}
+
+func (s metricSnapshot) alive() (bool, error) {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, s.PID)
+	if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer windows.CloseHandle(h)
+	created, err := processCreationTime(h)
+	if err != nil || created != s.Created {
+		return false, err
+	}
+	status, err := windows.WaitForSingleObject(h, 0)
+	return status != windows.WAIT_OBJECT_0, err
+}
+
+func (a *windowsAdapterState) saveMetric(m windowsMetric) error {
+	path, err := metricKeyFor(a.lastLUID)
+	if err != nil {
+		return err
+	}
+	created, err := processCreationTime(windows.CurrentProcess())
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(metricSnapshot{Name: a.ownedAdapterName, PID: uint32(os.Getpid()), Created: created, Value: &m.value, Automatic: &m.automatic})
+	if err != nil {
+		return err
+	}
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, path, registry.SET_VALUE|registry.QUERY_VALUE)
+	if err != nil {
+		return err
+	}
+	defer key.Close()
+	if _, _, err = key.GetBinaryValue(metricMarker); !errors.Is(err, registry.ErrNotExist) {
+		if err != nil {
+			return err
+		}
+		return errors.New("unrecovered Windows metric snapshot")
+	}
+	if err = key.SetBinaryValue(metricMarker, data); err != nil {
+		return err
+	}
+	a.metricKey = path
+	return nil
+}
+
+func clearWindowsMetric(path string) error {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, path, registry.SET_VALUE)
+	if err == nil {
+		defer key.Close()
+		err = key.DeleteValue(metricMarker)
+	}
+	if errors.Is(err, registry.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+func recoverWindowsMetrics() error {
+	interfaces, err := listWindowsInterfaces()
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, iface := range interfaces {
+		suffix, ok := strings.CutPrefix(iface.Name, windowsAdapterPrefix)
+		if !ok || len(suffix) != 2*windowsAdapterRandomBytes {
+			continue
+		}
+		if _, err := hex.DecodeString(suffix); err != nil {
+			continue
+		}
+		if err := recoverWindowsMetric(iface.Name, uint32(iface.Index)); err != nil {
+			errs = append(errs, fmt.Errorf("recover Windows VPN metric: %w", err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func recoverWindowsMetric(name string, index uint32) error {
+	luid, err := winipcfg.LUIDFromIndex(index)
+	if err != nil {
+		return err
+	}
+	path, err := metricKeyFor(luid)
+	if err != nil {
+		return err
+	}
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, path, registry.QUERY_VALUE)
+	if errors.Is(err, registry.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer key.Close()
+	data, _, err := key.GetBinaryValue(metricMarker)
+	if errors.Is(err, registry.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	s, err := decodeMetricSnapshot(data)
+	if err != nil {
+		return err
+	}
+	alive, err := s.alive()
+	if err != nil {
+		return err
+	}
+	row, err := luid.Interface()
+	if err != nil {
+		return err
+	}
+	a := windowsAdapterState{lastLUID: luid}
+	clear, err := recoverMetric(windowsMetric{value: *s.Value, automatic: *s.Automatic}, s.Name == name && row.Alias() == name, alive, a.readMetric, a.writeMetric)
+	if err != nil || !clear {
+		return err
+	}
+	return clearWindowsMetric(path)
+}

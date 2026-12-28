@@ -39,6 +39,7 @@ type windowsAdapterState struct {
 	dnsKnown         bool
 	dnsMutated       bool
 	priority         windowsPriority
+	metricKey        string
 	prevDAD          uint32
 	dadMutated       bool
 	tunnelIPv4       netip.Prefix
@@ -148,7 +149,7 @@ func startPlatformEngine(c EngineConfig, handler stackAdapter.TransportHandler) 
 	if err := waitForPreferredIPv4(ifName, adapter.tunnelIPv4.Addr(), adapter.lastLUID.IPAddress, 5*time.Second); err != nil {
 		return true, err
 	}
-	if err := adapter.priority.apply(adapter.readMetric, adapter.writeMetric); err != nil {
+	if err := adapter.priority.apply(adapter.readMetric, adapter.writeMetric, adapter.saveMetric); err != nil {
 		return true, err
 	}
 	adapter.dnsMutated = true // SetDNS may have changed state before returning an error.
@@ -175,6 +176,10 @@ func resetTun2SocksInterfaceBinding() {
 func stopPlatformEngine(ctx context.Context, stopDevice func(context.Context) error) error {
 	adapterName := adapter.ownedAdapterName
 	configurationErr := cleanupWindowsState()
+	metricErr := adapter.priority.restore(adapter.readMetric, adapter.writeMetric)
+	if metricErr != nil {
+		log.Errorf(Category, "[Engine][Windows] metric restoration failed: %v", metricErr)
+	}
 	stopErr := stopDevice(ctx)
 	removalErr := waitForWindowsAdapterRemoval(ctx, adapterName)
 	var guardCloseErr error
@@ -190,7 +195,7 @@ func stopPlatformEngine(ctx context.Context, stopDevice func(context.Context) er
 	} else if removalErr != nil && adapter.networkGuard != nil {
 		log.Errorf(Category, "[Engine][Windows] retaining network guard until owned adapter removal is confirmed iface=%s err=%v", adapter.lastIface, removalErr)
 	}
-	err := errors.Join(configurationErr, stopErr, removalErr, guardCloseErr)
+	err := windowsStopResult(metricErr, configurationErr, stopErr, removalErr, guardCloseErr)
 	if err != nil {
 		log.Errorf(Category, "[Engine][Windows] platform cleanup: %v", err)
 	}
@@ -198,6 +203,11 @@ func stopPlatformEngine(ctx context.Context, stopDevice func(context.Context) er
 	// Once Windows removes it and the leak guard closes, failed per-adapter
 	// restoration no longer needs a retry. Keep ownership state if closing the
 	// guard fails so the next Stop can retry that cleanup.
+	if adapter.metricKey != "" && (metricErr == nil || removalErr == nil) {
+		if clearErr := clearWindowsMetric(adapter.metricKey); clearErr != nil {
+			log.Warnf(Category, "[Engine][Windows] remove saved metric: %v", clearErr)
+		}
+	}
 	if removalErr == nil && adapter.networkGuard == nil {
 		resetWindowsState()
 	}
@@ -267,7 +277,7 @@ func RecoverStaleWindowsIPv6FirewallRules() error {
 	if adapter.ownedAdapterName != "" || adapter.lastIface != "" || adapter.networkGuard != nil {
 		return fmt.Errorf("cannot run Windows startup recovery while adapter %q is active", adapter.ownedAdapterName)
 	}
-	return routing.CleanupStaleWindowsIPv6FirewallRules()
+	return errors.Join(routing.CleanupStaleWindowsIPv6FirewallRules(), recoverWindowsMetrics())
 }
 
 func cleanupWindowsState() error {
@@ -293,9 +303,6 @@ func cleanupWindowsState() error {
 				adapter.prevDNSStatic = false
 			}
 		}
-	}
-	if err := adapter.priority.restore(adapter.readMetric, adapter.writeMetric); err != nil {
-		errs = append(errs, err)
 	}
 	if adapter.ipv6Mutated && adapter.luidKnown {
 		if err := adapter.lastLUID.DeleteIPAddress(adapter.tunnelIPv6); err != nil {
@@ -347,6 +354,11 @@ func waitForWintun(name string, timeout time.Duration) (string, error) {
 var listWindowsInterfaces = net.Interfaces
 
 func windowsAdapterPresent(name string) (bool, error) {
+	// An alias can change during teardown. Once we have the stable GUID,
+	// a missing alias alone cannot release the guard or erase the journal.
+	if adapter.metricKey != "" {
+		return metricAdapterPresent(adapter.metricKey)
+	}
 	interfaces, err := listWindowsInterfaces()
 	if err != nil {
 		return false, err

@@ -1,6 +1,10 @@
 package platform_engine
 
-import "fmt"
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+)
 
 // Wintun uses IPv4 transport for both A and AAAA. When its automatic
 // metric ties the uplink, DNS Client may wait for blocked uplink queries
@@ -15,7 +19,7 @@ type windowsPriority struct {
 	pending  bool
 }
 
-func (p *windowsPriority) apply(read func() (windowsMetric, error), write func(windowsMetric) error) error {
+func (p *windowsPriority) apply(read func() (windowsMetric, error), write, save func(windowsMetric) error) error {
 	if p.pending {
 		return fmt.Errorf("prior VPN metric still owned")
 	}
@@ -25,6 +29,9 @@ func (p *windowsPriority) apply(read func() (windowsMetric, error), write func(w
 	}
 	if !current.automatic && current.value <= 1 {
 		return nil
+	}
+	if err := save(current); err != nil {
+		return fmt.Errorf("save VPN metric: %w", err)
 	}
 	// A setter may report an error after a partial change. Stop must
 	// restore the snapshot even in that case.
@@ -60,4 +67,47 @@ func (p *windowsPriority) restore(read func() (windowsMetric, error), write func
 	}
 	*p = windowsPriority{}
 	return nil
+}
+
+// Clear a crashed owner's record only after verification, or if another
+// writer has already replaced our manual metric. Never replay a stale row.
+func recoverMetric(saved windowsMetric, sameAdapter, ownerAlive bool, read func() (windowsMetric, error), write func(windowsMetric) error) (bool, error) {
+	if !sameAdapter || ownerAlive {
+		return false, nil
+	}
+	current, err := read()
+	if err != nil {
+		return false, err
+	}
+	if current != (windowsMetric{value: 1}) {
+		return true, nil
+	}
+	p := windowsPriority{previous: saved, pending: true}
+	err = p.restore(read, write)
+	return err == nil, err
+}
+
+// A metric error remains diagnostic once all cleanup obligations are gone.
+func windowsStopResult(metric, configuration, device, removal, guard error) error {
+	if configuration == nil && device == nil && removal == nil && guard == nil {
+		return nil
+	}
+	return errors.Join(metric, configuration, device, removal, guard)
+}
+
+type metricSnapshot struct {
+	Name      string
+	PID       uint32
+	Created   int64
+	Value     *uint32
+	Automatic *bool
+}
+
+func decodeMetricSnapshot(data []byte) (metricSnapshot, error) {
+	var s metricSnapshot
+	if err := json.Unmarshal(data, &s); err != nil || s.Name == "" || s.PID == 0 || s.Created <= 0 ||
+		s.Value == nil || s.Automatic == nil || (!*s.Automatic && *s.Value <= 1) {
+		return metricSnapshot{}, errors.New("invalid VPN metric snapshot")
+	}
+	return s, nil
 }
