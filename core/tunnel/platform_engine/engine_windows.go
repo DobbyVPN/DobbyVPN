@@ -98,8 +98,8 @@ func startPlatformEngine(c EngineConfig, handler stackAdapter.TransportHandler) 
 	}
 	adapter.luidKnown = true
 	routing.SetWindowsOwnedLUID(uint64(adapter.lastLUID))
-	if err := acquireWindowsNetworkGuard(uint64(adapter.lastLUID)); err != nil {
-		return true, err
+	if guardErr := acquireWindowsNetworkGuard(uint64(adapter.lastLUID)); guardErr != nil {
+		return true, guardErr
 	}
 
 	// This is an application-owned adapter, but it can survive a crash. Never
@@ -120,8 +120,8 @@ func startPlatformEngine(c EngineConfig, handler stackAdapter.TransportHandler) 
 	adapter.prevDAD = previousDAD
 	if previousDAD != 0 {
 		adapter.dadMutated = true // Restore conservatively if IP Helper reports a partial failure.
-		if err := setInterfaceDADTransmits(adapter.lastLUID, 0); err != nil {
-			return true, err
+		if dadErr := setInterfaceDADTransmits(adapter.lastLUID, 0); dadErr != nil {
+			return true, dadErr
 		}
 	}
 

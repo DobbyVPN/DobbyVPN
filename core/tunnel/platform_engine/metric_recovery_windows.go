@@ -3,11 +3,12 @@
 package platform_engine
 
 import (
+	"core/log"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
+	"math"
 	"strings"
 
 	"golang.org/x/sys/windows"
@@ -44,6 +45,12 @@ func metricKeyFor(luid winipcfg.LUID) (string, error) {
 	return metricKeyRoot + guid.String(), nil
 }
 
+func logMetricClose(err error) {
+	if err != nil {
+		log.Warnf(Category, "[Engine][Windows] metric recovery handle close failed: %v", err)
+	}
+}
+
 func processCreationTime(h windows.Handle) (int64, error) {
 	var created, exit, kernel, user windows.Filetime
 	if err := windows.GetProcessTimes(h, &created, &exit, &kernel, &user); err != nil {
@@ -60,7 +67,7 @@ func (s metricSnapshot) alive() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	defer windows.CloseHandle(h)
+	defer func() { logMetricClose(windows.CloseHandle(h)) }()
 	created, err := processCreationTime(h)
 	if err != nil || created != s.Created {
 		return false, err
@@ -78,7 +85,7 @@ func (a *windowsAdapterState) saveMetric(m windowsMetric) error {
 	if err != nil {
 		return err
 	}
-	data, err := json.Marshal(metricSnapshot{Name: a.ownedAdapterName, PID: uint32(os.Getpid()), Created: created, Value: &m.value, Automatic: &m.automatic})
+	data, err := json.Marshal(metricSnapshot{Name: a.ownedAdapterName, PID: windows.GetCurrentProcessId(), Created: created, Value: &m.value, Automatic: &m.automatic})
 	if err != nil {
 		return err
 	}
@@ -86,15 +93,15 @@ func (a *windowsAdapterState) saveMetric(m windowsMetric) error {
 	if err != nil {
 		return err
 	}
-	defer key.Close()
+	defer func() { logMetricClose(key.Close()) }()
 	if _, _, err = key.GetBinaryValue(metricMarker); !errors.Is(err, registry.ErrNotExist) {
 		if err != nil {
 			return err
 		}
 		return errors.New("unrecovered Windows metric snapshot")
 	}
-	if err = key.SetBinaryValue(metricMarker, data); err != nil {
-		return err
+	if writeErr := key.SetBinaryValue(metricMarker, data); writeErr != nil {
+		return writeErr
 	}
 	a.metricKey = path
 	return nil
@@ -103,7 +110,7 @@ func (a *windowsAdapterState) saveMetric(m windowsMetric) error {
 func clearWindowsMetric(path string) error {
 	key, err := registry.OpenKey(registry.LOCAL_MACHINE, path, registry.SET_VALUE)
 	if err == nil {
-		defer key.Close()
+		defer func() { logMetricClose(key.Close()) }()
 		err = key.DeleteValue(metricMarker)
 	}
 	if errors.Is(err, registry.ErrNotExist) {
@@ -124,6 +131,10 @@ func recoverWindowsMetrics() error {
 			continue
 		}
 		if _, err := hex.DecodeString(suffix); err != nil {
+			continue
+		}
+		if iface.Index <= 0 || uint64(iface.Index) > math.MaxUint32 {
+			errs = append(errs, errors.New("invalid VPN interface index"))
 			continue
 		}
 		if err := recoverWindowsMetric(iface.Name, uint32(iface.Index)); err != nil {
@@ -149,7 +160,7 @@ func recoverWindowsMetric(name string, index uint32) error {
 	if err != nil {
 		return err
 	}
-	defer key.Close()
+	defer func() { logMetricClose(key.Close()) }()
 	data, _, err := key.GetBinaryValue(metricMarker)
 	if errors.Is(err, registry.ErrNotExist) {
 		return nil
@@ -170,8 +181,8 @@ func recoverWindowsMetric(name string, index uint32) error {
 		return err
 	}
 	a := windowsAdapterState{lastLUID: luid}
-	clear, err := recoverMetric(windowsMetric{value: *s.Value, automatic: *s.Automatic}, s.Name == name && row.Alias() == name, alive, a.readMetric, a.writeMetric)
-	if err != nil || !clear {
+	shouldClear, err := recoverMetric(windowsMetric{value: *s.Value, automatic: *s.Automatic}, s.Name == name && row.Alias() == name, alive, a.readMetric, a.writeMetric)
+	if err != nil || !shouldClear {
 		return err
 	}
 	return clearWindowsMetric(path)

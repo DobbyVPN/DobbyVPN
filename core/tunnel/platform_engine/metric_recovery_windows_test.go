@@ -2,9 +2,10 @@ package platform_engine
 
 import (
 	"errors"
+	"testing"
+
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
-	"testing"
 )
 
 func TestWindowsMetricRemovalRequiresGUIDAbsence(t *testing.T) {

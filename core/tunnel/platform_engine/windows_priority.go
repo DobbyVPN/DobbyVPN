@@ -30,7 +30,7 @@ func (p *windowsPriority) apply(read func() (windowsMetric, error), write, save 
 	if !current.automatic && current.value <= 1 {
 		return nil
 	}
-	if err := save(current); err != nil {
+	if err = save(current); err != nil {
 		return fmt.Errorf("save VPN metric: %w", err)
 	}
 	// A setter may report an error after a partial change. Stop must
