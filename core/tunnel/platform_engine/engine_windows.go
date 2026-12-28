@@ -38,6 +38,7 @@ type windowsAdapterState struct {
 	prevDNSStatic    bool
 	dnsKnown         bool
 	dnsMutated       bool
+	priority         windowsPriority
 	prevDAD          uint32
 	dadMutated       bool
 	tunnelIPv4       netip.Prefix
@@ -147,6 +148,9 @@ func startPlatformEngine(c EngineConfig, handler stackAdapter.TransportHandler) 
 	if err := waitForPreferredIPv4(ifName, adapter.tunnelIPv4.Addr(), adapter.lastLUID.IPAddress, 5*time.Second); err != nil {
 		return true, err
 	}
+	if err := adapter.priority.apply(adapter.readMetric, adapter.writeMetric); err != nil {
+		return true, err
+	}
 	adapter.dnsMutated = true // SetDNS may have changed state before returning an error.
 	requestedDNS := common.VPNDNSServers()
 	servers := make([]netip.Addr, 0, len(requestedDNS))
@@ -190,7 +194,7 @@ func stopPlatformEngine(ctx context.Context, stopDevice func(context.Context) er
 	if err != nil {
 		log.Errorf(Category, "[Engine][Windows] platform cleanup: %v", err)
 	}
-	// DNS, DAD, and the tunnel address belong to this uniquely named adapter.
+	// DNS, metric, DAD, and the tunnel address belong to this uniquely named adapter.
 	// Once Windows removes it and the leak guard closes, failed per-adapter
 	// restoration no longer needs a retry. Keep ownership state if closing the
 	// guard fails so the next Stop can retry that cleanup.
@@ -290,6 +294,9 @@ func cleanupWindowsState() error {
 			}
 		}
 	}
+	if err := adapter.priority.restore(adapter.readMetric, adapter.writeMetric); err != nil {
+		errs = append(errs, err)
+	}
 	if adapter.ipv6Mutated && adapter.luidKnown {
 		if err := adapter.lastLUID.DeleteIPAddress(adapter.tunnelIPv6); err != nil {
 			errs = append(errs, fmt.Errorf("remove owned Wintun IPv6 address: %w", err))
@@ -379,6 +386,26 @@ func waitForWindowsAdapterRemoval(ctx context.Context, name string) error {
 }
 
 func platformInterfaceName() string { return adapter.lastIface }
+
+func (a *windowsAdapterState) readMetric() (windowsMetric, error) {
+	row, err := a.lastLUID.IPInterface(windows.AF_INET)
+	if err != nil {
+		return windowsMetric{}, err
+	}
+	return windowsMetric{value: row.Metric, automatic: row.UseAutomaticMetric}, nil
+}
+
+func (a *windowsAdapterState) writeMetric(metric windowsMetric) error {
+	// Read a fresh row so cleanup never replays unrelated interface settings.
+	row, err := a.lastLUID.IPInterface(windows.AF_INET)
+	if err != nil {
+		return err
+	}
+	row.SitePrefixLength = 0 // Required by SetIpInterfaceEntry for IPv4.
+	row.UseAutomaticMetric = metric.automatic
+	row.Metric = metric.value
+	return row.Set()
+}
 
 func getInterfaceDADTransmits(luid winipcfg.LUID) (uint32, error) {
 	row, err := luid.IPInterface(windows.AF_INET)
