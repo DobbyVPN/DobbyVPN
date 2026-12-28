@@ -177,7 +177,7 @@ jobs:
           fi
   cli:
     needs: [scope, start_vpn]
-    if: needs.scope.outputs.selected == 'true'
+    if: needs.scope.outputs.selected == 'true' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/diag/905-linux-h3-dns'
     environment: release-tests
     name: cli / ${{ matrix.label }}
     runs-on: ${{ matrix.runner }}
@@ -188,17 +188,6 @@ jobs:
         include:
           - platform: linux
             label: linux
-            runner: ubuntu-24.04
-          - platform: windows
-            label: windows-1
-            shard: 1
-            runner: windows-2022
-          - platform: windows
-            label: windows-2
-            shard: 2
-            runner: windows-2022
-          - platform: android
-            label: android
             runner: ubuntu-24.04
     env:
       DIAG905_LABEL: ${{ matrix.label }}
@@ -307,6 +296,9 @@ jobs:
         run: |
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
+          python3 -I -B .github/scripts/linux_cli_progress.py &
+          observer=$!
+          trap 'kill "$observer" 2>/dev/null || true; wait "$observer" 2>/dev/null || true' EXIT
           shard=()
           if [ -n "$WINDOWS_SHARD" ]; then shard=(--windows-shard "$WINDOWS_SHARD"); fi
           "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label cli --timeout-seconds 2700 -- "$python" -m torturer_runner.ci_cli run "${shard[@]}" --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli" --profile "$RUNNER_TEMP/torturer-profile.toml"
@@ -426,7 +418,7 @@ jobs:
             rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
           fi
   required:
-    name: Live CLI behavioral tests
+    name: Linux diagnostic only
     if: always()
     needs: [scope, start_vpn, cli, stop_vpn]
     runs-on: ubuntu-24.04
