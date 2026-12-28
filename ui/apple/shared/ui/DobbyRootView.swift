@@ -104,7 +104,7 @@ public struct DobbyRootView: View {
                 .padding(.top, controlsVerticalPadding)
                 .padding(.bottom, controlsVerticalPadding)
 #if os(iOS)
-                .modifier(CompactAX5ControlsViewport(scrolls: usesCompactAX5Layout))
+                .modifier(CompactAccessibilityControlsViewport(scrolls: usesCompactAccessibilityLayout))
 #endif
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("Connection controls")
@@ -112,16 +112,16 @@ public struct DobbyRootView: View {
                 // their height first; the log below gets what is left, so the
                 // public IP line costs log height, not profile rows.
 #if os(iOS)
-                .layoutPriority(usesCompactAX5Layout ? 0 : 1)
+                .layoutPriority(usesCompactAccessibilityLayout ? 0 : 1)
 #else
                 .layoutPriority(1)
 #endif
 #if os(iOS)
                 let footerOffset = sizeCategory == .large && geometry.safeAreaInsets.bottom >= pt(34) ? pt(5) : 0
                 logs(footerOffset: footerOffset)
-                    .fixedSize(horizontal: false, vertical: usesCompactAX5Layout)
-                    .frame(maxHeight: usesCompactAX5Layout ? nil : .infinity)
-                    .layoutPriority(usesCompactAX5Layout ? 1 : 0)
+                    .fixedSize(horizontal: false, vertical: usesCompactAccessibilityLayout)
+                    .frame(maxHeight: usesCompactAccessibilityLayout ? nil : .infinity)
+                    .layoutPriority(usesCompactAccessibilityLayout ? 1 : 0)
 #else
                 logs().frame(maxHeight: .infinity)
 #endif
@@ -255,8 +255,8 @@ public struct DobbyRootView: View {
     }
 
 #if os(iOS)
-    private var usesCompactAX5Layout: Bool {
-        verticalSizeClass == .compact && sizeCategory == .accessibilityExtraExtraExtraLarge
+    private var usesCompactAccessibilityLayout: Bool {
+        verticalSizeClass == .compact && sizeCategory.isAccessibilityCategory
     }
 
     private var usesCompactUploadNotices: Bool {
@@ -807,9 +807,9 @@ extension DobbyRootView {
 }
 
 #if os(iOS)
-// At AX5 the subscription field and the action row can exhaust the height
+// At accessibility sizes the subscription field and action row can exhaust the height
 // budget. Let the controls scroll while the journal floor and footer fit below.
-private struct CompactAX5ControlsViewport: ViewModifier {
+private struct CompactAccessibilityControlsViewport: ViewModifier {
     let scrolls: Bool
 
     func body(content: Content) -> some View {
