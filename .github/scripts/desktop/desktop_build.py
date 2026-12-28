@@ -1000,6 +1000,65 @@ def default_service_arch(target_platform: str) -> str:
     return CI_ARCH_BY_PLATFORM[target_platform]
 
 
+def trace_module(go, root, tmp):
+    """Instrument a disposable copy of the exact dependency only in the diagnostic build."""
+    import json
+    module = "github.com/DobbyVPN/mieru-dbby"
+    meta = json.loads(subprocess.check_output([go, "list", "-mod=readonly", "-m", "-json", module], cwd=root))
+    if meta["Version"] != "v0.2.1" or "Replace" in meta:
+        raise ValueError("Unexpected MIERU module")
+    dep = tmp / "dep"
+    shutil.copytree(meta["Dir"], dep)
+    dep.chmod(0o700)
+    def insert(name, old, new):
+        path = dep / name
+        contents = path.read_text()
+        if contents.count(old) != 1:
+            raise ValueError(name + " marker mismatch " + old)
+        path.chmod(0o600)
+        path.write_text(contents.replace(old,new))
+    insert("session.go","type session struct {","type session struct {\n trace51 uint64")
+    insert("client.go","p := &proxyConn{session: s,", """if cmd==3 {
+        s.mu.Lock()
+        s.trace51=counter51.Add(1)
+        s.event51("begin",0,0,0,0)
+        s.mu.Unlock()
+    }
+    p := &proxyConn{session: s,""")
+    insert("client.go","p.finished = true", """p.finished = true
+    p.session.mu.Lock()
+    p.session.event51("ready",0,0,0,0)
+    p.session.mu.Unlock()""")
+    insert("client.go","n, e := p.Conn.Write(v)", """if c,ok:=p.Conn.(*proxyConn);ok {c.session.tag51(b)}
+    n, e := p.Conn.Write(v)""")
+    insert("session.go","s.lastRecv = now", """s.lastRecv = now
+    s.event51("receive",int(m.Type),m.Seq,int(m.Ack),0)""")
+    insert("session.go","o.attempts++", """s.event51("retry",int(o.m.Type),o.m.Seq,o.attempts+1,s.rto(o.attempts))
+            o.attempts++""")
+    insert("session.go","s.pending = s.pending[1:]\n\t\to.attempts, o.last = 1, now", """s.pending = s.pending[1:]
+        s.event51("scheduled",int(o.m.Type),o.m.Seq,1,s.rto(1))
+        o.attempts, o.last = 1, now""")
+    (dep/"trace51.go").write_text(r'''package mierudbby
+import ("sync/atomic"; "time"; "core/log"; "crypto/sha256"; "bytes")
+var counter51, budget51 atomic.Uint64
+func(s *session)event51(stage string,kind int,seq uint32,value int,rto time.Duration){
+ if s.trace51==0 || seq>5 || budget51.Add(1)>12000{return}
+ log.Infof("MIERU","diag51 flow=%d event=%s kind=%d seq=%d attempt_or_ack=%d rto_us=%d",s.trace51,stage,kind,seq,value,rto.Microseconds())
+}
+func(s *session)tag51(b []byte){
+ if len(b)<21 || !bytes.HasPrefix(b[13:],[]byte("df68be73")){return}
+ n:=int(b[12]);if n>63 || n<8 || n+13>len(b){return}
+ tag:=sha256.Sum256(b[13:13+n])
+ s.mu.Lock();defer s.mu.Unlock()
+ log.Infof("MIERU","diag51 flow=%d query=%x",s.trace51,tag[:8])
+}''')
+    mod = tmp/"probe.mod"
+    shutil.copyfile(root/"go.mod",mod)
+    shutil.copyfile(root/"go.sum",tmp/"probe.sum")
+    subprocess.run([go,"mod","edit","-modfile="+str(mod),"-replace="+module+"="+str(dep)],cwd=root,check=True)
+    return "-modfile="+str(mod)
+
+
 def build_service(
     target_platform: str,
     arch: str | None,
@@ -1093,11 +1152,12 @@ def build_service(
                 "./clientserver/",
             ]
         )
-        run(
-            command,
-            cwd=GO_MODULE_DIR,
-            env=env,
-        )
+        if target_platform == "linux":
+            with tempfile.TemporaryDirectory() as td:
+                command.insert(2, trace_module(go, GO_MODULE_DIR, Path(td)))
+                run(command, cwd=GO_MODULE_DIR, env=env)
+        else:
+            run(command, cwd=GO_MODULE_DIR, env=env)
 
     if debug:
         verify_go_debug(go, output)

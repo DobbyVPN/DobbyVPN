@@ -1,7 +1,9 @@
 package tunnel
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net"
@@ -140,6 +142,7 @@ func (t *trafficCounter) observeWrite(n int, err error, identity flowIdentity) {
 }
 
 type trackedConn struct {
+	trace51 atomic.Bool
 	net.Conn
 	route      string
 	dest       string
@@ -252,6 +255,9 @@ func (c *trackedConn) identity() flowIdentity {
 
 func (c *trackedConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
+	if c.trace51.Load() {
+		log.Infof(Category, "diag51 attempt=%d read=%d err=%T", c.attempt, n, err)
+	}
 	if n > 0 && runtime.GOOS == iosPlatform {
 		c.lastIO.Store(time.Since(flowClock).Nanoseconds())
 	}
@@ -261,7 +267,18 @@ func (c *trackedConn) Read(b []byte) (int, error) {
 }
 
 func (c *trackedConn) Write(b []byte) (int, error) {
+	if runtime.GOOS == "windows" && len(b) >= 23 && bytes.HasPrefix(b[15:], []byte("df68be7")) {
+		n := int(b[14])
+		if n >= 8 && n <= 63 && n+15 <= len(b) {
+			tag := sha256.Sum256(b[15 : 15+n])
+			c.trace51.Store(true)
+			log.Infof(Category, "diag51 attempt=%d query=%x", c.attempt, tag[:8])
+		}
+	}
 	n, err := c.Conn.Write(b)
+	if c.trace51.Load() {
+		log.Infof(Category, "diag51 attempt=%d write=%d err=%T", c.attempt, n, err)
+	}
 	if n > 0 && runtime.GOOS == iosPlatform {
 		c.lastIO.Store(time.Since(flowClock).Nanoseconds())
 	}
@@ -279,6 +296,9 @@ func (c *trackedConn) Close() error {
 	log.Debugf(Category, "[Router] TCP close begin %s", c.identity())
 	initiator, class := c.ending()
 	c.closeErr = c.Conn.Close()
+	if c.trace51.Load() {
+		log.Infof(Category, "diag51 attempt=%d close=%T initiator=%s class=%s", c.attempt, c.closeErr, initiator, class)
+	}
 	if c.closeErr != nil && !errors.Is(c.closeErr, net.ErrClosed) {
 		if c.owner != nil {
 			c.owner.release(c, c.closeErr)
@@ -316,14 +336,24 @@ func (c *trackedConn) Close() error {
 	return nil
 }
 
-func (c *trackedConn) CloseRead() error {
+func (c *trackedConn) CloseRead() (out error) {
+	defer func() {
+		if c.trace51.Load() {
+			log.Infof(Category, "diag51 attempt=%d CloseRead=%T", c.attempt, out)
+		}
+	}()
 	if conn, ok := c.Conn.(interface{ CloseRead() error }); ok {
 		return conn.CloseRead()
 	}
 	return errors.ErrUnsupported
 }
 
-func (c *trackedConn) CloseWrite() error {
+func (c *trackedConn) CloseWrite() (out error) {
+	defer func() {
+		if c.trace51.Load() {
+			log.Infof(Category, "diag51 attempt=%d CloseWrite=%T", c.attempt, out)
+		}
+	}()
 	if conn, ok := c.Conn.(interface{ CloseWrite() error }); ok {
 		if err := conn.CloseWrite(); err != nil {
 			return err
