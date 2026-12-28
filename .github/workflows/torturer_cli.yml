@@ -201,6 +201,7 @@ jobs:
             label: android
             runner: ubuntu-24.04
     env:
+      DIAG905_LABEL: ${{ matrix.label }}
       ANDROID_SERIAL: emulator-5554
       ADB_SERVER_SOCKET: tcp:localhost:5037
     steps:
@@ -399,6 +400,23 @@ jobs:
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
           "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-down -- "$python" -m disposable_vpn_server.hetzner down --run-id "$FIXTURE_RUN_ID"
+      - name: Recover synthetic Linux probe counters independently of the runner
+        if: always() && github.ref == 'refs/heads/diag/905-linux-h3-dns'
+        run: |
+          python3 -I - <<'PYTHON'
+          import collections, os, re
+          from pathlib import Path
+          counts = collections.Counter()
+          for log in Path(os.environ["RUNNER_TEMP"]).glob("torturer-logs-hetzner-down-*/raw.log"):
+              for line in log.read_text(errors="replace").splitlines():
+                  match = re.fullmatch(r"h3server fallback phase ([0-9]{10}) (edbef|eddur|edaft) (tx|rx)", line)
+                  if match:
+                      counts[match.groups()] += 1
+                  elif re.fullmatch(r"h3server fallback (ready|drops [0-9]+)", line):
+                      print(line)
+          for key, n in sorted(counts.items()):
+              print("Linux DNS", *key, n)
+          PYTHON
       - name: Remove private checkout and scratch
         if: always()
         run: |
