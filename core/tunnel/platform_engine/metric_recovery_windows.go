@@ -23,6 +23,7 @@ const metricMarker = "DobbyVPNPreviousIPv4MetricV1"
 const metricKeyRoot = `SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\`
 
 var metricInterfaces = winipcfg.GetIfTable2Ex
+var metricLUIDFromIndex = winipcfg.LUIDFromIndex
 
 func metricAdapterPresent(key string) (bool, error) {
 	rows, err := metricInterfaces(winipcfg.MibIfEntryNormal)
@@ -144,14 +145,36 @@ func recoverWindowsMetrics() error {
 	return errors.Join(errs...)
 }
 
-func recoverWindowsMetric(name string, index uint32) error {
-	luid, err := winipcfg.LUIDFromIndex(index)
-	if err != nil {
+// A failed lookup alone cannot prove removal. Recheck the live table
+// with every identity available so far, including a renamed adapter.
+// Never clear a registry marker or write a metric on this path.
+func metricLookupError(err error, name string, index uint32, luid winipcfg.LUID, path string) error {
+	if !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) && !errors.Is(err, windows.ERROR_NOT_FOUND) {
 		return err
+	}
+	rows, inventoryErr := metricInterfaces(winipcfg.MibIfEntryNormal)
+	if inventoryErr != nil {
+		return errors.Join(err, inventoryErr)
+	}
+	for i := range rows {
+		row := &rows[i]
+		if row.InterfaceIndex == index || strings.EqualFold(row.Alias(), name) ||
+			(luid != 0 && row.InterfaceLUID == luid) ||
+			(path != "" && strings.EqualFold(metricKeyRoot+row.InterfaceGUID.String(), path)) {
+			return err
+		}
+	}
+	return nil
+}
+
+func recoverWindowsMetric(name string, index uint32) error {
+	luid, err := metricLUIDFromIndex(index)
+	if err != nil {
+		return metricLookupError(err, name, index, 0, "")
 	}
 	path, err := metricKeyFor(luid)
 	if err != nil {
-		return err
+		return metricLookupError(err, name, index, luid, "")
 	}
 	key, err := registry.OpenKey(registry.LOCAL_MACHINE, path, registry.QUERY_VALUE)
 	if errors.Is(err, registry.ErrNotExist) {
@@ -178,7 +201,7 @@ func recoverWindowsMetric(name string, index uint32) error {
 	}
 	row, err := luid.Interface()
 	if err != nil {
-		return err
+		return metricLookupError(err, name, index, luid, path)
 	}
 	a := windowsAdapterState{lastLUID: luid}
 	shouldClear, err := recoverMetric(windowsMetric{value: *s.Value, automatic: *s.Automatic}, s.Name == name && row.Alias() == name, alive, a.readMetric, a.writeMetric)
