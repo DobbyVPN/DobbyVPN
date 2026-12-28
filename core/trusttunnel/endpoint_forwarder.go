@@ -321,14 +321,29 @@ func (f *endpointForwarder) receiveUDP() {
 			go f.returnUDP(key, peer, remote)
 		}
 		if _, err := remote.Write(buffer[:n]); err != nil && f.ctx.Err() == nil {
+			if staleEndpointUDP(err) || errors.Is(err, net.ErrClosed) {
+				// Do not replay a datagram. The next QUIC packet must go
+				// through the protected dialer for the current network.
+				f.retireUDP(key, remote)
+			}
 			log.Warnf("trusttunnel", "endpoint UDP write failed destination=%s: %v", f.address, err)
 		}
 	}
 }
 
+func (f *endpointForwarder) retireUDP(key string, remote *endpointConn) {
+	f.mu.Lock()
+	// A late reader from a retired path must not delete its replacement.
+	if f.peers[key] == remote {
+		delete(f.peers, key)
+	}
+	f.mu.Unlock()
+	_ = f.release(remote)
+}
+
 func (f *endpointForwarder) returnUDP(key string, peer net.Addr, remote *endpointConn) {
 	defer f.workers.Done()
-	defer func() { f.mu.Lock(); delete(f.peers, key); f.mu.Unlock(); _ = f.release(remote) }()
+	defer f.retireUDP(key, remote)
 	buffer := make([]byte, 65535)
 	for {
 		n, err := remote.Read(buffer)
