@@ -53,6 +53,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -85,6 +86,8 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.platform.ViewConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -116,6 +119,7 @@ import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.offset
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -387,19 +391,29 @@ private fun SavedProfilesBorderButton(
 ) {
     val title = stringResource(if (editingAnotherSource) R.string.displayed_profiles_last_updated else R.string.subscription_last_updated)
     var showDetails by remember { mutableStateOf(false) }
-    Text(
-        caption,
-        style = captionStyle,
-        maxLines = 1,
-        modifier = Modifier.clip(RoundedCornerShape(3.dp))
-            .background(Surface)
-            .clickable(role = Role.Button, onClickLabel = title) {
-                showDetails = true
-            }
-            .testTag("configuration.offline")
-            .semantics { liveRegion = LiveRegionMode.Polite }
-            .padding(horizontal = 5.dp),
-    )
+    val viewConfiguration = LocalViewConfiguration.current
+    // This border caption sits beside the editor. Expanding its target into
+    // the field makes the two controls overlap for touch and accessibility.
+    val captionConfiguration = remember(viewConfiguration) {
+        object : ViewConfiguration by viewConfiguration {
+            override val minimumTouchTargetSize = DpSize.Zero
+        }
+    }
+    CompositionLocalProvider(LocalViewConfiguration provides captionConfiguration) {
+        Text(
+            caption,
+            style = captionStyle,
+            maxLines = 1,
+            modifier = Modifier.clip(RoundedCornerShape(3.dp))
+                .background(Surface)
+                .clickable(role = Role.Button, onClickLabel = title) {
+                    showDetails = true
+                }
+                .testTag("configuration.offline")
+                .semantics { liveRegion = LiveRegionMode.Polite }
+                .padding(horizontal = 5.dp),
+        )
+    }
     if (showDetails) {
         val context = LocalContext.current
         val date = remember(savedAt) { runCatching { Date.from(Instant.parse(savedAt)) }.getOrNull() }
