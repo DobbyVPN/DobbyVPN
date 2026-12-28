@@ -7,6 +7,10 @@ inputs:
   launcher-sha256:
     description: Approved private launcher SHA-256
     required: true
+  torturer-sha:
+    description: Optional standalone test-repository commit SHA (main workflow_dispatch only)
+    required: false
+    default: ''
 runs:
   using: composite
   steps:
@@ -15,7 +19,7 @@ runs:
       env:
         READ_KEY: ${{ inputs.read-key }}
         LAUNCHER_SHA256: ${{ inputs.launcher-sha256 }}
-        TORTURER_BOOTSTRAP_SHA256: 6610db7590de57bd700a1802205de49c86d3b944152062d78ab25e8f3f33d6d5
+        TORTURER_BOOTSTRAP_SHA256: 52dccf364cb8b946079e28e28e4dfd672ecea1f5b66e0366dd5f42e15615de43
       run: |
         set -euo pipefail
         python=python3
@@ -40,23 +44,36 @@ runs:
     - name: Resolve Torturer branch
       shell: bash
       working-directory: torturer
+      env:
+        INPUT_TORTURER_SHA: ${{ inputs.torturer-sha }}
       run: |
         set -euo pipefail
-        ref=refs/heads/main
-        branch=
-        if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-          branch="${GITHUB_HEAD_REF:-}"
-        elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [[ "${GITHUB_REF:-}" == refs/heads/* ]]; then
-          branch="${GITHUB_REF#refs/heads/}"
-        fi
-        if [ -n "$branch" ]; then
-          if git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
-            ref="refs/heads/$branch"
-          else
-            status=$?
-            if [ "$status" -ne 1 ]; then exit "$status"; fi
+        torturer_sha="${INPUT_TORTURER_SHA:-}"
+        if [ -n "$torturer_sha" ]; then
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "${GITHUB_REF:-}" = refs/heads/main
+          [[ "$torturer_sha" =~ ^[0-9a-f]{40}$ ]]
+          git cat-file -e "${torturer_sha}^{commit}"
+          git checkout --detach "$torturer_sha"
+          echo "Torturer resolved ref: commit/$torturer_sha"
+          echo "Torturer exact commit SHA: $(git rev-parse HEAD)"
+        else
+          ref=refs/heads/main
+          branch=
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            branch="${GITHUB_HEAD_REF:-}"
+          elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [[ "${GITHUB_REF:-}" == refs/heads/* ]]; then
+            branch="${GITHUB_REF#refs/heads/}"
           fi
+          if [ -n "$branch" ]; then
+            if git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+              ref="refs/heads/$branch"
+            else
+              status=$?
+              if [ "$status" -ne 1 ]; then exit "$status"; fi
+            fi
+          fi
+          git checkout --detach "refs/remotes/origin/${ref#refs/heads/}"
+          echo "Torturer resolved ref: $ref"
+          echo "Torturer exact commit SHA: $(git rev-parse HEAD)"
         fi
-        git checkout --detach "refs/remotes/origin/${ref#refs/heads/}"
-        echo "Torturer resolved ref: $ref"
-        echo "Torturer exact commit SHA: $(git rev-parse HEAD)"

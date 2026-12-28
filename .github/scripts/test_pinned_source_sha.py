@@ -843,6 +843,31 @@ class PinnedSourceShaTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid GitHub compare response"):
             require_hosted_suites.require_hosted_suites(REPO, SHA1, make_api(lambda _e: {}))
 
+    def test_standalone_torturer_sha_dispatches_never_qualify_product_or_release(self):
+        for wf, title in (
+            ("torturer_core.yml", f"Torturer Core (torturer@{SHA2})"),
+            ("torturer_cli.yml", f"Torturer CLI (torturer@{SHA2})"),
+        ):
+            standalone_run = {
+                "id": 910,
+                "repository": {"full_name": REPO},
+                "head_repository": {"full_name": REPO},
+                "path": f".github/workflows/{wf}@refs/heads/main",
+                "event": "workflow_dispatch",
+                "head_branch": "main",
+                "head_sha": SHA1,
+                "display_title": title,
+                "run_attempt": 1,
+                "status": "completed",
+                "conclusion": "success",
+            }
+            self.assertFalse(
+                require_hosted_suites.is_trusted_hosted_run(
+                    standalone_run, REPO, SHA1, wf, main_ancestor_verified=True,
+                ),
+                wf,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

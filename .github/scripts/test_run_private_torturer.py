@@ -693,6 +693,20 @@ assert os.path.isdir(os.environ['DOBBY_PRODUCT_ROOT'])
                 wrong = main if expected == paired else paired
                 subprocess.run(['git', '-C', str(self.private), 'checkout', '-q', '--detach', wrong], check=True)
                 self.assertEqual(self.invoke('pass', environment=environment)[0], 2)
+        # Standalone torturer_sha override is strictly restricted to workflow_dispatch on main.
+        standalone_env = {**self.environment, 'GITHUB_EVENT_NAME': 'workflow_dispatch',
+                          'GITHUB_REF': 'refs/heads/main', 'INPUT_TORTURER_SHA': paired}
+        res = subprocess.run(['bash', '-c', resolve], cwd=self.private, env=standalone_env,
+                             capture_output=True, text=True, timeout=15)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn('Torturer exact commit SHA: ' + paired, res.stdout)
+        self.assertEqual(self.invoke('pass', environment=standalone_env)[0], 0)
+        subprocess.run(['git', '-C', str(self.private), 'checkout', '-q', '--detach', main], check=True)
+        self.assertEqual(self.invoke('pass', environment=standalone_env)[0], 2)
+        subprocess.run(['git', '-C', str(self.private), 'checkout', '-q', '--detach', paired], check=True)
+        self.assertEqual(self.invoke('pass', environment={**standalone_env, 'GITHUB_EVENT_NAME': 'pull_request'})[0], 2)
+        self.assertEqual(self.invoke('pass', environment={**standalone_env, 'GITHUB_REF': 'refs/heads/other'})[0], 2)
+        self.assertEqual(self.invoke('pass', environment={**standalone_env, 'INPUT_TORTURER_SHA': 'not-a-sha'})[0], 2)
 
     def test_bootstrap_replaces_launcher_without_manual_branch_support(self):
         root = Path(__file__).resolve().parents[2]

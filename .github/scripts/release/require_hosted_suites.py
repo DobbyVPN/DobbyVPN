@@ -3,7 +3,11 @@ from __future__ import annotations
 
 import re
 
-TITLE_PREFIXES = {'torturer_cli.yml': 'Torturer CLI', 'test.yml': 'Test'}
+TITLE_PREFIXES = {
+    'torturer_core.yml': 'Torturer Core',
+    'torturer_cli.yml': 'Torturer CLI',
+    'test.yml': 'Test',
+}
 _INVALID_TITLE = object()
 
 

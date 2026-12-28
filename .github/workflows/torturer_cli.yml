@@ -1,5 +1,5 @@
 name: Torturer CLI
-run-name: ${{ inputs.source_sha && format('Torturer CLI ({0})', inputs.source_sha) || 'Torturer CLI' }}
+run-name: ${{ inputs.torturer_sha && format('Torturer CLI (torturer@{0})', inputs.torturer_sha) || (inputs.source_sha && format('Torturer CLI ({0})', inputs.source_sha)) || 'Torturer CLI' }}
 on:
   pull_request:
     branches: [main]
@@ -10,13 +10,18 @@ on:
         required: false
         default: ''
         type: string
+      torturer_sha:
+        description: Optional standalone test-repository commit SHA to test against main.
+        required: false
+        default: ''
+        type: string
   schedule:
     - cron: '17 3 * * *'
 permissions:
   contents: read
 concurrency:
-  group: torturer-cli-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: torturer-cli-${{ github.event.pull_request.number || (inputs.torturer_sha && format('torturer-{0}', inputs.torturer_sha)) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || inputs.torturer_sha != '' }}
 defaults:
   run:
     shell: bash
@@ -48,6 +53,16 @@ jobs:
           fetch-depth: ${{ github.event_name == 'workflow_dispatch' && inputs.source_sha != '' && '0' || '1' }}
           path: candidate
           persist-credentials: false
+      - name: Validate mutually exclusive dispatch inputs
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.torturer_sha != '' }}
+        env:
+          INPUT_SOURCE_SHA: ${{ inputs.source_sha }}
+          INPUT_TORTURER_SHA: ${{ inputs.torturer_sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test -z "$INPUT_SOURCE_SHA"
+          [[ "$INPUT_TORTURER_SHA" =~ ^[0-9a-f]{40}$ ]]
       - name: Resolve and verify target main commit
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.source_sha != '' }}
         env:
@@ -72,12 +87,12 @@ jobs:
           candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
           approved = {
               'ci_scope.py': 'f4654303e468ad06f1a57fd4d769866eed49c96f42f65d63e5e8d7b34fe80808',
-              'run_private_torturer.py': '6610db7590de57bd700a1802205de49c86d3b944152062d78ab25e8f3f33d6d5',
+              'run_private_torturer.py': '52dccf364cb8b946079e28e28e4dfd672ecea1f5b66e0366dd5f42e15615de43',
           }
           for name, digest in approved.items():
               target = trusted / name
               # Main always wins when it contains the compatible helper.
-              marker = 'TORTURER_CORE_SCOPE_VERSION = 5' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 9'
+              marker = 'TORTURER_CORE_SCOPE_VERSION = 5' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 10'
               compatible = target.is_file() and marker in target.read_text()
               if compatible:
                   continue
@@ -125,7 +140,7 @@ jobs:
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: 6610db7590de57bd700a1802205de49c86d3b944152062d78ab25e8f3f33d6d5
+          launcher-sha256: 52dccf364cb8b946079e28e28e4dfd672ecea1f5b66e0366dd5f42e15615de43
       - name: Reap expired fixtures
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
@@ -157,7 +172,7 @@ jobs:
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: 6610db7590de57bd700a1802205de49c86d3b944152062d78ab25e8f3f33d6d5
+          launcher-sha256: 52dccf364cb8b946079e28e28e4dfd672ecea1f5b66e0366dd5f42e15615de43
       - name: Start the shared fixture
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
@@ -211,7 +226,32 @@ jobs:
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: 6610db7590de57bd700a1802205de49c86d3b944152062d78ab25e8f3f33d6d5
+          launcher-sha256: 52dccf364cb8b946079e28e28e4dfd672ecea1f5b66e0366dd5f42e15615de43
+      - name: Prepare private CLI scratch
+        run: |
+          umask 077
+          mkdir -p "$RUNNER_TEMP/torturer-cli"
+      - name: Fetch the shared profile over pinned SSH
+        env:
+          HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
+          HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
+          FIXTURE_RUN_ID: ${{ github.run_id }}
+        run: |
+          python=python3
+          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
+          "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-fetch -- "$python" -m disposable_vpn_server.hetzner fetch-profile --run-id "$FIXTURE_RUN_ID" --output "$RUNNER_TEMP/torturer-profile.toml"
+      - name: Switch private checks to standalone Torturer candidate
+        if: github.event_name == 'workflow_dispatch' && inputs.torturer_sha != ''
+        working-directory: torturer
+        env:
+          INPUT_TORTURER_SHA: ${{ inputs.torturer_sha }}
+        run: |
+          set -euo pipefail
+          test "${GITHUB_REF:-}" = refs/heads/main
+          [[ "$INPUT_TORTURER_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git cat-file -e "${INPUT_TORTURER_SHA}^{commit}"
+          git checkout --detach "$INPUT_TORTURER_SHA"
+          echo "Torturer candidate commit SHA: $(git rev-parse HEAD)"
       - name: Set shared candidate and test deadline
         run: |
           python=python3
@@ -251,13 +291,11 @@ jobs:
       - name: Select pinned Android NDK
         if: matrix.platform == 'android'
         run: echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT:-$ANDROID_HOME}/ndk/${{ steps.pins.outputs.android_ndk }}" >> "$GITHUB_ENV"
-      - name: Prepare private CLI scratch
-        run: |
-          umask 077
-          mkdir -p "$RUNNER_TEMP/torturer-cli"
       - name: Prepare Android device access
         id: device_access
         if: matrix.platform == 'android'
+        env:
+          INPUT_TORTURER_SHA: ${{ inputs.torturer_sha }}
         run: |
           python3 .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate -- python3 -m torturer_runner.ci_cli device-permissions --platform android --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli"
           python3 .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate -- python3 -m torturer_runner.ci_cli device-launcher --platform android --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-emulator"
@@ -280,19 +318,11 @@ jobs:
       - name: Resolve Linux hostname before VPN firewall checks
         if: matrix.platform == 'linux'
         run: echo "127.0.0.1 $(hostname)" | sudo tee -a /etc/hosts > /dev/null
-      - name: Fetch the shared profile over pinned SSH
-        env:
-          HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
-          HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
-          FIXTURE_RUN_ID: ${{ github.run_id }}
-        run: |
-          python=python3
-          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
-          "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-fetch -- "$python" -m disposable_vpn_server.hetzner fetch-profile --run-id "$FIXTURE_RUN_ID" --output "$RUNNER_TEMP/torturer-profile.toml"
       - name: Build and install the platform candidate
         id: candidate_prepare
         env:
           PLATFORM: ${{ matrix.platform }}
+          INPUT_TORTURER_SHA: ${{ inputs.torturer_sha }}
         run: |
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
@@ -302,6 +332,7 @@ jobs:
         env:
           PLATFORM: ${{ matrix.platform }}
           WINDOWS_SHARD: ${{ matrix.shard }}
+          INPUT_TORTURER_SHA: ${{ inputs.torturer_sha }}
         run: |
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
@@ -313,6 +344,7 @@ jobs:
         if: always()
         env:
           PLATFORM: ${{ matrix.platform }}
+          INPUT_TORTURER_SHA: ${{ inputs.torturer_sha }}
         run: |
           # Cleanup owns a fresh, bounded recovery budget after the test deadline.
           unset DOBBYVPN_COMMAND_DEADLINE_MONOTONIC
@@ -383,7 +415,7 @@ jobs:
       - uses: ./.github/actions/private-torturer
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: 6610db7590de57bd700a1802205de49c86d3b944152062d78ab25e8f3f33d6d5
+          launcher-sha256: 52dccf364cb8b946079e28e28e4dfd672ecea1f5b66e0366dd5f42e15615de43
       - name: Delete the shared fixture and verify no resources remain
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}

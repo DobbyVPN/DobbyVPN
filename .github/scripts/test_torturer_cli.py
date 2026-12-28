@@ -23,7 +23,22 @@ class PhysicalWorkflowTests(unittest.TestCase):
     def test_cli_workflow_has_no_firebase_jobs_or_inputs(self):
         self.assertNotIn('firebase_android', self.cli_workflow['jobs'])
         self.assertNotIn('firebase_ios', self.cli_workflow['jobs'])
-        self.assertLessEqual(set((self.cli_workflow['on']['workflow_dispatch'] or {}).get('inputs') or {}), {'source_sha'})
+        self.assertLessEqual(
+            set((self.cli_workflow['on']['workflow_dispatch'] or {}).get('inputs') or {}),
+            {'source_sha', 'torturer_sha'},
+        )
+        # Hetzner provisioning, profile fetch, and teardown must always run on trusted Torturer main,
+        # never passing standalone candidate torturer_sha to steps holding HETZNER_* secrets.
+        for job_name in ('reap_hetzner', 'start_vpn', 'stop_vpn'):
+            for step in self.cli_workflow['jobs'][job_name]['steps']:
+                if step.get('uses') == './.github/actions/private-torturer':
+                    self.assertNotIn('torturer-sha', step.get('with') or {}, job_name)
+                self.assertNotIn('INPUT_TORTURER_SHA', step.get('env') or {}, job_name)
+        cli_steps = self.cli_workflow['jobs']['cli']['steps']
+        fetch_idx = next(i for i, s in enumerate(cli_steps) if s.get('name') == 'Fetch the shared profile over pinned SSH')
+        switch_idx = next(i for i, s in enumerate(cli_steps) if s.get('name') == 'Switch private checks to standalone Torturer candidate')
+        self.assertLess(fetch_idx, switch_idx)
+        self.assertNotIn('INPUT_TORTURER_SHA', cli_steps[fetch_idx].get('env') or {})
         self.assertEqual(self.cli_workflow['jobs']['stop_vpn']['needs'], ['start_vpn', 'cli'])
         self.assertEqual(self.cli_workflow['jobs']['required']['needs'],
                          ['scope', 'start_vpn', 'cli', 'stop_vpn'])
