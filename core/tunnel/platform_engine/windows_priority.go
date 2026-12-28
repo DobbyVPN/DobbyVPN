@@ -30,7 +30,7 @@ func (p *windowsPriority) apply(read func() (windowsMetric, error), write func(w
 	// restore the snapshot even in that case.
 	p.previous, p.pending = current, true
 	target := windowsMetric{value: 1}
-	if err := write(target); err != nil {
+	if err = write(target); err != nil {
 		return fmt.Errorf("set VPN IPv4 metric: %w", err)
 	}
 	actual, err := read()
