@@ -74,12 +74,13 @@ func NewTrustTunnelDevice(ctx context.Context, accepted map[string]any, cache *d
 	// and configured bypass remain owned by the shared packet router.
 	parsedConfig["killswitch_enabled"] = true
 	parsedConfig["killswitch_allow_ports"] = []any{}
-	// The platform already installs the VPN resolver pair. Configuring
-	// native upstreams adds a second DNS proxy that can reselect the
-	// resolver. With neither setting, the native tunnel forwards the
-	// original destination and transport, still under the kill switch.
-	delete(endpoint, "dns_upstreams")
-	delete(parsedConfig, "dns_upstreams")
+	dns := common.VPNDNSServers()
+	dnsUpstreams := make([]any, len(dns))
+	for i, server := range dns {
+		dnsUpstreams[i] = net.JoinHostPort(server, "53")
+	}
+	endpoint["dns_upstreams"] = dnsUpstreams
+	delete(parsedConfig, "dns_upstreams") // Superseded legacy native DNS field.
 
 	// Pick a free local port for the SOCKS inbound.
 	listenConfig := net.ListenConfig{}
@@ -162,7 +163,7 @@ func NewTrustTunnelDevice(ctx context.Context, accepted map[string]any, cache *d
 		socksAddressLogField:   socksAddress,
 		"socks_listener_state": "not_started",
 		"preparation_elapsed":  time.Since(startedAt).Truncate(time.Millisecond).String(),
-		"vpn_dns_servers":      common.VPNDNSServers(),
+		"vpn_dns_servers":      dns,
 		"direct_fallback":      false,
 	})
 	return d, nil
