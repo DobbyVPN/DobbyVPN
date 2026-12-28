@@ -1,13 +1,20 @@
 name: Torturer Core
+run-name: ${{ inputs.torturer_sha && format('Torturer Core (torturer@{0})', inputs.torturer_sha) || 'Torturer Core' }}
 on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      torturer_sha:
+        description: Optional standalone test-repository commit SHA to test against main.
+        required: false
+        default: ''
+        type: string
 permissions:
   contents: read
 concurrency:
-  group: torturer-core-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: torturer-core-${{ github.event.pull_request.number || (inputs.torturer_sha && format('torturer-{0}', inputs.torturer_sha)) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || inputs.torturer_sha != '' }}
 defaults:
   run:
     shell: bash
@@ -52,12 +59,12 @@ jobs:
           candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
           approved = {
               'ci_scope.py': 'f4654303e468ad06f1a57fd4d769866eed49c96f42f65d63e5e8d7b34fe80808',
-              'run_private_torturer.py': '6610db7590de57bd700a1802205de49c86d3b944152062d78ab25e8f3f33d6d5',
+              'run_private_torturer.py': '52dccf364cb8b946079e28e28e4dfd672ecea1f5b66e0366dd5f42e15615de43',
           }
           for name, digest in approved.items():
               target = trusted / name
               # Main always wins when it contains the compatible helper.
-              marker = 'TORTURER_CORE_SCOPE_VERSION = 5' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 9'
+              marker = 'TORTURER_CORE_SCOPE_VERSION = 5' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 10'
               compatible = target.is_file() and marker in target.read_text()
               if compatible:
                   continue
@@ -136,12 +143,12 @@ jobs:
           candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
           approved = {
               'ci_scope.py': 'f4654303e468ad06f1a57fd4d769866eed49c96f42f65d63e5e8d7b34fe80808',
-              'run_private_torturer.py': '6610db7590de57bd700a1802205de49c86d3b944152062d78ab25e8f3f33d6d5',
+              'run_private_torturer.py': '52dccf364cb8b946079e28e28e4dfd672ecea1f5b66e0366dd5f42e15615de43',
           }
           for name, digest in approved.items():
               target = trusted / name
               # Main always wins when it contains the compatible helper.
-              marker = 'TORTURER_CORE_SCOPE_VERSION = 5' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 9'
+              marker = 'TORTURER_CORE_SCOPE_VERSION = 5' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 10'
               compatible = target.is_file() and marker in target.read_text()
               if compatible:
                   continue
@@ -162,26 +169,39 @@ jobs:
           persist-credentials: false
       - name: Resolve Torturer branch
         working-directory: torturer
+        env:
+          INPUT_TORTURER_SHA: ${{ inputs.torturer_sha }}
         run: |
           set -euo pipefail
-          ref=refs/heads/main
-          branch=
-          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            branch="${GITHUB_HEAD_REF:-}"
-          elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [[ "${GITHUB_REF:-}" == refs/heads/* ]]; then
-            branch="${GITHUB_REF#refs/heads/}"
-          fi
-          if [ -n "$branch" ]; then
-            if git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
-              ref="refs/heads/$branch"
-            else
-              status=$?
-              if [ "$status" -ne 1 ]; then exit "$status"; fi
+          torturer_sha="${INPUT_TORTURER_SHA:-}"
+          if [ -n "$torturer_sha" ]; then
+            test "$GITHUB_EVENT_NAME" = workflow_dispatch
+            test "${GITHUB_REF:-}" = refs/heads/main
+            [[ "$torturer_sha" =~ ^[0-9a-f]{40}$ ]]
+            git cat-file -e "${torturer_sha}^{commit}"
+            git checkout --detach "$torturer_sha"
+            echo "Torturer resolved ref: commit/$torturer_sha"
+            echo "Torturer exact commit SHA: $(git rev-parse HEAD)"
+          else
+            ref=refs/heads/main
+            branch=
+            if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+              branch="${GITHUB_HEAD_REF:-}"
+            elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [[ "${GITHUB_REF:-}" == refs/heads/* ]]; then
+              branch="${GITHUB_REF#refs/heads/}"
             fi
+            if [ -n "$branch" ]; then
+              if git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+                ref="refs/heads/$branch"
+              else
+                status=$?
+                if [ "$status" -ne 1 ]; then exit "$status"; fi
+              fi
+            fi
+            git checkout --detach "refs/remotes/origin/${ref#refs/heads/}"
+            echo "Torturer resolved ref: $ref"
+            echo "Torturer exact commit SHA: $(git rev-parse HEAD)"
           fi
-          git checkout --detach "refs/remotes/origin/${ref#refs/heads/}"
-          echo "Torturer resolved ref: $ref"
-          echo "Torturer exact commit SHA: $(git rev-parse HEAD)"
       - name: Set shared source-check deadline
         run: |
           python=python3
@@ -233,6 +253,7 @@ jobs:
         env:
           CHECKS: ${{ matrix.checks }}
           ANDROID_NDK_VERSION: ${{ steps.pins.outputs.android_ndk }}
+          INPUT_TORTURER_SHA: ${{ inputs.torturer_sha }}
         run: |
           set -euo pipefail
           python=python3

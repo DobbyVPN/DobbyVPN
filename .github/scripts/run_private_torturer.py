@@ -257,7 +257,7 @@ def failure_reason(stream) -> str:
     )
     return next((code for signature, code in signatures if signature in data), "COMMAND_EXECUTION")
 
-DIAGNOSTICS_VERSION = 9
+DIAGNOSTICS_VERSION = 10
 CORE_LABELS = frozenset(LABELS[:10])
 CI_SECRET_NAMES = frozenset({
     "HETZNER_API_TOKEN", "HETZNER_SSH_KEY", "TORTURER_READ_KEY", "FIREBASE_TESTLAB_SA_KEY",
@@ -844,26 +844,36 @@ def collect_diagnostics(runner_temp: Path, destination: Path, environment) -> No
 
 def verify_checkout(product: Path, torturer: Path, environment: dict[str, str]) -> None:
     head = subprocess.check_output(["git", "-C", str(torturer), "rev-parse", "HEAD"], timeout=15).decode().strip()
-    ref = "refs/heads/main"
-    branch = None
-    if environment.get("GITHUB_EVENT_NAME") == "pull_request":
-        branch = environment.get("GITHUB_HEAD_REF")
-    elif environment.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
-        product_ref = environment.get("GITHUB_REF", "")
-        if product_ref.startswith("refs/heads/"):
-            branch = product_ref.removeprefix("refs/heads/")
-    if branch:
-        candidate = "refs/heads/" + branch
-        found = subprocess.run(["git", "-C", str(torturer), "show-ref", "--verify", "--quiet",
-                                candidate.replace("refs/heads/", "refs/remotes/origin/", 1)], timeout=15)
-        if found.returncode == 0:
-            ref = candidate
-        elif found.returncode != 1:
-            raise ValueError("could not resolve Torturer branch")
-    expected = subprocess.check_output(["git", "-C", str(torturer), "rev-parse",
-                                       ref.replace("refs/heads/", "refs/remotes/origin/", 1)], timeout=15).decode().strip()
-    if head != expected:
-        raise ValueError("Torturer checkout does not match resolved branch")
+    torturer_sha = str(environment.get("INPUT_TORTURER_SHA") or "").strip()
+    if torturer_sha:
+        if environment.get("GITHUB_EVENT_NAME") != "workflow_dispatch" or environment.get("GITHUB_REF") != "refs/heads/main":
+            raise ValueError("standalone Torturer commit override requires workflow_dispatch on main")
+        if not re.fullmatch(r"[0-9a-f]{40}", torturer_sha):
+            raise ValueError("invalid standalone Torturer commit SHA")
+        if head != torturer_sha:
+            raise ValueError("Torturer checkout does not match requested standalone commit")
+        ref = f"commit/{torturer_sha}"
+    else:
+        ref = "refs/heads/main"
+        branch = None
+        if environment.get("GITHUB_EVENT_NAME") == "pull_request":
+            branch = environment.get("GITHUB_HEAD_REF")
+        elif environment.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+            product_ref = environment.get("GITHUB_REF", "")
+            if product_ref.startswith("refs/heads/"):
+                branch = product_ref.removeprefix("refs/heads/")
+        if branch:
+            candidate = "refs/heads/" + branch
+            found = subprocess.run(["git", "-C", str(torturer), "show-ref", "--verify", "--quiet",
+                                    candidate.replace("refs/heads/", "refs/remotes/origin/", 1)], timeout=15)
+            if found.returncode == 0:
+                ref = candidate
+            elif found.returncode != 1:
+                raise ValueError("could not resolve Torturer branch")
+        expected = subprocess.check_output(["git", "-C", str(torturer), "rev-parse",
+                                           ref.replace("refs/heads/", "refs/remotes/origin/", 1)], timeout=15).decode().strip()
+        if head != expected:
+            raise ValueError("Torturer checkout does not match resolved branch")
     print_output(f"[torturer] resolved ref: {ref}; commit: {head}")
     # Checkout uses persist-credentials:false. Also clear any local credential
     # configuration left by an interrupted checkout before running either tree.

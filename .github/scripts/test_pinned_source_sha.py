@@ -671,6 +671,27 @@ class PinnedSourceShaTests(unittest.TestCase):
             checkout["with"]["fetch-depth"],
             "${{ github.event_name == 'workflow_dispatch' && inputs.source_sha != '' && '0' || '1' }}",
         )
+        for job_name in ("start_vpn", "stop_vpn"):
+            job_checkout = workflow["jobs"][job_name]["steps"][0]
+            self.assertEqual(
+                job_checkout["with"]["ref"],
+                "${{ github.event.pull_request.head.sha || github.sha }}",
+                job_name,
+            )
+        cli_steps = workflow["jobs"]["cli"]["steps"]
+        self.assertEqual(
+            cli_steps[0]["with"]["ref"],
+            "${{ github.event.pull_request.head.sha || github.sha }}",
+        )
+        self.assertEqual(
+            cli_steps[0]["with"]["fetch-depth"],
+            "${{ github.event_name == 'workflow_dispatch' && inputs.source_sha != '' && '0' || '1' }}",
+        )
+        private_idx = next(i for i, s in enumerate(cli_steps) if s.get("uses") == "./.github/actions/private-torturer")
+        stage_idx = next(i for i, s in enumerate(cli_steps) if s.get("name") == "Stage verified launcher outside candidate checkout")
+        detach_idx = next(i for i, s in enumerate(cli_steps) if s.get("name") == "Resolve and verify target main commit")
+        self.assertLess(private_idx, stage_idx)
+        self.assertLess(stage_idx, detach_idx)
 
     def test_require_hosted_suites_rejects_newer_failed_or_running_pinned_cli_over_older_green_exact_run(self):
         core_run = {
@@ -842,6 +863,31 @@ class PinnedSourceShaTests(unittest.TestCase):
             require_hosted_suites.require_hosted_suites(REPO, SHA1, make_api(fail_head))
         with self.assertRaisesRegex(ValueError, "invalid GitHub compare response"):
             require_hosted_suites.require_hosted_suites(REPO, SHA1, make_api(lambda _e: {}))
+
+    def test_standalone_torturer_sha_dispatches_never_qualify_product_or_release(self):
+        for wf, title in (
+            ("torturer_core.yml", f"Torturer Core (torturer@{SHA2})"),
+            ("torturer_cli.yml", f"Torturer CLI (torturer@{SHA2})"),
+        ):
+            standalone_run = {
+                "id": 910,
+                "repository": {"full_name": REPO},
+                "head_repository": {"full_name": REPO},
+                "path": f".github/workflows/{wf}@refs/heads/main",
+                "event": "workflow_dispatch",
+                "head_branch": "main",
+                "head_sha": SHA1,
+                "display_title": title,
+                "run_attempt": 1,
+                "status": "completed",
+                "conclusion": "success",
+            }
+            self.assertFalse(
+                require_hosted_suites.is_trusted_hosted_run(
+                    standalone_run, REPO, SHA1, wf, main_ancestor_verified=True,
+                ),
+                wf,
+            )
 
 
 if __name__ == "__main__":
