@@ -194,6 +194,14 @@ jobs:
             label: windows-2
             shard: 2
             runner: windows-2022
+          - platform: windows
+            label: windows-3
+            shard: 2
+            runner: windows-2022
+          - platform: windows
+            label: windows-4
+            shard: 2
+            runner: windows-2022
     env:
       DIAG905_LABEL: ${{ matrix.label }}
       ANDROID_SERIAL: emulator-5554
@@ -343,7 +351,7 @@ jobs:
         run: |
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
-          if [ "$DIAG905_LABEL" = windows-2 ] && [ -f "$RUNNER_TEMP/torturer-profile.toml" ]; then
+          if [ "$DIAG905_LABEL" != windows-1 ] && [ -f "$RUNNER_TEMP/torturer-profile.toml" ]; then
             "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-fetch -- "$python" -m disposable_vpn_server.hetzner fetch-profile --run-id "$FIXTURE_RUN_ID" --output "$RUNNER_TEMP/torturer-profile.toml" --finish-pair || echo "::warning::Diagnostic server evidence unavailable"
           fi
           "$python" -I - <<'PYTHON'
