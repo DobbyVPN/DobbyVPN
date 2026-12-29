@@ -295,7 +295,9 @@ func (p *WindowsServiceProtection) Recover(ctx context.Context) (bool, error) {
 	if err == nil {
 		err = recoverNRPT(owned)
 	}
-	p.retryNRPT = WindowsNRPTPrototype && owned && err != nil
+	// Even opening WFP may have failed before ownership was known.
+	// SetEnabled must re-establish ownership before any DNS mutation.
+	p.retryNRPT = WindowsNRPTPrototype && err != nil
 	return owned, err
 }
 
