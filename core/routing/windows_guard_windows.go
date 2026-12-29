@@ -696,7 +696,14 @@ func windowsDNSWFPCall(proc *windows.LazyProc, operation string, args ...uintptr
 	if err := proc.Find(); err != nil {
 		return 0, fmt.Errorf("%s unavailable: %w", operation, err)
 	}
-	status, _, _ := proc.Call(args...)
+	raw, _, _ := proc.Call(args...)
+	return wfpResult(operation, raw)
+}
+
+// WFP returns a DWORD. The x64 emulator on Windows ARM64 can sign-extend
+// HRESULT-like failures into the high half of the machine register.
+func wfpResult(operation string, raw uintptr) (uintptr, error) {
+	status := uintptr(uint32(raw))
 	if status != 0 {
 		return status, fmt.Errorf("%s returned WFP status 0x%08x", operation, uint32(status))
 	}
