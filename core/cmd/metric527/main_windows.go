@@ -45,7 +45,7 @@ func apply(id w.LUID, from, to metric) {
 	check(r.Set() == nil, "set")
 	check(read(id) == to, "verify")
 }
-func decide(id w.LUID, base metric) bool {
+func competitor(id w.LUID) uint32 {
 	var lowest uint32
 	for _, nic := range must(net.Interfaces()) {
 		if nic.Flags&net.FlagUp == 0 || nic.Flags&net.FlagLoopback != 0 {
@@ -66,8 +66,12 @@ func decide(id w.LUID, base metric) bool {
 			}
 		}
 	}
+	return lowest
+}
+func decide(id w.LUID, base metric) bool {
+	lowest := competitor(id)
 	fmt.Println("base", base, "competitor", lowest)
-	if lowest <= 1 || base.value < lowest {
+	if lowest <= 1 || base.value != lowest {
 		return false
 	}
 	dns := must(id.DNS())
@@ -85,7 +89,7 @@ func decide(id w.LUID, base metric) bool {
 			for _, s := range routes {
 				if s.InterfaceLUID != id && s.DestinationPrefix.Prefix() == p {
 					cost := uint64(s.Metric) + uint64(read(s.InterfaceLUID).value)
-					if cost >= uint64(r.Metric)+1 && cost <= uint64(r.Metric)+uint64(base.value) {
+					if cost > uint64(r.Metric) && cost-uint64(r.Metric) <= 0xffffffff && competes(uint32(cost-uint64(r.Metric)), 5, base.value) {
 						return false
 					}
 				}
@@ -103,12 +107,30 @@ func decide(id w.LUID, base metric) bool {
 	return halves == 2 && have
 }
 func main() {
-	check(os.Getenv("RUNNER_ENVIRONMENT") == "github-hosted" && os.Getenv("GITHUB_ACTIONS") == "true" && os.Getenv("DOBBY_HOSTED_MINI") == "1" && os.Getenv("GITHUB_REF") == "refs/heads/diag/conditional-windows-527", "scope")
+	check(os.Getenv("RUNNER_ENVIRONMENT") == "github-hosted" && os.Getenv("GITHUB_ACTIONS") == "true" && os.Getenv("DOBBY_HOSTED_MINI") == "1" && os.Getenv("GITHUB_REF") == "refs/heads/diag/equal-windows-527", "scope")
 	index := must(strconv.Atoi(os.Args[1]))
 	id := must(w.LUIDFromIndex(uint32(index)))
 	check(regexp.MustCompile("^DobbyVPN-[a-f0-9]{32}$").MatchString(must(net.InterfaceByIndex(index)).Name), "alias")
 	check(uint64(id) == must(strconv.ParseUint(os.Args[2], 10, 64)), "identity")
-	base := read(id)
+	original := read(id)
+	uplink := competitor(id)
+	fmt.Println("base original", original, "uplink", uplink)
+	check(original.auto && safeTie(original.value, uplink), "unexpected fixture")
+	base := original
+	if original.value != uplink {
+		base = metric{uplink, false}
+		// Check routes using the proposed metric before changing anything.
+		check(decide(id, base), "unsafe tie fixture")
+		defer func() {
+			if read(id) == base {
+				apply(id, base, original)
+			}
+			check(read(id) == original, "fixture rollback")
+			fmt.Println("restored original", original)
+		}()
+		apply(id, original, base)
+	}
+	check(read(id) == base && base.value == competitor(id), "tie missing")
 	owned := false
 	restore := func() {
 		if owned {
@@ -133,6 +155,7 @@ func main() {
 	}
 	reconcile()
 	initial := owned
+	check(initial && read(id) == fast, "tie was not resolved")
 	if os.Args[3] == "exercise" {
 		p := netip.MustParsePrefix("192.0.2.123/32")
 		hop := netip.MustParseAddr("0.0.0.0")
