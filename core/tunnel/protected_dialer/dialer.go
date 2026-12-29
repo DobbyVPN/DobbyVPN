@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -178,9 +179,12 @@ func dialResolvedTCP(ctx context.Context, network, address string) (net.Conn, er
 		return conn, nil
 	}
 
+	var protection atomic.Int64
 	d := &net.Dialer{
 		Control: func(network, address string, c syscall.RawConn) error {
+			ts := time.Now()
 			protectErr := ProtectRawConnContext(ctx, realNet, address, c)
+			protection.Add(time.Since(ts).Microseconds())
 			if protectErr != nil {
 				log.Errorf(Category, "[Protect] TCP protection failed network=%s dest=%s err=%v", realNet, address, protectErr)
 			}
@@ -194,6 +198,7 @@ func dialResolvedTCP(ctx context.Context, network, address string) (net.Conn, er
 		return nil, err
 	}
 
+	snapshot527(ctx, conn, start, protection.Load())
 	log.Debugf(Category, "[Protect] TCP dial OK dest=%s dialDest=%s elapsed=%s local=%s remote=%s", address, dialAddress, time.Since(start), conn.LocalAddr(), conn.RemoteAddr())
 	return conn, nil
 }

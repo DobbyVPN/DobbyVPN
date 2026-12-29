@@ -6,6 +6,7 @@ import (
 
 	"core/common"
 	"core/log"
+	"core/tunnel/protected_dialer"
 )
 
 // proxyLegNoticeLimit bounds the proxy-leg records one device emits before
@@ -16,6 +17,7 @@ const proxyLegNoticeLimit = 20
 // reset or timeout is recorded with its destination, direction, bytes and
 // reason. Read and Write forward the result untouched.
 type proxyLegConn struct {
+	timing *protected_dialer.Timing
 	net.Conn
 	dst     string
 	noticed *common.NoticeBudget
@@ -26,6 +28,7 @@ type proxyLegConn struct {
 
 func (c *proxyLegConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
+	c.timing.First(true, n, err)
 	if n > 0 {
 		c.down.Add(int64(n))
 	}
@@ -35,6 +38,7 @@ func (c *proxyLegConn) Read(b []byte) (int, error) {
 
 func (c *proxyLegConn) Write(b []byte) (int, error) {
 	n, err := c.Conn.Write(b)
+	c.timing.First(false, n, err)
 	if n > 0 {
 		c.up.Add(int64(n))
 	}
