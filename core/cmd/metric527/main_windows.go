@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"golang.org/x/sys/windows"
 	w "golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -72,39 +73,18 @@ func decide(id w.LUID, base metric) bool {
 	lowest := competitor(id)
 	fmt.Println("base", base, "competitor", lowest)
 	if lowest <= 1 || base.value != lowest {
+		fmt.Println("decision no-tie")
 		return false
 	}
 	dns := must(id.DNS())
-	have := false
-	routes := must(w.GetIPForwardTable2(windows.AF_INET))
-	halves := 0
-	for _, r := range routes {
-		p := r.DestinationPrefix.Prefix()
-		if r.InterfaceLUID == id {
-			if p.Bits() == 1 && r.Metric == 0 && r.NextHop.Addr().IsUnspecified() {
-				halves++
-			} else if r.Protocol != w.RouteProtocolLocal {
-				return false
-			}
-			for _, s := range routes {
-				if s.InterfaceLUID != id && s.DestinationPrefix.Prefix() == p {
-					cost := uint64(s.Metric) + uint64(read(s.InterfaceLUID).value)
-					if cost > uint64(r.Metric) && cost-uint64(r.Metric) <= 0xffffffff && competes(uint32(cost-uint64(r.Metric)), 5, base.value) {
-						return false
-					}
-				}
-			}
-		}
-		for _, a := range dns {
-			if a.Unmap().Is4() {
-				have = true
-				if p.Bits() > 1 && p.Contains(a.Unmap()) {
-					return false
-				}
-			}
-		}
+	var facts []routeFact
+	for _, row := range must(w.GetIPForwardTable2(windows.AF_INET)) {
+		r := row
+		facts = append(facts, routeFact{prefix: r.DestinationPrefix.Prefix(), own: r.InterfaceLUID == id, local: r.Protocol == w.RouteProtocolLocal, onlink: r.NextHop.Addr().IsUnspecified(), metric: r.Metric, cost: func() uint64 { return uint64(r.Metric) + uint64(read(r.InterfaceLUID).value) }})
 	}
-	return halves == 2 && have
+	reason := guard(base.value, lowest, dns, facts)
+	fmt.Println("decision", reason)
+	return reason == "eligible"
 }
 func main() {
 	check(os.Getenv("RUNNER_ENVIRONMENT") == "github-hosted" && os.Getenv("GITHUB_ACTIONS") == "true" && os.Getenv("DOBBY_HOSTED_MINI") == "1" && os.Getenv("GITHUB_REF") == "refs/heads/diag/equal-windows-527", "scope")
@@ -209,7 +189,18 @@ func main() {
 	}
 	fmt.Println("READY", owned, read(id))
 	var b [1]byte
-	os.Stdin.Read(b[:])
+	for {
+		_, err := io.ReadFull(os.Stdin, b[:])
+		if err == io.EOF {
+			break
+		}
+		check(err == nil && (b[0] == '4' || b[0] == '6'), "probe command")
+		check(must(w.LUIDFromIndex(uint32(index))) == id, "probe adapter changed")
+		v6 := must(id.IPInterface(windows.AF_INET6))
+		lowest := competitor(id)
+		current := read(id)
+		fmt.Printf("sample %c at_ms=%d v4=%d auto4=%t v6=%d auto6=%t competitor4=%d\n", b[0], time.Now().UnixMilli(), current.value, current.auto, v6.Metric, v6.UseAutomaticMetric, lowest)
+	}
 	restore()
 	check(read(id) == base, "final state")
 	fmt.Println("DONE")
