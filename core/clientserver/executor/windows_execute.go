@@ -16,6 +16,7 @@ import (
 
 	"core/clientserver/controljson"
 	"core/clientserver/controlplane"
+	"core/routing"
 	"core/sessionapi"
 	"core/tunnel/platform_engine"
 
@@ -35,6 +36,9 @@ func prepareDesktopControl() (net.Listener, error) {
 		controlplane.ListenDesktopControlPipe,
 		func() error {
 			startupFailure = prepareServiceProtection()
+			if routing.WindowsNRPTPrototype && startupFailure != nil {
+				return startupFailure
+			}
 			if startupFailure != nil {
 				return nil
 			} // Open the pipe so the operator sees the retained policy failure.
@@ -237,6 +241,9 @@ func executeWith(mode string, initLog func() error, runNormal func(), runService
 
 	switch mode {
 	case "release-protection":
+		if err := routing.ReleaseWindowsNRPT(); err != nil {
+			return reportStartupFailure("release installed DNS policy", err, true)
+		}
 		if err := releaseDesktopInstallationProtection(
 			context.Background(),
 			controlplane.WindowsInstallationSourceStore,

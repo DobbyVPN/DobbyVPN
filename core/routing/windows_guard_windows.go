@@ -157,6 +157,7 @@ var (
 // backend destinations are permitted. There is no executable-wide exemption.
 // Enforcement survives the service handle closing.
 type WindowsNetworkGuard struct {
+	nrptOwner         string
 	policy            *WindowsServiceProtection
 	mu                sync.Mutex
 	engine            windows.Handle
@@ -666,6 +667,9 @@ func (g *WindowsNetworkGuard) Close() error {
 		return nil
 	}
 	if g.policy.active == g {
+		if err := closeNRPT(g.nrptOwner); err != nil {
+			return err
+		}
 		if err := g.transaction(context.Background(), func() error { return g.reconcile(g.policy.retain) }); err != nil {
 			return err
 		}
