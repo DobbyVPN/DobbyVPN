@@ -93,8 +93,9 @@ var (
 	processBinding *mobilebinding.Binding
 	// startupFailure is set before the first desktopProcessBinding call by
 	// platforms whose startup recovery failed without stopping the service.
-	startupFailure     error
-	retainedProtection bool
+	startupFailure        error
+	startupCleanupPending bool
+	retainedProtection    bool
 	// connectionSourceStore is a seam for the startup-path test.
 	connectionSourceStore = controlplane.ConnectionSourceStore
 )
@@ -135,11 +136,12 @@ func desktopProcessBinding() *mobilebinding.Binding {
 			panic(fmt.Sprintf("failed to locate desktop connection URL storage: %v", err))
 		}
 		manager := sessionapi.NewManager(sessionapi.ManagerOptions{
-			Runtime:        desktopRuntime(),
-			SourceStore:    sourceStore,
-			RestoreLoader:  runtime.ProtectedRestoreLoader(),
-			StartupFailure: startupFailure,
-			Protection:     desktopProtection, RetainedProtection: retainedProtection,
+			Runtime:               desktopRuntime(),
+			SourceStore:           sourceStore,
+			RestoreLoader:         runtime.ProtectedRestoreLoader(),
+			StartupFailure:        startupFailure,
+			StartupCleanupPending: startupCleanupPending,
+			Protection:            desktopProtection, RetainedProtection: retainedProtection,
 		})
 		processBinding = mobilebinding.NewForDesktop(manager)
 	})

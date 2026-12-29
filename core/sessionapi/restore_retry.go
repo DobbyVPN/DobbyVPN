@@ -56,6 +56,12 @@ var realRestoreClock = restoreClock{now: time.Now, sleep: func(ctx context.Conte
 func (m *Manager) PrepareRestoreAtServiceStart() func(context.Context) error {
 	s := m.session
 	s.mu.Lock()
+	if s.protectionCleanupPending && s.startupFailure != nil {
+		s.mu.Unlock()
+		return func(context.Context) error {
+			return failure(FailureCleanup, "Stop to clean up the previous protection request")
+		}
+	}
 	epoch := s.restoreEpoch
 	s.serviceRestorePending = true
 	s.mu.Unlock()
