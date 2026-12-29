@@ -198,6 +198,30 @@ class CIScopeClassificationTests(unittest.TestCase):
         )
         self.assertEqual(sel, ci_scope.full_scope("file-list-incomplete"))
 
+    def test_truncated_file_list_fails_closed(self) -> None:
+        head, base = "a" * 40, "b" * 40
+        for expected_count, page_files in (
+            (2, [{"filename": "ui/android/a.kt", "status": "modified"}]),
+            (1, []),
+        ):
+            metadata = {"head": {"sha": head}, "base": {"sha": base}, "changed_files": expected_count}
+
+            def truncated_opener(req: object, timeout: int = 15, meta=metadata, files=page_files) -> FakeResponse:
+                if req.full_url.endswith("/pulls/768"):
+                    return FakeResponse(meta)
+                return FakeResponse(files)
+
+            sel = ci_scope.select_pull_request_scope_detail(
+                "DobbyVPN/DobbyVPN",
+                768,
+                "tok",
+                expected_head_sha=head,
+                expected_base_sha=base,
+                expected_changed_files=expected_count,
+                opener=truncated_opener,
+            )
+            self.assertEqual(sel, ci_scope.full_scope("file-list-incomplete"))
+
     def test_step_summary_contains_scope_platforms_and_reason(self) -> None:
         summary = ci_scope.format_step_summary(
             ci_scope.ScopeSelection("platforms", "android+windows", ("android", "windows")),

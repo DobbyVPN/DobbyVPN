@@ -34,7 +34,7 @@ jobs:
     outputs:
       scope: ${{ steps.classify.outputs.scope || 'full' }}
       reason: ${{ steps.classify.outputs.reason || 'classification-unavailable' }}
-      platforms: ${{ steps.classify.outputs.platforms || 'android,apple,linux,windows' }}
+      platforms: ${{ steps.classify.outputs.scope == '' && 'android,apple,linux,windows' || steps.classify.outputs.platforms }}
       run_shared: ${{ steps.classify.outputs.run_shared || 'true' }}
       run_android: ${{ steps.classify.outputs.run_android || 'true' }}
       run_apple: ${{ steps.classify.outputs.run_apple || 'true' }}

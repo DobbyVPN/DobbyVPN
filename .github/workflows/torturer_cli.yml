@@ -103,7 +103,7 @@ jobs:
           import json, os, sys
           from pathlib import Path
           sys.path.insert(0, os.path.join(os.environ['RUNNER_TEMP'], 'trusted-ci/.github/scripts'))
-          from ci_scope import format_step_summary, full_scope, select_pull_request_scope_detail
+          from ci_scope import ScopeSelection, format_step_summary, full_scope, select_pull_request_scope_detail
           selection = full_scope('non-pull-request-event')
           if os.environ['EVENT_NAME'] == 'pull_request':
               selection = select_pull_request_scope_detail(os.environ['REPOSITORY'], int(os.environ['PR_NUMBER']), os.environ['GITHUB_TOKEN'], expected_head_sha=os.environ['HEAD_SHA'], expected_base_sha=os.environ['BASE_SHA'], expected_changed_files=int(os.environ['CHANGED_FILES']))
@@ -127,7 +127,7 @@ jobs:
           summary_path = os.environ.get('GITHUB_STEP_SUMMARY')
           if summary_path:
               with Path(summary_path).open('a', encoding='utf-8') as handle:
-                  handle.write(format_step_summary(selection, workflow_label='Torturer CLI'))
+                  handle.write(format_step_summary(ScopeSelection(selection.scope, reason, selection.platforms), workflow_label='Torturer CLI'))
           PY
   reap_hetzner:
     if: github.event_name == 'schedule'
