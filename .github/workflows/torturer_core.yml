@@ -24,6 +24,7 @@ jobs:
       selected: ${{ steps.scope.outputs.selected }}
       scope: ${{ steps.scope.outputs.scope }}
       reason: ${{ steps.scope.outputs.reason }}
+      platforms: ${{ steps.scope.outputs.platforms }}
     steps:
       - name: Check out trusted CI helpers
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -51,13 +52,13 @@ jobs:
           trusted = Path(os.environ['TRUSTED_CI']) / '.github/scripts'
           candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
           approved = {
-              'ci_scope.py': 'f4654303e468ad06f1a57fd4d769866eed49c96f42f65d63e5e8d7b34fe80808',
+              'ci_scope.py': 'c54ee57774f50eb2ec04919b5f70d2c0f46c90aa2db2cbaa8ea6f994061e1d87',
               'run_private_torturer.py': '6610db7590de57bd700a1802205de49c86d3b944152062d78ab25e8f3f33d6d5',
           }
           for name, digest in approved.items():
               target = trusted / name
               # Main always wins when it contains the compatible helper.
-              marker = 'TORTURER_CORE_SCOPE_VERSION = 5' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 9'
+              marker = 'TORTURER_CORE_SCOPE_VERSION = 6' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 9'
               compatible = target.is_file() and marker in target.read_text()
               if compatible:
                   continue
@@ -79,25 +80,31 @@ jobs:
         run: |
           python3 -I - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os, sys
+          from pathlib import Path
           sys.path.insert(0, os.path.join(os.environ['RUNNER_TEMP'], 'trusted-ci/.github/scripts'))
-          from ci_scope import select_pull_request_scope
-          scope, reason = 'full', 'non-pull-request-event'
+          from ci_scope import format_step_summary, full_scope, select_pull_request_scope_detail
+          selection = full_scope('non-pull-request-event')
           if os.environ['EVENT_NAME'] == 'pull_request':
-              scope, reason = select_pull_request_scope(os.environ['REPOSITORY'], int(os.environ['PR_NUMBER']), os.environ['GITHUB_TOKEN'], expected_head_sha=os.environ['HEAD_SHA'], expected_base_sha=os.environ['BASE_SHA'], expected_changed_files=int(os.environ['CHANGED_FILES']))
-          if scope not in {'full', 'light'} or (scope == 'light' and reason not in {'markdown-only', 'version-bump-only'}):
+              selection = select_pull_request_scope_detail(os.environ['REPOSITORY'], int(os.environ['PR_NUMBER']), os.environ['GITHUB_TOKEN'], expected_head_sha=os.environ['HEAD_SHA'], expected_base_sha=os.environ['BASE_SHA'], expected_changed_files=int(os.environ['CHANGED_FILES']))
+          if selection.scope not in {'full', 'platforms', 'light'} or (selection.scope == 'light' and selection.reason not in {'markdown-only', 'version-bump-only'}):
               raise SystemExit('unsupported CI scope or light reason')
-          print('scope=' + scope)
-          print('reason=' + reason)
+          print('scope=' + selection.scope)
+          print('reason=' + selection.reason)
+          print('platforms=' + ','.join(selection.platforms))
           platforms = {
-              'linux': ('ubuntu-24.04', 'go-tests python-tests local-protocol'),
-              'linux-arm': ('ubuntu-24.04-arm', 'go-native-runtime'),
-              'windows': ('windows-2022', 'go-native-runtime windows-mutations'),
-              'macos': ('macos-26', 'go-native-runtime swift-unit swift-mutations'),
-              'android': ('ubuntu-24.04', 'android-unit android-mutations'),
+              'linux': ('ubuntu-24.04', 'go-tests python-tests local-protocol', 'linux'),
+              'linux-arm': ('ubuntu-24.04-arm', 'go-native-runtime', 'linux'),
+              'windows': ('windows-2022', 'go-native-runtime windows-mutations', 'windows'),
+              'macos': ('macos-26', 'go-native-runtime swift-unit swift-mutations', 'apple'),
+              'android': ('ubuntu-24.04', 'android-unit android-mutations', 'android'),
           }
-          selected = [] if scope == 'light' else list(platforms)
+          selected = [name for name, (_runner, _checks, owner) in platforms.items() if selection.includes(owner)]
           print('matrix=' + json.dumps({'include': [dict(platform=p, runner=platforms[p][0], checks=platforms[p][1]) for p in selected]}))
           print('selected=' + str(bool(selected)).lower())
+          summary_path = os.environ.get('GITHUB_STEP_SUMMARY')
+          if summary_path:
+              with Path(summary_path).open('a', encoding='utf-8') as handle:
+                  handle.write(format_step_summary(selection, workflow_label='Torturer Core'))
           PY
   core:
     needs: scope
@@ -135,13 +142,13 @@ jobs:
           trusted = Path(os.environ['TRUSTED_CI']) / '.github/scripts'
           candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
           approved = {
-              'ci_scope.py': 'f4654303e468ad06f1a57fd4d769866eed49c96f42f65d63e5e8d7b34fe80808',
+              'ci_scope.py': 'c54ee57774f50eb2ec04919b5f70d2c0f46c90aa2db2cbaa8ea6f994061e1d87',
               'run_private_torturer.py': '6610db7590de57bd700a1802205de49c86d3b944152062d78ab25e8f3f33d6d5',
           }
           for name, digest in approved.items():
               target = trusted / name
               # Main always wins when it contains the compatible helper.
-              marker = 'TORTURER_CORE_SCOPE_VERSION = 5' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 9'
+              marker = 'TORTURER_CORE_SCOPE_VERSION = 6' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 9'
               compatible = target.is_file() and marker in target.read_text()
               if compatible:
                   continue

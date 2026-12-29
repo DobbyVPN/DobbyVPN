@@ -29,9 +29,11 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
+      matrix: ${{ steps.scope.outputs.matrix }}
       selected: ${{ steps.scope.outputs.selected }}
       scope: ${{ steps.scope.outputs.scope }}
       reason: ${{ steps.scope.outputs.reason }}
+      platforms: ${{ steps.scope.outputs.platforms }}
     steps:
       - name: Check out trusted CI helpers
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -71,13 +73,13 @@ jobs:
           trusted = Path(os.environ['TRUSTED_CI']) / '.github/scripts'
           candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
           approved = {
-              'ci_scope.py': 'f4654303e468ad06f1a57fd4d769866eed49c96f42f65d63e5e8d7b34fe80808',
+              'ci_scope.py': 'c54ee57774f50eb2ec04919b5f70d2c0f46c90aa2db2cbaa8ea6f994061e1d87',
               'run_private_torturer.py': '6610db7590de57bd700a1802205de49c86d3b944152062d78ab25e8f3f33d6d5',
           }
           for name, digest in approved.items():
               target = trusted / name
               # Main always wins when it contains the compatible helper.
-              marker = 'TORTURER_CORE_SCOPE_VERSION = 5' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 9'
+              marker = 'TORTURER_CORE_SCOPE_VERSION = 6' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 9'
               compatible = target.is_file() and marker in target.read_text()
               if compatible:
                   continue
@@ -98,19 +100,34 @@ jobs:
           CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
         run: |
           python3 -I - <<'PY' >> "$GITHUB_OUTPUT"
-          import os, sys
+          import json, os, sys
+          from pathlib import Path
           sys.path.insert(0, os.path.join(os.environ['RUNNER_TEMP'], 'trusted-ci/.github/scripts'))
-          from ci_scope import select_pull_request_scope
-          scope, reason = 'full', 'non-pull-request-event'
+          from ci_scope import ScopeSelection, format_step_summary, full_scope, select_pull_request_scope_detail
+          selection = full_scope('non-pull-request-event')
           if os.environ['EVENT_NAME'] == 'pull_request':
-              scope, reason = select_pull_request_scope(os.environ['REPOSITORY'], int(os.environ['PR_NUMBER']), os.environ['GITHUB_TOKEN'], expected_head_sha=os.environ['HEAD_SHA'], expected_base_sha=os.environ['BASE_SHA'], expected_changed_files=int(os.environ['CHANGED_FILES']))
-          if scope not in {'full', 'light'} or (scope == 'light' and reason not in {'markdown-only', 'version-bump-only'}):
+              selection = select_pull_request_scope_detail(os.environ['REPOSITORY'], int(os.environ['PR_NUMBER']), os.environ['GITHUB_TOKEN'], expected_head_sha=os.environ['HEAD_SHA'], expected_base_sha=os.environ['BASE_SHA'], expected_changed_files=int(os.environ['CHANGED_FILES']))
+          if selection.scope not in {'full', 'platforms', 'light'} or (selection.scope == 'light' and selection.reason not in {'markdown-only', 'version-bump-only'}):
               raise SystemExit('unsupported CI scope or light reason')
-          if os.environ['EVENT_NAME'] == 'schedule':
-              reason = 'scheduled-cleanup'
-          print('scope=' + scope)
+          reason = 'scheduled-cleanup' if os.environ['EVENT_NAME'] == 'schedule' else selection.reason
+          lanes = [
+              {'platform': 'linux', 'label': 'linux', 'runner': 'ubuntu-24.04'},
+              {'platform': 'windows', 'label': 'windows-1', 'shard': 1, 'runner': 'windows-2022'},
+              {'platform': 'windows', 'label': 'windows-2', 'shard': 2, 'runner': 'windows-2022'},
+              {'platform': 'android', 'label': 'android', 'runner': 'ubuntu-24.04'},
+          ]
+          selected_lanes = [] if os.environ['EVENT_NAME'] == 'schedule' else [
+              lane for lane in lanes if selection.includes(lane['platform'])
+          ]
+          print('scope=' + selection.scope)
           print('reason=' + reason)
-          print('selected=' + str(os.environ['EVENT_NAME'] != 'schedule' and scope != 'light').lower())
+          print('platforms=' + ','.join(selection.platforms))
+          print('matrix=' + json.dumps({'include': selected_lanes}))
+          print('selected=' + str(bool(selected_lanes)).lower())
+          summary_path = os.environ.get('GITHUB_STEP_SUMMARY')
+          if summary_path:
+              with Path(summary_path).open('a', encoding='utf-8') as handle:
+                  handle.write(format_step_summary(ScopeSelection(selection.scope, reason, selection.platforms), workflow_label='Torturer CLI'))
           PY
   reap_hetzner:
     if: github.event_name == 'schedule'
@@ -184,22 +201,7 @@ jobs:
     timeout-minutes: 55
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - platform: linux
-            label: linux
-            runner: ubuntu-24.04
-          - platform: windows
-            label: windows-1
-            shard: 1
-            runner: windows-2022
-          - platform: windows
-            label: windows-2
-            shard: 2
-            runner: windows-2022
-          - platform: android
-            label: android
-            runner: ubuntu-24.04
+      matrix: ${{ fromJSON(needs.scope.outputs.matrix) }}
     env:
       ANDROID_SERIAL: emulator-5554
       ADB_SERVER_SOCKET: tcp:localhost:5037
@@ -413,6 +415,7 @@ jobs:
           SELECTED: ${{ needs.scope.outputs.selected }}
           CI_SCOPE: ${{ needs.scope.outputs.scope }}
           CI_SCOPE_REASON: ${{ needs.scope.outputs.reason }}
+          CI_PLATFORMS: ${{ needs.scope.outputs.platforms }}
           START_RESULT: ${{ needs.start_vpn.result }}
           CLI_RESULT: ${{ needs.cli.result }}
           STOP_RESULT: ${{ needs.stop_vpn.result }}
@@ -421,8 +424,8 @@ jobs:
           test "$SCOPE_RESULT" = success
           case "$SELECTED" in
             false)
-              case "$CI_SCOPE:$CI_SCOPE_REASON" in
-                light:markdown-only|light:version-bump-only|full:scheduled-cleanup) ;;
+              case "$CI_SCOPE:$CI_SCOPE_REASON:$CI_PLATFORMS" in
+                light:markdown-only:|light:version-bump-only:|full:scheduled-cleanup:android,apple,linux,windows|platforms:apple-only:apple) ;;
                 *) exit 1 ;;
               esac
               test "$START_RESULT" = skipped
