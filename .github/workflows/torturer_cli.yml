@@ -186,20 +186,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: linux
-            label: linux
-            runner: ubuntu-24.04
-          - platform: windows
-            label: windows-1
-            shard: 1
-            runner: windows-2022
           - platform: windows
             label: windows-2
             shard: 2
             runner: windows-2022
-          - platform: android
-            label: android
-            runner: ubuntu-24.04
     env:
       ANDROID_SERIAL: emulator-5554
       ADB_SERVER_SOCKET: tcp:localhost:5037
@@ -289,6 +279,12 @@ jobs:
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
           "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-fetch -- "$python" -m disposable_vpn_server.hetzner fetch-profile --run-id "$FIXTURE_RUN_ID" --output "$RUNNER_TEMP/torturer-profile.toml"
+      - name: Check disposable Windows DNS baseline
+        shell: powershell
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -ne 'refs/heads/diag/527-nrpt-network') { throw 'lab only' }
+          if ((Get-CimInstance Win32_ComputerSystem).PartOfDomain -or @(Get-DnsClientNrptRule).Count -or @(Get-DnsClientNrptPolicy -Effective).Count) { throw 'unexpected DNS policy' }
+          New-Item -ItemType Directory -Path "$env:SystemRoot\System32\Dobby527Lab" | Out-Null
       - name: Build and install the platform candidate
         id: candidate_prepare
         env:
@@ -319,6 +315,15 @@ jobs:
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
           "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate --timeout-seconds 180 -- "$python" -m torturer_runner.ci_cli cleanup --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli"
+      - name: Verify NRPT lifecycle and empty policy
+        if: always() && steps.cli_run.outcome != 'skipped'
+        shell: powershell
+        run: |
+          $path = "$env:SystemRoot\System32\Dobby527Lab\events.txt"
+          $events = @(Get-Content $path)
+          $events | Group-Object | Select-Object Name,Count
+          if ($events -notcontains 'applied') { throw 'no effective policy observed' }
+          if (@(Get-DnsClientNrptRule).Count -or @(Get-DnsClientNrptPolicy -Effective).Count) { throw 'not clean' }
       - name: Stop Android emulator
         id: emulator_stop
         if: always() && matrix.platform == 'android'

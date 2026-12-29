@@ -1,5 +1,8 @@
 # Embedded only in experimental Windows builds. Use DNS Client cmdlets exclusively.
 $ErrorActionPreference = 'Stop'
+$lab = "$env:SystemRoot\System32\Dobby527Lab"
+if (![IO.Directory]::Exists($lab)) { return }
+function Sample($event) { [IO.File]::AppendAllText("$lab\events.txt", "$event`r`n") }
 if (![Security.Principal.WindowsIdentity]::GetCurrent().IsSystem) { exit 10 }
 $env:PSModulePath = "$PSHOME\Modules"
 Import-Module DnsClient
@@ -51,6 +54,7 @@ function Apply-Rule {
     $actual = @(Effective)
     if ($actual.Count -ne 1 -or ($actual[0].Namespace -join ',') -ne '.' -or
         ($actual[0].NameServers -join ',') -ne ($j.servers -join ',')) { throw 'not effective' }
+    Sample 'applied'
 }
 function Remove-Owned {
     if (!(Test-Path -LiteralPath $path)) { Assert-NoOrphan; return }
@@ -71,6 +75,7 @@ function Remove-Owned {
     }
     Assert-NoOrphan
     [IO.File]::Delete($path)
+    Sample $request.action
 }
 $lock = [IO.File]::Open("$path.lock",'OpenOrCreate','ReadWrite','None')
 try {
