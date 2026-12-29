@@ -11,6 +11,14 @@ import (
 	"testing"
 )
 
+func TestNRPTMachineJournal(t *testing.T) {
+	// MSI can run as SYSTEM with a user-scoped LocalApplicationData.
+	if strings.Contains(nrptScript, "GetFolderPath('LocalApplicationData')") ||
+		!strings.Contains(nrptScript, `Join-Path ([Environment]::SystemDirectory) 'config\systemprofile\AppData\Local'`) {
+		t.Fatal("NRPT recovery must use the machine journal in both service and MSI")
+	}
+}
+
 func TestNRPTGuardRequired(t *testing.T) {
 	if ApplyWindowsNRPT(0) == nil {
 		t.Fatal("accepted missing guard")
@@ -39,7 +47,7 @@ func TestNRPTGuest(t *testing.T) {
 	check("system directory", err)
 	fixture := func(code string) error {
 		cmd := exec.Command(filepath.Join(dir, "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-NonInteractive", "-Command",
-			`$ErrorActionPreference='Stop'; $path=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'DobbyVPN-NRPT-v1.json'; `+code)
+			`$ErrorActionPreference='Stop'; $path=Join-Path ([Environment]::SystemDirectory) 'config\systemprofile\AppData\Local\DobbyVPN-NRPT-v1.json'; `+code)
 		return cmd.Run()
 	}
 	check("empty guest", fixture(`if((Test-Path $path) -or @(Get-DnsClientNrptRule).Count -or @(Get-DnsClientNrptPolicy -Effective).Count){exit 7}`))
