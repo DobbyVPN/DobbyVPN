@@ -1,9 +1,10 @@
-"""Select proven Markdown/version-only light CI or full CI from PR files."""
+"""Select proven light, affected-platform union, or full CI from PR files."""
 
 from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 import json
 from pathlib import PurePosixPath
 import re
@@ -12,7 +13,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 
-TORTURER_CORE_SCOPE_VERSION = 5
+TORTURER_CORE_SCOPE_VERSION = 6
 
 PAGE_SIZE = 100
 MAX_PULL_REQUEST_FILES = 3000
@@ -22,9 +23,63 @@ ANDROID_GRADLE_PROPERTIES = "ui/android/gradle.properties"
 VERSION_PATHS = {"VERSION", ANDROID_GRADLE_PROPERTIES}
 CONTROL_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f\u2028\u2029]")
 
+ALL_PLATFORMS = ("android", "apple", "linux", "windows")
+PLATFORM_PREFIXES = (
+    ("android", ("ui/android/",)),
+    ("apple", ("ui/apple/",)),
+    ("linux", ("ui/linux/",)),
+    ("windows", ("ui/windows/",)),
+)
+# Cross-language control-plane wire files compiled by Go contract tests on Linux.
+SHARED_WINDOWS_CONTRACT_FILES = frozenset({
+    "ui/windows/DobbyVPN.Windows/DesktopControlDiagnostics.cs",
+    "ui/windows/DobbyVPN.Windows/SessionProtocol.cs",
+    "ui/windows/DobbyVPN.Windows/Snapshot.cs",
+})
+
+
+@dataclass(frozen=True)
+class ScopeSelection:
+    scope: str
+    reason: str
+    platforms: tuple[str, ...]
+
+    @property
+    def run_shared(self) -> bool:
+        return self.scope == "full"
+
+    def includes(self, platform: str) -> bool:
+        return self.scope == "full" or platform in self.platforms
+
+    def github_outputs(self) -> dict[str, str]:
+        return {
+            "scope": self.scope,
+            "reason": self.reason,
+            "platforms": ",".join(self.platforms),
+            "run_shared": str(self.run_shared).lower(),
+            "run_android": str(self.includes("android")).lower(),
+            "run_apple": str(self.includes("apple")).lower(),
+            "run_linux": str(self.includes("linux")).lower(),
+            "run_windows": str(self.includes("windows")).lower(),
+        }
+
 
 class ScopeDetectionError(RuntimeError):
     """The pull-request file list could not be proven complete."""
+
+
+def full_scope(reason: str) -> ScopeSelection:
+    return ScopeSelection("full", reason, ALL_PLATFORMS)
+
+
+def format_step_summary(selection: ScopeSelection, *, workflow_label: str = "CI") -> str:
+    platforms_text = ", ".join(selection.platforms) if selection.platforms else "none"
+    return (
+        f"### {workflow_label} scope selection\n\n"
+        f"- **Scope:** `{selection.scope}`\n"
+        f"- **Selected platforms:** `{platforms_text}`\n"
+        f"- **Reason:** `{selection.reason}`\n"
+    )
 
 
 def _validate_request(repository: str, pull_request: int, token: str) -> None:
@@ -187,6 +242,24 @@ def _allowed_markdown(path: str) -> bool:
     return candidate.suffix.lower() in MARKDOWN_SUFFIXES
 
 
+def _is_valid_repo_path(path: object) -> bool:
+    if not isinstance(path, str) or not path or path.startswith("/") or "\\" in path:
+        return False
+    return not any(part in {"", ".", ".."} for part in path.split("/"))
+
+
+def _path_owner(path: str) -> str:
+    """Return 'docs', a single platform name, or 'shared' (fail closed)."""
+    if _allowed_markdown(path):
+        return "docs"
+    if path in SHARED_WINDOWS_CONTRACT_FILES:
+        return "shared"
+    for platform, prefixes in PLATFORM_PREFIXES:
+        if any(path.startswith(prefix) for prefix in prefixes):
+            return platform
+    return "shared"
+
+
 def _version_only_gradle_patch(item: dict[str, object]) -> bool:
     """Prove all changed lines and complete hunks against GitHub's diff totals."""
     patch = item.get("patch")
@@ -232,45 +305,56 @@ def _version_only_gradle_patch(item: dict[str, object]) -> bool:
     return bool(hunks) and old_remaining == new_remaining == 0 and (added, removed) == (additions, deletions)
 
 
-def classify_paths(paths: Iterable[str]) -> tuple[str, str]:
-    """Skip application checks only for a proven nonempty Markdown-only list."""
+def classify_paths_detail(paths: Iterable[str]) -> ScopeSelection:
+    """Classify changed paths into light, affected-platform union, or full CI."""
     selected = tuple(paths)
     if not selected:
-        return "full", "no-changed-files"
+        return full_scope("no-changed-files")
+    platforms: set[str] = set()
     markdown_only = True
     for path in selected:
-        segments = path.split("/") if isinstance(path, str) else ()
-        if (
-            not isinstance(path, str)
-            or not path
-            or path.startswith("/")
-            or "\\" in path
-            or any(part in {"", ".", ".."} for part in segments)
-        ):
-            return "full", "unrecognized-path"
-        markdown_only = markdown_only and _allowed_markdown(path)
+        if not _is_valid_repo_path(path):
+            return full_scope("unrecognized-path")
+        owner = _path_owner(path)
+        if owner == "docs":
+            continue
+        markdown_only = False
+        if owner == "shared":
+            return full_scope("shared-path")
+        platforms.add(owner)
     if markdown_only:
-        return "light", "markdown-only"
-    return "full", "non-markdown"
+        return ScopeSelection("light", "markdown-only", ())
+    ordered = tuple(platform for platform in ALL_PLATFORMS if platform in platforms)
+    if not ordered:
+        return full_scope("unrecognized-path")
+    if ordered == ALL_PLATFORMS:
+        return full_scope("all-platforms")
+    reason = f"{ordered[0]}-only" if len(ordered) == 1 else "+".join(ordered)
+    return ScopeSelection("platforms", reason, ordered)
 
 
-def classify_pull_request_files(
+def classify_paths(paths: Iterable[str]) -> tuple[str, str]:
+    selection = classify_paths_detail(paths)
+    return selection.scope, selection.reason
+
+
+def classify_pull_request_files_detail(
     files: Iterable[dict[str, object]],
-) -> tuple[str, str]:
+) -> ScopeSelection:
     """Classify a proven file list; version-only scope also requires diff evidence."""
     paths: list[str] = []
     version_only = True
     for item in files:
         if not isinstance(item, dict):
-            return "full", "invalid-file-entry"
+            return full_scope("invalid-file-entry")
         filename = item.get("filename")
         if not isinstance(filename, str):
-            return "full", "invalid-file-entry"
+            return full_scope("invalid-file-entry")
         paths.append(filename)
         previous_filename = item.get("previous_filename")
         if previous_filename is not None:
             if not isinstance(previous_filename, str):
-                return "full", "invalid-rename-entry"
+                return full_scope("invalid-rename-entry")
             paths.append(previous_filename)
         version_only = version_only and (
             item.get("status") == "modified"
@@ -282,11 +366,18 @@ def classify_pull_request_files(
             and (filename != ANDROID_GRADLE_PROPERTIES or _version_only_gradle_patch(item))
         )
     if paths and version_only:
-        return "light", "version-bump-only"
-    return classify_paths(paths)
+        return ScopeSelection("light", "version-bump-only", ())
+    return classify_paths_detail(paths)
 
 
-def select_pull_request_scope(
+def classify_pull_request_files(
+    files: Iterable[dict[str, object]],
+) -> tuple[str, str]:
+    selection = classify_pull_request_files_detail(files)
+    return selection.scope, selection.reason
+
+
+def select_pull_request_scope_detail(
     repository: str,
     pull_request: int,
     token: str,
@@ -295,7 +386,7 @@ def select_pull_request_scope(
     expected_base_sha: str,
     expected_changed_files: int,
     opener: Callable | None = None,
-) -> tuple[str, str]:
+) -> ScopeSelection:
     """Choose full CI whenever the API cannot establish the complete file set."""
     try:
         files = pull_request_files(
@@ -309,8 +400,30 @@ def select_pull_request_scope(
         )
     except ScopeDetectionError as error:
         print(f"CI scope detection is uncertain; selecting full CI: {error}", file=sys.stderr)
-        return "full", "file-list-incomplete"
-    return classify_pull_request_files(files)
+        return full_scope("file-list-incomplete")
+    return classify_pull_request_files_detail(files)
+
+
+def select_pull_request_scope(
+    repository: str,
+    pull_request: int,
+    token: str,
+    *,
+    expected_head_sha: str,
+    expected_base_sha: str,
+    expected_changed_files: int,
+    opener: Callable | None = None,
+) -> tuple[str, str]:
+    selection = select_pull_request_scope_detail(
+        repository,
+        pull_request,
+        token,
+        expected_head_sha=expected_head_sha,
+        expected_base_sha=expected_base_sha,
+        expected_changed_files=expected_changed_files,
+        opener=opener,
+    )
+    return selection.scope, selection.reason
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -323,7 +436,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--expected-changed-files", required=True, type=int)
     args = parser.parse_args(argv)
 
-    scope, reason = select_pull_request_scope(
+    selection = select_pull_request_scope_detail(
         args.repository,
         args.pull_request,
         args.token,
@@ -331,8 +444,8 @@ def main(argv: list[str] | None = None) -> int:
         expected_base_sha=args.expected_base_sha,
         expected_changed_files=args.expected_changed_files,
     )
-    print(f"scope={scope}")
-    print(f"reason={reason}")
+    for key, value in selection.github_outputs().items():
+        print(f"{key}={value}")
     return 0
 
 
