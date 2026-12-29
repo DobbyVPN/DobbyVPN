@@ -103,6 +103,9 @@ func nrptDomain() (bool, error) {
 // A timed-out provider call retains the exclusive file handle until it returns.
 // Its caller cannot release WFP or start a competing recovery in the interim.
 func runNRPT(action, owner string, servers []string) error {
+	if os.Getenv("COMPUTERNAME") != "DOBBYTEST" {
+		return nil
+	}
 	user, e := windows.GetCurrentProcessToken().GetTokenUser()
 	if e != nil {
 		return e

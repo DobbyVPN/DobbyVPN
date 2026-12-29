@@ -151,7 +151,7 @@ jobs:
       - name: Upload exact package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ steps.build.outputs.artifact }}${{ github.run_attempt > 1 && format('-attempt-{0}', github.run_attempt) || '' }}
+          name: lab527-${{ inputs.version_name }}-${{ steps.build.outputs.artifact }}${{ github.run_attempt > 1 && format('-attempt-{0}', github.run_attempt) || '' }}
           path: ${{ steps.build.outputs.package }}
           if-no-files-found: error
           retention-days: ${{ inputs.retention_days }}
@@ -159,7 +159,7 @@ jobs:
       - name: Upload matching symbol bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ steps.build.outputs.symbols-artifact }}${{ github.run_attempt > 1 && format('-attempt-{0}', github.run_attempt) || '' }}
+          name: lab527-${{ inputs.version_name }}-${{ steps.build.outputs.symbols-artifact }}${{ github.run_attempt > 1 && format('-attempt-{0}', github.run_attempt) || '' }}
           path: ${{ steps.build.outputs.symbols }}
           if-no-files-found: error
           retention-days: ${{ inputs.retention_days }}

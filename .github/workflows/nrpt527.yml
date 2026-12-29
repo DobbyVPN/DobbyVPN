@@ -1,0 +1,20 @@
+name: NRPT 527 isolated Windows packages
+on:
+  push:
+    branches: [diag/527-native-utm]
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['1.6.6']
+    uses: ./.github/workflows/desktop_package.yml
+    with:
+      debug: true
+      platform: windows
+      architecture: amd64
+      source_sha: ${{ github.sha }}
+      version_name: ${{ matrix.version }}
+      retention_days: 1
