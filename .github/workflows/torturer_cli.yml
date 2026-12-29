@@ -190,10 +190,6 @@ jobs:
             label: windows-1
             shard: 1
             runner: windows-2022
-          - platform: windows
-            label: windows-2
-            shard: 2
-            runner: windows-2022
     env:
       ANDROID_SERIAL: emulator-5554
       ADB_SERVER_SOCKET: tcp:localhost:5037

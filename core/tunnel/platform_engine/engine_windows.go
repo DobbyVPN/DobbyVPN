@@ -11,7 +11,9 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -28,7 +30,10 @@ import (
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 )
 
+var diagnosticStarts atomic.Uint64
+
 type windowsAdapterState struct {
+	deferredOrder    bool
 	ownedAdapterName string
 	lastIface        string
 	lastLUID         winipcfg.LUID
@@ -147,16 +152,14 @@ func startPlatformEngine(c EngineConfig, handler stackAdapter.TransportHandler) 
 	if err := waitForPreferredIPv4(ifName, adapter.tunnelIPv4.Addr(), adapter.lastLUID.IPAddress, 5*time.Second); err != nil {
 		return true, err
 	}
-	adapter.dnsMutated = true // SetDNS may have changed state before returning an error.
-	requestedDNS := common.VPNDNSServers()
-	servers := make([]netip.Addr, 0, len(requestedDNS))
-	for _, address := range requestedDNS {
-		servers = append(servers, netip.MustParseAddr(address))
+	ordinal := diagnosticStarts.Add(1)
+	adapter.deferredOrder = ordinal == 2
+	log.Infof(Category, "diag910 connection=%d deferred=%t", ordinal, adapter.deferredOrder)
+	if !adapter.deferredOrder {
+		if err := installDiagnosticDNS(); err != nil {
+			return true, err
+		}
 	}
-	if err := routing.SetWindowsDNS(adapter.lastLUID, true, servers); err != nil {
-		return true, err
-	}
-
 	log.Debugf(Category, "[Engine][Windows] platform engine ready iface=%s elapsed=%s", ifName, time.Since(startedAt).Truncate(time.Millisecond))
 	return true, nil
 }
@@ -492,4 +495,45 @@ func getInterfaceIPv4Prefixes(interfaceIndex uint32) ([]netip.Prefix, error) {
 		prefixes = append(prefixes, netip.PrefixFrom(netip.AddrFrom4(raw.Addr), int(row.OnLinkPrefixLength)))
 	}
 	return prefixes, nil
+}
+
+func installDiagnosticDNS() error {
+	adapter.dnsMutated = true // SetDNS may have changed state before returning an error.
+	requestedDNS := common.VPNDNSServers()
+	servers := make([]netip.Addr, 0, len(requestedDNS))
+	for _, address := range requestedDNS {
+		servers = append(servers, netip.MustParseAddr(address))
+	}
+	if err := routing.SetWindowsDNS(adapter.lastLUID, true, servers); err != nil {
+		return err
+	}
+
+	return nil
+}
+func DiagnosticAfterRoutes(ctx context.Context, name string) error {
+	if !adapter.deferredOrder {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if name == "" || name != adapter.lastIface || !adapter.luidKnown || !adapter.dnsKnown || adapter.dnsMutated {
+		return errors.New("diagnostic adapter changed")
+	}
+	iface, err := net.InterfaceByName(name)
+	if err != nil {
+		return err
+	}
+	id, err := winipcfg.LUIDFromIndex(uint32(iface.Index))
+	if err != nil || id == 0 || id != adapter.lastLUID {
+		return errors.New("diagnostic LUID changed")
+	}
+	servers, static, err := getCurrentDNS(id)
+	if err != nil || static != adapter.prevDNSStatic || !slices.Equal(servers, adapter.prevDNS) {
+		return errors.New("diagnostic DNS state changed")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return installDiagnosticDNS()
 }

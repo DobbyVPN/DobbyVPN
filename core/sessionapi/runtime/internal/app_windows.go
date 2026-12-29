@@ -164,6 +164,10 @@ func (app *App) Run(ctx context.Context, initResult chan<- error) (runErr error)
 		signalInit(initResult, err)
 		return err
 	}
+	if err = platform_engine.DiagnosticAfterRoutes(ctx, ownedEngine.InterfaceName()); err != nil {
+		signalInit(initResult, err)
+		return err
+	}
 	readyFields := retainedNetworkReadyFields(app.NetworkRef, ownedEngine.InterfaceName())
 	readyFields["ipv4_interface"] = ipv4
 	readyFields["ipv6_interface"] = ipv6
