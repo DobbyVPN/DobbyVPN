@@ -19,6 +19,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 const WindowsNRPTPrototype = true
@@ -276,6 +277,9 @@ func ApplyWindowsNRPT(luid uint64) error {
 	if g == nil || g.tunnelLUID != luid || luid == 0 || g.nrptOwner != "" {
 		return errors.New("NRPT requires an active, fresh tunnel guard")
 	}
+	if p.normalMode {
+		return p.checkNormalMode()
+	}
 	servers := common.VPNDNSServers()
 	for _, s := range servers {
 		if addr, err := netip.ParseAddr(s); err != nil || !addr.Is4() {
@@ -307,3 +311,68 @@ func recoverNRPT(protected bool) error {
 
 // The MSI release-protection action runs after StopServices, never on upgrade.
 func ReleaseWindowsNRPT() error { return runNRPT("uninstall", "", nil) }
+
+// PrepareNormalMode is called only by the direct desktop entrypoint, before
+// opening its control pipe. A service or MSI process never selects this mode.
+func (p *WindowsServiceProtection) PrepareNormalMode() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.active != nil || p.restore != nil || p.retain || p.retryNRPT || p.normalMode {
+		return errConflict
+	}
+	if err := checkStandaloneDNS(); err != nil {
+		return err
+	}
+	p.normalMode = true
+	return nil
+}
+
+func (p *WindowsServiceProtection) checkNormalMode() error {
+	if !p.normalMode {
+		return nil
+	}
+	return checkStandaloneDNS()
+}
+
+// Direct mode may observe installed policy but must never edit it or
+// acquire the SYSTEM journal lock. An unreadable owner is not a clean host.
+func checkStandaloneDNS() error {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\`+wfpServiceName, registry.QUERY_VALUE)
+	if err == nil {
+		k.Close()
+		return errConflict
+	}
+	if !errors.Is(err, registry.ErrNotExist) {
+		return err
+	}
+	path, err := nrptPath()
+	if err != nil {
+		return err
+	}
+	if _, err = os.Stat(path); err == nil {
+		return errConflict
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- withNRPT(ctx, func(c nrptClient) error {
+			rows, e := c.invoke("Get", nil)
+			if e != nil {
+				return e
+			}
+			if slices.ContainsFunc(rows, isDobby) {
+				return errOrphan
+			}
+			return nil
+		})
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case e := <-done:
+		return e
+	}
+}

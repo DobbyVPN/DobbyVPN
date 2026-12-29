@@ -29,6 +29,7 @@ type WindowsServiceProtection struct {
 	restore            *WindowsNetworkGuard
 	retain             bool
 	retryNRPT          bool
+	normalMode         bool
 }
 
 var ServiceWindowsProtection = &WindowsServiceProtection{
@@ -201,6 +202,9 @@ func (g *WindowsNetworkGuard) reconcile(retainBase bool) error {
 }
 
 func (p *WindowsServiceProtection) reconcileDetached(ctx context.Context, retain bool) (owned bool, err error) {
+	if err := p.checkNormalMode(); err != nil {
+		return false, err
+	}
 	g, err := p.openEngine(0)
 	if err != nil {
 		return false, err
@@ -275,6 +279,9 @@ func (p *WindowsServiceProtection) PrepareRestore(ctx context.Context) (err erro
 	if p.active != nil || p.restore != nil {
 		return errors.New("cannot replace an active WFP guard during startup")
 	}
+	if err := p.checkNormalMode(); err != nil {
+		return err
+	}
 	g, err := p.openEngine(0)
 	if err != nil {
 		return err
@@ -292,12 +299,12 @@ func (p *WindowsServiceProtection) Recover(ctx context.Context) (bool, error) {
 	defer p.mu.Unlock()
 	owned, err := p.reconcileDetached(ctx, true)
 	p.retain = owned
-	if err == nil {
+	if err == nil && !p.normalMode {
 		err = recoverNRPT(owned)
 	}
 	// Even opening WFP may have failed before ownership was known.
 	// SetEnabled must re-establish ownership before any DNS mutation.
-	p.retryNRPT = WindowsNRPTPrototype && err != nil
+	p.retryNRPT = WindowsNRPTPrototype && !p.normalMode && err != nil
 	return owned, err
 }
 
@@ -312,6 +319,11 @@ func (p *WindowsServiceProtection) SetEnabled(ctx context.Context, enabled bool)
 	}
 	if enabled || p.active != nil {
 		return nil
+	}
+	// Standalone mode checks for service state inside reconcileDetached.
+	if p.normalMode {
+		_, err := p.reconcileDetached(ctx, false)
+		return err
 	}
 	// Do not release persistent protection while a DNS rollback is outstanding.
 	if err := recoverNRPT(false); err != nil {
