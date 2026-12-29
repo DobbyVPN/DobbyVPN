@@ -24,7 +24,7 @@ type MieruDevice struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
 	client         *mierudbby.Client
-	bridge         *localsocks.Bridge
+	bridge         labBridge
 	done           chan struct{}
 	supervisorDone chan struct{}
 	closeErr       error
@@ -121,22 +121,26 @@ func NewMieruDevice(ctx context.Context, accepted *protocol.MieruConfig, cache *
 			return ips, nil
 		},
 	}
-	client, err := mierudbby.NewClient(config)
-	if err != nil {
-		cancel()
-		return nil, err
+	opts := localsocks.Options{
+		ListenAddress: "127.0.0.1:0", Authentication: "password",
+		Username: auth.GenerateRandomAuth(), Password: auth.GenerateRandomAuth(), MaxConnections: 1024, OnError: warn,
 	}
-	bridge, err := localsocks.New(attemptCtx, client, localsocks.Options{
-		ListenAddress:  "127.0.0.1:0",
-		Authentication: "password",
-		Username:       auth.GenerateRandomAuth(),
-		Password:       auth.GenerateRandomAuth(),
-		MaxConnections: 1024,
-		OnError:        warn,
-	})
+	var client *mierudbby.Client
+	var bridge labBridge
+	if sample := labRoute(accepted); sample != nil {
+		bridge, err = newPathBridge(attemptCtx, config, opts, sample)
+	} else {
+		client, err = mierudbby.NewClient(config)
+		if err == nil {
+			bridge, err = localsocks.New(attemptCtx, client, opts)
+		}
+	}
 	if err != nil {
 		cancel()
-		return nil, errors.Join(err, client.Close())
+		if client != nil {
+			err = errors.Join(err, client.Close())
+		}
+		return nil, err
 	}
 	device := &MieruDevice{
 		ctx: attemptCtx, cancel: cancel, client: client, bridge: bridge,
@@ -157,7 +161,10 @@ func (d *MieruDevice) supervise() {
 
 func (d *MieruDevice) cleanup() {
 	<-d.ctx.Done()
-	clientErr := d.client.Close()
+	var clientErr error
+	if d.client != nil {
+		clientErr = d.client.Close()
+	}
 	bridgeErr := d.bridge.Close()
 	<-d.supervisorDone
 	d.closeErr = errors.Join(clientErr, bridgeErr)
