@@ -1,0 +1,261 @@
+//go:build windows && nrptprototype && (amd64 || arm64)
+
+package routing
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"runtime"
+	"unsafe"
+
+	"github.com/go-ole/go-ole"
+	u "github.com/go-ole/go-ole/oleutil"
+	"golang.org/x/sys/windows"
+)
+
+type nrptClient struct {
+	ctx context.Context
+	svc *ole.IDispatch
+}
+type nrptRule struct {
+	id, tag, comment string
+	names, servers   []string
+	version          int32
+	encoding         string
+	extra            bool
+}
+
+var badWMI = errors.New("invalid NRPT provider response")
+var getElement = windows.NewLazySystemDLL("oleaut32.dll").NewProc("SafeArrayGetElement")
+
+func withNRPT(ctx context.Context, body func(nrptClient) error) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := ole.CoInitializeEx(0, ole.COINIT_MULTITHREADED); err != nil {
+		return err
+	}
+	defer ole.CoUninitialize()
+	obj, err := u.CreateObject("WbemScripting.SWbemLocator")
+	if err != nil {
+		return err
+	}
+	defer obj.Release()
+	d, err := obj.QueryInterface(ole.IID_IDispatch)
+	if err != nil {
+		return err
+	}
+	defer d.Release()
+	s, err := u.CallMethod(d, "ConnectServer", ".", `root\Microsoft\Windows\DNS`)
+	if err != nil {
+		return err
+	}
+	defer s.Clear()
+	if s.ToIDispatch() == nil {
+		return badWMI
+	}
+	return body(nrptClient{ctx, s.ToIDispatch()})
+}
+
+// Read each copied VARIANT while its dispatch reference is still alive.
+func eachNRPT(v *ole.VARIANT, f func(*ole.VARIANT) error) error {
+	if v.VT != ole.VT_ARRAY|ole.VT_VARIANT || v.Val == 0 {
+		return fmt.Errorf("%w: array type %x", badWMI, uint16(v.VT))
+	}
+	a := v.ToArray()
+	n, err := a.TotalElements(1)
+	if err != nil {
+		return err
+	}
+	if n < 0 {
+		return badWMI
+	}
+	for i := int32(0); i < n; i++ {
+		var item ole.VARIANT
+		hr, _, _ := getElement.Call(uintptr(unsafe.Pointer(a.Array)), uintptr(unsafe.Pointer(&i)), uintptr(unsafe.Pointer(&item)))
+		if int32(hr) < 0 {
+			return badWMI
+		}
+		err = f(&item)
+		item.Clear()
+		if err != nil {
+			return err
+		}
+	}
+	runtime.KeepAlive(v)
+	return nil
+}
+func stringsNRPT(v *ole.VARIANT) ([]string, error) {
+	// Effective policy exposes a single namespace as BSTR, stored rules use a SAFEARRAY.
+	if v.VT == ole.VT_BSTR {
+		return []string{v.ToString()}, nil
+	}
+	var out []string
+	err := eachNRPT(v, func(x *ole.VARIANT) error {
+		if x.VT != ole.VT_BSTR {
+			return badWMI
+		}
+		out = append(out, x.ToString())
+		return nil
+	})
+	return out, err
+}
+
+func readNRPT(row *ole.IDispatch) (r nrptRule, err error) {
+	if row == nil {
+		return r, badWMI
+	}
+	props, err := u.GetProperty(row, "Properties_")
+	if err != nil {
+		return r, err
+	}
+	defer props.Clear()
+	if props.ToIDispatch() == nil {
+		return r, badWMI
+	}
+	err = u.ForEach(props.ToIDispatch(), func(x *ole.VARIANT) error {
+		defer x.Clear()
+		d := x.ToIDispatch()
+		if d == nil {
+			return badWMI
+		}
+		k, e := u.GetProperty(d, "Name")
+		if e != nil {
+			return e
+		}
+		defer k.Clear()
+		v, e := u.GetProperty(d, "Value")
+		if e != nil {
+			return e
+		}
+		defer v.Clear()
+		if v.VT == ole.VT_NULL || v.VT == ole.VT_EMPTY {
+			return nil
+		}
+		switch k.ToString() {
+		case "Comment":
+			r.comment = v.ToString()
+		case "DisplayName":
+			r.tag = v.ToString()
+		case "Name":
+			r.id = v.ToString()
+		case "Namespace":
+			r.names, e = stringsNRPT(v)
+			if e != nil {
+				return fmt.Errorf("namespace: %w", e)
+			}
+		case "NameServers":
+			r.servers, e = stringsNRPT(v)
+			if e != nil {
+				return fmt.Errorf("servers: %w", e)
+			}
+		case "Version":
+			r.version, _ = v.Value().(int32)
+		case "NameEncoding":
+			r.encoding = v.ToString()
+		case "DnsSecEnabled", "DirectAccessEnabled":
+			r.extra = r.extra || v.Value() != false
+		default:
+			r.extra = r.extra || v.VT != ole.VT_BSTR || v.ToString() != ""
+		}
+		return e
+	})
+	return r, err
+}
+
+func (c nrptClient) invoke(method string, args map[string]any) ([]nrptRule, error) {
+	if err := c.ctx.Err(); err != nil {
+		return nil, err
+	}
+	name := "PS_DnsClientNrptRule"
+	if args["Effective"] == true {
+		name = "PS_DnsClientNrptPolicy"
+	}
+	class, err := u.CallMethod(c.svc, "Get", name)
+	if err != nil {
+		return nil, err
+	}
+	defer class.Clear()
+	if class.ToIDispatch() == nil {
+		return nil, badWMI
+	}
+	methods, err := u.GetProperty(class.ToIDispatch(), "Methods_")
+	if err != nil {
+		return nil, err
+	}
+	defer methods.Clear()
+	if methods.ToIDispatch() == nil {
+		return nil, badWMI
+	}
+	m, err := u.CallMethod(methods.ToIDispatch(), "Item", method)
+	if err != nil {
+		return nil, err
+	}
+	defer m.Clear()
+	if m.ToIDispatch() == nil {
+		return nil, badWMI
+	}
+	in, err := u.GetProperty(m.ToIDispatch(), "InParameters")
+	if err != nil {
+		return nil, err
+	}
+	defer in.Clear()
+	if in.ToIDispatch() == nil {
+		return nil, badWMI
+	}
+	p, err := u.CallMethod(in.ToIDispatch(), "SpawnInstance_")
+	if err != nil {
+		return nil, err
+	}
+	defer p.Clear()
+	if p.ToIDispatch() == nil {
+		return nil, badWMI
+	}
+	for k, v := range args {
+		a, err := u.PutProperty(p.ToIDispatch(), k, v)
+		if err != nil {
+			return nil, err
+		}
+		a.Clear()
+	}
+	if err := c.ctx.Err(); err != nil {
+		return nil, err
+	}
+	out, err := u.CallMethod(c.svc, "ExecMethod", name, method, p.ToIDispatch())
+	if err != nil {
+		return nil, err
+	}
+	defer out.Clear()
+	if out.VT != ole.VT_DISPATCH {
+		return nil, badWMI
+	}
+	if out.ToIDispatch() == nil || method == "Remove" {
+		return nil, nil
+	}
+	val, err := u.GetProperty(out.ToIDispatch(), "cmdletOutput")
+	if err != nil {
+		return nil, err
+	}
+	defer val.Clear()
+	var rows []nrptRule
+	add := func(v *ole.VARIANT) error {
+		if v.ToIDispatch() == nil {
+			return fmt.Errorf("%w: row type %x", badWMI, uint16(v.VT))
+		}
+		r, e := readNRPT(v.ToIDispatch())
+		if e != nil {
+			return e
+		}
+		rows = append(rows, r)
+		return nil
+	}
+	if method == "Add" {
+		err = add(val)
+	} else {
+		err = eachNRPT(val, add)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%s.%s: %w", name, method, err)
+	}
+	return rows, nil
+}

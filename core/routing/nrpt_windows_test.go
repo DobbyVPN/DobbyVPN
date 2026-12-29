@@ -3,105 +3,183 @@
 package routing
 
 import (
+	"encoding/json"
+	"errors"
 	"golang.org/x/sys/windows"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
-func TestNRPTMachineJournal(t *testing.T) {
-	// MSI can run as SYSTEM with a user-scoped LocalApplicationData.
-	if strings.Contains(nrptScript, "GetFolderPath('LocalApplicationData')") ||
-		!strings.Contains(nrptScript, `Join-Path ([Environment]::SystemDirectory) 'config\systemprofile\AppData\Local'`) {
-		t.Fatal("NRPT recovery must use the machine journal in both service and MSI")
-	}
-}
+const labOwner = "ba2b0d7b6dcf48389026db566abfcf52"
 
 func TestNRPTGuardRequired(t *testing.T) {
-	if ApplyWindowsNRPT(0) == nil {
-		t.Fatal("accepted missing guard")
-	}
-	if err := closeNRPT(""); err != nil {
-		t.Fatal(err)
+	if ApplyWindowsNRPT(0) == nil || closeNRPT("") != nil {
+		t.Fatal("guard enforcement")
 	}
 }
-
-// Opt in only on the dedicated offline, disposable guest. No real resolver
-// traffic, WFP manipulation, service registration or physical adapter changes.
-func TestNRPTGuest(t *testing.T) {
+func TestNRPTMachineJournal(t *testing.T) {
+	d, e := windows.GetSystemDirectory()
+	p, err := nrptPath()
+	if e != nil || err != nil || p != filepath.Join(d, "config", "systemprofile", "AppData", "Local", "DobbyVPN-NRPT-v1.json") {
+		t.Fatal("wrong journal location")
+	}
+}
+func TestNRPTOwnership(t *testing.T) {
+	j := nrptJournal{1, labOwner, []string{"192.0.2.53"}, "one"}
+	r := nrptRule{"one", j.tag(), j.tag(), []string{"."}, j.Servers, 2, "Disable", false}
+	if !j.valid() || !j.owns(r) {
+		t.Fatal("expected owned rule")
+	}
+	for _, edit := range []func(*nrptRule){func(a *nrptRule) { a.extra = true }, func(a *nrptRule) { a.tag = "" }, func(a *nrptRule) { a.servers = nil }, func(a *nrptRule) { a.id = "two" }, func(a *nrptRule) { a.comment = "" }, func(a *nrptRule) { a.names = []string{".other.invalid"} }} {
+		x := r
+		edit(&x)
+		if j.owns(x) {
+			t.Fatal("modified rule accepted")
+		}
+	}
+}
+func requireLab(t *testing.T) string {
+	t.Helper()
 	if os.Getenv("DOBBY_NRPT_LAB") != "offline" || os.Getenv("COMPUTERNAME") != "DOBBYTEST" {
-		t.Skip("requires isolated test VM")
+		t.Skip("offline guest only")
 	}
-	const owner = "ba2b0d7b6dcf48389026db566abfcf52"
-	servers := []string{"192.0.2.53", "192.0.2.54"}
-	check := func(stage string, err error) {
+	domain, e := nrptDomain()
+	if e != nil || domain {
+		t.Fatal("domain machine")
+	}
+	p, e := nrptPath()
+	if e != nil {
+		t.Fatal(e)
+	}
+	return p
+}
+func TestNRPTGuest(t *testing.T) {
+	p := requireLab(t)
+	check := func(e error) {
 		t.Helper()
-		if err != nil {
-			t.Fatalf("%s: %v", stage, err)
+		if e != nil {
+			t.Fatal(e)
 		}
-		t.Log(stage)
 	}
-	dir, err := windows.GetSystemDirectory()
-	check("system directory", err)
-	fixture := func(code string) error {
-		cmd := exec.Command(filepath.Join(dir, "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-NonInteractive", "-Command",
-			`$ErrorActionPreference='Stop'; $path=Join-Path ([Environment]::SystemDirectory) 'config\systemprofile\AppData\Local\DobbyVPN-NRPT-v1.json'; `+code)
-		return cmd.Run()
-	}
-	check("empty guest", fixture(`if((Test-Path $path) -or @(Get-DnsClientNrptRule).Count -or @(Get-DnsClientNrptPolicy -Effective).Count){exit 7}`))
-	check("baseline", recoverNRPT(false))
-	t.Run("foreign policy", func(t *testing.T) {
-		if err := fixture(`Add-DnsClientNrptRule -Namespace '.lab.invalid' -NameServers '192.0.2.55' -Comment 'test-527-foreign-ba2b0d7b6dcf'`); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			if err := fixture(`$r=@(Get-DnsClientNrptRule|Where-Object {$_.Comment -eq 'test-527-foreign-ba2b0d7b6dcf' -and $_.Namespace -contains '.lab.invalid' -and $_.NameServers -contains '192.0.2.55'});if($r.Count -ne 1){exit 8};Remove-DnsClientNrptRule -Name $r[0].Name -Force`); err != nil {
-				t.Error(err)
+	empty := func() error {
+		return withNRPT(t.Context(), func(c nrptClient) error {
+			for _, args := range []map[string]any{nil, {"Effective": true}} {
+				r, e := c.invoke("Get", args)
+				if e != nil {
+					return e
+				}
+				if len(r) != 0 {
+					return errConflict
+				}
 			}
+			if _, e := os.Stat(p); !os.IsNotExist(e) {
+				return errConflict
+			}
+			return nil
 		})
-		if err := runNRPT("apply", owner, servers); err != nil {
-			t.Fatal(err)
+	}
+	check(empty())
+	servers := []string{"192.0.2.53", "192.0.2.54"}
+	apply := func() error { return runNRPT("apply", labOwner, servers) }
+	check(withNRPT(t.Context(), func(c nrptClient) error {
+		rs, e := c.invoke("Add", map[string]any{"Namespace": []string{".lab.invalid"}, "NameServers": []string{"192.0.2.55"}, "Comment": "foreign-lab", "PassThru": true})
+		if e != nil {
+			return e
 		}
-		if err := fixture(`if((Test-Path $path) -or @(Get-DnsClientNrptRule).Count -ne 1 -or (Get-DnsClientNrptPolicy -Effective).Namespace -notcontains '.lab.invalid'){exit 9}`); err != nil {
-			t.Fatal(err)
+		if len(rs) != 1 || rs[0].id == "" || rs[0].comment != "foreign-lab" {
+			return errConflict
 		}
-	})
+		defer func() {
+			if _, e := c.invoke("Remove", map[string]any{"Name": rs[0].id, "Force": true}); e != nil {
+				t.Error(e)
+			}
+		}()
+		if e = apply(); e != nil {
+			return e
+		}
+		left, e := c.effective()
+		if e != nil {
+			return e
+		}
+		if len(left) != 1 || len(left[0].names) != 1 || left[0].names[0] != ".lab.invalid" {
+			return errConflict
+		}
+		return nil
+	}))
+	check(empty())
 	t.Cleanup(func() {
-		if err := closeNRPT(owner); err != nil {
-			t.Error(err)
+		if e := closeNRPT(labOwner); e != nil {
+			t.Error(e)
 		}
 	})
-	check("apply", runNRPT("apply", owner, servers))
-	if err := closeNRPT(strings.Repeat("a", 32)); err == nil {
-		t.Fatal("stale generation accepted")
+	check(apply())
+	if !errors.Is(closeNRPT(strings.Repeat("a", 32)), errConflict) {
+		t.Fatal("stale generation")
 	}
-	if err := (&WindowsServiceProtection{}).SetEnabled(t.Context(), false); err == nil || !strings.Contains(err.Error(), "exit status 26") {
-		t.Fatalf("detached release not blocked: %v", err)
+	if !errors.Is((&WindowsServiceProtection{}).SetEnabled(t.Context(), false), errUnprotected) || !errors.Is(recoverNRPT(false), errUnprotected) {
+		t.Fatal("missing WFP")
 	}
-	if err := recoverNRPT(false); err == nil {
-		t.Fatal("pending policy without WFP accepted")
+	b, e := os.ReadFile(p)
+	check(e)
+	var j nrptJournal
+	check(json.Unmarshal(b, &j))
+	check(os.Rename(p, p+".test-backup"))
+	lost := recoverNRPT(true)
+	check(os.Rename(p+".test-backup", p))
+	if !errors.Is(lost, errOrphan) {
+		t.Fatal("orphan not detected", lost)
 	}
-	t.Run("lost journal", func(t *testing.T) {
-		if err := fixture(`[IO.File]::Move($path,"$path.test-backup")`); err != nil {
-			t.Fatal(err)
+	check(recoverNRPT(true))
+	check(empty())
+	check(apply())
+	j.ID = ""
+	check(j.save(p))
+	check(recoverNRPT(true))
+	check(recoverNRPT(true))
+	check(apply())
+	check(ReleaseWindowsNRPT())
+	check(empty())
+}
+
+// These are separate invocations in the VM so no in-process cleanup can help.
+func TestLabCrash(t *testing.T) {
+	requireLab(t)
+	if os.Getenv("DOBBY_NRPT_CRASH") != "seed" {
+		t.Skip("requires explicit crash experiment")
+	}
+	if err := runNRPT("apply", labOwner, []string{"192.0.2.53", "192.0.2.54"}); err != nil {
+		t.Fatal(err)
+	}
+	os.Exit(52)
+}
+func TestLabRestart(t *testing.T) {
+	path := requireLab(t)
+	if os.Getenv("DOBBY_NRPT_CRASH") != "recover" {
+		t.Skip("requires explicit restart experiment")
+	}
+	b, e := os.ReadFile(path)
+	var j nrptJournal
+	if e != nil || json.Unmarshal(b, &j) != nil || j.Owner != labOwner || j.ID == "" {
+		t.Fatal("missing test journal")
+	}
+	if err := withNRPT(t.Context(), func(c nrptClient) error {
+		p, e := c.effective()
+		if e != nil {
+			return e
 		}
-		t.Cleanup(func() {
-			if err := fixture(`[IO.File]::Move("$path.test-backup",$path)`); err != nil {
-				t.Error(err)
-			}
-		})
-		if err := recoverNRPT(true); err == nil || !strings.Contains(err.Error(), "exit status 21") {
-			t.Fatalf("missing journal: %v", err)
+		if len(p) != 1 || !j.matches(p[0]) {
+			return errConflict
 		}
-	})
-	check("restart with retained protection", recoverNRPT(true))
-	check("crash fixture", runNRPT("apply", owner, servers))
-	check("simulate missing ID", fixture(`$j=[IO.File]::ReadAllText($path)|ConvertFrom-Json;$j.id='';[IO.File]::WriteAllText($path,($j|ConvertTo-Json -Compress))`))
-	check("recover before ID write", recoverNRPT(true))
-	check("repeat recovery", recoverNRPT(true))
-	check("apply again", runNRPT("apply", owner, servers))
-	check("installer cleanup", ReleaseWindowsNRPT())
-	check("clean", recoverNRPT(false))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReleaseWindowsNRPT(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("journal was not cleared")
+	}
 }
