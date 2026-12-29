@@ -313,3 +313,48 @@ func TestNRPTNestedMTA(t *testing.T) {
 		t.Fatal("nested COM client", err)
 	}
 }
+
+// Requires the previous lab build's synthetic crash fixture, not a live service.
+func TestNRPTStopAfterLockedRecovery(t *testing.T) {
+	path := requireLab(t)
+	if os.Getenv("DOBBY_NRPT_CRASH") != "locked-recovery" {
+		t.Skip("requires isolated crash fixture")
+	}
+	b, e := os.ReadFile(path)
+	var j nrptJournal
+	if e != nil || json.Unmarshal(b, &j) != nil || j.Owner != labOwner || j.ID == "" || !j.valid() {
+		t.Fatal("wrong fixture")
+	}
+	guard := ServiceWindowsProtection
+	ctx := t.Context()
+	func() {
+		name, err := windows.UTF16PtrFromString(path + ".lock")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer windows.CloseHandle(h)
+		owned, err := guard.Recover(ctx)
+		if !owned || !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+			t.Fatal("expected blocked startup", owned, err)
+		}
+		if err = guard.SetEnabled(ctx, false); !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+			t.Fatal("premature release", err)
+		}
+		if _, err = os.Stat(path); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	if e = guard.SetEnabled(ctx, false); e != nil {
+		t.Fatal("retry Stop", e)
+	}
+	if _, e = os.Stat(path); !os.IsNotExist(e) {
+		t.Fatal("journal remains")
+	}
+	if owned, err := guard.Recover(ctx); err != nil || owned {
+		t.Fatal("not clean", owned, err)
+	}
+}
