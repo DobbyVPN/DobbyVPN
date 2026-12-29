@@ -160,7 +160,13 @@ func (app *App) Run(ctx context.Context, initResult chan<- error) (runErr error)
 		signalInit(initResult, err)
 		return err
 	}
-	if err = routing.ConfigureWindowsRouting(plan, ownedEngine.InterfaceName()); err != nil {
+	ownedRoutes, err := routing.ConfigureTrackedWindowsRouting(plan, ownedEngine.InterfaceName())
+	if err != nil {
+		signalInit(initResult, err)
+		return err
+	}
+	priority, err := platform_engine.WatchWindowsPriority(plan, ownedEngine.InterfaceName(), ownedRoutes)
+	if err != nil {
 		signalInit(initResult, err)
 		return err
 	}
@@ -181,7 +187,16 @@ func (app *App) Run(ctx context.Context, initResult chan<- error) (runErr error)
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-priority.Events():
+			if ctx.Err() == nil {
+				if err := priority.Refresh(); err != nil {
+					return err
+				}
+			}
 		case <-ticker.C:
+			if err := priority.Refresh(); err != nil {
+				return err
+			}
 			refreshCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			_, _, err := capture(refreshCtx)
 			cancel()

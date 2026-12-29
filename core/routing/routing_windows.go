@@ -88,6 +88,9 @@ func sameWindowsRoute(a, b *winipcfg.MibIPforwardRow2) bool {
 }
 
 func acquireWindowsRoute(plan *Plan, name string, route windowsRoute) (bool, error) {
+	return acquireTrackedRoute(plan, name, route, nil)
+}
+func acquireTrackedRoute(plan *Plan, name string, route windowsRoute, track func(winipcfg.MibIPforwardRow2)) (bool, error) {
 	key, err := windowsRouteIdentity(route)
 	if err != nil {
 		return false, fmt.Errorf("resolve %s: %w", name, err)
@@ -118,6 +121,9 @@ func acquireWindowsRoute(plan *Plan, name string, route windowsRoute) (bool, err
 	}
 	if installed == nil {
 		return true, fmt.Errorf("created %s is absent", name)
+	}
+	if track != nil {
+		track(*installed)
 	}
 	return true, nil
 }
@@ -154,16 +160,38 @@ func CleanupStaleWindowsIPv6FirewallRules() error {
 // Physical routes and resolvers remain owned by Windows; protected sockets bind
 // their selected physical interface. No endpoint-specific host route is needed.
 func ConfigureWindowsRouting(plan *Plan, tunDeviceName string) error {
+	_, err := ConfigureTrackedWindowsRouting(plan, tunDeviceName)
+	return err
+}
+func ConfigureTrackedWindowsRouting(plan *Plan, tunDeviceName string) (func() bool, error) {
+	var installed []winipcfg.MibIPforwardRow2
+	track := func(row winipcfg.MibIPforwardRow2) {
+		if row.DestinationPrefix.Prefix().Addr().Is4() {
+			installed = append(installed, row)
+		}
+	}
+
 	for _, prefix := range []string{"0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"} {
 		nextHop := windowsOnLinkNextHop
 		if strings.Contains(prefix, ":") {
 			nextHop = "::"
 		}
-		if _, err := acquireWindowsRoute(plan, "TUN redirect "+prefix, windowsRoute{prefix: prefix, nextHop: nextHop, interfaceName: tunDeviceName}); err != nil {
-			return err
+		if _, err := acquireTrackedRoute(plan, "TUN redirect "+prefix, windowsRoute{prefix: prefix, nextHop: nextHop, interfaceName: tunDeviceName}, track); err != nil {
+			return nil, err
 		}
 	}
-	return nil
+	return func() bool {
+		if len(installed) != 2 {
+			return false
+		}
+		for i := range installed {
+			r, err := windowsRouteRead(&installed[i])
+			if err != nil || r == nil || !sameWindowsRoute(&installed[i], r) {
+				return false
+			}
+		}
+		return true
+	}, nil
 }
 
 // WindowsPhysicalInterfaces selects the live default of each family using the

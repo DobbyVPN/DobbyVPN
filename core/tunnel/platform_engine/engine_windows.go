@@ -149,9 +149,6 @@ func startPlatformEngine(c EngineConfig, handler stackAdapter.TransportHandler) 
 	if err := waitForPreferredIPv4(ifName, adapter.tunnelIPv4.Addr(), adapter.lastLUID.IPAddress, 5*time.Second); err != nil {
 		return true, err
 	}
-	if err := adapter.priority.apply(adapter.readMetric, adapter.writeMetric, adapter.saveMetric); err != nil {
-		return true, err
-	}
 	adapter.dnsMutated = true // SetDNS may have changed state before returning an error.
 	requestedDNS := common.VPNDNSServers()
 	servers := make([]netip.Addr, 0, len(requestedDNS))
@@ -423,7 +420,7 @@ func (a *windowsAdapterState) setMetric(metric windowsMetric, restoring bool) er
 	}
 	// Check the same fresh row we will submit, including changes since readMetric.
 	live := windowsMetric{value: row.Metric, automatic: row.UseAutomaticMetric}
-	if restoring && !live.owned() {
+	if (restoring && !live.owned()) || (!restoring && live != a.priority.previous) {
 		return errMetricReplaced
 	}
 	row.SitePrefixLength = 0 // Required by SetIpInterfaceEntry for IPv4.
