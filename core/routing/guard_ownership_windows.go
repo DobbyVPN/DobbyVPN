@@ -28,6 +28,7 @@ type WindowsServiceProtection struct {
 	active             *WindowsNetworkGuard
 	restore            *WindowsNetworkGuard
 	retain             bool
+	retryNRPT          bool
 }
 
 var ServiceWindowsProtection = &WindowsServiceProtection{
@@ -294,6 +295,7 @@ func (p *WindowsServiceProtection) Recover(ctx context.Context) (bool, error) {
 	if err == nil {
 		err = recoverNRPT(owned)
 	}
+	p.retryNRPT = WindowsNRPTPrototype && owned && err != nil
 	return owned, err
 }
 
@@ -311,8 +313,23 @@ func (p *WindowsServiceProtection) SetEnabled(ctx context.Context, enabled bool)
 	}
 	// Do not release persistent protection while a DNS rollback is outstanding.
 	if err := recoverNRPT(false); err != nil {
-		return err
+		if !p.retryNRPT {
+			return err
+		}
+		// Stop may retry an interrupted recovery, but only under a freshly
+		// verified persistent guard. Never rely on the startup snapshot.
+		owned, verifyErr := p.reconcileDetached(ctx, true)
+		if verifyErr != nil || !owned {
+			return errors.Join(err, verifyErr)
+		}
+		if retryErr := recoverNRPT(true); retryErr != nil {
+			return retryErr
+		}
+		if checkErr := recoverNRPT(false); checkErr != nil {
+			return checkErr
+		}
 	}
+	p.retryNRPT = false
 	_, err := p.reconcileDetached(ctx, false)
 	if err != nil {
 		return fmt.Errorf("release persistent WFP policy: %w", err)

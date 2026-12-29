@@ -60,7 +60,13 @@ func (j nrptJournal) owns(r nrptRule) bool {
 }
 func isDobby(r nrptRule) bool {
 	for _, s := range []string{r.tag, r.comment} {
-		if strings.HasPrefix(strings.ToLower(s), "dobbyvpn-v") {
+		// A foreign display name or comment can start with the product name.
+		// Treat either intact generation tag as an orphan, never as deletion authority.
+		owner, tagged := strings.CutPrefix(strings.ToLower(s), "dobbyvpn-v1-")
+		if !tagged || len(owner) != 32 {
+			continue
+		}
+		if _, err := hex.DecodeString(owner); err == nil {
 			return true
 		}
 	}
@@ -144,10 +150,6 @@ func lockedNRPT(ctx context.Context, path, action, owner string, servers []strin
 	}
 	defer windows.CloseHandle(h)
 	return withNRPT(ctx, func(c nrptClient) error {
-		rows, e := c.invoke("Get", nil)
-		if e != nil {
-			return e
-		}
 		data, e := os.ReadFile(path)
 		if e != nil && !errors.Is(e, os.ErrNotExist) {
 			return e
@@ -169,7 +171,11 @@ func lockedNRPT(ctx context.Context, path, action, owner string, servers []strin
 			if action != "close" && action != "recover" && action != "uninstall" {
 				return errConflict
 			}
-			return c.remove(path, j, rows)
+			return c.remove(path, j)
+		}
+		rows, e := c.invoke("Get", nil)
+		if e != nil {
+			return e
 		}
 		if slices.ContainsFunc(rows, isDobby) {
 			return errOrphan
@@ -226,7 +232,12 @@ func (c nrptClient) apply(path string, j nrptJournal) error {
 	}
 	return nil
 }
-func (c nrptClient) remove(path string, j nrptJournal, rows []nrptRule) error {
+func (c nrptClient) remove(path string, j nrptJournal) error {
+	// Read after validating the journal. External editors don't take our lock.
+	rows, err := c.invoke("Get", nil)
+	if err != nil {
+		return err
+	}
 	id := ""
 	for _, r := range rows {
 		if !isDobby(r) && (j.ID == "" || !strings.EqualFold(j.ID, r.id)) {

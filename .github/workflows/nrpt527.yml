@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: ['1.6.7']
+        version: ['1.6.8']
     uses: ./.github/workflows/desktop_package.yml
     with:
       debug: true
