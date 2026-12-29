@@ -5,9 +5,11 @@ package routing
 import (
 	"encoding/json"
 	"errors"
+	"github.com/go-ole/go-ole"
 	"golang.org/x/sys/windows"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -84,11 +86,11 @@ func TestNRPTGuest(t *testing.T) {
 	servers := []string{"192.0.2.53", "192.0.2.54"}
 	apply := func() error { return runNRPT("apply", labOwner, servers) }
 	check(withNRPT(t.Context(), func(c nrptClient) error {
-		rs, e := c.invoke("Add", map[string]any{"Namespace": []string{".lab.invalid"}, "NameServers": []string{"192.0.2.55"}, "Comment": "foreign-lab", "PassThru": true})
+		rs, e := c.invoke("Add", map[string]any{"Namespace": []string{".lab.invalid"}, "NameServers": []string{"192.0.2.55"}, "Comment": "DobbyVPN-vendor", "PassThru": true})
 		if e != nil {
 			return e
 		}
-		if len(rs) != 1 || rs[0].id == "" || rs[0].comment != "foreign-lab" {
+		if len(rs) != 1 || rs[0].id == "" || rs[0].comment != "DobbyVPN-vendor" {
 			return errConflict
 		}
 		defer func() {
@@ -96,7 +98,17 @@ func TestNRPTGuest(t *testing.T) {
 				t.Error(e)
 			}
 		}()
+		stale := nrptJournal{Version: 1, Owner: labOwner, Servers: []string{"192.0.2.55"}, ID: rs[0].id}
+		if !errors.Is(c.remove(p, stale), errConflict) {
+			return errors.New("accepted changed rule with matching ID")
+		}
 		if e = apply(); e != nil {
+			return e
+		}
+		if e = recoverNRPT(true); e != nil {
+			return e
+		}
+		if e = ReleaseWindowsNRPT(); e != nil {
 			return e
 		}
 		left, e := c.effective()
@@ -252,5 +264,52 @@ func TestNRPTReconnectGuest(t *testing.T) {
 	check(closeNRPT(next))
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatal("journal remains")
+	}
+}
+
+func TestNRPTForeignPrefix(t *testing.T) {
+	for _, name := range []string{"DobbyVPN-vendor", "DobbyVPN-v1-", "DobbyVPN-v1-" + strings.Repeat("x", 32), "DobbyVPN-v1-" + labOwner + " suffix"} {
+		if isDobby(nrptRule{comment: name}) || isDobby(nrptRule{tag: name}) {
+			t.Fatal("foreign rule classified as owned")
+		}
+	}
+	tag := (nrptJournal{Owner: labOwner}).tag()
+	if !isDobby(nrptRule{comment: tag}) || !isDobby(nrptRule{tag: strings.ToUpper(tag)}) {
+		t.Fatal("missed orphan")
+	}
+}
+
+func TestNRPTNullWMI(t *testing.T) {
+	empty := &ole.VARIANT{VT: ole.VT_DISPATCH}
+	if r, err := nrptOutput("Get", empty); err != nil || len(r) != 0 {
+		t.Fatal("empty policy", err)
+	}
+	if _, err := nrptOutput("Add", empty); !errors.Is(err, badWMI) {
+		t.Fatal("missing Add output")
+	}
+
+	for _, m := range []string{"Get", "Add", "Remove"} {
+		for _, o := range []*ole.VARIANT{nil, {}} {
+			if _, err := nrptOutput(m, o); !errors.Is(err, badWMI) {
+				t.Fatal("missing WMI result accepted", m)
+			}
+		}
+	}
+}
+
+func TestNRPTNestedMTA(t *testing.T) {
+	requireLab(t)
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	err := ole.CoInitializeEx(0, ole.COINIT_MULTITHREADED)
+	var hr *ole.OleError
+	if err != nil && (!errors.As(err, &hr) || hr.Code() != 1) {
+		t.Fatal(err)
+	}
+	defer ole.CoUninitialize()
+	called := false
+	err = withNRPT(t.Context(), func(c nrptClient) error { called = true; _, e := c.invoke("Get", nil); return e })
+	if err != nil || !called {
+		t.Fatal("nested COM client", err)
 	}
 }
