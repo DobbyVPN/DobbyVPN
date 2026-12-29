@@ -4,7 +4,9 @@ if (![Security.Principal.WindowsIdentity]::GetCurrent().IsSystem) { exit 10 }
 $env:PSModulePath = "$PSHOME\Modules"
 Import-Module DnsClient
 $request = [Console]::ReadLine() | ConvertFrom-Json
-$root = [Environment]::GetFolderPath('LocalApplicationData')
+# A deferred MSI action may inherit the installing user's profile even
+# under SYSTEM. Use the same private directory as the native service.
+$root = Join-Path ([Environment]::SystemDirectory) 'config\systemprofile\AppData\Local'
 if (!$root -or ![IO.Directory]::Exists($root)) { exit 11 }
 # SYSTEM's private profile, shared by the service and deferred MSI action.
 $path = Join-Path $root 'DobbyVPN-NRPT-v1.json'
