@@ -1,5 +1,7 @@
 # Embedded only in experimental Windows builds. Use DNS Client cmdlets exclusively.
 $ErrorActionPreference = 'Stop'
+# Diagnostic artifacts must never install a policy on an unrelated machine.
+if ($env:COMPUTERNAME -ne 'DOBBYTEST') { return }
 if (![Security.Principal.WindowsIdentity]::GetCurrent().IsSystem) { exit 10 }
 $env:PSModulePath = "$PSHOME\Modules"
 Import-Module DnsClient
