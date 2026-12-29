@@ -307,6 +307,60 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
           shard=()
           if [ -n "$WINDOWS_SHARD" ]; then shard=(--windows-shard "$WINDOWS_SHARD"); fi
+          if [ "$PLATFORM" = linux ]; then
+            # Independent of the pinned launcher. Only report known phase starts
+            # from the existing timing file, never raw logs or child output.
+            env -i "$(command -v python3)" -I -S - "$RUNNER_TEMP" "$DOBBYVPN_COMMAND_DEADLINE_MONOTONIC" <<'PROGRESS' 2>/dev/null &
+          import json, os, stat, sys, time
+          from contextlib import ExitStack
+
+          def last_start(root):
+              flags = os.O_RDONLY | os.O_NOFOLLOW
+              try:
+                  with ExitStack() as stack:
+                      directory = None
+                      for name in (root, "torturer-cli", "logs"):
+                          directory = os.open(name, flags | os.O_DIRECTORY, dir_fd=directory)
+                          stack.callback(os.close, directory)
+                      fd = os.open("step-timings.jsonl", flags | os.O_NONBLOCK, dir_fd=directory)
+                      stack.callback(os.close, fd)
+                      info = os.fstat(fd)
+                      if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                          return "unknown"
+                      offset = max(0, info.st_size - 128 * 1024)
+                      tail = os.pread(fd, info.st_size - offset, offset)
+              except OSError:
+                  return "unknown"
+              if offset:
+                  tail = tail.partition(b"\n")[2]
+              for line in reversed(tail.split(b"\n")[:-1]):
+                  if len(line) > 16384 or b"dobbyvpn.local_vm.progress" not in line:
+                      continue
+                  try:
+                      record = json.loads(line.decode("ascii"))
+                  except (ValueError, RecursionError):
+                      continue
+                  if (isinstance(record, dict) and record.get("kind") == "dobbyvpn.local_vm.progress"
+                          and record.get("platform") == "linux" and record.get("event") == "phase-start"):
+                      for phase in ("run", "service-start", "functional-suite", "final-sustained-load"):
+                          if record.get("phase") == phase:
+                              return phase
+              return "unknown"
+
+          started = time.monotonic()
+          deadline = float(sys.argv[2])
+          tick = 0
+          while True:
+              phase = last_start(sys.argv[1])
+              now = time.monotonic()
+              print(f"[linux-cli] tick={tick} elapsed_s={int(now-started)} "
+                    f"remaining_s={max(0, int(deadline-now))} last_start={phase}", flush=True)
+              tick += 1
+              time.sleep(30)
+          PROGRESS
+            observer=$!
+            trap 'kill "$observer" 2>/dev/null || true; wait "$observer" 2>/dev/null || true' EXIT
+          fi
           "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label cli --timeout-seconds 2700 -- "$python" -m torturer_runner.ci_cli run "${shard[@]}" --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli" --profile "$RUNNER_TEMP/torturer-profile.toml"
       - name: Clean installed candidate
         id: candidate_cleanup
