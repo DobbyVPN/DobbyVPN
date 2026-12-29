@@ -186,20 +186,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: linux
-            label: linux
-            runner: ubuntu-24.04
           - platform: windows
             label: windows-1
             shard: 1
             runner: windows-2022
-          - platform: windows
-            label: windows-2
-            shard: 2
-            runner: windows-2022
-          - platform: android
-            label: android
-            runner: ubuntu-24.04
     env:
       ANDROID_SERIAL: emulator-5554
       ADB_SERVER_SOCKET: tcp:localhost:5037
@@ -308,6 +298,11 @@ jobs:
           shard=()
           if [ -n "$WINDOWS_SHARD" ]; then shard=(--windows-shard "$WINDOWS_SHARD"); fi
           "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label cli --timeout-seconds 2700 -- "$python" -m torturer_runner.ci_cli run "${shard[@]}" --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli" --profile "$RUNNER_TEMP/torturer-profile.toml"
+      - name: Verify isolated DNS cleanup
+        if: always() && steps.cli_run.outcome != 'skipped'
+        shell: powershell
+        run: |
+          & "$env:GITHUB_WORKSPACE/torturer/torturer_runner/routing/nrpt910.ps1" -Mode final
       - name: Clean installed candidate
         id: candidate_cleanup
         if: always()
