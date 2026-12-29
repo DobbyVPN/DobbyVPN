@@ -30,31 +30,17 @@ var badWMI = errors.New("invalid NRPT provider response")
 var getElement = windows.NewLazySystemDLL("oleaut32.dll").NewProc("SafeArrayGetElement")
 
 func withNRPT(ctx context.Context, body func(nrptClient) error) error {
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	if err := ole.CoInitializeEx(0, ole.COINIT_MULTITHREADED); err != nil {
-		return err
-	}
-	defer ole.CoUninitialize()
-	obj, err := u.CreateObject("WbemScripting.SWbemLocator")
-	if err != nil {
-		return err
-	}
-	defer obj.Release()
-	d, err := obj.QueryInterface(ole.IID_IDispatch)
-	if err != nil {
-		return err
-	}
-	defer d.Release()
-	s, err := u.CallMethod(d, "ConnectServer", ".", `root\Microsoft\Windows\DNS`)
-	if err != nil {
-		return err
-	}
-	defer s.Clear()
-	if s.ToIDispatch() == nil {
-		return badWMI
-	}
-	return body(nrptClient{ctx, s.ToIDispatch()})
+	return withCOM("WbemScripting.SWbemLocator", func(d *ole.IDispatch) error {
+		s, err := u.CallMethod(d, "ConnectServer", ".", `root\Microsoft\Windows\DNS`)
+		if err != nil {
+			return err
+		}
+		defer s.Clear()
+		if s.ToIDispatch() == nil {
+			return badWMI
+		}
+		return body(nrptClient{ctx, s.ToIDispatch()})
+	})
 }
 
 // Read each copied VARIANT while its dispatch reference is still alive.
@@ -113,9 +99,7 @@ func readNRPT(row *ole.IDispatch) (r nrptRule, err error) {
 	if props.ToIDispatch() == nil {
 		return r, badWMI
 	}
-	err = u.ForEach(props.ToIDispatch(), func(x *ole.VARIANT) error {
-		defer x.Clear()
-		d := x.ToIDispatch()
+	err = comEach(props.ToIDispatch(), func(d *ole.IDispatch) error {
 		if d == nil {
 			return badWMI
 		}
@@ -226,11 +210,20 @@ func (c nrptClient) invoke(method string, args map[string]any) ([]nrptRule, erro
 		return nil, err
 	}
 	defer out.Clear()
-	if out.VT != ole.VT_DISPATCH {
+	return nrptOutput(method, out)
+}
+
+func nrptOutput(method string, out *ole.VARIANT) ([]nrptRule, error) {
+	if out == nil || out.VT != ole.VT_DISPATCH {
 		return nil, badWMI
 	}
-	if out.ToIDispatch() == nil || method == "Remove" {
+	// SWbem returns VT_DISPATCH with a nil pointer for an empty Get in
+	// Windows 11. Remove has no output and requires a separate readback.
+	if method == "Get" && out.ToIDispatch() == nil || method == "Remove" {
 		return nil, nil
+	}
+	if out.ToIDispatch() == nil {
+		return nil, badWMI
 	}
 	val, err := u.GetProperty(out.ToIDispatch(), "cmdletOutput")
 	if err != nil {
@@ -255,7 +248,7 @@ func (c nrptClient) invoke(method string, args map[string]any) ([]nrptRule, erro
 		err = eachNRPT(val, add)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%s.%s: %w", name, method, err)
+		return nil, fmt.Errorf("read NRPT %s output: %w", method, err)
 	}
 	return rows, nil
 }
