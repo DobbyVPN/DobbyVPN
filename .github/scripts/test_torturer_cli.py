@@ -7,9 +7,76 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 import yaml
+
+
+@unittest.skipUnless(hasattr(os, "pread"), "Linux timing observer")
+class LinuxProgressTests(unittest.TestCase):
+    def setUp(self):
+        workflows = Path(__file__).resolve().parents[1] / "workflows"
+        cli = yaml.load((workflows / "torturer_cli.yml").read_text(), Loader=yaml.BaseLoader)
+        self.command = next(step["run"] for step in cli["jobs"]["cli"]["steps"] if step.get("id") == "cli_run")
+        observer = self.command.split("<<'PROGRESS'", 1)[1].split("\n", 1)[1].split("\nPROGRESS\n", 1)[0]
+        namespace = {}
+        exec(observer.split("started = time.monotonic()", 1)[0], namespace)
+        self.last_start = namespace["last_start"]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.log = self.root / "torturer-cli/logs/step-timings.jsonl"
+        self.log.parent.mkdir(parents=True)
+        self.event = dict(kind="dobbyvpn.local_vm.progress", platform="linux", event="phase-start",
+                          phase="functional-suite", private="private-marker")
+
+    def test_only_complete_known_linux_phase_starts_are_reported(self):
+        self.assertEqual(self.last_start(self.root), "unknown")
+        for phase in ("run", "service-start", "functional-suite", "final-sustained-load"):
+            records = [dict(self.event, phase=phase), dict(self.event, phase="run\n::warning::private"),
+                       dict(self.event, phase=["run"]), dict(self.event, phase="run", platform="android"),
+                       dict(self.event, phase="run", event="phase-finish"), dict(self.event, phase="run", data="x"*17000)]
+            self.log.write_bytes(b"x"*140000 + b"\n" + b"".join(json.dumps(r).encode()+b"\n" for r in records)
+                                 + b"\xff\n{bad\n" + json.dumps(dict(self.event, phase="run")).encode())
+            self.assertEqual(self.last_start(self.root), phase)
+
+    def test_observer_ignores_links_and_special_files(self):
+        target = self.root / "other"
+        target.write_text(json.dumps(self.event) + "\n")
+        self.log.symlink_to(target)
+        self.assertEqual(self.last_start(self.root), "unknown")
+        self.log.unlink()
+        self.log.hardlink_to(target)
+        self.assertEqual(self.last_start(self.root), "unknown")
+        self.log.unlink()
+        os.mkfifo(self.log)
+        self.assertEqual(self.last_start(self.root), "unknown")
+        self.log.unlink()
+        directory = self.root / "other-logs"
+        self.log.parent.rename(directory)
+        (directory / self.log.name).write_text(json.dumps(self.event) + "\n")
+        self.log.parent.symlink_to(directory)
+        self.assertEqual(self.last_start(self.root), "unknown")
+
+    def test_observer_stops_with_launcher_and_preserves_its_status(self):
+        launcher = self.root / ".github/scripts/run_private_torturer.py"
+        launcher.parent.mkdir(parents=True)
+        self.log.write_text(json.dumps(self.event) + "\n")
+        for platform, status in (("linux", 0), ("linux", 124), ("android", 17)):
+            with self.subTest(platform=platform, status=status):
+                launcher.write_text(f"import time; time.sleep(.25); raise SystemExit({status})")
+                result = subprocess.run(["bash", "-eo", "pipefail", "-c", self.command],
+                                        cwd=self.root, capture_output=True, text=True, timeout=5,
+                                        env=dict(PATH=os.environ["PATH"], PLATFORM=platform, RUNNER_OS="Linux",
+                                                 RUNNER_TEMP=str(self.root), GITHUB_WORKSPACE=str(self.root),
+                                                 DOBBYVPN_COMMAND_DEADLINE_MONOTONIC=str(time.monotonic()+120)))
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(result.stderr, "")
+                if platform == "linux":
+                    self.assertRegex(result.stdout, r"^\[linux-cli\] tick=0 elapsed_s=\d+ remaining_s=\d+ last_start=functional-suite\n$")
+                else:
+                    self.assertEqual(result.stdout, "")
 
 
 class PhysicalWorkflowTests(unittest.TestCase):
