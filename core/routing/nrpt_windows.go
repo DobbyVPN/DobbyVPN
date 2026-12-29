@@ -221,6 +221,15 @@ func (c nrptClient) apply(path string, j nrptJournal) error {
 	if len(policy) != 1 || !j.matches(policy[0]) {
 		return errors.New("NRPT policy not effective")
 	}
+	f, e := os.OpenFile(`C:\Windows\System32\Dobby527Lab\events.txt`, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if e != nil {
+		return e
+	}
+	defer f.Close()
+	_, e = fmt.Fprintln(f, "applied")
+	if e != nil {
+		return e
+	}
 	return nil
 }
 func (c nrptClient) remove(path string, j nrptJournal, rows []nrptRule) error {

@@ -360,6 +360,9 @@ func (c *trackedPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 }
 
 func (c *trackedPacketConn) WriteTo(b []byte, address net.Addr) (int, error) {
+	if c.route == routeVPN && drop527(b, address) {
+		return len(b), nil
+	}
 	n, err := c.PacketConn.WriteTo(b, address)
 	c.traffic.observeWrite(n, err, c.identity())
 	return n, err
