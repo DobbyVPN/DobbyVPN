@@ -183,3 +183,74 @@ func TestLabRestart(t *testing.T) {
 		t.Fatal("journal was not cleared")
 	}
 }
+
+func TestNRPTReconnectGuest(t *testing.T) {
+	path := requireLab(t)
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("expected clean lab")
+	}
+	check(withNRPT(t.Context(), func(c nrptClient) error {
+		for _, opts := range []map[string]any{nil, {"Effective": true}} {
+			rows, err := c.invoke("Get", opts)
+			if err != nil {
+				return err
+			}
+			if len(rows) != 0 {
+				return errConflict
+			}
+		}
+		return nil
+	}))
+	next := strings.Repeat("c", 32)
+	for _, id := range []string{labOwner, next} {
+		t.Cleanup(func() {
+			if err := closeNRPT(id); err != nil && !errors.Is(err, errConflict) {
+				t.Error(err)
+			}
+		})
+	}
+	servers := []string{"192.0.2.53"}
+	check(runNRPT("apply", labOwner, servers))
+	if !errors.Is(runNRPT("apply", next, servers), errConflict) {
+		t.Fatal("overlapping owner accepted")
+	}
+	check(closeNRPT(labOwner))
+	check(runNRPT("apply", next, servers))
+	if !errors.Is(closeNRPT(labOwner), errConflict) {
+		t.Fatal("stale close accepted")
+	}
+	b, err := os.ReadFile(path)
+	check(err)
+	var j nrptJournal
+	check(json.Unmarshal(b, &j))
+	if !j.valid() || j.Owner != next || j.ID == "" {
+		t.Fatal("lost new owner")
+	}
+	check(withNRPT(t.Context(), func(c nrptClient) error {
+		r, err := c.invoke("Get", nil)
+		if err != nil {
+			return err
+		}
+		if len(r) != 1 || !j.owns(r[0]) {
+			return errConflict
+		}
+		p, err := c.effective()
+		if err != nil {
+			return err
+		}
+		if len(p) != 1 || !j.matches(p[0]) {
+			return errUnprotected
+		}
+		return nil
+	}))
+	check(closeNRPT(next))
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("journal remains")
+	}
+}
