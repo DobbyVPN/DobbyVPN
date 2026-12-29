@@ -253,6 +253,9 @@ func executeWith(mode string, initLog func() error, runNormal func(), runService
 			return reportStartupFailure("release installed VPN state", err, true)
 		}
 	case "normal":
+		if err := routing.ServiceWindowsProtection.PrepareNormalMode(); err != nil {
+			return reportStartupFailure("verify standalone Windows protection", err, false)
+		}
 		runNormal()
 	default:
 		log.Errorf(desktopLogCategory, "Invalid run mode")

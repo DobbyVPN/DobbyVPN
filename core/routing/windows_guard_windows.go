@@ -185,6 +185,9 @@ func (policy *WindowsServiceProtection) open(tunnelLUID uint64) (*WindowsNetwork
 	}
 	policy.mu.Lock()
 	defer policy.mu.Unlock()
+	if err := policy.checkNormalMode(); err != nil {
+		return nil, err
+	}
 	if policy.active != nil {
 		return nil, errors.New("Windows network protection is already active")
 	}
@@ -667,6 +670,9 @@ func (g *WindowsNetworkGuard) Close() error {
 		return nil
 	}
 	if g.policy.active == g {
+		if err := g.policy.checkNormalMode(); err != nil {
+			return err
+		}
 		if err := closeNRPT(g.nrptOwner); err != nil {
 			return err
 		}
