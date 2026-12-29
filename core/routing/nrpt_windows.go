@@ -1,4 +1,4 @@
-//go:build windows && nrptprototype && (amd64 || arm64)
+//go:build windows && (amd64 || arm64)
 
 package routing
 
@@ -22,7 +22,7 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
-const WindowsNRPTPrototype = true
+const WindowsNRPTSupported = true
 
 var (
 	errOrphan      = errors.New("NRPT rule without journal")

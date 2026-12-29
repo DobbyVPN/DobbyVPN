@@ -162,7 +162,7 @@ func (g *WindowsNetworkGuard) clearLayer(layer windows.GUID, retainBase bool) (e
 				err = errors.New("WFP filter ownership or schema mismatch")
 				break
 			}
-			if WindowsNRPTPrototype && retainBase && filter.layerKey == layer && *filter.providerData.data == wfpBaseFilter && filter.flags == wfpPersistent && filter.action.actionType == wfpActionBlock && filter.numFilterConditions == 0 {
+			if WindowsNRPTSupported && retainBase && filter.layerKey == layer && *filter.providerData.data == wfpBaseFilter && filter.flags == wfpPersistent && filter.action.actionType == wfpActionBlock && filter.numFilterConditions == 0 {
 				hasBlock = true
 			}
 			if !retainBase || *filter.providerData.data == wfpAttemptFilter {
@@ -179,7 +179,7 @@ func (g *WindowsNetworkGuard) clearLayer(layer windows.GUID, retainBase bool) (e
 			return err
 		}
 		if count < 256 {
-			if WindowsNRPTPrototype && retainBase && !hasBlock {
+			if WindowsNRPTSupported && retainBase && !hasBlock {
 				return errors.New("missing persistent WFP block during NRPT recovery")
 			}
 			return nil
@@ -304,7 +304,7 @@ func (p *WindowsServiceProtection) Recover(ctx context.Context) (bool, error) {
 	}
 	// Even opening WFP may have failed before ownership was known.
 	// SetEnabled must re-establish ownership before any DNS mutation.
-	p.retryNRPT = WindowsNRPTPrototype && !p.normalMode && err != nil
+	p.retryNRPT = WindowsNRPTSupported && !p.normalMode && err != nil
 	return owned, err
 }
 

@@ -328,6 +328,10 @@ jobs:
           if ($events -notcontains 'applied') { throw 'no effective policy observed' }
           if ($events -notcontains 'synthetic-drop') { throw 'no outage observed' }
           if ($sample -notcontains '{"outage_verified": true}') { throw 'no verified outage' }
+      - name: Verify repeated MIERU transitions with loopback peers
+        if: always() && steps.cli_run.outcome != 'skipped'
+        working-directory: core
+        run: go test -count=1 -run '^TestLabTransition$' -v ./mieru
       - name: Stop Android emulator
         id: emulator_stop
         if: always() && matrix.platform == 'android'

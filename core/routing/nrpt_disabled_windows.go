@@ -1,8 +1,8 @@
-//go:build windows && !nrptprototype
+//go:build windows && !amd64 && !arm64
 
 package routing
 
-const WindowsNRPTPrototype = false
+const WindowsNRPTSupported = false
 
 func ApplyWindowsNRPT(uint64) error { return nil }
 func ReleaseWindowsNRPT() error     { return nil }

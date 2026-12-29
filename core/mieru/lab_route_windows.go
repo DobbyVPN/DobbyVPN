@@ -1,4 +1,4 @@
-//go:build windows && nrptprototype
+//go:build windows
 
 package mieru
 

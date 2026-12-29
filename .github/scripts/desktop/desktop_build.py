@@ -1016,7 +1016,6 @@ def build_service(
     target_arch = arch or default_service_arch(target_platform)
     go = go_executable or prepare_toolchain(target_platform, skip_deps)
     if target_platform == "windows":
-        build_tags = (*build_tags, "nrptprototype")
         # The service imports the bridge and loads Wintun at process startup.
         # Stage exactly that runtime closure for the public artifact and local CLI.
         install_wintun(skip_deps)

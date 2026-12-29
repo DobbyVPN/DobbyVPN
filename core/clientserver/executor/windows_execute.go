@@ -38,7 +38,7 @@ func prepareDesktopControl() (net.Listener, error) {
 			startupFailure = prepareServiceProtection()
 			// Preserve the control pipe for Snapshot and explicit Stop. The
 			// manager fences automatic and manual starts until cleanup succeeds.
-			startupCleanupPending = routing.WindowsNRPTPrototype && startupFailure != nil
+			startupCleanupPending = routing.WindowsNRPTSupported && startupFailure != nil
 			if startupFailure != nil {
 				return nil
 			} // Open the pipe so the operator sees the retained policy failure.
