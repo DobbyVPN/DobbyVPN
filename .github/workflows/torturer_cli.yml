@@ -185,20 +185,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Temporary Linux-only diagnostic for #912. Do not merge or use as a release gate.
         include:
           - platform: linux
             label: linux
-            runner: ubuntu-24.04
-          - platform: windows
-            label: windows-1
-            shard: 1
-            runner: windows-2022
-          - platform: windows
-            label: windows-2
-            shard: 2
-            runner: windows-2022
-          - platform: android
-            label: android
             runner: ubuntu-24.04
     env:
       ANDROID_SERIAL: emulator-5554
