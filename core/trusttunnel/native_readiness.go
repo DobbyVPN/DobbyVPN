@@ -18,13 +18,14 @@ var errNativeStopped = errors.New("TrustTunnel native transport stopped")
 type nativeReadiness struct {
 	mu       sync.Mutex
 	changed  chan struct{}
+	failed   chan struct{}
 	state    tt.VpnState
 	observed bool
 	closed   bool
 }
 
 func newNativeReadiness() *nativeReadiness {
-	return &nativeReadiness{changed: make(chan struct{})}
+	return &nativeReadiness{changed: make(chan struct{}), failed: make(chan struct{}, 1)}
 }
 
 func (r *nativeReadiness) update(state tt.VpnState) bool {
@@ -34,6 +35,13 @@ func (r *nativeReadiness) update(state tt.VpnState) bool {
 		return false
 	}
 	r.state, r.observed = state, true
+	if state == tt.StateError {
+		// Never block a native callback. A pending notification is sufficient.
+		select {
+		case r.failed <- struct{}{}:
+		default:
+		}
+	}
 	close(r.changed)
 	r.changed = make(chan struct{})
 	return true
@@ -91,4 +99,15 @@ func nativeStateName(state tt.VpnState) string {
 	default:
 		return fmt.Sprintf("unknown(%d)", state)
 	}
+}
+
+// TransportErrors wakes only this attempt's health monitor. Stop cancels
+// the monitor independently, so closing the device must not signal failure.
+func (d *TrustTunnelDevice) TransportErrors() <-chan struct{} { return d.readiness.failed }
+
+func (d *TrustTunnelDevice) TransportFailed() bool {
+	r := d.readiness
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return !r.closed && r.observed && r.state == tt.StateError
 }
