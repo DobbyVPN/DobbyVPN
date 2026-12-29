@@ -41,6 +41,9 @@ func SetWindowsDNS(luid winipcfg.LUID, static bool, servers []netip.Addr) error 
 			fields["apply_error"] = applyErr.Error()
 		}
 		log.Info(Category, "Windows tunnel DNS state", fields)
+		if applyErr == nil && uint64(luid) == ownedWindowsLUID.Load() {
+			read910Stage("dns-applied", luid)
+		}
 	}
 	return applyErr
 }

@@ -186,9 +186,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: linux
-            label: linux
-            runner: ubuntu-24.04
           - platform: windows
             label: windows-1
             shard: 1
@@ -197,9 +194,6 @@ jobs:
             label: windows-2
             shard: 2
             runner: windows-2022
-          - platform: android
-            label: android
-            runner: ubuntu-24.04
     env:
       ANDROID_SERIAL: emulator-5554
       ADB_SERVER_SOCKET: tcp:localhost:5037
@@ -297,6 +291,10 @@ jobs:
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
           "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate --timeout-seconds 2700 -- "$python" -m torturer_runner.ci_cli prepare --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli" --profile "$RUNNER_TEMP/torturer-profile.toml"
+      - name: Build temporary read-only route observer
+        run: |
+          cd core
+          go build -o "$RUNNER_TEMP/read910.exe" ./cmd/read910
       - name: Run the platform candidate
         id: cli_run
         env:

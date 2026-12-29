@@ -163,6 +163,7 @@ func ConfigureWindowsRouting(plan *Plan, tunDeviceName string) error {
 			return err
 		}
 	}
+	read910Stage("routes-ready", winipcfg.LUID(ownedWindowsLUID.Load()))
 	return nil
 }
 
