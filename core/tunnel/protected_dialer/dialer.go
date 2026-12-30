@@ -143,7 +143,7 @@ func DialContextWithProtect(ctx context.Context, cache *dnscache.Cache, network,
 		started := time.Now()
 		conn, dialErr := dialResolvedTCP(ctx, network, dialAddress)
 		if serverEndpoint {
-			dnscache.LogEndpointDial(ctx, endpointHost, dialAddress, network, started, dialErr)
+			dnscache.LogEndpointSocket(ctx, endpointHost, dialAddress, network, started, conn, dialErr)
 		}
 		return conn, dialErr
 	})

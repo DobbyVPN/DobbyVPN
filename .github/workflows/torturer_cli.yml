@@ -274,8 +274,7 @@ jobs:
           echo "CLI_EMULATOR_PID=$!" >> "$GITHUB_ENV"
           timeout 180 adb wait-for-device
           timeout 180 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 2; done'
-          adb root
-          timeout 180 adb wait-for-device
+          timeout 180 bash .github/scripts/android/require_adb_root.sh "$RUNNER_TEMP/torturer-cli"
           test "$(timeout 30 adb shell cat /sys/module/vmw_vsock_virtio_transport_common/parameters/virtio_transport_max_vsock_pkt_buf_size | tr -d '\r')" = 16384
       - name: Resolve Linux hostname before VPN firewall checks
         if: matrix.platform == 'linux'

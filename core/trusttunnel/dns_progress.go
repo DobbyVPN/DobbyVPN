@@ -21,7 +21,7 @@ type exchangeTrace struct {
 	events  int
 }
 
-func (t *exchangeTrace) observe(line string) (int, string) {
+func (t *exchangeTrace) observe(line string) (queryID int, stage string) {
 	if len(line) > 2048 || !strings.HasPrefix(line, "DNS forwarder ") {
 		return 0, ""
 	}
