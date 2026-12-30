@@ -407,6 +407,7 @@ func (r *runtime) startLocked(ctx context.Context, ref sessionapi.SessionRef, pr
 	if ready, ok := device.(interface{ WaitReady(context.Context) error }); ok {
 		owned.waitReady = ready.WaitReady
 	}
+	owned.transport, _ = device.(transportHealth)
 	if owned.proxyAddr == "" {
 		return fail(errors.New("protocol device returned an empty SOCKS endpoint"))
 	}
@@ -518,7 +519,13 @@ func connectContext(ctx context.Context, client sessionCore) error {
 	}
 }
 
+type transportHealth interface {
+	TransportErrors() <-chan struct{}
+	TransportFailed() bool
+}
+
 type lease struct {
+	transport     transportHealth
 	socketContext context.Context
 	bypass        *tunnel.BypassPolicy
 	proxyAddr     string
@@ -565,9 +572,14 @@ func (l *lease) startHealthMonitor(parent context.Context, ref sessionapi.Sessio
 	go func() {
 		defer close(l.healthDone)
 		defer close(l.healthFailed)
+		var transportErrors <-chan struct{}
+		if l.transport != nil {
+			transportErrors = l.transport.TransportErrors()
+		}
 		var failures []error
 		var eventReason string
-		for {
+		confirming := false
+		for ctx.Err() == nil {
 			var started time.Time
 			if eventReason != "" {
 				started = time.Now()
@@ -590,9 +602,16 @@ func (l *lease) startHealthMonitor(parent context.Context, ref sessionapi.Sessio
 					}
 					return
 				}
+				// Only accelerate confirmation while the native error persists.
+				// Each failure must still come from a real tunnel health check.
+				if confirming && l.transport.TransportFailed() {
+					eventReason = "transport_error"
+					continue
+				}
 			} else {
 				failures = nil
 			}
+			confirming = false
 			if interval <= 0 {
 				select {
 				case <-ctx.Done():
@@ -602,19 +621,26 @@ func (l *lease) startHealthMonitor(parent context.Context, ref sessionapi.Sessio
 				continue
 			}
 			timer := time.NewTimer(interval)
-			select {
-			case <-ctx.Done():
-				if !timer.Stop() {
-					<-timer.C
+		wait:
+			for {
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-transportErrors:
+					if !l.transport.TransportFailed() {
+						continue
+					}
+					confirming = true
+					eventReason = "transport_error"
+				case reason := <-l.probeNow:
+					eventReason = reason
+				case <-timer.C:
+					break wait
 				}
-				return
-			case reason := <-l.probeNow:
-				if !timer.Stop() {
-					<-timer.C
-				}
-				eventReason = reason
-				log.Infof(category, "health check triggered by %s generation=%d", reason, ref.Generation)
-			case <-timer.C:
+				timer.Stop()
+				log.Infof(category, "health check triggered by %s generation=%d", eventReason, ref.Generation)
+				break
 			}
 		}
 	}()

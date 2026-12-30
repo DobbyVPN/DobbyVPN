@@ -134,7 +134,6 @@ func NewTrustTunnelDevice(ctx context.Context, accepted map[string]any, cache *d
 		readiness:           newNativeReadiness(),
 	}
 
-	d.trusttunnelInstance.SetLogCallback(internal.LogFunc)
 	d.trusttunnelInstance.SetStateChangedCallback(func(state tt.VpnState) {
 		if d.readiness.update(state) {
 			log.Info("trusttunnel", "TrustTunnel native transport state changed", map[string]any{
@@ -244,6 +243,7 @@ func (d *TrustTunnelDevice) Open() error {
 		log.Warnf("trusttunnel", "[TrustTunnel] invalid log level, using info: %v", err)
 	}
 	internal.SetLogLevel(loglevel)
+	d.trusttunnelInstance.SetLogCallback(nativeLogCallback(loglevel))
 	if err := d.trusttunnelInstance.Start(finalConfig); err != nil {
 		return fmt.Errorf("failed to start trusttunnel: %w", err)
 	}
