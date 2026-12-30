@@ -7,6 +7,7 @@ import (
 	"golang.org/x/net/proxy"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -110,8 +111,19 @@ func TestLabTransition(t *testing.T) {
 
 	var id atomic.Uint64
 	id.Store(1)
-	opts := localsocks.Options{Username: "local", Password: "test-only", Authentication: "password", MaxConnections: 32}
-	b, e := newPathBridge(ctx, cfg, opts, func() pathKey { return pathKey{luid: id.Load()} })
+	opts := localsocks.Options{Username: "local", Password: "test-only", Authentication: "password", MaxConnections: 4}
+	sampling := make(chan struct{})
+	b, e := newPathBridge(ctx, cfg, opts, func() pathKey {
+		v := id.Load()
+		if v == 6 {
+			close(sampling)
+			<-ctx.Done()
+		}
+		if v >= 4 {
+			return pathKey{luid: 4, source: netip.AddrFrom4([4]byte{192, 0, 2, byte(v)})}
+		}
+		return pathKey{luid: v}
+	})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -191,8 +203,12 @@ func TestLabTransition(t *testing.T) {
 	}
 	second := open()
 	defer second.Close()
-	id.Store(3)
-	wait(&b.rotations, 2)
+	if err := udpCheck(b.ln.Addr(), opts.Username, opts.Password, func() {
+		id.Store(3)
+		wait(&b.rotations, 2)
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if e = echo(held); e != nil {
 		t.Fatal(e)
 	}
@@ -205,40 +221,42 @@ func TestLabTransition(t *testing.T) {
 	third := open()
 	defer third.Close()
 	id.Store(5)
-	until := time.Now().Add(4 * time.Second)
-	for !b.saturated.Load() && time.Now().Before(until) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !b.saturated.Load() {
-		t.Fatal("unbounded generation creation")
+	wait(&b.rotations, 4)
+	fourth := open()
+	defer fourth.Close()
+	for _, c := range []net.Conn{held, second, third, fourth} {
+		if err := echo(c); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if x, e := d.Dial("tcp", dst.Addr().String()); e == nil {
 		x.Close()
-		t.Fatal("accepted into obsolete generation")
+		t.Fatal("exceeded shared connection limit")
 	}
 	finish(held)
-	wait(&b.rotations, 4)
+	wait(&b.drained, 2)
+	finish(open())
 	finish(second)
 	finish(third)
+	finish(fourth)
 	wait(&b.drained, 4)
+	udp()
+	finish(open())
 	if b.rotations.Load() != 4 {
 		t.Fatal("duplicate refresh")
 	}
-	udp()
-	finish(open())
-	// Stop during route loss must not restore the retired generation.
-	id.Store(0)
-	mu.Lock()
-	for _, p := range sockets {
-		p.lost.Store(true)
-	}
-	mu.Unlock()
-
-	if b.rotations.Load() != 4 {
-		t.Fatal("spurious change")
+	id.Store(6)
+	select {
+	case <-sampling:
+		cancel()
+	case <-ctx.Done():
+		t.Fatal("did not reach pending route lookup")
 	}
 	if e = b.Close(); e != nil {
 		t.Fatal(e)
+	}
+	if b.rotations.Load() != 4 {
+		t.Fatal("rotated during Stop")
 	}
 	if x, e := d.Dial("tcp", dst.Addr().String()); e == nil {
 		x.Close()

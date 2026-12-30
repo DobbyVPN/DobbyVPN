@@ -9,8 +9,8 @@ import (
 	"time"
 )
 
-// One authenticated SOCKS UDP association and one loopback datagram. No retries.
-func udpCheck(addr net.Addr, user, pass string) error {
+// One authenticated SOCKS UDP association with one datagram per phase. No retries.
+func udpCheck(addr net.Addr, user, pass string, transition ...func()) error {
 	dst, e := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if e != nil {
 		return e
@@ -60,27 +60,35 @@ func udpCheck(addr net.Addr, user, pass string) error {
 	defer u.Close()
 	u.SetDeadline(deadline)
 	req := binary.BigEndian.AppendUint16([]byte{0, 0, 0, 1, 127, 0, 0, 1}, uint16(dst.LocalAddr().(*net.UDPAddr).Port))
-	req = append(req, 'X')
-	if _, e = u.Write(req); e != nil {
-		return e
-	}
-	buf := make([]byte, 128)
-	n, peer, e := dst.ReadFromUDP(buf)
-	if e != nil {
-		return e
-	}
-	if n != 1 || buf[0] != 'X' || !peer.IP.IsLoopback() {
-		return fmt.Errorf("invalid datagram")
-	}
-	if _, e = dst.WriteToUDP(buf[:n], peer); e != nil {
-		return e
-	}
-	n, e = u.Read(buf)
-	if e != nil {
-		return e
-	}
-	if !bytes.Equal(buf[:n], req) {
-		return fmt.Errorf("invalid relay reply")
+	for phase := 0; phase <= len(transition); phase++ {
+		if phase > 0 {
+			transition[phase-1]()
+			next := time.Now().Add(time.Second)
+			u.SetDeadline(next)
+			dst.SetDeadline(next)
+		}
+		req := append(req, byte('X'+phase))
+		if _, e = u.Write(req); e != nil {
+			return e
+		}
+		buf := make([]byte, 128)
+		n, peer, e := dst.ReadFromUDP(buf)
+		if e != nil {
+			return e
+		}
+		if n != 1 || buf[0] != byte('X'+phase) || !peer.IP.IsLoopback() {
+			return fmt.Errorf("invalid datagram")
+		}
+		if _, e = dst.WriteToUDP(buf[:n], peer); e != nil {
+			return e
+		}
+		n, e = u.Read(buf)
+		if e != nil {
+			return e
+		}
+		if !bytes.Equal(buf[:n], req) {
+			return fmt.Errorf("invalid relay reply")
+		}
 	}
 	return nil
 }

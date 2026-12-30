@@ -22,7 +22,11 @@ func init() {
 			if err != nil || routing.ValidateWindowsUnderlay(r) != nil {
 				return pathKey{}
 			}
-			return pathKey{r.LUID, r.NextHop}
+			source := routing.WindowsUnderlaySource(dst, r)
+			if !source.IsValid() || source.IsUnspecified() {
+				return pathKey{}
+			}
+			return pathKey{luid: r.LUID, gateway: r.NextHop, source: source}
 		}
 	}
 	pathLost = func(err error) bool {

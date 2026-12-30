@@ -31,6 +31,7 @@ type labBridge interface {
 type pathKey struct {
 	luid    uint64
 	gateway netip.Addr
+	source  netip.Addr
 }
 type pathSocket struct {
 	net.PacketConn
@@ -104,7 +105,6 @@ type pathBridge struct {
 	err         error
 	rotations   atomic.Int32
 	drained     atomic.Int32
-	saturated   atomic.Bool
 }
 
 func newPathBridge(parent context.Context, cfg m.ClientConfig, o localsocks.Options, sample func() pathKey) (*pathBridge, error) {
@@ -124,6 +124,9 @@ func newPathBridge(parent context.Context, cfg m.ClientConfig, o localsocks.Opti
 	return b, nil
 }
 func (b *pathBridge) create() (*pathClient, error) {
+	if err := b.ctx.Err(); err != nil {
+		return nil, err
+	}
 	g := &pathClient{feed: &streamFeed{addr: b.ln.Addr(), next: make(chan net.Conn), done: make(chan struct{})}}
 	cfg := b.cfg
 	dial := cfg.Transport.PacketDialer
@@ -168,7 +171,7 @@ func (b *pathBridge) WaitReady(ctx context.Context) error {
 }
 func (b *pathBridge) run(active *pathClient) {
 	var old []*pathClient
-	var blocked bool
+	var unavailable bool
 	defer close(b.done)
 	defer func() {
 		b.cancel()
@@ -214,8 +217,12 @@ func (b *pathBridge) run(active *pathClient) {
 			b.drained.Add(1)
 			log.Infof("mieru", "lab527 old client drained remaining=%d", len(old))
 		}
-		if time.Now().After(next) || (pending != nil && active.lost.Load() && !blocked) || (blocked && len(old) < 2) {
+		if time.Now().After(next) || (pending != nil && active.lost.Load() && !unavailable) {
 			current := b.sample()
+			if b.ctx.Err() != nil {
+				return
+			}
+			unavailable = current.luid == 0
 			next = time.Now().Add(time.Second)
 			if current.luid != 0 {
 				if prior.luid == 0 {
@@ -224,11 +231,9 @@ func (b *pathBridge) run(active *pathClient) {
 				changed := prior != current
 				lost := active.lost.Load()
 				n := active.live()
-				blocked = (changed || lost) && len(old) == 2 && n > 0
-				b.saturated.Store(blocked)
-				if (changed || lost) && !blocked {
-					// At most two draining clients. Free an idle slot before constructing
-					// another client. No old feed receives new streams.
+				if changed || lost {
+					// Every retired client must own at least one of the shared
+					// connection slots. No independent generation quota.
 					if n == 0 {
 						if err := active.close(); err != nil {
 							b.err = err
@@ -284,7 +289,7 @@ func (b *pathBridge) run(active *pathClient) {
 		c := pending
 		pending = nil
 		used += active.live()
-		if blocked || used >= b.opts.MaxConnections || b.ctx.Err() != nil {
+		if unavailable || used >= b.opts.MaxConnections || b.ctx.Err() != nil {
 			c.Close()
 			continue
 		}

@@ -34,6 +34,22 @@ func windowsBestRoute(destination netip.Addr) (winipcfg.MibIPforwardRow2, error)
 	return row, nil
 }
 
+// WindowsUnderlaySource asks for the source on the already selected underlay.
+// A concurrently replaced route is not evidence that the old path is usable.
+func WindowsUnderlaySource(dst netip.Addr, route UnderlayRoute) netip.Addr {
+	var addr, src winipcfg.RawSockaddrInet
+	var row winipcfg.MibIPforwardRow2
+	if route.LUID == 0 || addr.SetAddr(dst.Unmap()) != nil {
+		return netip.Addr{}
+	}
+	luid := winipcfg.LUID(route.LUID)
+	status, _, _ := getBestRoute2.Call(uintptr(unsafe.Pointer(&luid)), 0, 0, uintptr(unsafe.Pointer(&addr)), 0, uintptr(unsafe.Pointer(&row)), uintptr(unsafe.Pointer(&src)))
+	if uint32(status) != 0 || row.InterfaceLUID != luid || row.NextHop.Addr() != route.NextHop {
+		return netip.Addr{}
+	}
+	return src.Addr().Unmap()
+}
+
 func normalizeWindowsScope(destination netip.Addr, lookup func(string) (int, error)) (netip.Addr, uint64, error) {
 	zone := destination.Zone()
 	if zone == "" {

@@ -270,6 +270,12 @@ jobs:
       - name: Resolve Linux hostname before VPN firewall checks
         if: matrix.platform == 'linux'
         run: echo "127.0.0.1 $(hostname)" | sudo tee -a /etc/hosts > /dev/null
+      - name: Check disposable Windows DNS baseline
+        shell: powershell
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -ne 'refs/heads/diag/527-native-network') { throw 'lab only' }
+          if ((Get-CimInstance Win32_ComputerSystem).PartOfDomain -or @(Get-DnsClientNrptRule).Count -or @(Get-DnsClientNrptPolicy -Effective).Count) { throw 'unexpected DNS policy' }
+          New-Item -ItemType Directory -Path "$env:SystemRoot\System32\Dobby527Lab" | Out-Null
       - name: Fetch the shared profile over pinned SSH
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
@@ -279,12 +285,10 @@ jobs:
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
           "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-fetch -- "$python" -m disposable_vpn_server.hetzner fetch-profile --run-id "$FIXTURE_RUN_ID" --output "$RUNNER_TEMP/torturer-profile.toml"
-      - name: Check disposable Windows DNS baseline
+      - name: Confirm handshake observer before the diagnostic build
         shell: powershell
         run: |
-          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -ne 'refs/heads/diag/527-native-network') { throw 'lab only' }
-          if ((Get-CimInstance Win32_ComputerSystem).PartOfDomain -or @(Get-DnsClientNrptRule).Count -or @(Get-DnsClientNrptPolicy -Effective).Count) { throw 'unexpected DNS policy' }
-          New-Item -ItemType Directory -Path "$env:SystemRoot\System32\Dobby527Lab" | Out-Null
+          if (!(Test-Path "$env:SystemRoot\System32\Dobby527Lab\peer.txt" -PathType Leaf)) { throw 'SYN observer unavailable' }
       - name: Build and install the platform candidate
         id: candidate_prepare
         env:
@@ -406,6 +410,21 @@ jobs:
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
           "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-down -- "$python" -m disposable_vpn_server.hetzner down --run-id "$FIXTURE_RUN_ID"
+      - name: Report only synthetic handshake metadata after releasing the fixture
+        if: always()
+        run: |
+          python3 -I - <<'PYTHON'
+          import os, re
+          from pathlib import Path
+          pattern = re.compile(r"syn527 server (?:ready|limit|unsupported|dropped=[0-9]+|[0-9]+[.][0-9]+ [0-9a-f]{16} (?:syn|ack))")
+          for path in Path(os.environ["RUNNER_TEMP"]).glob("torturer-logs-hetzner-down-*/raw.log"):
+              if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
+                  continue
+              with path.open(encoding="utf-8", errors="replace") as stream:
+                  for line in stream:
+                      if pattern.fullmatch(line.rstrip("\n")):
+                          print(line, end="")
+          PYTHON
       - name: Remove private checkout and scratch
         if: always()
         run: |

@@ -239,24 +239,84 @@ func (c nrptClient) apply(path string, j nrptJournal) error {
 	}
 	return nil
 }
-func (c nrptClient) remove(path string, j nrptJournal) error {
-	// Read after validating the journal. External editors don't take our lock.
-	rows, err := c.invoke("Get", nil)
-	if err != nil {
-		return err
-	}
+
+// A display name, comment, or DNS server list alone is never deletion authority.
+func (j nrptJournal) removalID(rows []nrptRule) (string, error) {
 	id := ""
 	for _, r := range rows {
 		if !isDobby(r) && (j.ID == "" || !strings.EqualFold(j.ID, r.id)) {
 			continue
 		}
 		if id != "" || !j.owns(r) {
-			return errConflict
+			return "", errConflict
 		}
 		id = r.id
 	}
+	return id, nil
+}
+
+func (j nrptJournal) confirmRemoval(id string, rows []nrptRule) error {
+	current, err := j.removalID(rows)
+	if err != nil || id == "" || !strings.EqualFold(id, current) {
+		return errConflict
+	}
+	return nil
+}
+
+// Effective policy lacks the local rule ID. Accept a matching DNS policy only
+// when a distinct local rule explains it and our original ID is known gone.
+func (j nrptJournal) verifyReleased(left, policy []nrptRule) error {
+	foreign := false
+	for _, r := range left {
+		if isDobby(r) || (j.ID != "" && strings.EqualFold(r.id, j.ID)) {
+			return errConflict
+		}
+		if j.ID != "" && r.id != "" && j.matches(r) {
+			foreign = true
+		}
+	}
+	if !foreign && slices.ContainsFunc(policy, j.matches) {
+		return errConflict
+	}
+	return nil
+}
+
+// Recover the ID from an interrupted Add before the first destructive call.
+// A later crash or failed readback must leave the same identity for Stop.
+func (j *nrptJournal) prepareRemoval(path string, rows []nrptRule) (string, error) {
+	id, err := j.removalID(rows)
+	if err != nil || id == "" || j.ID != "" {
+		return id, err
+	}
+	next := *j
+	next.ID = id
+	if err := next.save(path); err != nil {
+		return "", err
+	}
+	*j = next
+	return id, nil
+}
+
+func (c nrptClient) remove(path string, j nrptJournal) error {
+	rows, err := c.invoke("Get", nil)
+	if err != nil {
+		return err
+	}
+	id, err := j.prepareRemoval(path, rows)
+	if err != nil {
+		return err
+	}
 	if id != "" {
-		if _, e := c.invoke("Remove", map[string]any{"Name": id, "Force": true}); e != nil {
+		// The provider accepts only Name, not a compare-and-delete predicate.
+		// Re-read after preparing the COM arguments to minimize the race.
+		check := func() error {
+			current, e := c.invoke("Get", nil)
+			if e != nil {
+				return e
+			}
+			return j.confirmRemoval(id, current)
+		}
+		if _, e := c.invokeChecked("Remove", map[string]any{"Name": id, "Force": true}, check); e != nil {
 			return e
 		}
 	}
@@ -264,20 +324,16 @@ func (c nrptClient) remove(path string, j nrptJournal) error {
 	if e != nil {
 		return e
 	}
-	for _, r := range left {
-		if isDobby(r) || r.id != "" && (strings.EqualFold(r.id, id) || strings.EqualFold(r.id, j.ID)) {
-			return errConflict
-		}
-	}
 	policy, e := c.effective()
 	if e != nil {
 		return e
 	}
-	if slices.ContainsFunc(policy, j.matches) {
-		return errConflict
+	if e = j.verifyReleased(left, policy); e != nil {
+		return e
 	}
 	return os.Remove(path)
 }
+
 func ApplyWindowsNRPT(luid uint64) error {
 	p := ServiceWindowsProtection
 	p.mu.Lock()

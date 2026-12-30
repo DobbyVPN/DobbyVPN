@@ -148,6 +148,10 @@ func readNRPT(row *ole.IDispatch) (r nrptRule, err error) {
 }
 
 func (c nrptClient) invoke(method string, args map[string]any) ([]nrptRule, error) {
+	return c.invokeChecked(method, args, nil)
+}
+
+func (c nrptClient) invokeChecked(method string, args map[string]any, check func() error) ([]nrptRule, error) {
 	if err := c.ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -201,6 +205,11 @@ func (c nrptClient) invoke(method string, args map[string]any) ([]nrptRule, erro
 			return nil, err
 		}
 		a.Clear()
+	}
+	if check != nil {
+		if err := check(); err != nil {
+			return nil, err
+		}
 	}
 	if err := c.ctx.Err(); err != nil {
 		return nil, err
