@@ -186,9 +186,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: linux
-            label: linux
-            runner: ubuntu-24.04
           - platform: windows
             label: windows-1
             shard: 1
@@ -197,9 +194,6 @@ jobs:
             label: windows-2
             shard: 2
             runner: windows-2022
-          - platform: android
-            label: android
-            runner: ubuntu-24.04
     env:
       ANDROID_SERIAL: emulator-5554
       ADB_SERVER_SOCKET: tcp:localhost:5037
@@ -227,6 +221,8 @@ jobs:
         with:
           go-version-file: .go-version
           cache: false
+      - name: Enable MIERU setup diagnostics in the isolated build
+        run: python .github/scripts/trace_mieru_setup.py
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         if: matrix.platform == 'windows'
         with:

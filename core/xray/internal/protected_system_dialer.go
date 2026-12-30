@@ -12,6 +12,7 @@ import (
 	"core/dnscache"
 	"core/tunnel/protected_dialer"
 
+	xctx "github.com/xtls/xray-core/common/ctx"
 	xrayerrors "github.com/xtls/xray-core/common/errors"
 	xraynet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
@@ -78,10 +79,13 @@ func (d *protectedSystemDialer) Dial(ctx context.Context, source xraynet.Address
 			resolved := destination
 			resolved.Address = xraynet.IPAddress(address.IP)
 			dialAddress := net.JoinHostPort(address.String(), destination.Port.String())
+			if serverEndpoint {
+				ctx = timedDialContext(ctx)
+			}
 			started := time.Now()
 			conn, err := d.dialResolved(ctx, source, resolved, dialAddress, sockopt)
 			if serverEndpoint {
-				dnscache.LogEndpointDial(ctx, domain, dialAddress, dialNetwork, started, err)
+				dnscache.LogEndpointSocket(ctx, domain, dialAddress, dialNetwork, started, endpointDiagnosticSocket(conn), err)
 			}
 			if err != nil {
 				xrayerrors.LogDebug(ctx, "underlying destination ", resolved.String(), " unavailable: ", err)
@@ -90,10 +94,11 @@ func (d *protectedSystemDialer) Dial(ctx context.Context, source xraynet.Address
 		})
 	}
 	if serverEndpoint {
+		ctx = timedDialContext(ctx)
 		started := time.Now()
 		dialAddress := destination.NetAddr()
 		conn, err := d.dialResolved(ctx, source, destination, dialAddress, sockopt)
-		dnscache.LogEndpointDial(ctx, destination.Address.String(), dialAddress, dialNetwork, started, err)
+		dnscache.LogEndpointSocket(ctx, destination.Address.String(), dialAddress, dialNetwork, started, endpointDiagnosticSocket(conn), err)
 		return conn, err
 	}
 	return d.dialResolved(ctx, source, destination, destination.NetAddr(), sockopt)
@@ -274,6 +279,10 @@ func (d *protectedSystemDialer) control(ctx context.Context, destination xraynet
 		if err := d.dialContextError(ctx); err != nil {
 			return err
 		}
+		if timing := dnscache.TimingFrom(ctx); timing != nil {
+			started := time.Now()
+			defer func() { timing.ControlUS.Store(time.Since(started).Microseconds()) }()
+		}
 		var optionErr error
 		if err := rawConn.Control(func(fd uintptr) {
 			if sockopt != nil {
@@ -292,4 +301,19 @@ func (d *protectedSystemDialer) control(ctx context.Context, destination xraynet
 		}
 		return nil
 	}
+}
+
+// Only unwrap the owned socket for read-only telemetry. The caller retains
+// the ownership wrapper for cleanup on network changes.
+func endpointDiagnosticSocket(conn net.Conn) net.Conn {
+	if tcp, ok := conn.(*ownedTCPConn); ok && tcp != nil {
+		return tcp.TCPConn
+	}
+	return conn
+}
+
+func timedDialContext(ctx context.Context) context.Context {
+	timing := &dnscache.DialTiming{FlowID: uint32(xctx.IDFromContext(ctx))}
+	timing.ControlUS.Store(-1)
+	return dnscache.WithDialTiming(ctx, timing)
 }

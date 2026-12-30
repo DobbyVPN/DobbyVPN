@@ -92,6 +92,7 @@ type DobbyProxy struct {
 	tcpDialAttempt atomic.Uint64
 	udpDialAttempt atomic.Uint64
 	dnsTraces      atomic.Uint64
+	slowDNS        atomic.Uint64
 	udpIdleTimeout atomic.Uint64
 	udpOrigins     atomic.Int32
 	udpRefused     atomic.Uint64
@@ -344,6 +345,11 @@ func (c *trackedConn) CloseWrite() error {
 // Log only stage boundaries on a bounded number of VPN DNS associations.
 // Never record payloads, query names, server addresses or raw errors here.
 type dnsTrace struct {
+	relayPort           int
+	sampled             bool
+	slow                *atomic.Uint64
+	selected            bool
+	choose              sync.Once
 	generation, attempt uint64
 	port                uint16
 	start               time.Time
@@ -351,7 +357,18 @@ type dnsTrace struct {
 }
 
 func (d *dnsTrace) record(stage string, n int, err error) {
-	log.Infof(Category, "[Router] UDP DNS generation=%d attempt=%d source_port=%d stage=%s elapsed_us=%d bytes=%d error=%t", d.generation, d.attempt, d.port, stage, time.Since(d.start).Microseconds(), n, err != nil)
+	elapsed := time.Since(d.start)
+	if !d.sampled {
+		if err == nil && elapsed < 500*time.Millisecond {
+			return
+		}
+		d.choose.Do(func() { d.selected = d.slow != nil && d.slow.Add(1) <= 64 })
+		if !d.selected {
+			return
+		}
+
+	}
+	log.Infof(Category, "[Router] UDP DNS generation=%d attempt=%d source_port=%d stage=%s elapsed_us=%d bytes=%d error=%t relay_port=%d started_ms=%d", d.generation, d.attempt, d.port, stage, elapsed.Microseconds(), n, err != nil, d.relayPort, d.start.UnixMilli())
 }
 
 type trackedPacketConn struct {
@@ -608,11 +625,16 @@ func (p *DobbyProxy) dialUDPRoute(metadata *M.Metadata, route string, px proxy.P
 	release := func() int64 { return p.activeUDP.Add(-1) }
 	updatePeakInt64(&p.peakUDP, active)
 	var trace *dnsTrace
-	if route == routeVPN && metadata.DstPort == 53 && p.dnsTraces.Add(1) <= 64 {
-		trace = &dnsTrace{generation: p.generation, attempt: attempt, port: metadata.SrcPort, start: start}
+	if route == routeVPN && metadata.DstPort == 53 {
+		trace = &dnsTrace{sampled: p.dnsTraces.Add(1) <= 64, slow: &p.slowDNS, generation: p.generation, attempt: attempt, port: metadata.SrcPort, start: start}
 	}
 	conn, err := px.DialUDP(metadata)
 	if trace != nil {
+		if err == nil && conn != nil {
+			if addr, ok := conn.LocalAddr().(*net.UDPAddr); ok && addr != nil {
+				trace.relayPort = addr.Port
+			}
+		}
 		trace.record("dial", 0, err)
 	}
 	if err != nil {

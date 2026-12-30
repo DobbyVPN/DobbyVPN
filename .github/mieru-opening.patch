@@ -1,0 +1,427 @@
+diff --git a/client.go b/client.go
+--- a/client.go
++++ b/client.go
+@@ -356,12 +356,28 @@
+ 	return c.proxy(ctx, 1, a, c.cfg.HandshakeNoWait)
+ }
+ func (c *Client) proxy(ctx context.Context, cmd byte, a Addr, deferHandshake bool) (net.Conn, error) {
++	report, _ := ctx.Value(openingKey{}).(func(OpeningStats))
++	start := time.Now()
+ 	if e := ctx.Err(); e != nil {
++		if cmd == 3 && report != nil {
++			report(failedAdmission(start))
++		}
+ 		return nil, e
+ 	}
+ 	s, e := c.newSession(ctx)
+ 	if e != nil {
+-		return nil, e
++		if cmd == 3 && report != nil {
++			report(failedAdmission(start))
++		}
++		return nil, e
++	}
++	opened := false
++	if cmd == 3 && report != nil && s.u.udp {
++		s.mu.Lock()
++		s.trace.id = traceSessions.Add(1)
++		s.trace.start = time.Now()
++		s.mu.Unlock()
++		defer func() { report(s.snapshotOpening(start, !opened)) }()
+ 	}
+ 	request, e := socks.Request(cmd, a)
+ 	if e != nil {
+@@ -390,6 +406,7 @@
+ 		}
+ 		return nil, e
+ 	}
++	opened = true
+ 	return p, nil
+ }
+ 
+diff --git a/session.go b/session.go
+--- a/session.go
++++ b/session.go
+@@ -23,6 +23,7 @@
+ 	attempts, dups int
+ }
+ type session struct {
++	trace                                         openingTrace
+ 	admissionRelease                              func()
+ 	admissionOnce                                 sync.Once
+ 	usage                                         *usage
+@@ -742,6 +743,9 @@
+ 		return nil
+ 	}
+ 	if m.Type == 3 || m.Type == 7 || m.Type == 11 {
++		if s.trace.id != 0 && s.trace.reply.IsZero() {
++			s.trace.reply = now
++		}
+ 		s.established = true
+ 	}
+ 	if m.Seq < s.recv {
+@@ -798,6 +802,9 @@
+ 			s.graceDeadline = now.Add(s.gapGrace())
+ 		}
+ 	} else {
++		if s.trace.id != 0 && s.recv == 0 && s.trace.gap.IsZero() {
++			s.trace.gap = now
++		}
+ 		s.reorder[m.Seq] = seg
+ 		s.futureBytes += len(seg.Body)
+ 	}
+@@ -806,6 +813,9 @@
+ 		s.closeTarget = max(s.closeTarget, m.Seq+1)
+ 	}
+ 	s.moveContiguous(now)
++	if s.trace.id != 0 && s.recv > 0 && s.trace.contiguous.IsZero() {
++		s.trace.contiguous = now
++	}
+ 	ready := s.remoteClose && s.recv >= s.closeTarget
+ 	var reply wire.Metadata
+ 	var claimed bool
+@@ -837,6 +847,9 @@
+ 			continue
+ 		}
+ 		if k < bound {
++			if o.m.Type == 2 && s.trace.id != 0 && s.trace.ack.IsZero() {
++				s.trace.ack = s.clock()
++			}
+ 			if o.attempts == 1 {
+ 				s.sample(s.clock().Sub(o.last))
+ 			}
+@@ -999,6 +1012,13 @@
+ 				s.mu.Unlock()
+ 				return next, context.DeadlineExceeded
+ 			}
++			if o.m.Type == 2 && s.trace.id != 0 && o.attempts == 1 {
++				s.trace.reason = "timer"
++				if fast && !due {
++					s.trace.reason = "duplicate_ack"
++				}
++				s.trace.timer = s.rto(o.attempts)
++			}
+ 			o.attempts++
+ 			o.last, o.dups = now, 0
+ 			frames = append(frames, o)
+diff --git a/underlay.go b/underlay.go
+--- a/underlay.go
++++ b/underlay.go
+@@ -105,6 +105,7 @@
+ }
+ 
+ type underlay struct {
++	traceCarrier             uint64
+ 	upstreamIP               net.IP
+ 	authDeadline             time.Time
+ 	nonceRewrite             func([]byte) error
+@@ -141,7 +142,7 @@
+ 
+ func makeUnderlay(ctx context.Context, r *resources, p trafficpattern.Pattern, mtu, limit int, legacy bool) *underlay {
+ 	ctx, cancel := context.WithCancel(ctx)
+-	return &underlay{clock: time.Now, ctx: ctx, cancel: cancel, r: r, mtu: mtu, recvLimit: limit, pattern: p, legacy: legacy, created: time.Now(), last: time.Now(), sessions: map[sessionID]*session{}, nonceRewrite: p.NonceRewriter(), done: make(chan struct{}), failedPeers: map[string]bool{}}
++	return &underlay{traceCarrier: traceCarriers.Add(1), clock: time.Now, ctx: ctx, cancel: cancel, r: r, mtu: mtu, recvLimit: limit, pattern: p, legacy: legacy, created: time.Now(), last: time.Now(), sessions: map[sessionID]*session{}, nonceRewrite: p.NonceRewriter(), done: make(chan struct{}), failedPeers: map[string]bool{}}
+ }
+ func (u *underlay) sid(id uint32, peer net.Addr) sessionID {
+ 	v := sessionID{id: id}
+@@ -336,6 +337,15 @@
+ 			sentAt := s.clock()
+ 			if o := s.out[m.Seq]; o != nil && m.Type != 8 && m.Type != 9 {
+ 				o.last = sentAt
++				if m.Type == 2 && s.trace.id != 0 {
++					if s.trace.first.IsZero() {
++						s.trace.first = sentAt
++						s.trace.initial = s.rto(1)
++					} else if s.trace.retry.IsZero() {
++						s.trace.retry = sentAt
++					}
++					s.trace.sends++
++				}
+ 			}
+ 			s.heartbeat = sentAt.Add(s.idleInterval)
+ 			if m.Type == 4 {
+diff --git a/opening_trace.go b/opening_trace.go
+new file mode 100644
+--- /dev/null
++++ b/opening_trace.go
+@@ -0,0 +1,56 @@
++package mierudbby
++
++import (
++	"context"
++	"sync/atomic"
++	"time"
++)
++
++var traceCarriers, traceSessions atomic.Uint64
++
++type openingTrace struct {
++	id                                               uint64
++	start, first, retry, reply, ack, gap, contiguous time.Time
++	initial, timer                                   time.Duration
++	sends                                            int
++	reason                                           string
++}
++
++// OpeningStats contains no addresses, payload, credentials or wire identifiers.
++// Offsets are measured from local admission. Missing events have offset -1.
++type OpeningStats struct {
++	Session, Carrier                                             uint64
++	StartedMS, AdmissionUS, FirstUS, InitialUS, RetryUS, TimerUS int64
++	AckUS, InboundUS, GapUS, ContiguousUS, FinishedUS            int64
++	Sends                                                        int
++	Reason                                                       string
++	Failed                                                       bool
++}
++type openingKey struct{}
++
++// WithOpeningTrace reports the completed handshake, outside session locks.
++func WithOpeningTrace(ctx context.Context, report func(OpeningStats)) context.Context {
++	return context.WithValue(ctx, openingKey{}, report)
++}
++func (s *session) snapshotOpening(start time.Time, failed bool) OpeningStats {
++	s.mu.Lock()
++	v := s.trace
++	s.mu.Unlock()
++	offset := func(at time.Time) int64 {
++		if at.IsZero() {
++			return -1
++		}
++		return at.Sub(start).Microseconds()
++	}
++	if v.reason == "" {
++		v.reason = "none"
++	}
++	return OpeningStats{Session: v.id, Carrier: s.u.traceCarrier, StartedMS: start.UnixMilli(), AdmissionUS: offset(v.start), FirstUS: offset(v.first), InitialUS: v.initial.Microseconds(), Sends: v.sends, RetryUS: offset(v.retry), Reason: v.reason, TimerUS: v.timer.Microseconds(), AckUS: offset(v.ack), InboundUS: offset(v.reply), GapUS: offset(v.gap), ContiguousUS: offset(v.contiguous), FinishedUS: offset(time.Now()), Failed: failed}
++}
++
++func failedAdmission(start time.Time) OpeningStats {
++	elapsed := time.Since(start).Microseconds()
++	return OpeningStats{Session: traceSessions.Add(1), StartedMS: start.UnixMilli(), AdmissionUS: elapsed,
++		FirstUS: -1, InitialUS: -1, RetryUS: -1, TimerUS: -1, AckUS: -1, InboundUS: -1, GapUS: -1, ContiguousUS: -1,
++		FinishedUS: elapsed, Failed: true, Reason: "none"}
++}
+diff --git a/opening_trace_test.go b/opening_trace_test.go
+new file mode 100644
+--- /dev/null
++++ b/opening_trace_test.go
+@@ -0,0 +1,121 @@
++package mierudbby
++
++import (
++	"context"
++	"net"
++	"strconv"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++// Simulate one missing datagram on loopback. Only transport setup is timed.
++// No DNS queries, external services, packet content or host network changes.
++type openingLink struct {
++	net.PacketConn
++	drop atomic.Bool
++}
++
++func (p *openingLink) WriteTo(b []byte, addr net.Addr) (int, error) {
++	if p.drop.Swap(false) {
++		return len(b), nil
++	}
++	time.Sleep(60 * time.Millisecond)
++	return p.PacketConn.WriteTo(b, addr)
++}
++
++func TestOpeningLoss(t *testing.T) {
++	for _, fault := range []string{"clean", "client", "server", "warm-client", "warm-server"} {
++		t.Run(fault, func(t *testing.T) {
++			ctx, cancel := context.WithCancel(t.Context())
++			defer cancel()
++			var sender, receiver atomic.Pointer[openingLink]
++			link := func(side string) func(context.Context, string, string) (net.PacketConn, error) {
++				return func(ctx context.Context, n, _ string) (net.PacketConn, error) {
++					pc, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp4", "127.0.0.1:0")
++					if err != nil {
++						return nil, err
++					}
++					p := &openingLink{PacketConn: pc}
++					if side == "client" {
++						sender.Store(p)
++					} else {
++						receiver.Store(p)
++					}
++					p.drop.Store(fault == side)
++					return p, nil
++				}
++			}
++			s, err := NewServer(ServerConfig{ListenAddress: "127.0.0.1", Ports: []PortSpec{{Port: 8964, Network: "udp"}}, Users: []User{{Name: "fixture", Password: "test-only", AllowLoopbackIP: true}}, Transport: Transport{PacketListen: link("server")}})
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer s.Close()
++			go s.Serve(ctx)
++			if err = s.WaitReady(ctx); err != nil {
++				t.Fatal(err)
++			}
++			host, port, err := net.SplitHostPort(s.Listeners()[0].Address)
++			if err != nil {
++				t.Fatal(err)
++			}
++			pn, err := strconv.Atoi(port)
++			if err != nil {
++				t.Fatal(err)
++			}
++			c, err := NewClient(ClientConfig{Limits: Limits{MaxUnderlays: 1}, Username: "fixture", Password: "test-only", Servers: []Endpoint{{Host: host, Ports: []PortSpec{{Port: pn, Network: "udp"}}}}, Transport: Transport{PacketDialer: link("client")}})
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer c.Close()
++			if fault == "warm-client" || fault == "warm-server" {
++				warm, err := c.ListenPacket(ctx)
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer warm.Close()
++				time.Sleep(250 * time.Millisecond)
++				sender.Load().drop.Store(fault == "warm-client")
++				receiver.Load().drop.Store(fault == "warm-server")
++			}
++			var v OpeningStats
++			ctx = WithOpeningTrace(ctx, func(trace OpeningStats) { v = trace })
++			start := time.Now()
++			pc, err := c.ListenPacketWithOptions(ctx, PacketOptions{AllowDomainAddresses: true})
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer pc.Close()
++			t.Logf("open_ms=%d stats=%+v", time.Since(start).Milliseconds(), v)
++			if v.Failed || v.Carrier == 0 || v.Session == 0 || v.InitialUS != 2000000 || v.FirstUS < v.AdmissionUS || v.ContiguousUS < 0 || v.FinishedUS < v.ContiguousUS {
++				t.Fatalf("incomplete trace: %+v", v)
++			}
++			switch fault {
++			case "clean":
++				if v.Sends != 1 || v.RetryUS != -1 || v.GapUS != -1 {
++					t.Fatalf("false retry: %+v", v)
++				}
++			case "client", "warm-client":
++				if v.Sends != 2 || v.RetryUS < v.FirstUS+v.TimerUS || v.Reason != "timer" || v.TimerUS != 2000000 {
++					t.Fatalf("missing timer: %+v", v)
++				}
++			case "server", "warm-server":
++				if v.Sends != 1 || v.RetryUS != -1 || v.AckUS < 0 || v.GapUS < 0 || v.ContiguousUS <= v.GapUS {
++					t.Fatalf("missing reverse gap: %+v", v)
++				}
++			}
++		})
++	}
++}
++
++func TestOpeningBeforeAdmission(t *testing.T) {
++	ctx, cancel := context.WithCancel(t.Context())
++	cancel()
++	var stats OpeningStats
++	ctx = WithOpeningTrace(ctx, func(v OpeningStats) { stats = v })
++	c := new(Client)
++	_, err := c.ListenPacket(ctx)
++	if err != context.Canceled || !stats.Failed || stats.Session == 0 || stats.Carrier != 0 || stats.FirstUS != -1 || stats.Sends != 0 || stats.AckUS != -1 {
++		t.Fatalf("incorrect pre-admission result %v %+v", err, stats)
++	}
++}
+diff --git a/localsocks/bridge.go b/localsocks/bridge.go
+--- a/localsocks/bridge.go
++++ b/localsocks/bridge.go
+@@ -20,11 +20,13 @@
+ )
+ 
+ type Options struct {
+-	ListenAddress  string          `json:"listenAddress" toml:"listenAddress"`
+-	Authentication string          `json:"authentication" toml:"authentication"`
+-	Username       string          `json:"username" toml:"username"`
+-	Password       string          `json:"password" toml:"password"`
+-	Transport      mieru.Transport `json:"-" toml:"-"`
++	// OnOpening is called synchronously, with a local relay port only for the first DNS datagram.
++	OnOpening      func(mieru.OpeningStats, int) `json:"-" toml:"-"`
++	ListenAddress  string                        `json:"listenAddress" toml:"listenAddress"`
++	Authentication string                        `json:"authentication" toml:"authentication"`
++	Username       string                        `json:"username" toml:"username"`
++	Password       string                        `json:"password" toml:"password"`
++	Transport      mieru.Transport               `json:"-" toml:"-"`
+ 	// MaxConnections limits concurrent local connections; zero defaults to 256.
+ 	MaxConnections int `json:"maxConnections,omitempty" toml:"maxConnections,omitempty"`
+ 	// OnError runs asynchronously and may be called concurrently, including after
+@@ -392,8 +394,15 @@
+ 
+ func (b *Bridge) associate(ctx context.Context, c net.Conn) {
+ 	hctx, hcancel := context.WithTimeout(ctx, 5*time.Second)
++	var trace mieru.OpeningStats
++	if b.opts.OnOpening != nil {
++		hctx = mieru.WithOpeningTrace(hctx, func(v mieru.OpeningStats) { trace = v })
++	}
+ 	remote, e := b.client.ListenPacketWithOptions(hctx, mieru.PacketOptions{AllowDomainAddresses: true})
+ 	hcancel()
++	if trace.Session != 0 {
++		b.opts.OnOpening(trace, 0)
++	}
+ 	if e != nil {
+ 		if b.ctx.Err() == nil {
+ 			b.reportError("udp_associate", e)
+@@ -451,6 +460,12 @@
+ 			if e != nil {
+ 				continue
+ 			}
++			if trace.Session != 0 {
++				if addr, ok := src.(*net.UDPAddr); ok && dst.Port == 53 {
++					b.opts.OnOpening(trace, addr.Port)
++				}
++				trace.Session = 0
++			}
+ 			if _, e = remote.WriteTo(p, dst); e != nil {
+ 				return
+ 			}
+diff --git a/localsocks/udp_regression_test.go b/localsocks/udp_regression_test.go
+--- a/localsocks/udp_regression_test.go
++++ b/localsocks/udp_regression_test.go
+@@ -248,3 +248,43 @@
+ 	}
+ 	listener.Close()
+ }
++
++func TestOpeningPortCorrelation(t *testing.T) {
++	type report struct {
++		stats mieru.OpeningStats
++		port  int
++	}
++	reports := make(chan report, 2)
++	b, _ := udpBridge(t, "udp", mieru.User{Name: "fixture", Password: "test-only", AllowLoopbackIP: true}, Options{
++		OnOpening: func(s mieru.OpeningStats, p int) { reports <- report{s, p} },
++	})
++	c, bound, err := associateLocal(t, b)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c.Close()
++	local, err := net.ListenPacket("udp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer local.Close()
++	msg, err := socks.UDP(mieru.Addr{Host: "127.0.0.1", Port: 53}, []byte("fixture"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	_, err = local.WriteTo(msg, &net.UDPAddr{IP: net.ParseIP(bound.Host), Port: bound.Port})
++	if err != nil {
++		t.Fatal(err)
++	}
++	var events [2]report
++	for i := range events {
++		select {
++		case events[i] = <-reports:
++		case <-time.After(time.Second):
++			t.Fatal("missing relay trace")
++		}
++	}
++	if events[0].stats.Session == 0 || events[0].stats.Failed || events[0].stats != events[1].stats || events[0].port != 0 || events[1].port != local.LocalAddr().(*net.UDPAddr).Port {
++		t.Fatal("relay link mismatch")
++	}
++}

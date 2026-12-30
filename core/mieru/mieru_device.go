@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -133,6 +134,7 @@ func NewMieruDevice(ctx context.Context, accepted *protocol.MieruConfig, cache *
 		Password:       auth.GenerateRandomAuth(),
 		MaxConnections: 1024,
 		OnError:        warn,
+		OnOpening:      newOpeningLogger(),
 	})
 	if err != nil {
 		cancel()
@@ -204,5 +206,45 @@ func (d *MieruDevice) CloseContext(ctx context.Context) error {
 		return d.closeErr
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+// Separate budgets keep normal setup bursts from hiding later outliers.
+// The local UDP port joins the first DNS datagram to the router trace.
+func newOpeningLogger() func(mierudbby.OpeningStats, int) {
+	var ordinary, slow, links, slowLinks atomic.Uint64
+	return func(v mierudbby.OpeningStats, port int) {
+		if port != 0 {
+			if links.Add(1) <= 128 || (v.FinishedUS >= 500000 && slowLinks.Add(1) <= 64) {
+				log.Infof("mieru", "DNS relay association=%d carrier=%d relay_port=%d", v.Session, v.Carrier, port)
+			}
+			return
+		}
+		budget := &ordinary
+		if v.Failed || v.FinishedUS >= 500000 || v.Sends > 1 || v.GapUS >= 0 {
+			budget = &slow
+		}
+		if n := budget.Add(1); n > 64 {
+			if n == 65 {
+				log.Infof("mieru", "UDP setup trace budget reached slow=%t", budget == &slow)
+			}
+			return
+		}
+		phase := "ready"
+		if v.Failed {
+			phase = "handshake"
+			if v.Carrier == 0 {
+				phase = "admission"
+			} else if v.FirstUS < 0 {
+				phase = "before_write"
+			}
+		}
+		log.Info("mieru", "UDP setup", map[string]any{
+			"stage":       phase,
+			"association": v.Session, "carrier": v.Carrier, "start_ms": v.StartedMS, "admission_us": v.AdmissionUS,
+			"first_send_us": v.FirstUS, "initial_rto_us": v.InitialUS, "sends": v.Sends, "retry_us": v.RetryUS,
+			"retry_reason": v.Reason, "retry_timer_us": v.TimerUS, "ack_us": v.AckUS, "first_inbound_us": v.InboundUS,
+			"gap_us": v.GapUS, "contiguous_us": v.ContiguousUS, "finished_us": v.FinishedUS, "failed": v.Failed,
+		})
 	}
 }

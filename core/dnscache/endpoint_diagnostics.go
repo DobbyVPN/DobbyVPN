@@ -154,6 +154,26 @@ func ipAddressFamily(ip net.IP) string {
 	return "ipv6"
 }
 
+type transportTimingKey struct{}
+
+// DialTiming binds a single socket attempt to the Xray dispatch log. Atomics
+// permit a pending dial to be cancelled during the socket control callback.
+type DialTiming struct {
+	FlowID    uint32
+	ControlUS atomic.Int64
+}
+
+func WithDialTiming(ctx context.Context, timing *DialTiming) context.Context {
+	return context.WithValue(ctx, transportTimingKey{}, timing)
+}
+func TimingFrom(ctx context.Context) *DialTiming {
+	if ctx == nil {
+		return nil
+	}
+	v, _ := ctx.Value(transportTimingKey{}).(*DialTiming)
+	return v
+}
+
 // LogEndpointDial records one attempt to dial a numeric VPN endpoint peer.
 // Callers use it only for marked server-endpoint dials.
 func LogEndpointDial(ctx context.Context, host, address, network string, started time.Time, err error) {
@@ -176,6 +196,19 @@ func LogEndpointSocket(ctx context.Context, host, address, network string, start
 		fields["result"] = "error"
 	} else if tcp, ok := conn.(*net.TCPConn); ok && tcp != nil && elapsed >= 500*time.Millisecond {
 		addSlowTCPInfo(tcp, fields)
+	}
+	if timing := TimingFrom(ctx); timing != nil {
+		if timing.FlowID != 0 {
+			fields["xray_flow"] = timing.FlowID
+		}
+		if elapsed >= 500*time.Millisecond && (network == "tcp" || network == "tcp4" || network == "tcp6") {
+			if _, present := fields["tcp_info_available"]; !present {
+				fields["tcp_info_available"] = false
+			}
+		}
+		fields["control_us"] = timing.ControlUS.Load()
+		fields["dial_start_ms"] = started.UnixMilli()
+		fields["dial_us"] = elapsed.Microseconds()
 	}
 	addEndpointIdentity(ctx, fields)
 	log.Info(Category, "endpoint dial completed", fields)
