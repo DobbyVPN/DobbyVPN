@@ -45,6 +45,7 @@ const (
 var (
 	wfpConditionIPProtocol = windows.GUID{Data1: 0x3971ef2b, Data2: 0x623e, Data3: 0x4f9a, Data4: [8]byte{0x8c, 0xb1, 0x6e, 0x79, 0xb8, 0x06, 0xb9, 0xa7}}
 	wfpConditionRemotePort = windows.GUID{Data1: 0xc35a604d, Data2: 0xd22b, Data3: 0x4e1a, Data4: [8]byte{0x91, 0xb4, 0x68, 0xf6, 0x74, 0xee, 0x67, 0x4b}}
+	wfpConditionArrival    = windows.GUID{Data1: 0x618a9b6d, Data2: 0x386b, Data3: 0x4136, Data4: [8]byte{0xad, 0x6e, 0xb5, 0x15, 0x87, 0xcf, 0xb1, 0xcd}}
 	wfpConditionNextHop    = windows.GUID{Data1: 0x93ae8f5b, Data2: 0x7f6f, Data3: 0x4719, Data4: [8]byte{0x98, 0xc8, 0x14, 0xe9, 0x74, 0x29, 0xef, 0x04}}
 	wfpConditionAppID      = windows.GUID{Data1: 0xd78e1e87, Data2: 0x8644, Data3: 0x4ea5, Data4: [8]byte{0x94, 0x37, 0xd8, 0x09, 0xec, 0xef, 0xc9, 0x71}}
 	wfpLayerConnectV4      = windows.GUID{Data1: 0xc38d57d1, Data2: 0x05a7, Data3: 0x4c33, Data4: [8]byte{0x90, 0x4f, 0x7f, 0xbc, 0xee, 0xe6, 0x0e, 0x82}}
@@ -335,10 +336,10 @@ func (g *WindowsNetworkGuard) addPolicyFilter(name string, layer windows.GUID, a
 	return id, nil
 }
 func (g *WindowsNetworkGuard) base(name string, layer windows.GUID, action uint32, weight uint8, c *wfpConditions) error {
-	role := byte(wfpBaseFilter)
-	if name == "Permit retained VPN interface" {
-		role = wfpAttemptFilter
-	}
+	return g.installGuardFilter(name, layer, action, weight, c, wfpBaseFilter)
+}
+
+func (g *WindowsNetworkGuard) installGuardFilter(name string, layer windows.GUID, action uint32, weight uint8, c *wfpConditions, role byte) error {
 	id, err := g.addPolicyFilter(name, layer, action, weight, c, role)
 	if err == nil {
 		g.filterIDs = append(g.filterIDs, id)
@@ -361,7 +362,20 @@ func (g *WindowsNetworkGuard) installBase() error {
 		}
 		tun := &wfpConditions{}
 		tun.integer64(wfpConditionNextHop, g.tunnelLUID)
-		if err := g.base("Permit retained VPN interface", layer, wfpActionPermit, 15, tun); err != nil {
+		if err := g.installGuardFilter("Permit retained VPN interface", layer, wfpActionPermit, 15, tun, wfpAttemptFilter); err != nil {
+			return err
+		}
+		// ALE_AUTH_CONNECT can reauthorize on an inbound reply after a policy
+		// change. IP_NEXTHOP_INTERFACE is then empty. Require the actual arrival
+		// LUID instead, only on the already authorized UDP DNS flow.
+		const isReauthorize = 0x4 // FWP_CONDITION_FLAG_IS_REAUTHORIZE
+		reply := &wfpConditions{}
+		reply.scalar(wfpConditionFlags, wfpUint32, isReauthorize)
+		reply.values[0].matchType = wfpMatchFlagsAllSet
+		reply.integer64(wfpConditionArrival, g.tunnelLUID)
+		reply.scalar(wfpConditionIPProtocol, wfpUint8, wfpProtocolUDP)
+		reply.scalar(wfpConditionRemotePort, wfpUint16, 53)
+		if err := g.installGuardFilter("Permit VPN UDP DNS reply reauthorization", layer, wfpActionPermit, 15, reply, wfpAttemptFilter); err != nil {
 			return err
 		}
 	}
@@ -692,7 +706,14 @@ func windowsDNSWFPCall(proc *windows.LazyProc, operation string, args ...uintptr
 	if err := proc.Find(); err != nil {
 		return 0, fmt.Errorf("%s unavailable: %w", operation, err)
 	}
-	status, _, _ := proc.Call(args...)
+	raw, _, _ := proc.Call(args...)
+	return wfpResult(operation, raw)
+}
+
+// WFP returns a DWORD. The x64 emulator on Windows ARM64 can sign-extend
+// HRESULT-like failures into the high half of the machine register.
+func wfpResult(operation string, raw uintptr) (uintptr, error) {
+	status := uintptr(uint32(raw))
 	if status != 0 {
 		return status, fmt.Errorf("%s returned WFP status 0x%08x", operation, uint32(status))
 	}
