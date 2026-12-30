@@ -271,6 +271,7 @@ jobs:
         run: echo "127.0.0.1 $(hostname)" | sudo tee -a /etc/hosts > /dev/null
       - name: Fetch the shared profile over pinned SSH
         env:
+          DOBBY_OUTLINE_TRACE: "1"
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
           HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
           FIXTURE_RUN_ID: ${{ github.run_id }}
@@ -406,6 +407,7 @@ jobs:
           launcher-sha256: 728d4a82bfc7e33de84b9c816a89a7d17b0f128c90bfd4e5dac16cb0da4e98b3
       - name: Delete the shared fixture and verify no resources remain
         env:
+          DOBBY_OUTLINE_REPORT: ${{ runner.temp }}
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
           HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
           FIXTURE_RUN_ID: ${{ github.run_id }}
@@ -413,6 +415,14 @@ jobs:
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
           "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-down -- "$python" -m disposable_vpn_server.hetzner down --run-id "$FIXTURE_RUN_ID"
+      - name: Preserve bounded Outline handshake metadata
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: outline-handshake-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/outline-${{ github.run_id }}.json
+          retention-days: 1
+          if-no-files-found: error
       - name: Remove private checkout and scratch
         if: always()
         run: |
