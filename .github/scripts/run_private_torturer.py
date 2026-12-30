@@ -19,6 +19,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+import stat
+import threading
+from contextlib import contextmanager
 import time
 import traceback
 import tomllib
@@ -257,7 +260,7 @@ def failure_reason(stream) -> str:
     )
     return next((code for signature, code in signatures if signature in data), "COMMAND_EXECUTION")
 
-DIAGNOSTICS_VERSION = 9
+DIAGNOSTICS_VERSION = 10
 CORE_LABELS = frozenset(LABELS[:10])
 CI_SECRET_NAMES = frozenset({
     "HETZNER_API_TOKEN", "HETZNER_SSH_KEY", "TORTURER_READ_KEY", "FIREBASE_TESTLAB_SA_KEY",
@@ -1017,6 +1020,99 @@ class WindowsJob:
             self.check(self.kernel.CloseHandle(handle))
 
 
+def progress_stage(raw: bytes) -> str | None:
+    # Private output may contain arbitrary text and workflow commands. Never
+    # echo a line, test name, exception or caller-supplied path into live CI.
+    if raw.startswith(b"[source-checks] "):
+        return "source-check"
+    try:
+        event = json.loads(raw.decode("ascii"))
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(event, dict):
+        return None
+    if event.get("kind") == "dobbyvpn.local_vm.progress":
+        return allowed_token(event.get("command_label"), FAILURE_STAGES)
+    if event.get("kind") != "dobbyvpn.functional.progress":
+        return None
+    tokens = (allowed_token(event.get("protocol"), FAILURE_PROTOCOLS),
+              allowed_token(event.get("scenario"), FAILURE_SCENARIOS |
+                            {"functional.profile-switch", "functional.network-transition"}),
+              allowed_token(event.get("operation_id"), FAILURE_SUBSTEPS))
+    return " ".join(filter(None, tokens)) or None
+
+
+def last_stage(reader):
+    # A separate reader leaves the child's file offset untouched. Ignore
+    # incomplete records on either edge of a bounded window.
+    size = os.fstat(reader.fileno()).st_size
+    offset = max(0, size - 131072)
+    reader.seek(offset)
+    lines = reader.read(131072).split(b"\n")
+    for raw in reversed(lines[int(offset != 0):-1]):
+        if len(raw) <= 16384 and (stage := progress_stage(raw)):
+            return stage, size
+    return None, size
+
+
+def linux_functional_progress(root):
+    # The CLI copies functional stdout into raw.log only when its child exits.
+    # No symlink traversal, FIFO waits or arbitrary filenames in this reader.
+    directory = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+    fd = os.open(root, directory)
+    try:
+        for part in ("torturer-cli", "logs"):
+            child = os.open(part, directory, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        file_fd = os.open("functional.stdout.log", os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDONLY,
+                          dir_fd=fd)
+        with os.fdopen(file_fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("invalid progress file")
+            return last_stage(stream)
+    finally:
+        os.close(fd)
+
+
+def report_progress(reader, label, started, stop, root=None):
+    stage = "starting"
+    while not stop.wait(30):
+        try:
+            new, size = last_stage(reader)
+            if label == "cli" and root is not None and sys.platform == "linux":
+                try:
+                    new, size = linux_functional_progress(root)
+                except (OSError, ValueError):
+                    pass
+            stage = new or stage
+            elapsed = int(time.monotonic() - started)
+            print_output(f"[progress] {label} elapsed_s={elapsed} log_bytes={size} stage={stage}")
+        except (OSError, ValueError):
+            return
+
+
+@contextmanager
+def live_progress(path, label, started):
+    if label not in {"cli", "go-native-runtime", "windows-mutations"}:
+        yield
+        return
+    try:
+        reader = path.open("rb")
+    except OSError:
+        yield
+        return
+    with reader:
+        stop = threading.Event()
+        worker = threading.Thread(target=report_progress, args=(reader, label, started, stop, path.parent.parent), daemon=True)
+        worker.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            worker.join()
+
+
 def execute(command: list[str], cwd: Path, environment: dict[str, str], log, timeout: float) -> int:
     job = WindowsJob() if WINDOWS else None
     process = None
@@ -1128,11 +1224,12 @@ def main(argv: list[str] | None = None) -> int:
         with os.fdopen(descriptor, "w+b") as log:
             restrict(log_dir / "raw.log")
             reason = "COMMAND_START"
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired(command, 0)
             try:
-                code = execute(command, torturer, environment, log, remaining)
+                with live_progress(log_path, args.label, started):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, 0)
+                    code = execute(command, torturer, environment, log, remaining)
                 if code:
                     details = failure_details(log)
                     reason = details.get("failure_code") or failure_reason(log)

@@ -67,6 +67,50 @@ class LauncherFixture(unittest.TestCase):
         return code, stdout.getvalue()
 
 
+class ProgressTests(unittest.TestCase):
+    def test_partial_log_is_private_bounded_and_does_not_move_writer(self):
+        record = {"kind": "dobbyvpn.functional.progress", "protocol": "TRUST_TUNNEL",
+                  "scenario": "functional.network-transition", "operation_id": "routing",
+                  "extra": SYNTHETIC}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "raw.log"
+            with path.open("wb") as writer:
+                writer.write(b"a" * 140000 + b"\n" + json.dumps(record).encode() + b"\n")
+                writer.write(b"::error::private\n" + SYNTHETIC.encode() + b"\n{")
+                writer.flush()
+                pos = writer.tell()
+                stop = Mock()
+                stop.wait.side_effect = [False, True]
+                output = io.StringIO()
+                with path.open("rb") as reader, redirect_stdout(output):
+                    launcher.report_progress(reader, "cli", time.monotonic(), stop)
+                self.assertEqual(writer.tell(), pos)
+                self.assertIn("stage=TRUST_TUNNEL functional.network-transition routing", output.getvalue())
+                self.assertNotIn(SYNTHETIC, output.getvalue())
+                self.assertNotIn("::", output.getvalue())
+
+    @unittest.skipIf(os.name == "nt", "Linux CLI uses POSIX directory descriptors")
+    def test_running_cli_uses_live_output_and_rejects_redirects(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            logs = root / "torturer-cli/logs"
+            logs.mkdir(parents=True)
+            progress = logs / "functional.stdout.log"
+            progress.write_text(json.dumps({"kind":"dobbyvpn.functional.progress",
+                                            "protocol":"OUTLINE","scenario":"functional.profile-switch"}) + "\n")
+            self.assertEqual(launcher.linux_functional_progress(root)[0], "OUTLINE functional.profile-switch")
+            progress.unlink()
+            progress.symlink_to(Path(__file__))
+            with self.assertRaises(OSError):
+                launcher.linux_functional_progress(root)
+
+    def test_unknown_stages_never_echo_private_text(self):
+        self.assertIsNone(launcher.progress_stage(b'{"kind":"dobbyvpn.functional.progress","protocol":"::error::"}'))
+        self.assertIsNone(launcher.progress_stage(b'{"kind":"dobbyvpn.local_vm.progress","command_label":[]}'))
+        self.assertEqual(launcher.progress_stage(b"[source-checks] private"), "source-check")
+        self.assertEqual(launcher.progress_stage(b'{"kind":"dobbyvpn.local_vm.progress","command_label":"functional"}'), "functional")
+
+
 class PrivateLauncherTests(LauncherFixture):
     def test_child_temp_is_separate_from_restricted_diagnostics(self):
         with patch.object(launcher, "restrict", wraps=launcher.restrict) as restrict:
