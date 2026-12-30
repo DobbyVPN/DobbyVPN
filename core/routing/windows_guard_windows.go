@@ -157,6 +157,7 @@ var (
 // backend destinations are permitted. There is no executable-wide exemption.
 // Enforcement survives the service handle closing.
 type WindowsNetworkGuard struct {
+	nrptOwner         string
 	policy            *WindowsServiceProtection
 	mu                sync.Mutex
 	engine            windows.Handle
@@ -184,6 +185,9 @@ func (policy *WindowsServiceProtection) open(tunnelLUID uint64) (*WindowsNetwork
 	}
 	policy.mu.Lock()
 	defer policy.mu.Unlock()
+	if err := policy.checkNormalMode(); err != nil {
+		return nil, err
+	}
 	if policy.active != nil {
 		return nil, errors.New("Windows network protection is already active")
 	}
@@ -666,6 +670,12 @@ func (g *WindowsNetworkGuard) Close() error {
 		return nil
 	}
 	if g.policy.active == g {
+		if err := g.policy.checkNormalMode(); err != nil {
+			return err
+		}
+		if err := closeNRPT(g.nrptOwner); err != nil {
+			return err
+		}
 		if err := g.transaction(context.Background(), func() error { return g.reconcile(g.policy.retain) }); err != nil {
 			return err
 		}
@@ -692,7 +702,14 @@ func windowsDNSWFPCall(proc *windows.LazyProc, operation string, args ...uintptr
 	if err := proc.Find(); err != nil {
 		return 0, fmt.Errorf("%s unavailable: %w", operation, err)
 	}
-	status, _, _ := proc.Call(args...)
+	raw, _, _ := proc.Call(args...)
+	return wfpResult(operation, raw)
+}
+
+// WFP returns a DWORD. The x64 emulator on Windows ARM64 can sign-extend
+// HRESULT-like failures into the high half of the machine register.
+func wfpResult(operation string, raw uintptr) (uintptr, error) {
+	status := uintptr(uint32(raw))
 	if status != 0 {
 		return status, fmt.Errorf("%s returned WFP status 0x%08x", operation, uint32(status))
 	}

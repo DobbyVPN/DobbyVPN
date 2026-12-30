@@ -206,6 +206,10 @@ func (m *Manager) configureRestoreSource(ctx context.Context, s *session, sequen
 func (m *Manager) restoreAttempt(ctx context.Context, onlyPreviouslyEnabled bool, fixedEpoch *uint64) (StartResult, error) {
 	s := m.session
 	s.mu.Lock()
+	if s.protectionCleanupPending && s.startupFailure != nil {
+		s.mu.Unlock()
+		return StartResult{}, failure(FailureCleanup, "Stop to clean up the previous protection request")
+	}
 	if s.vpnActive && !s.stopRequested && !s.closing {
 		result := StartResult{Generation: s.generation, Sequence: s.sequence, ActivationID: s.activationID}
 		s.mu.Unlock()
