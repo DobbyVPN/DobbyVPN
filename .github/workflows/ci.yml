@@ -215,7 +215,7 @@ jobs:
           name: android-lint-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/android-lint
           if-no-files-found: warn
-          retention-days: 1
+          retention-days: ${{ job.status == 'success' && 1 || 7 }}
 
   lint_go:
     name: Go source analysis
@@ -266,7 +266,7 @@ jobs:
           name: duplicate-code-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/duplicate-code
           if-no-files-found: warn
-          retention-days: 1
+          retention-days: ${{ job.status == 'success' && 1 || 7 }}
 
   dependency_scan:
     if: ${{ !cancelled() }}

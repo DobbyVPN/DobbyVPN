@@ -73,3 +73,7 @@ class History(unittest.TestCase):
             call.assert_not_called()
             for module, channel in [(OUTLINE, "upstream"), (OUTLINE+"/x", "fork")]:
                 self.assertEqual(row(data, module, channel)["status"], "inconclusive")
+
+    def test_git_failure_preserves_stderr_in_inconclusive_reason(self):
+        with self.assertRaisesRegex(Inconclusive, r"rc=\d+.*not a git command|unknown"):
+            git(self.d, "definitely-not-a-git-subcommand")

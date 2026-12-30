@@ -87,7 +87,7 @@ def describe_log(path: Path) -> str:
         return f"{path.name}: unreadable: {error}"
     text, encoding = decode_log(data)
     lines = [line.rstrip() for line in text.splitlines() if RELEVANT.search(line)]
-    return "\n".join([f"--- {path.name}: {len(data)} bytes, {encoding}, {len(lines)} relevant lines ---", *lines[:200]])
+    return "\n".join([f"--- {path.name}: {len(data)} bytes, {encoding}, {len(lines)} relevant lines ---", *lines])
 
 
 def _powershell(script: str, environment: dict[str, str] | None = None, *, run=subprocess.run) -> str:
@@ -182,8 +182,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"SYSTEM install check failed: {error}", file=sys.stderr)
         for log in sorted(args.log_dir.glob("*.log")):
             print(describe_log(log), file=sys.stderr)
-            print(f"--- {log.name} (tail) ---", file=sys.stderr)
-            print(read_log(log)[-1500:], file=sys.stderr)
+            print(f"--- {log.name} (complete) ---", file=sys.stderr)
+            print(read_log(log), file=sys.stderr)
         return 1
     print("SYSTEM install check passed: " + "; ".join(timings) + f"; total {time.monotonic() - started:.0f} s")
     return 0
