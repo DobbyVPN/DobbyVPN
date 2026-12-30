@@ -201,16 +201,28 @@ func (m *Manager) configureRestoreSource(ctx context.Context, s *session, sequen
 	return configured, nil
 }
 
+// A failed service recovery must leave Stop available before any restore.
+func (s *session) startupCleanupErrorLocked() error {
+	if s.protectionCleanupPending && s.startupFailure != nil {
+		return failure(FailureCleanup, "Stop to clean up the previous protection request")
+	}
+	return nil
+}
+
+func (s *session) isRunningForRestoreLocked() bool {
+	return s.vpnActive && !s.stopRequested && !s.closing
+}
+
 // restoreAttempt is one restore. A non-nil fixedEpoch pins the user-intent
 // epoch of a first attempt, so a retry never overrides a later user action.
 func (m *Manager) restoreAttempt(ctx context.Context, onlyPreviouslyEnabled bool, fixedEpoch *uint64) (StartResult, error) {
 	s := m.session
 	s.mu.Lock()
-	if s.protectionCleanupPending && s.startupFailure != nil {
+	if err := s.startupCleanupErrorLocked(); err != nil {
 		s.mu.Unlock()
-		return StartResult{}, failure(FailureCleanup, "Stop to clean up the previous protection request")
+		return StartResult{}, err
 	}
-	if s.vpnActive && !s.stopRequested && !s.closing {
+	if s.isRunningForRestoreLocked() {
 		result := StartResult{Generation: s.generation, Sequence: s.sequence, ActivationID: s.activationID}
 		s.mu.Unlock()
 		return result, nil
