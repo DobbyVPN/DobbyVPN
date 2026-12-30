@@ -28,15 +28,19 @@ func (a *udpAssociation) relayDNS(packet statute.Datagram, destination string, c
 		len(query.Question) != 1 || query.IsTsig() != nil {
 		return false
 	}
+	tr := trace527For(query.Question[0].Name)
+	tr.mark("relay", "received")
 	select {
 	case a.device.dnsRequests <- struct{}{}:
 	default:
+		tr.mark("udp", "bypass_busy")
 		return false // Keep ordinary UDP delivery available under load.
 	}
 
 	payload, header := bytes.Clone(packet.Data), packet.Header()
 	a.workers.Add(1)
 	if err := a.device.Submit(func() {
+		tr.mark("relay", "submitted")
 		defer a.workers.Done()
 		defer func() { <-a.device.dnsRequests }()
 		limit := dns.MinMsgSize
@@ -44,8 +48,13 @@ func (a *udpAssociation) relayDNS(packet statute.Datagram, destination string, c
 			// The localhost relay uses IPv4 and also carries the SOCKS header.
 			limit = min(max(limit, int(edns.UDPSize())), 65507-len(header))
 		}
-		response, network, err := resolveRelayDNS(a.ctx, a.device.handleDial, destination, &query, payload, limit)
+		parent := a.ctx
+		if tr != nil {
+			parent = context.WithValue(parent, relay527Key{}, tr)
+		}
+		response, network, err := resolveRelayDNS(parent, a.device.handleDial, destination, &query, payload, limit)
 		if err != nil {
+			tr.mark("relay", "failed")
 			logUDPFailure("DNS exchange with "+destination, err)
 			return
 		}
@@ -53,11 +62,15 @@ func (a *udpAssociation) relayDNS(packet statute.Datagram, destination string, c
 			log.Debugf(Category, "[SOCKS5 DNS] reply via TCP fallback resolver=%s", destination)
 		}
 		if _, err := a.relay.WriteToUDP(append(header, response...), client); err != nil {
+			tr.mark(network, "relay_write_error")
 			logUDPFailure("write DNS response to client", err)
+		} else {
+			tr.mark(network, "relay_written")
 		}
 	}); err != nil {
 		a.workers.Done()
 		<-a.device.dnsRequests
+		tr.mark("relay", "submit_failed")
 		logUDPFailure("submit DNS exchange with "+destination, err)
 	}
 	return true
@@ -76,14 +89,22 @@ func resolveRelayDNS(
 ) (wire []byte, network string, err error) {
 	ctx, cancel := context.WithTimeout(parent, dnscache.ServerResolveTimeout)
 	results := make(chan relayDNSResult, 2)
+	tr := from527(ctx)
 	var workers sync.WaitGroup
 	defer func() {
+		tr.mark(network, "cancel")
 		cancel()
 		workers.Wait()
+		tr.mark(network, "joined")
 	}()
 	start := func(network string) {
 		workers.Go(func() {
 			wire, err := exchangeRelayDNS(ctx, dial, network, destination, query, payload, limit)
+			if err != nil {
+				tr.mark(network, "exchange_error")
+			} else {
+				tr.mark(network, "accepted")
+			}
 			results <- relayDNSResult{wire: wire, network: network, err: err}
 		})
 	}
@@ -122,14 +143,19 @@ func resolveRelayDNS(
 func exchangeRelayDNS(
 	ctx context.Context, dial relayDNSDialer, network, destination string, query *dns.Msg, payload []byte, limit int,
 ) ([]byte, error) {
+	tr := from527(ctx)
+	tr.mark(network, "dial")
 	conn, err := dial(ctx, network, destination)
 	if err != nil {
 		return nil, fmt.Errorf("%s DNS dial: %w", network, err)
 	}
+	tr.mark(network, "connected")
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer func() {
+		tr.mark(network, "closing")
 		stop()
 		_ = conn.Close()
+		tr.mark(network, "closed")
 	}()
 
 	wire := conn
@@ -138,6 +164,7 @@ func exchangeRelayDNS(
 		wire = &dns.Conn{Conn: conn}
 		expected += 2 // DNS-over-TCP length prefix.
 	}
+	tr.mark(network, "write")
 	n, err := wire.Write(payload)
 	if err != nil {
 		return nil, fmt.Errorf("%s DNS write: %w", network, err)
@@ -145,11 +172,13 @@ func exchangeRelayDNS(
 	if n != expected {
 		return nil, fmt.Errorf("%s DNS write: %w", network, io.ErrShortWrite)
 	}
+	tr.mark(network, "written")
 	buffer := make([]byte, dns.MaxMsgSize)
 	n, err = wire.Read(buffer)
 	if err != nil {
 		return nil, fmt.Errorf("%s DNS read: %w", network, err)
 	}
+	tr.mark(network, "read")
 	raw := buffer[:n]
 	var response dns.Msg
 	if err := response.Unpack(raw); err != nil {
