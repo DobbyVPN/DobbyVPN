@@ -45,7 +45,7 @@ var realRestoreClock = restoreClock{now: time.Now, sleep: func(ctx context.Conte
 // control channel accepts commands, and returns the restore to run afterwards.
 // A Configure, Start or Stop accepted in between supersedes the restore.
 //
-// The restore retries any failure to load the saved source, every
+// The restore shares one budget for transient startup recovery and unreachable sources, retrying every
 // restoreRetryInterval for restoreRetryWindow. It stops at once on success, on
 // a final failure (nothing saved, activation disabled, configuration or saved
 // selection unusable), and when the user acts or the restore is canceled. A failed connection attempt is not
@@ -54,9 +54,13 @@ var realRestoreClock = restoreClock{now: time.Now, sleep: func(ctx context.Conte
 // error becomes the idle session's last failure, shown in the snapshot until
 // the next Start.
 func (m *Manager) PrepareRestoreAtServiceStart() func(context.Context) error {
+	return m.prepareRestoreAtServiceStart(realRestoreClock)
+}
+
+func (m *Manager) prepareRestoreAtServiceStart(clock restoreClock) func(context.Context) error {
 	s := m.session
 	s.mu.Lock()
-	if err := s.startupCleanupErrorLocked(); err != nil {
+	if err := s.startupCleanupErrorLocked(); err != nil && !s.retryStartupRecovery {
 		s.mu.Unlock()
 		return func(context.Context) error { return err }
 	}
@@ -69,7 +73,7 @@ func (m *Manager) PrepareRestoreAtServiceStart() func(context.Context) error {
 			s.serviceRestorePending = false
 			s.mu.Unlock()
 		}()
-		_, err := m.restoreWithRetries(ctx, epoch, realRestoreClock)
+		_, err := m.restoreWithRetries(ctx, epoch, clock)
 		return err
 	}
 }
@@ -85,6 +89,9 @@ func IsServiceStartupRestore(ctx context.Context) bool {
 func (m *Manager) restoreWithRetries(ctx context.Context, epoch uint64, clock restoreClock) (StartResult, error) {
 	ctx = context.WithValue(ctx, serviceStartupRestoreKey{}, true)
 	deadline := clock.now().Add(restoreRetryWindow)
+	if err := m.retryStartupRecovery(ctx, epoch, clock, deadline); err != nil {
+		return StartResult{}, err
+	}
 	for attempt := 1; ; attempt++ {
 		result, err := m.restoreAttempt(ctx, true, &epoch)
 		if err == nil {
@@ -133,4 +140,67 @@ func (m *Manager) reportStartupRestoreFailure(ctx context.Context, epoch uint64,
 	s.explicitStopRequested = false
 	s.lastFailure, s.lastFailureMessage = code, text
 	m.appendLocked(s)
+}
+
+func canRetryStartupRecovery(err error) bool {
+	var temporary interface{ RetryStartupRecovery() bool }
+	return errors.As(err, &temporary) && temporary.RetryStartupRecovery()
+}
+
+// The initial Recover ran before opening the control pipe. Share the remaining
+// retry window with subscription loading and never fetch until recovery succeeds.
+func (m *Manager) retryStartupRecovery(ctx context.Context, epoch uint64, clock restoreClock, deadline time.Time) error {
+	s := m.session
+	s.mu.Lock()
+	pending := s.retryStartupRecovery && s.protectionCleanupPending && s.startupFailure != nil
+	s.mu.Unlock()
+	for pending {
+		if clock.now().Add(restoreRetryInterval).After(deadline) {
+			return failure(FailureCleanup, "Stop to clean up the previous protection request")
+		}
+		if err := clock.sleep(ctx, restoreRetryInterval); err != nil {
+			return err
+		}
+		if clock.now().After(deadline) {
+			return failure(FailureCleanup, "Stop to clean up the previous protection request")
+		}
+		var err error
+		pending, err = m.retryRecoveryOnce(ctx, epoch)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *Manager) retryRecoveryOnce(ctx context.Context, epoch uint64) (bool, error) {
+	s := m.session
+	s.mu.Lock()
+	if ctx.Err() != nil || s.restoreEpoch != epoch || s.closing || s.protectionSetup != nil || !s.protectionCleanupPending || !s.retryStartupRecovery {
+		s.mu.Unlock()
+		return false, failure(FailureConflict, "automatic startup was superseded")
+	}
+	request, cancel := context.WithCancel(ctx)
+	setup := &protectionPreparation{cancel: cancel}
+	s.protectionSetup = setup
+	s.cleanupDone = false
+	m.appendLocked(s)
+	s.mu.Unlock()
+
+	retained, err := m.protection.Recover(request)
+	cancel()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.retryStartupRecovery = canRetryStartupRecovery(err)
+	if err == nil && setup.cleanup == nil {
+		s.startupFailure = nil
+		s.lastFailure, s.lastFailureMessage = "", ""
+	}
+	if finishErr := m.finishProtectionSetupLocked(s, setup, epoch, retained, err); finishErr != nil {
+		return false, finishErr
+	}
+	if err != nil && !s.retryStartupRecovery {
+		return false, s.startupCleanupErrorLocked()
+	}
+	return s.retryStartupRecovery, ctx.Err()
 }

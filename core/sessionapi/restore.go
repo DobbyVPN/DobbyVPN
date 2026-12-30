@@ -361,27 +361,8 @@ func (m *Manager) prepareRestoreProtection(ctx context.Context, s *session, sequ
 	cancel()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if setup.cleanup != nil {
-		s.mu.Unlock()
-		cleanupErr := m.protection.SetEnabled(setup.cleanup, false)
-		s.mu.Lock()
-		s.cleanupBudget.finish()
-		s.protectionCleanupPending = cleanupErr != nil
-		if cleanupErr != nil {
-			s.explicitStopRequested = false
-			s.lastFailure, s.lastFailureMessage = FailureCleanup, cleanupErr.Error()
-		}
-	} else {
-		s.retainedProtection = err == nil
-		// An OS request can apply part of its policy before returning an
-		// error. Explicit Stop must still be able to reconcile that state.
-		s.protectionCleanupPending = err != nil
-	}
-	s.protectionSetup = nil
-	s.cleanupDone = true
-	m.appendLocked(s)
-	if setup.cleanup != nil || s.closing || s.restoreEpoch != epoch {
-		return 0, failure(FailureConflict, "automatic startup was superseded")
+	if finishErr := m.finishProtectionSetupLocked(s, setup, epoch, err == nil, err); finishErr != nil {
+		return 0, finishErr
 	}
 	if err != nil {
 		return 0, failureWithCause(FailurePlatform, "could not establish network protection before subscription recovery", err)
@@ -435,4 +416,34 @@ func waitForRestoredNetwork(ctx context.Context, s *session, expectedGeneration 
 		case <-changed:
 		}
 	}
+}
+
+// Stop can take ownership of a pending setup. In that case the worker must
+// finish the requested cleanup before allowing any new session work.
+func (m *Manager) finishProtectionSetupLocked(s *session, setup *protectionPreparation, epoch uint64, retained bool, err error) error {
+	if setup.cleanup != nil {
+		s.mu.Unlock()
+		cleanupErr := m.protection.SetEnabled(setup.cleanup, false)
+		s.mu.Lock()
+		s.cleanupBudget.finish()
+		s.protectionCleanupPending = cleanupErr != nil
+		if cleanupErr == nil {
+			s.retainedProtection = false
+		} else {
+			s.explicitStopRequested = false
+			s.lastFailure, s.lastFailureMessage = FailureCleanup, cleanupErr.Error()
+		}
+	} else {
+		s.retainedProtection = retained
+		// An OS request can apply part of its policy before returning an
+		// error. Explicit Stop must still be able to reconcile that state.
+		s.protectionCleanupPending = err != nil
+	}
+	s.protectionSetup = nil
+	s.cleanupDone = true
+	m.appendLocked(s)
+	if setup.cleanup != nil || s.closing || s.restoreEpoch != epoch {
+		return failure(FailureConflict, "automatic startup was superseded")
+	}
+	return nil
 }

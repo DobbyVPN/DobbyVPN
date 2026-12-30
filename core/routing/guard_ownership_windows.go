@@ -301,6 +301,9 @@ func (p *WindowsServiceProtection) Recover(ctx context.Context) (bool, error) {
 	p.retain = owned
 	if err == nil && !p.normalMode {
 		err = recoverNRPT(owned)
+		if temporaryNRPTFailure(err) {
+			err = unavailableDNSProvider{err}
+		}
 	}
 	// Even opening WFP may have failed before ownership was known.
 	// SetEnabled must re-establish ownership before any DNS mutation.

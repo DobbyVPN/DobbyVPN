@@ -261,3 +261,36 @@ func nrptOutput(method string, out *ole.VARIANT) ([]nrptRule, error) {
 	}
 	return rows, nil
 }
+
+// Only transient provider failures during service recovery are retryable.
+// A policy conflict, unverified WFP owner or bad journal must stay fenced.
+type unavailableDNSProvider struct{ error }
+
+func (e unavailableDNSProvider) Unwrap() error            { return e.error }
+func (unavailableDNSProvider) RetryStartupRecovery() bool { return true }
+
+func temporaryNRPTFailure(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+		return true
+	}
+	var status *ole.OleError
+	if !errors.As(err, &status) {
+		return false
+	}
+	// HRESULT_FROM_WIN32 wraps failures from the service and RPC layers.
+	const win32 = 0x80070000
+	code := uint32(status.Code())
+	// IDispatch can report the provider HRESULT inside EXCEPINFO.
+	if code == uint32(windows.DISP_E_EXCEPTION) {
+		if detail, ok := status.SubError().(interface{ SCODE() uint32 }); ok {
+			code = detail.SCODE()
+		}
+	}
+	switch code {
+	case win32 | uint32(windows.RPC_S_SERVER_UNAVAILABLE), win32 | uint32(windows.RPC_S_SERVER_TOO_BUSY),
+		win32 | uint32(windows.ERROR_SERVICE_NOT_ACTIVE), uint32(windows.RPC_E_DISCONNECTED),
+		uint32(windows.RPC_E_SERVERCALL_RETRYLATER):
+		return true
+	}
+	return false
+}

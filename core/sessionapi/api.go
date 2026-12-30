@@ -427,6 +427,7 @@ type session struct {
 	lastFailureMessage         string
 	failureProfile             *ProfileSummary
 	startupFailure             *Error
+	retryStartupRecovery       bool
 	cleanupDone                bool
 	cleanupFailed              bool
 	attemptCtx                 context.Context
@@ -498,6 +499,7 @@ func NewManager(options ManagerOptions) *Manager {
 		initial.generation = 1
 	}
 	if options.StartupFailure != nil {
+		initial.retryStartupRecovery = initial.protectionCleanupPending && canRetryStartupRecovery(options.StartupFailure)
 		initial.startupFailure = &Error{Code: CodeOf(options.StartupFailure), Message: options.StartupFailure.Error()}
 		initial.lastFailure, initial.lastFailureMessage = initial.startupFailure.Code, initial.startupFailure.Message
 	}
