@@ -396,6 +396,12 @@ _DIAGNOSTIC_BLOCKED_SUFFIXES = frozenset({
 def diagnostic_exclusion(path) -> str | None:
     """Admit named text formats only; a trailing .log cannot hide a credential."""
     name = path.name.casefold().lstrip('.')
+    # Desktop state backups are private during installation and may be owned
+    # by root. Never open them, even on a runner which could read them.
+    stores = ("source-store.json", "accepted-store.json", "activation-store.json")
+    if any(name == prefix + store or name.startswith(prefix + store + ".")
+           for prefix in ("", "system-") for store in stores):
+        return "private desktop state; excluded from diagnostics"
     protected = ('profile', 'torturer-profile', 'connection-url', 'accepted-configuration',
                  'account', 'application_default_credentials', 'firebase-test-lab-key')
     if any(name == stem or any(name.startswith(stem + boundary) for boundary in '-_.') for stem in protected):
@@ -1020,10 +1026,24 @@ class WindowsJob:
             self.check(self.kernel.CloseHandle(handle))
 
 
+# Only these package names and Go actions may enter live CI. Go -json
+# also emits arbitrary compiler paths, test names and captured output.
+_NATIVE_PACKAGES = frozenset({
+    "core/dnscache", "core/diagnostics", "core/log", "core/cmd/dobbyvpn",
+    "core/clientserver/controlplane", "core/clientserver/controljson",
+    "core/clientserver/executor", "core/routing", "core/sessionapi",
+    "core/sessionapi/mobilebinding", "core/sessionapi/runtime/internal",
+    "core/tunnel/platform_engine", "core/probe", "core/sessionapi/runtime",
+    "core/tunnel/protected_dialer", "core/trusttunnel", "core/xray", "core/xray/internal",
+})
+
+
 def progress_stage(raw: bytes) -> str | None:
     # Private output may contain arbitrary text and workflow commands. Never
     # echo a line, test name, exception or caller-supplied path into live CI.
     if raw.startswith(b"[source-checks] "):
+        if b"^TestWindowsUnderlyingDNSWithNetworkGuard$" in raw:
+            return "windows-dns-fixture"
         return "source-check"
     try:
         event = json.loads(raw.decode("ascii"))
@@ -1031,6 +1051,14 @@ def progress_stage(raw: bytes) -> str | None:
         return None
     if not isinstance(event, dict):
         return None
+    package = allowed_token(event.get("Package"), _NATIVE_PACKAGES)
+    if package:
+        action = allowed_token(event.get("Action"), {"start", "run", "pass", "fail", "skip"})
+        if action:
+            return f"go {package} {action}"
+        return None
+    if event.get("Action") in ("build-output", "build-fail"):
+        return "go-build"
     if event.get("kind") == "dobbyvpn.local_vm.progress":
         return allowed_token(event.get("command_label"), FAILURE_STAGES)
     if event.get("kind") != "dobbyvpn.functional.progress":
@@ -1240,6 +1268,9 @@ def main(argv: list[str] | None = None) -> int:
                 raise
             finally:
                 if code:
+                    if args.label == "go-native-runtime":
+                        last, size = last_stage(log)
+                        print_output(f"[progress] go-native-runtime exited log_bytes={size} stage={last or 'unknown'}")
                     scenario, stage = failure_context(log)
                 if code and code != 130:
                     log.seek(0)

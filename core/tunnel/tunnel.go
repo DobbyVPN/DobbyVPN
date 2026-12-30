@@ -141,6 +141,7 @@ func (t *trafficCounter) observeWrite(n int, err error, identity flowIdentity) {
 }
 
 type trackedConn struct {
+	tracePort uint16
 	net.Conn
 	route      string
 	dest       string
@@ -291,6 +292,11 @@ func (c *trackedConn) Close() error {
 	active := c.release()
 	if c.owner != nil {
 		c.owner.release(c, nil)
+	}
+	// A small FIN on the local SOCKS leg can accompany a failed TLS
+	// handshake. Retain its counters even when the close is debug-only.
+	if c.tracePort != 0 {
+		log.Infof(Category, "[Router] TCP 443 generation=%d attempt=%d source_port=%d stage=closed lifetime_us=%d %s initiator=%s class=%s", c.generation, c.attempt, c.tracePort, time.Since(c.started).Microseconds(), c.traffic.summary(), initiator, class)
 	}
 	record := func(logf func(string, string, ...any)) {
 		logf(Category, "[Router] TCP closed %s lifetime=%s %s initiator=%s class=%s leg=%s activeTCP=%d", c.identity(), time.Since(c.started), c.traffic.summary(), initiator, class, c.leg(), active)
@@ -536,6 +542,10 @@ func (p *DobbyProxy) dialTCPRoute(ctx context.Context, metadata *M.Metadata, rou
 	}
 	log.Debugf(Category, "[Router] TCP dial OK %s elapsed=%s local=%s remote=%s stats={%s}", flowIdentity{p.generation, attempt, flowProtocolTCP, logicalFamily(metadata), route, dest}, time.Since(start), conn.LocalAddr(), conn.RemoteAddr(), p.flowStats())
 	tracked := &trackedConn{Conn: conn, release: release, route: route, dest: dest, generation: p.generation, attempt: attempt, family: logicalFamily(metadata), started: time.Now(), owner: &p.flows, notice: p.notice}
+	if route == routeVPN && metadata.DstPort == 443 && metadata.SrcPort != 0 && attempt <= 8 {
+		tracked.tracePort = metadata.SrcPort
+		log.Infof(Category, "[Router] TCP 443 generation=%d attempt=%d source_port=%d stage=connected dial_us=%d", p.generation, attempt, metadata.SrcPort, time.Since(start).Microseconds())
+	}
 	tracked.traffic.totals = p.session
 	if !p.flows.track(tracked) {
 		closeErr := tracked.Close()
