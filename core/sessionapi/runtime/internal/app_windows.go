@@ -191,6 +191,10 @@ func (app *App) Run(ctx context.Context, initResult chan<- error) (runErr error)
 					previousError = err.Error()
 				}
 			} else if previousError != "" {
+				select {
+				case app.PhysicalPathRestored <- struct{}{}:
+				default:
+				}
 				log.Info(Category, "Windows physical network available", nil)
 				previousError = ""
 			}

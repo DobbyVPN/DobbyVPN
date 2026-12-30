@@ -408,6 +408,11 @@ func (r *runtime) startLocked(ctx context.Context, ref sessionapi.SessionRef, pr
 		owned.waitReady = ready.WaitReady
 	}
 	owned.transport, _ = device.(transportHealth)
+	if profile.Summary.Protocol == sessionapi.ProtocolMieru {
+		if paths, ok := n.core.(interface{ physicalPathRestored() <-chan struct{} }); ok {
+			owned.pathRestored = paths.physicalPathRestored()
+		}
+	}
 	if owned.proxyAddr == "" {
 		return fail(errors.New("protocol device returned an empty SOCKS endpoint"))
 	}
@@ -525,6 +530,7 @@ type transportHealth interface {
 }
 
 type lease struct {
+	pathRestored  <-chan struct{}
 	transport     transportHealth
 	socketContext context.Context
 	bypass        *tunnel.BypassPolicy
@@ -633,6 +639,13 @@ func (l *lease) startHealthMonitor(parent context.Context, ref sessionapi.Sessio
 					}
 					confirming = true
 					eventReason = "transport_error"
+				case <-l.pathRestored:
+					// Only bring forward the final confirmation. A restored
+					// interface alone says nothing about tunnel health.
+					if len(failures) == 0 || len(failures) != threshold-1 {
+						continue
+					}
+					eventReason = "physical_path_restored"
 				case reason := <-l.probeNow:
 					eventReason = reason
 				case <-timer.C:

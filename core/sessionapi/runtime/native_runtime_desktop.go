@@ -45,10 +45,15 @@ func newNativeRuntime(dnsCache *dnscache.Cache) *nativeRuntime {
 		routing.TunDeviceName = ownedTunName
 		routing.RoutingTablePriority = ownedRoutingPriority
 	}
-	return &nativeRuntime{
-		app:   &internal.App{DNSCache: dnsCache, RoutingConfig: routing},
-		state: stateIdle,
+	app := &internal.App{DNSCache: dnsCache, RoutingConfig: routing}
+	if goruntime.GOOS == "windows" {
+		app.PhysicalPathRestored = make(chan struct{})
 	}
+	return &nativeRuntime{app: app, state: stateIdle}
+}
+
+func (c *nativeRuntime) physicalPathRestored() <-chan struct{} {
+	return c.app.PhysicalPathRestored
 }
 
 func (c *nativeRuntime) setNetworkRef(ref sessionapi.SessionRef) { c.app.NetworkRef = ref }

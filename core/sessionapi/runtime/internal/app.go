@@ -38,11 +38,13 @@ type namedRelease struct {
 }
 
 type App struct {
-	NetworkRef     sessionapi.SessionRef
-	cleanupMu      sync.Mutex
-	cleanup        []namedRelease
-	cleanupErr     error
-	cleanupContext context.Context
+	// Unbuffered so a restored path cannot wake a later protocol attempt.
+	PhysicalPathRestored chan struct{}
+	NetworkRef           sessionapi.SessionRef
+	cleanupMu            sync.Mutex
+	cleanup              []namedRelease
+	cleanupErr           error
+	cleanupContext       context.Context
 
 	Engine   *tunnel.Engine
 	DNSCache *dnscache.Cache
