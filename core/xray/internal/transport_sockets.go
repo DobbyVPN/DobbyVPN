@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"core/log"
 	"core/xray/common"
@@ -15,6 +16,8 @@ import (
 // Xray transports may cache sockets beyond Instance.Close (notably QUIC).
 // The attempt therefore owns every socket returned by its system dialer.
 type transportSockets struct {
+	normalTraces, slowTraces atomic.Uint64
+
 	mu      sync.Mutex
 	ctx     context.Context
 	cancel  context.CancelFunc

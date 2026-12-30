@@ -82,6 +82,7 @@ func (d *protectedSystemDialer) Dial(ctx context.Context, source xraynet.Address
 			conn, err := d.dialResolved(ctx, source, resolved, dialAddress, sockopt)
 			if serverEndpoint {
 				dnscache.LogEndpointDial(ctx, domain, dialAddress, dialNetwork, started, err)
+				conn = traceEndpointOpening(ctx, conn, started)
 			}
 			if err != nil {
 				xrayerrors.LogDebug(ctx, "underlying destination ", resolved.String(), " unavailable: ", err)
@@ -94,6 +95,7 @@ func (d *protectedSystemDialer) Dial(ctx context.Context, source xraynet.Address
 		dialAddress := destination.NetAddr()
 		conn, err := d.dialResolved(ctx, source, destination, dialAddress, sockopt)
 		dnscache.LogEndpointDial(ctx, destination.Address.String(), dialAddress, dialNetwork, started, err)
+		conn = traceEndpointOpening(ctx, conn, started)
 		return conn, err
 	}
 	return d.dialResolved(ctx, source, destination, destination.NetAddr(), sockopt)
