@@ -12,6 +12,7 @@ import (
 	"core/dnscache"
 	"core/tunnel/protected_dialer"
 
+	xctx "github.com/xtls/xray-core/common/ctx"
 	xrayerrors "github.com/xtls/xray-core/common/errors"
 	xraynet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
@@ -81,7 +82,7 @@ func (d *protectedSystemDialer) Dial(ctx context.Context, source xraynet.Address
 			started := time.Now()
 			conn, err := d.dialResolved(ctx, source, resolved, dialAddress, sockopt)
 			if serverEndpoint {
-				dnscache.LogEndpointDial(ctx, domain, dialAddress, dialNetwork, started, err)
+				recordEndpoint(ctx, domain, dialAddress, dialNetwork, started, conn, err)
 				conn = traceEndpointOpening(ctx, conn, started)
 			}
 			if err != nil {
@@ -94,7 +95,7 @@ func (d *protectedSystemDialer) Dial(ctx context.Context, source xraynet.Address
 		started := time.Now()
 		dialAddress := destination.NetAddr()
 		conn, err := d.dialResolved(ctx, source, destination, dialAddress, sockopt)
-		dnscache.LogEndpointDial(ctx, destination.Address.String(), dialAddress, dialNetwork, started, err)
+		recordEndpoint(ctx, destination.Address.String(), dialAddress, dialNetwork, started, conn, err)
 		conn = traceEndpointOpening(ctx, conn, started)
 		return conn, err
 	}
@@ -294,4 +295,12 @@ func (d *protectedSystemDialer) control(ctx context.Context, destination xraynet
 		}
 		return nil
 	}
+}
+
+// Keep the transport-owned wrapper in place. Only diagnostics need the TCP socket.
+func recordEndpoint(ctx context.Context, host, address, network string, started time.Time, conn net.Conn, err error) {
+	if owned, ok := conn.(*ownedTCPConn); ok && owned != nil {
+		conn = owned.TCPConn
+	}
+	dnscache.LogXrayEndpointSocket(ctx, host, address, network, started, conn, err, uint32(xctx.IDFromContext(ctx)))
 }

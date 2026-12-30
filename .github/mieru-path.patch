@@ -1,22 +1,23 @@
 diff --git a/client.go b/client.go
+index 2ffb04a..acec379 100644
 --- a/client.go
 +++ b/client.go
-@@ -27,0 +28 @@
+@@ -27,0 +28 @@ type Client struct {
 +	pathVersion uint64
-@@ -133 +134 @@
+@@ -133 +134 @@ retry:
 -		retire := u.closed || (!ok || f == 0) && len(u.sessions) == 0 && u.disabledAt.IsZero()
 +		retire := u.closed || (!ok || f == 0) && len(u.sessions) == 0 && (u.disabledAt.IsZero() || u.disableReason != "")
-@@ -196,0 +198 @@
+@@ -196,0 +198 @@ retry:
 +		version := c.pathVersion
-@@ -202 +204,2 @@
+@@ -202 +204,2 @@ retry:
 -		rejected := e != nil || c.closed || c.draining
 +		stale := e == nil && u.udp && version != c.pathVersion
 +		rejected := e != nil || c.closed || c.draining || stale
-@@ -218,0 +222,3 @@
+@@ -218,0 +222,3 @@ retry:
 +			if stale {
 +				goto retry
 +			}
-@@ -235,0 +242,7 @@
+@@ -235,0 +242,7 @@ retry:
 +	// A concurrent write may have failed after the eligibility scan.
 +	if !u.disabledAt.IsZero() {
 +		u.mu.Unlock()
@@ -24,48 +25,46 @@ diff --git a/client.go b/client.go
 +		c.mu.Unlock()
 +		goto retry
 +	}
-@@ -670 +683 @@
+@@ -670 +683 @@ func (c *Client) retireIdle(interval time.Duration) {
 -		retire := u.closed
 +		retire := u.closed || (u.disableReason != "" && len(u.sessions) == 0)
-diff --git a/underlay.go b/underlay.go
---- a/underlay.go
-+++ b/underlay.go
-@@ -16,0 +17 @@
-+	"runtime"
-@@ -18,0 +20 @@
-+	"syscall"
-@@ -126,0 +129 @@
-+	disableReason            string // empty preserves the normal idle retirement interval
-@@ -174,0 +178 @@
-+	remaining, reason := len(u.sessions), u.disableReason
-@@ -175,0 +180,8 @@
-+	if u.server == nil && u.udp {
-+		if observer, ok := u.pc.(interface{ UDPPathSessionEnded(string, int, error) }); ok {
-+			s.mu.Lock()
-+			err := s.err
-+			s.mu.Unlock()
-+			observer.UDPPathSessionEnded(reason, remaining, err)
-+		}
-+	}
-@@ -349,0 +362,8 @@
-+		if e != nil && u.server == nil && lostUDPPath(e) {
-+			u.mu.Lock()
-+			if u.disabledAt.IsZero() {
-+				u.disabledAt = time.Now()
-+				u.disableReason = "network_unreachable"
-+			}
-+			u.mu.Unlock()
-+		}
-@@ -877,0 +898,7 @@
+diff --git a/opening_trace.go b/opening_trace.go
+new file mode 100644
+index 0000000..086fa0e
+--- /dev/null
++++ b/opening_trace.go
+@@ -0,0 +1,28 @@
++package mierudbby
 +
-+// On Windows a UDP write returns WSAENETUNREACH, not Go's synthetic errno.
-+// Peer errors, timeouts and congestion are not evidence of a lost network.
-+func lostUDPPath(err error) bool {
-+	const wsaNetUnreachable syscall.Errno = 10051
-+	return errors.Is(err, syscall.ENETUNREACH) || (runtime.GOOS == "windows" && errors.Is(err, wsaNetUnreachable))
++import "time"
++
++// Protected by session.mu. Only local timings, never peer or wire identifiers.
++type openingTrace struct {
++	first, retry, reply, ack time.Time
++	initialRTO, retryRTO     time.Duration
++	sends                    int
++	reason                   string
++}
++
++func (t *openingTrace) sent(now time.Time, rto time.Duration) {
++	t.sends++
++	switch t.sends {
++	case 1:
++		t.first, t.initialRTO = now, rto
++	case 2:
++		t.retry = now
++	}
++}
++
++func (t openingTrace) delay(at time.Time) int64 {
++	if at.IsZero() || t.first.IsZero() {
++		return -1
++	}
++	return at.Sub(t.first).Microseconds()
 +}
 diff --git a/path_change.go b/path_change.go
 new file mode 100644
+index 0000000..ba68799
 --- /dev/null
 +++ b/path_change.go
 @@ -0,0 +1,29 @@
@@ -97,4 +96,76 @@ new file mode 100644
 +		u.mu.Unlock()
 +	}
 +	return count
++}
+diff --git a/session.go b/session.go
+index 727c5bf..fbe54af 100644
+--- a/session.go
++++ b/session.go
+@@ -25,0 +26 @@ type session struct {
++	opening                                       openingTrace
+@@ -744,0 +746,3 @@ func (s *session) receiveContext(ctx context.Context, seg wire.Segment) error {
++		if s.u.server == nil && s.opening.reply.IsZero() {
++			s.opening.reply = now
++		}
+@@ -839,0 +844,3 @@ func (s *session) acknowledge(bound uint32, standalone bool) {
++			if o.m.Type == 2 && s.opening.ack.IsZero() {
++				s.opening.ack = s.clock()
++			}
+@@ -988,0 +996,7 @@ func (s *session) output() (time.Time, error) {
++			if o.m.Type == 2 && o.attempts == 1 {
++				s.opening.retryRTO = deadline.Sub(o.last)
++				s.opening.reason = "fast"
++				if due {
++					s.opening.reason = "timer"
++				}
++			}
+diff --git a/underlay.go b/underlay.go
+index 8fd8a0a..946fc1c 100644
+--- a/underlay.go
++++ b/underlay.go
+@@ -16,0 +17 @@ import (
++	"runtime"
+@@ -18,0 +20 @@ import (
++	"syscall"
+@@ -126,0 +129 @@ type underlay struct {
++	disableReason            string // empty preserves the normal idle retirement interval
+@@ -174,0 +178 @@ func (u *underlay) remove(s *session) {
++	remaining, reason := len(u.sessions), u.disableReason
+@@ -175,0 +180,18 @@ func (u *underlay) remove(s *session) {
++	if u.server == nil && u.udp {
++		if observer, ok := u.pc.(interface {
++			UDPOpenTiming(int64, int, int64, int64, int64, int64, int64, string)
++		}); ok {
++			s.mu.Lock()
++			t := s.opening
++			s.mu.Unlock()
++			if t.sends > 0 {
++				observer.UDPOpenTiming(t.first.UnixMicro(), t.sends, t.initialRTO.Microseconds(), t.retryRTO.Microseconds(), t.delay(t.retry), t.delay(t.reply), t.delay(t.ack), t.reason)
++			}
++		}
++		if observer, ok := u.pc.(interface{ UDPPathSessionEnded(string, int, error) }); ok {
++			s.mu.Lock()
++			err := s.err
++			s.mu.Unlock()
++			observer.UDPPathSessionEnded(reason, remaining, err)
++		}
++	}
+@@ -345,0 +368 @@ func (u *underlay) sendRaw(s *session, peer net.Addr, key mc.Key, aead cipher.AE
++				s.opening.sent(sentAt, s.rto(1))
+@@ -349,0 +373,8 @@ func (u *underlay) sendRaw(s *session, peer net.Addr, key mc.Key, aead cipher.AE
++		if e != nil && u.server == nil && lostUDPPath(e) {
++			u.mu.Lock()
++			if u.disabledAt.IsZero() {
++				u.disabledAt = time.Now()
++				u.disableReason = "network_unreachable"
++			}
++			u.mu.Unlock()
++		}
+@@ -877,0 +909,7 @@ func (u *underlay) nextReadDeadline() time.Time {
++
++// On Windows a UDP write returns WSAENETUNREACH, not Go's synthetic errno.
++// Peer errors, timeouts and congestion are not evidence of a lost network.
++func lostUDPPath(err error) bool {
++	const wsaNetUnreachable syscall.Errno = 10051
++	return errors.Is(err, syscall.ENETUNREACH) || (runtime.GOOS == "windows" && errors.Is(err, wsaNetUnreachable))
 +}

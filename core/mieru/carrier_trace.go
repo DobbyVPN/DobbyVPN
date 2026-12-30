@@ -13,7 +13,7 @@ import (
 // Per-device budget. IDs are local to this process and independent of addresses.
 var carrierSequence atomic.Uint64
 
-type carrierBudget struct{ events atomic.Uint64 }
+type carrierBudget struct{ events, normalOpens, slowOpens atomic.Uint64 }
 type carrierTrace struct {
 	net.PacketConn
 	budget           *carrierBudget
@@ -66,4 +66,20 @@ func (c *carrierTrace) UDPPathSessionEnded(reason string, remaining int, err err
 		result = failureReason("session", err)
 	}
 	log.Info("mieru", "UDP carrier session ended", map[string]any{"carrier_id": c.id, "remaining_sessions": remaining, "exclusion": reason, "result": result})
+}
+
+// Log one summary per opening, reserving a separate budget for delayed opens.
+func (c *carrierTrace) UDPOpenTiming(start int64, sends int, initial, timer, retry, reply, ack int64, reason string) {
+	budget := &c.budget.normalOpens
+	if sends > 1 || ack < 0 || ack >= 500000 {
+		budget = &c.budget.slowOpens
+	}
+	if budget.Add(1) > 128 {
+		return
+	}
+	log.Info("mieru", "UDP session opening", map[string]any{
+		"carrier_id": c.id, "first_write_unix_us": start, "write_attempts": sends,
+		"initial_rto_us": initial, "retry_threshold_us": timer, "first_retry_us": retry,
+		"first_response_us": reply, "ack_us": ack, "retry_reason": reason,
+	})
 }

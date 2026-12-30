@@ -163,6 +163,15 @@ func LogEndpointDial(ctx context.Context, host, address, network string, started
 // LogEndpointSocket enriches slow successful TCP dials without changing the
 // dial deadline or reading from the application stream.
 func LogEndpointSocket(ctx context.Context, host, address, network string, started time.Time, conn net.Conn, err error) {
+	logSocket(ctx, host, address, network, started, conn, err, nil)
+}
+
+// LogXrayEndpointSocket associates a server dial with Xray's local transport log.
+func LogXrayEndpointSocket(ctx context.Context, host, address, network string, started time.Time, conn net.Conn, err error, flow uint32) {
+	logSocket(ctx, host, address, network, started, conn, err, &flow)
+}
+
+func logSocket(ctx context.Context, host, address, network string, started time.Time, conn net.Conn, err error, flow *uint32) {
 	elapsed := time.Since(started)
 	fields := map[string]any{
 		"endpoint_id":    endpointToken(host),
@@ -171,6 +180,10 @@ func LogEndpointSocket(ctx context.Context, host, address, network string, start
 		"network":        network,
 		"result":         "success",
 		"duration_ms":    elapsed.Milliseconds(),
+	}
+	if flow != nil {
+		fields["xray_flow"] = *flow
+		fields["start_ms"] = started.UnixMilli()
 	}
 	if err != nil {
 		fields["result"] = "error"
