@@ -1,0 +1,100 @@
+diff --git a/client.go b/client.go
+--- a/client.go
++++ b/client.go
+@@ -27,0 +28 @@
++	pathVersion uint64
+@@ -133 +134 @@
+-		retire := u.closed || (!ok || f == 0) && len(u.sessions) == 0 && u.disabledAt.IsZero()
++		retire := u.closed || (!ok || f == 0) && len(u.sessions) == 0 && (u.disabledAt.IsZero() || u.disableReason != "")
+@@ -196,0 +198 @@
++		version := c.pathVersion
+@@ -202 +204,2 @@
+-		rejected := e != nil || c.closed || c.draining
++		stale := e == nil && u.udp && version != c.pathVersion
++		rejected := e != nil || c.closed || c.draining || stale
+@@ -218,0 +222,3 @@
++			if stale {
++				goto retry
++			}
+@@ -235,0 +242,7 @@
++	// A concurrent write may have failed after the eligibility scan.
++	if !u.disabledAt.IsZero() {
++		u.mu.Unlock()
++		c.r.sessions.Add(-1)
++		c.mu.Unlock()
++		goto retry
++	}
+@@ -670 +683 @@
+-		retire := u.closed
++		retire := u.closed || (u.disableReason != "" && len(u.sessions) == 0)
+diff --git a/underlay.go b/underlay.go
+--- a/underlay.go
++++ b/underlay.go
+@@ -16,0 +17 @@
++	"runtime"
+@@ -18,0 +20 @@
++	"syscall"
+@@ -126,0 +129 @@
++	disableReason            string // empty preserves the normal idle retirement interval
+@@ -174,0 +178 @@
++	remaining, reason := len(u.sessions), u.disableReason
+@@ -175,0 +180,8 @@
++	if u.server == nil && u.udp {
++		if observer, ok := u.pc.(interface{ UDPPathSessionEnded(string, int, error) }); ok {
++			s.mu.Lock()
++			err := s.err
++			s.mu.Unlock()
++			observer.UDPPathSessionEnded(reason, remaining, err)
++		}
++	}
+@@ -349,0 +362,8 @@
++		if e != nil && u.server == nil && lostUDPPath(e) {
++			u.mu.Lock()
++			if u.disabledAt.IsZero() {
++				u.disabledAt = time.Now()
++				u.disableReason = "network_unreachable"
++			}
++			u.mu.Unlock()
++		}
+@@ -877,0 +898,7 @@
++
++// On Windows a UDP write returns WSAENETUNREACH, not Go's synthetic errno.
++// Peer errors, timeouts and congestion are not evidence of a lost network.
++func lostUDPPath(err error) bool {
++	const wsaNetUnreachable syscall.Errno = 10051
++	return errors.Is(err, syscall.ENETUNREACH) || (runtime.GOOS == "windows" && errors.Is(err, wsaNetUnreachable))
++}
+diff --git a/path_change.go b/path_change.go
+new file mode 100644
+--- /dev/null
++++ b/path_change.go
+@@ -0,0 +1,29 @@
++package mierudbby
++
++import "time"
++
++// InvalidateUDPPath prevents new admissions on existing UDP sockets. No
++// session is moved, closed or replayed. A dial racing this call is reselected
++// before it can carry a request. TCP underlays are unaffected.
++func (c *Client) InvalidateUDPPath() int {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if c.closed || c.draining {
++		return 0
++	}
++	c.pathVersion++
++	count := 0
++	for _, u := range c.underlays {
++		if !u.udp {
++			continue
++		}
++		u.mu.Lock()
++		if !u.closed && u.disabledAt.IsZero() {
++			u.disabledAt = time.Now()
++			u.disableReason = "path_changed"
++			count++
++		}
++		u.mu.Unlock()
++	}
++	return count
++}

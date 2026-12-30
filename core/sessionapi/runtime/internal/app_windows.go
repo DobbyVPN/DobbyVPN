@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"golang.org/x/sys/windows"
 	"net"
 	"sync/atomic"
 	"time"
@@ -36,7 +37,10 @@ func (app *App) Run(ctx context.Context, initResult chan<- error) (runErr error)
 			return ownedEngine.Stop(ctx)
 		}
 		return nil
-	}}, namedRelease{"route-reset", func(context.Context) error { protected_dialer.ResetDefaultRoute(); return nil }})
+	}}, namedRelease{"route-reset", func(context.Context) error {
+		protected_dialer.ResetDefaultRoute()
+		return nil
+	}})
 
 	// Capture before tunnel DNS is installed. Each later lookup captures the same
 	// native physical interface source, never the VPN-overridden global resolver.
@@ -78,7 +82,7 @@ func (app *App) Run(ctx context.Context, initResult chan<- error) (runErr error)
 		app.Guard = excluded
 	}
 
-	var preferred4, preferred6 atomic.Uint64
+	var preferred4, preferred6, pathSequence atomic.Uint64
 	if ipv4 != 0 {
 		if identity, e := routing.WindowsUnderlayIdentity(uint32(ipv4)); e == nil {
 			preferred4.Store(identity.LUID)
@@ -90,9 +94,13 @@ func (app *App) Run(ctx context.Context, initResult chan<- error) (runErr error)
 		}
 	}
 	capture := func(queryCtx context.Context) (string, dnscache.Resolver, error) {
+		seq := pathSequence.Add(1)
 		v4, v6, err := routing.WindowsPhysicalInterfacesPreferred(preferred4.Load(), preferred6.Load())
 		if err != nil {
 			protected_dialer.ResetDefaultRoute()
+			if errors.Is(err, windows.WSAENETUNREACH) {
+				app.UDPPath.Observe(seq, 0, 0)
+			}
 			return "", nil, errors.Join(err, guard.UpdateBootstrap(queryCtx, "unavailable", nil))
 		}
 		var luid4, luid6 uint64
@@ -113,6 +121,7 @@ func (app *App) Run(ctx context.Context, initResult chan<- error) (runErr error)
 		preferred4.Store(luid4)
 		preferred6.Store(luid6)
 		protected_dialer.SetPhysicalInterfaces(v4, v6)
+		app.UDPPath.Observe(seq, luid4, luid6)
 		index := v4
 		if index == 0 {
 			index = v6

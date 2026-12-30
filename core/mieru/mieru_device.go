@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -94,6 +95,7 @@ func NewMieruDevice(ctx context.Context, accepted *protocol.MieruConfig, cache *
 		return nil, err
 	}
 	warn := newFailureLogger()
+	var carriers carrierBudget
 	config.Transport = mierudbby.Transport{
 		Dialer: func(ctx context.Context, network, address string) (net.Conn, error) {
 			ctx = dnscache.InheritEndpointIdentity(ctx, attemptCtx)
@@ -105,6 +107,9 @@ func NewMieruDevice(ctx context.Context, accepted *protocol.MieruConfig, cache *
 			ctx = dnscache.InheritEndpointIdentity(ctx, attemptCtx)
 			conn, dialErr := protected_dialer.DialUDPWithProtect(protected_dialer.WithServerEndpoint(ctx), cache, network, address)
 			warn("carrier_packet_dial", dialErr)
+			if runtime.GOOS == "windows" && dialErr == nil && conn != nil {
+				conn = carriers.wrap(conn)
+			}
 			return conn, dialErr
 		},
 		Resolver: func(ctx context.Context, host string) ([]net.IP, error) {
@@ -204,5 +209,14 @@ func (d *MieruDevice) CloseContext(ctx context.Context) error {
 		return d.closeErr
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+func (d *MieruDevice) InvalidateUDPPath() {
+	if d == nil || d.client == nil || d.ctx.Err() != nil {
+		return
+	}
+	if count := d.client.InvalidateUDPPath(); count > 0 {
+		log.Info("mieru", "UDP path changed", map[string]any{"excluded_carriers": count})
 	}
 }

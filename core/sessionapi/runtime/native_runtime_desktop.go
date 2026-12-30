@@ -283,3 +283,5 @@ func (c *nativeRuntime) Attach(ctx context.Context, generation uint64, address s
 func (c *nativeRuntime) Detach(ctx context.Context, generation uint64) error {
 	return c.app.Engine.Detach(ctx, generation)
 }
+
+func (c *nativeRuntime) watchUDPPath(fn func()) func() { return c.app.UDPPath.Watch(fn) }

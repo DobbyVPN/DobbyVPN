@@ -411,6 +411,9 @@ func (r *runtime) startLocked(ctx context.Context, ref sessionapi.SessionRef, pr
 	if profile.Summary.Protocol == sessionapi.ProtocolMieru {
 		if paths, ok := n.core.(interface{ physicalPathRestored() <-chan struct{} }); ok {
 			owned.pathRestored = paths.physicalPathRestored()
+			if owned.pathRestored != nil {
+				owned.watchUDPPath(n.core, device)
+			}
 		}
 	}
 	if owned.proxyAddr == "" {
@@ -753,3 +756,13 @@ func stageOutcome(err error) string {
 
 // stageResultFailed is the result every finished stage reports on error.
 const stageResultFailed = "failed"
+
+func (l *lease) watchUDPPath(core, device any) {
+	source, ok := core.(interface{ watchUDPPath(func()) func() })
+	target, canInvalidate := device.(interface{ InvalidateUDPPath() })
+	if !ok || !canInvalidate {
+		return
+	}
+	detach := source.watchUDPPath(target.InvalidateUDPPath)
+	l.push(func(context.Context) error { detach(); return nil })
+}

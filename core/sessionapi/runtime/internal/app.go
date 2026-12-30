@@ -22,6 +22,7 @@ import (
 	"core/iprange"
 	"core/log"
 	"core/sessionapi"
+	"core/sessionapi/runtime/internal/pathchange"
 	"core/tunnel"
 	"errors"
 	"fmt"
@@ -38,6 +39,7 @@ type namedRelease struct {
 }
 
 type App struct {
+	UDPPath pathchange.Tracker
 	// Unbuffered so a restored path cannot wake a later protocol attempt.
 	PhysicalPathRestored chan struct{}
 	NetworkRef           sessionapi.SessionRef

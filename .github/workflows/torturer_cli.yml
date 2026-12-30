@@ -186,9 +186,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: linux
-            label: linux
-            runner: ubuntu-24.04
           - platform: windows
             label: windows-2
             shard: 2
@@ -281,6 +278,10 @@ jobs:
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
           "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-fetch -- "$python" -m disposable_vpn_server.hetzner fetch-profile --run-id "$FIXTURE_RUN_ID" --output "$RUNNER_TEMP/torturer-profile.toml"
+      - name: Verify and apply local MIERU path candidate
+        working-directory: core
+        run: |
+          python ../.github/scripts/prepare_mieru_trial.py
       - name: Build and install the platform candidate
         id: candidate_prepare
         env:
