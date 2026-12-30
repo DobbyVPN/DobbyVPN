@@ -91,6 +91,7 @@ type DobbyProxy struct {
 
 	tcpDialAttempt atomic.Uint64
 	udpDialAttempt atomic.Uint64
+	dnsTraces      atomic.Uint64
 	udpIdleTimeout atomic.Uint64
 	udpOrigins     atomic.Int32
 	udpRefused     atomic.Uint64
@@ -334,7 +335,21 @@ func (c *trackedConn) CloseWrite() error {
 	return errors.ErrUnsupported
 }
 
+// Log only stage boundaries on a bounded number of VPN DNS associations.
+// Never record payloads, query names, server addresses or raw errors here.
+type dnsTrace struct {
+	generation, attempt uint64
+	port                uint16
+	start               time.Time
+	read, write         sync.Once
+}
+
+func (d *dnsTrace) record(stage string, n int, err error) {
+	log.Infof(Category, "[Router] UDP DNS generation=%d attempt=%d source_port=%d stage=%s elapsed_us=%d bytes=%d error=%t", d.generation, d.attempt, d.port, stage, time.Since(d.start).Microseconds(), n, err != nil)
+}
+
 type trackedPacketConn struct {
+	dns *dnsTrace
 	net.PacketConn
 	route      string
 	dest       string
@@ -355,12 +370,18 @@ func (c *trackedPacketConn) identity() flowIdentity {
 
 func (c *trackedPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	n, address, err := c.PacketConn.ReadFrom(b)
+	if c.dns != nil && (n > 0 || err != nil) {
+		c.dns.read.Do(func() { c.dns.record("first_read", n, err) })
+	}
 	c.traffic.observeRead(n, err, c.started, c.identity())
 	return n, address, err
 }
 
 func (c *trackedPacketConn) WriteTo(b []byte, address net.Addr) (int, error) {
 	n, err := c.PacketConn.WriteTo(b, address)
+	if c.dns != nil {
+		c.dns.write.Do(func() { c.dns.record("first_write", n, err) })
+	}
 	c.traffic.observeWrite(n, err, c.identity())
 	return n, err
 }
@@ -576,14 +597,21 @@ func (p *DobbyProxy) dialUDPRoute(metadata *M.Metadata, route string, px proxy.P
 	active := p.activeUDP.Add(1)
 	release := func() int64 { return p.activeUDP.Add(-1) }
 	updatePeakInt64(&p.peakUDP, active)
+	var trace *dnsTrace
+	if route == routeVPN && metadata.DstPort == 53 && p.dnsTraces.Add(1) <= 64 {
+		trace = &dnsTrace{generation: p.generation, attempt: attempt, port: metadata.SrcPort, start: start}
+	}
 	conn, err := px.DialUDP(metadata)
+	if trace != nil {
+		trace.record("dial", 0, err)
+	}
 	if err != nil {
 		release()
 		log.Debugf(Category, "[Router] UDP dial error %s elapsed=%s stats={%s} err=%v", flowIdentity{p.generation, attempt, flowProtocolUDP, logicalFamily(metadata), route, dest}, time.Since(start), p.flowStats(), err)
 		return nil, err
 	}
 	log.Debugf(Category, "[Router] UDP dial OK %s elapsed=%s local=%s stats={%s}", flowIdentity{p.generation, attempt, flowProtocolUDP, logicalFamily(metadata), route, dest}, time.Since(start), conn.LocalAddr(), p.flowStats())
-	tracked := &trackedPacketConn{PacketConn: conn, release: release, route: route, dest: dest, generation: p.generation, attempt: attempt, family: logicalFamily(metadata), started: time.Now()}
+	tracked := &trackedPacketConn{dns: trace, PacketConn: conn, release: release, route: route, dest: dest, generation: p.generation, attempt: attempt, family: logicalFamily(metadata), started: time.Now()}
 	tracked.traffic.totals = p.session
 	owned := newIdlePacketConn(tracked, udpAssociationIdleTimeout, tracked.identity(), func() uint64 {
 		return p.udpIdleTimeout.Add(1)
