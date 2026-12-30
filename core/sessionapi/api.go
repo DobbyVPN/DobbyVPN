@@ -349,6 +349,8 @@ type ManagerOptions struct {
 	// StartupFailure, when set, is reported as the last failure of the initial
 	// idle session until the next Start. Nil leaves behavior unchanged.
 	StartupFailure error
+	// A failed platform recovery requires an explicit Stop before any new work.
+	StartupCleanupPending bool
 }
 
 type Manager struct {
@@ -425,6 +427,7 @@ type session struct {
 	lastFailureMessage         string
 	failureProfile             *ProfileSummary
 	startupFailure             *Error
+	retryStartupRecovery       bool
 	cleanupDone                bool
 	cleanupFailed              bool
 	attemptCtx                 context.Context
@@ -485,16 +488,18 @@ func NewManager(options ManagerOptions) *Manager {
 		}
 	}
 	initial := &session{
-		retainedProtection: options.RetainedProtection,
-		id:                 id, state: StateIdle, cleanupDone: true, sequence: 1,
+		retainedProtection:       options.RetainedProtection,
+		protectionCleanupPending: options.StartupCleanupPending && options.Protection != nil && options.StartupFailure != nil,
+		id:                       id, state: StateIdle, cleanupDone: true, sequence: 1,
 		loaded: loaded, sourceError: sourceError, changed: make(chan struct{}),
 	}
-	if options.RetainedProtection {
+	if options.RetainedProtection || initial.protectionCleanupPending {
 		// Adopt an actionable generation before the control transport opens.
 		// All native Stop commands fence a positive generation.
 		initial.generation = 1
 	}
 	if options.StartupFailure != nil {
+		initial.retryStartupRecovery = initial.protectionCleanupPending && canRetryStartupRecovery(options.StartupFailure)
 		initial.startupFailure = &Error{Code: CodeOf(options.StartupFailure), Message: options.StartupFailure.Error()}
 		initial.lastFailure, initial.lastFailureMessage = initial.startupFailure.Code, initial.startupFailure.Message
 	}
