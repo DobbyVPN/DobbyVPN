@@ -25,3 +25,14 @@ selected = json.loads(subprocess.check_output(["go", "list", "-m", "-json", modu
 if not dest.samefile(selected["Dir"]):
     raise RuntimeError("Unexpected module selection")
 print("Selected MIERU v0.2.1 with the local path change patch")
+
+# Torturer builds a separate source tree from git ls-files --cached.
+# Register only this generated directory in the disposable runner's index.
+subprocess.run(["git", "add", "--force", "--", dest.name], cwd=dest.parent, check=True)
+listed = subprocess.check_output(
+    ["git", "ls-files", "--cached", "-z", "--", dest.name], cwd=dest.parent,
+).decode().split("\0")
+for name in ("go.mod", "client.go", "underlay.go", "path_change.go"):
+    if f"{dest.name}/{name}" not in listed:
+        raise RuntimeError(f"Missing staged trial input: {name}")
+print("Verified MIERU trial inputs for the isolated build")
