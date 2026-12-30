@@ -5,6 +5,7 @@ package routing
 import (
 	"context"
 	"core/common"
+	"core/log"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -186,12 +187,24 @@ func lockedNRPT(ctx context.Context, path, action, owner string, servers []strin
 			return errConflict
 		}
 		domain, e := nrptDomain()
-		if e != nil || domain || len(rows) > 0 {
+		if e != nil {
 			return e
 		}
+		if domain {
+			log.Info(Category, "Windows NRPT skipped: domain joined", nil)
+			return nil
+		}
+		if len(rows) > 0 {
+			log.Info(Category, "Windows NRPT skipped: existing rules", nil)
+			return nil
+		}
 		policy, e := c.effective()
-		if e != nil || len(policy) > 0 {
+		if e != nil {
 			return e
+		}
+		if len(policy) > 0 {
+			log.Info(Category, "Windows NRPT skipped: existing effective policy", nil)
+			return nil
 		}
 		return c.apply(path, j)
 	})
@@ -228,6 +241,7 @@ func (c nrptClient) apply(path string, j nrptJournal) error {
 	if len(policy) != 1 || !j.matches(policy[0]) {
 		return errors.New("NRPT policy not effective")
 	}
+	log.Info(Category, "Windows NRPT tunnel policy verified effective", nil)
 	return nil
 }
 
@@ -334,6 +348,7 @@ func ApplyWindowsNRPT(luid uint64) error {
 		return errors.New("NRPT requires an active, fresh tunnel guard")
 	}
 	if p.normalMode {
+		log.Info(Category, "Windows NRPT skipped: standalone mode", nil)
 		return p.checkNormalMode()
 	}
 	servers := common.VPNDNSServers()
