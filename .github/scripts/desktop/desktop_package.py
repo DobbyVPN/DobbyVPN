@@ -1035,6 +1035,17 @@ def _build_windows_msi(
         "Windows MSI build", ["cmd.exe", "/c", r".\build.bat"],
         cwd=installer, env=env, capture=True, check=False,
     )
+    if completed.returncode == 0 and debug and os.environ.get("GITHUB_REF")=="refs/heads/diag/527-msi-nrpt-pair":
+        xml = (installer / "Package.wxs").read_text(encoding="utf-8-sig")
+        for label, ver, body in (
+            ("legacy", "1.6.3", xml.replace('<RemoveRegistryValues Sequence="1950" />', '')),
+            ("fault", "1.6.5", xml.replace("</Package>", '<util:FailWhenDeferred xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util" /></Package>')),
+        ):
+            (installer / "Test.wxs").write_text(body, encoding="utf-8")
+            _run("WiX lab " + label, [str(wix_tools / "wix.exe"), "build", "-ext", "WixToolset.Util.wixext",
+                 "-src","Test.wxs","-src","Folders.wxs","-src","AppComponents.wxs","-b",".",
+                 "-d","DOBBYVPN_PLATFORM=amd64","-d","DOBBYVPN_VERSION="+ver,"-d","DOBBYVPN_DEBUG=1",
+                 "-arch","x64","-o",str(Path(os.environ["RUNNER_TEMP"])/(label+".msi"))],cwd=installer,env=env)
     if completed.returncode != 0:
         # Keep the original WiX streams above, then inspect the exact reported
         # paths before TemporaryDirectory removes the failed build's inputs.

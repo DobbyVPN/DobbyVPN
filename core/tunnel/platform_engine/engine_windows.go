@@ -157,6 +157,9 @@ func startPlatformEngine(c EngineConfig, handler stackAdapter.TransportHandler) 
 		return true, err
 	}
 
+	if err := routing.ApplyWindowsNRPT(uint64(adapter.lastLUID)); err != nil {
+		return true, err
+	}
 	log.Debugf(Category, "[Engine][Windows] platform engine ready iface=%s elapsed=%s", ifName, time.Since(startedAt).Truncate(time.Millisecond))
 	return true, nil
 }
