@@ -133,6 +133,10 @@ func resolvedDialAddresses(ctx context.Context, cache *dnscache.Cache, address s
 }
 
 func DialContextWithProtect(ctx context.Context, cache *dnscache.Cache, network, address string) (net.Conn, error) {
+	return dialProtectedTCP(ctx, cache, network, address, nil)
+}
+
+func dialProtectedTCP(ctx context.Context, cache *dnscache.Cache, network, address string, spare chan struct{}) (net.Conn, error) {
 	addresses, err := resolvedDialAddresses(ctx, cache, address)
 	if err != nil {
 		return nil, err
@@ -140,12 +144,18 @@ func DialContextWithProtect(ctx context.Context, cache *dnscache.Cache, network,
 	serverEndpoint := isServerEndpoint(ctx)
 	endpointHost := endpointDialHost(address)
 	return DialEach(ctx, addresses, func(ctx context.Context, dialAddress string) (net.Conn, error) {
-		started := time.Now()
-		conn, dialErr := dialResolvedTCP(ctx, network, dialAddress)
-		if serverEndpoint {
-			dnscache.LogEndpointSocket(ctx, endpointHost, dialAddress, network, started, conn, dialErr)
+		dial := func(attempt context.Context) (net.Conn, error) {
+			started := time.Now()
+			conn, dialErr := dialResolvedTCP(attempt, network, dialAddress)
+			if serverEndpoint {
+				dnscache.LogEndpointSocket(attempt, endpointHost, dialAddress, network, started, conn, dialErr)
+			}
+			return conn, dialErr
 		}
-		return conn, dialErr
+		if spare == nil || !serverEndpoint || isLoopback(dialAddress) {
+			return dial(ctx)
+		}
+		return outlineConnect(ctx, spare, dial)
 	})
 }
 
