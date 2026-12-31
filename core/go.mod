@@ -6,7 +6,7 @@ replace trusttunnel-go => github.com/DobbyVPN/go-go-tunnel v1.0.2
 
 require (
 	github.com/BurntSushi/toml v1.6.0
-	github.com/DobbyVPN/mieru-dbby v0.2.1
+	github.com/DobbyVPN/mieru-dbby v0.2.2-0.20261231002838-1c449302214a
 	github.com/Microsoft/go-winio v0.6.4
 	github.com/go-ole/go-ole v1.3.0
 	github.com/godbus/dbus/v5 v5.2.4
