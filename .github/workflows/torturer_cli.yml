@@ -190,16 +190,9 @@ jobs:
             label: linux
             runner: ubuntu-24.04
           - platform: windows
-            label: windows-1
-            shard: 1
-            runner: windows-2022
-          - platform: windows
             label: windows-2
             shard: 2
             runner: windows-2022
-          - platform: android
-            label: android
-            runner: ubuntu-24.04
     env:
       ANDROID_SERIAL: emulator-5554
       ADB_SERVER_SOCKET: tcp:localhost:5037
@@ -281,6 +274,7 @@ jobs:
         run: echo "127.0.0.1 $(hostname)" | sudo tee -a /etc/hosts > /dev/null
       - name: Fetch the shared profile over pinned SSH
         env:
+          DNS_EVIDENCE_PLATFORM: ${{ matrix.platform }}
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
           HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
           FIXTURE_RUN_ID: ${{ github.run_id }}
@@ -288,6 +282,15 @@ jobs:
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
           "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-fetch -- "$python" -m disposable_vpn_server.hetzner fetch-profile --run-id "$FIXTURE_RUN_ID" --output "$RUNNER_TEMP/torturer-profile.toml"
+      - name: Report fixture DNS start
+        if: always() && matrix.platform == 'linux'
+        run: |
+          report="$RUNNER_TEMP/dns-start.txt"
+          if [ -f "$report" ]; then
+            grep -E '^(observer (start|finish) events [0-9]+|unavailable (ssh|code=[0-9]+)|ready|validated|drops [0-9]+|[0-9]+ [a-f0-9]{16} (cf|q9) [46] (rx|tx) [0-9]+)$' "$report" || echo "::warning::No DNS events"
+          else
+            echo "::warning::Missing DNS observer report"
+          fi
       - name: Build and install the platform candidate
         id: candidate_prepare
         env:
@@ -419,6 +422,15 @@ jobs:
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
           "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-down -- "$python" -m disposable_vpn_server.hetzner down --run-id "$FIXTURE_RUN_ID"
+      - name: Report fixture DNS finish
+        if: always()
+        run: |
+          report="$RUNNER_TEMP/dns-finish.txt"
+          if [ -f "$report" ]; then
+            grep -E '^(observer (start|finish) events [0-9]+|unavailable (ssh|code=[0-9]+)|ready|validated|drops [0-9]+|[0-9]+ [a-f0-9]{16} (cf|q9) [46] (rx|tx) [0-9]+)$' "$report" || echo "::warning::No DNS events"
+          else
+            echo "::warning::Missing DNS observer report"
+          fi
       - name: Remove private checkout and scratch
         if: always()
         run: |

@@ -38,7 +38,28 @@ type endpointForwarder struct {
 	workers                                      sync.WaitGroup
 }
 
+var nextUDPAssociation atomic.Uint64
+
+type udpEvidence struct {
+	id                                 uint64
+	sent, received, returned, failures atomic.Uint64
+	pendingWrite, pendingRead          atomic.Bool
+}
+
+func (e *udpEvidence) writeFailed() {
+	e.failures.Add(1)
+	e.pendingWrite.Store(true)
+	e.pendingRead.Store(true)
+}
+
+func (e *udpEvidence) progress(stage string, pending *atomic.Bool) {
+	if pending.Load() && pending.Swap(false) && e.failures.Load() <= 16 {
+		log.Infof("trusttunnel", "endpoint UDP first %s after write error association=%d failures=%d", stage, e.id, e.failures.Load())
+	}
+}
+
 type endpointConn struct {
+	evidence udpEvidence
 	net.Conn
 	mu     sync.Mutex
 	closed bool
@@ -296,14 +317,14 @@ func closeWrite(conn net.Conn) {
 	}
 }
 
-func (f *endpointForwarder) udpFailure(stage string, err error) {
+func (f *endpointForwarder) udpFailure(stage string, err error, association uint64) {
 	count := f.udpErrors.Add(1)
 	if count > 16 {
 		return
 	}
 	var errno syscall.Errno
 	errors.As(err, &errno)
-	log.Warnf("trusttunnel", "endpoint UDP %s failed class=%s errno=%d", stage, common.StreamErrorClass(err), uint64(errno))
+	log.Warnf("trusttunnel", "endpoint UDP %s failed class=%s errno=%d association=%d", stage, common.StreamErrorClass(err), uint64(errno), association)
 }
 
 func (f *endpointForwarder) receiveUDP() {
@@ -322,7 +343,7 @@ func (f *endpointForwarder) receiveUDP() {
 			dialed, err := protected_dialer.DialUDPConnWithProtect(protected_dialer.WithServerEndpoint(f.ctx), f.cache, "udp", f.address)
 			if err != nil {
 				if f.ctx.Err() == nil {
-					f.udpFailure("dial", err)
+					f.udpFailure("dial", err, 0)
 				}
 				continue
 			}
@@ -331,6 +352,7 @@ func (f *endpointForwarder) receiveUDP() {
 				return
 			}
 			f.mu.Lock()
+			remote.evidence.id = nextUDPAssociation.Add(1)
 			f.peers[key] = remote
 			f.mu.Unlock()
 			f.workers.Add(1)
@@ -338,32 +360,42 @@ func (f *endpointForwarder) receiveUDP() {
 		}
 		if _, err := remote.Write(buffer[:n]); err == nil {
 			f.udpSent.Add(1)
+			remote.evidence.sent.Add(1)
+			remote.evidence.progress("write", &remote.evidence.pendingWrite)
 		} else if f.ctx.Err() == nil {
-			f.udpFailure("write", err)
+			remote.evidence.writeFailed()
+			f.udpFailure("write", err, remote.evidence.id)
 		}
 	}
 }
 
 func (f *endpointForwarder) returnUDP(key string, peer net.Addr, remote *endpointConn) {
 	defer f.workers.Done()
+	e := &remote.evidence
+	defer func() {
+		log.Infof("trusttunnel", "endpoint UDP reader exit association=%d sent=%d received=%d returned=%d write_errors=%d canceled=%t", e.id, e.sent.Load(), e.received.Load(), e.returned.Load(), e.failures.Load(), f.ctx.Err() != nil)
+	}()
 	defer func() { f.mu.Lock(); delete(f.peers, key); f.mu.Unlock(); _ = f.release(remote) }()
 	buffer := make([]byte, 65535)
 	for {
 		n, err := remote.Read(buffer)
 		if err != nil {
 			if f.ctx.Err() == nil {
-				f.udpFailure("read", err)
+				f.udpFailure("read", err, e.id)
 			}
 			return
 		}
 		f.udpReceived.Add(1)
+		e.received.Add(1)
+		e.progress("read", &e.pendingRead)
 		if _, err = f.udp.WriteTo(buffer[:n], peer); err != nil {
 			if f.ctx.Err() == nil {
-				f.udpFailure("local return", err)
+				f.udpFailure("local return", err, e.id)
 			}
 			return
 		}
 		f.udpReturned.Add(1)
+		e.returned.Add(1)
 	}
 }
 
