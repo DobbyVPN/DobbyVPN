@@ -13,7 +13,7 @@ import (
 
 // Only promote known native debug transitions. The native line can contain
 // query names and upstream addresses. Never forward it to the info log.
-var exchangeLine = regexp.MustCompile(`^DNS forwarder [a-zA-Z0-9_:]+: \[([0-9]{1,20})\] Upstream \[[0-9]+\] \([^\r\n]*\) exchange (starting|done|timed out|retry starting|retry done)$`)
+var exchangeLine = regexp.MustCompile(`^DNS forwarder [^\r\n]{1,160}: \[([0-9]{1,20})\] Upstream \[-?[0-9]+\] \([^\r\n]*\) exchange (starting|done|timed out|retry starting|retry done)$`)
 
 type exchangeTrace struct {
 	mu      sync.Mutex
@@ -53,10 +53,13 @@ func nativeLogCallback(level tt.LogLevel) tt.LogFunc {
 	var trace exchangeTrace
 	start := time.Now()
 	return func(l tt.LogLevel, line string) {
-		if l == tt.LogDebug {
+		if l == tt.LogDebug || l == tt.LogTrace {
 			if id, stage := trace.observe(line); id != 0 {
-				log.Infof("trusttunnel", "[TrustTunnel] DNS upstream query=%d stage=%s session_us=%d", id, stage, time.Since(start).Microseconds())
+				log.Infof("trusttunnel", "[TrustTunnel] DNS upstream query=%d stage=%s level=%d session_us=%d", id, stage, l, time.Since(start).Microseconds())
 			}
+		}
+		if l >= tt.LogDebug {
+			return
 		}
 		internal.LogFunc(l, line)
 	}

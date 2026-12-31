@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -232,8 +233,14 @@ func (d *TrustTunnelDevice) Open() error {
 	}
 	endpoint["addresses"] = localAddresses
 
+	// Temporary Linux fixture only. Never pass native debug/trace text to the logs.
+	nativeConfig := parsedConfig
+	if runtime.GOOS == "linux" && parsedConfig["loglevel"] == "debug" {
+		nativeConfig = protocol.CloneFields(parsedConfig)
+		nativeConfig["loglevel"] = "trace"
+	}
 	buf := new(bytes.Buffer)
-	if err := toml.NewEncoder(buf).Encode(parsedConfig); err != nil {
+	if err := toml.NewEncoder(buf).Encode(nativeConfig); err != nil {
 		return fmt.Errorf("failed to re-encode config: %w", err)
 	}
 	finalConfig := buf.String()

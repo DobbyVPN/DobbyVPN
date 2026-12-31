@@ -88,6 +88,63 @@ BRIDGE_RELEASES = {
 }
 
 
+
+def trace_ws_module(go, directory):
+    # Diagnostic build only. Leave the Go cache and candidate go.mod untouched.
+    def invoke(*args):
+        return subprocess.check_output([str(go), *args], cwd=GO_MODULE_DIR, text=True).strip()
+
+    mod = directory / "trace.mod"
+    shutil.copyfile(GO_MODULE_DIR / "go.mod", mod)
+    shutil.copyfile(GO_MODULE_DIR / "go.sum", mod.with_suffix(".sum"))
+    name = "github.com/xtls/xray-core"
+    orig = Path(invoke("list", "-mod=readonly", "-m", "-f", "{{.Dir}}", name))
+    if not orig.is_absolute():
+        raise RuntimeError("Xray source missing")
+    local = directory / "xray"
+    shutil.copytree(orig, local)
+    orig = local / "transport/internet/websocket/dialer.go"
+    s=orig.read_text().replace('"context"', '''"context"
+     "net/http/httptrace"
+     stdtls "crypto/tls"
+     "sync/atomic"''')
+    s=s.replace('func dialWebSocket(','''var normalOpenLogs, slowOpenLogs, openID atomic.Uint64
+
+    func dialWebSocket(''')
+    s=s.replace('wsSettings := streamSettings.ProtocolSettings.(*Config)\n\n\tdialer :=', '''wsSettings := streamSettings.ProtocolSettings.(*Config)
+      start:=time.Now()
+      id:=openID.Add(1)
+      errors.LogInfo(ctx,"ws_open id=",id)
+      var got, tlsStart, tlsEnd, first atomic.Int64
+      mark:=func(field *atomic.Int64){field.CompareAndSwap(0,time.Since(start).Microseconds()+1)}
+      ctx=httptrace.WithClientTrace(ctx,&httptrace.ClientTrace{
+        GotConn:func(httptrace.GotConnInfo){mark(&got)},
+        TLSHandshakeStart:func(){mark(&tlsStart)},
+        TLSHandshakeDone:func(stdtls.ConnectionState,error){mark(&tlsEnd)},
+        GotFirstResponseByte:func(){mark(&first)},
+      })
+      dialer :=''')
+    s=s.replace('if err := cn.WebsocketHandshakeContext(ctx); err != nil {','''mark(&got)
+                     mark(&tlsStart)
+                     handshakeErr:=cn.WebsocketHandshakeContext(ctx)
+                     mark(&tlsEnd)
+                     if err:=handshakeErr; err != nil {''')
+    marker='conn, resp, err := dialer.DialContext(ctx, uri, header)'
+    s=s.replace(marker,marker+'''
+     elapsed:=time.Since(start)
+     budget:=&normalOpenLogs
+     if elapsed>=500*time.Millisecond || err!=nil {budget=&slowOpenLogs}
+     if budget.Add(1)<=512 {
+     errors.LogInfo(ctx,"ws_finish id=",id," socket_ready_us=",got.Load()-1," tls_start=",tlsStart.Load()-1," tls_end=",tlsEnd.Load()-1," first_http_byte=",first.Load()-1," complete=",elapsed.Microseconds()," success=",err==nil)
+     }''')
+    assert 'ctx=httptrace' in s and s.count('var normalOpenLogs')==1 and 'ws_finish id=' in s and 'mark(&tlsEnd)' in s
+
+    orig.chmod(0o644)
+    orig.write_text(s, encoding="utf-8")
+    invoke("mod", "edit", f"-modfile={mod}", f"-replace={name}={local}")
+    return f"-modfile={mod}"
+
+
 @contextlib.contextmanager
 def temporary_directory(prefix: str):
     path = Path(tempfile.mkdtemp(prefix=prefix))
@@ -1093,11 +1150,10 @@ def build_service(
                 "./clientserver/",
             ]
         )
-        run(
-            command,
-            cwd=GO_MODULE_DIR,
-            env=env,
-        )
+        with tempfile.TemporaryDirectory() as work:
+            if target_platform == "windows":
+                command.insert(2, trace_ws_module(go, Path(work)))
+            run(command, cwd=GO_MODULE_DIR, env=env)
 
     if debug:
         verify_go_debug(go, output)
