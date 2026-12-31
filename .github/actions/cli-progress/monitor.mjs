@@ -30,7 +30,28 @@ export function update(state, line) {
   }
   let row
   try { row = JSON.parse(line) } catch { return }
-  if (row?.kind !== 'dobbyvpn.functional.progress' || !events.has(row.event)) return
+  if (row?.kind !== 'dobbyvpn.functional.progress') return
+  // Only bounded counters may reach live public checkpoints.
+  if (row.event === 'outline-handshake' && Array.isArray(row.packets)) {
+    const flags = row.packets.slice(0,32).map(packet => packet?.flag)
+    state.outline = {syn:flags.filter(f=>f==='syn').length,
+      synAck:flags.filter(f=>f==='syn_ack').length, incomplete:row.omitted!==0}
+    return
+  }
+  if (row.event === 'direct-dns-batch' && Array.isArray(row.probes)) {
+    const probes = row.probes.slice(0,8)
+    state.direct = {before:row.phase==='before', count:probes.length,
+      failed:probes.filter(p=>p?.ok===false).length}
+    return
+  }
+  if (['direct-dns-failed','restored-control-failed'].includes(row.event)
+      && Array.isArray(row.dns_evidence) && row.dns_evidence.length) {
+    const count = v => Number.isSafeInteger(v) && v>=0 && v<=65535 ? v : null
+    state.failedDns = row.dns_evidence.slice(0,8).map(p=>({
+      queries:count(p?.queries),replies:count(p?.replies),elapsed:count(p?.elapsed_ms)}))
+    return
+  }
+  if (!events.has(row.event)) return
   if (row.event === 'scenario-start') {
     for (const key of Object.keys(state)) delete state[key]
   }
