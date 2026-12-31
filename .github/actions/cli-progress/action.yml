@@ -1,0 +1,5 @@
+name: Synthetic interruption
+description: Verify the presence of a finalized snapshot after interrupting the test monitor.
+runs:
+  using: node24
+  main: smoke.mjs
