@@ -17,9 +17,21 @@ def git(directory, *args):
         return subprocess.run(
             ["git", "-c", "http.followRedirects=false", "-c", "core.hooksPath=/dev/null",
              *args], cwd=directory, env=env, check=True, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=60).stdout
-    except (OSError, subprocess.SubprocessError):
-        raise Inconclusive("Outline history unavailable or unrelated") from None
+            stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=60).stdout
+    except subprocess.CalledProcessError as exc:
+        err = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
+        out = (exc.stdout or b"").decode("utf-8", errors="replace").strip()
+        detail = f"stderr={err} | stdout={out}" if (err and out) else (err or out)
+        suffix = f" (rc={exc.returncode}: {detail})" if detail else f" (rc={exc.returncode})"
+        raise Inconclusive(f"Outline history unavailable or unrelated{suffix}") from None
+    except (OSError, subprocess.SubprocessError) as exc:
+        extra = ""
+        if isinstance(exc, subprocess.TimeoutExpired):
+            err = (exc.stderr or b"").decode("utf-8", errors="replace").strip() if isinstance(exc.stderr, bytes) else (exc.stderr or "").strip()
+            out = (exc.stdout or b"").decode("utf-8", errors="replace").strip() if isinstance(exc.stdout, bytes) else (exc.stdout or "").strip()
+            streams = f"stderr={err} | stdout={out}" if (err and out) else (err or out or "(empty output)")
+            extra = f": {streams}"
+        raise Inconclusive(f"Outline history unavailable or unrelated ({type(exc).__name__}: {exc}{extra})") from None
 
 
 def paths(directory, left, right, scope):
