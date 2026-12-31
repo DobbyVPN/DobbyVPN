@@ -35,7 +35,7 @@ def prepare(module, version, name, patch, files):
     print(f"Verified {module} {version} with diagnostic patch ({len(listed)-1} files)")
 
 
-prepare("github.com/DobbyVPN/mieru-dbby", "v0.2.1", "mieru-trial", "mieru-path.patch", {
+prepare("github.com/DobbyVPN/mieru-dbby", "v0.2.2-0.20261231002838-1c449302214a", "mieru-trial", "mieru-path.patch", {
     "go.mod": "mieru-dbby", "client.go": "pathVersion", "path_change.go": "InvalidateUDPPath",
     "session.go": "opening.retryRTO", "underlay.go": "UDPOpenTiming", "opening_trace.go": "openingTrace",
 })

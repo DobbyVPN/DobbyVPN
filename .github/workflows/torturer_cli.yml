@@ -187,10 +187,6 @@ jobs:
       matrix:
         include:
           - platform: windows
-            label: windows-1
-            shard: 1
-            runner: windows-2022
-          - platform: windows
             label: windows-2
             shard: 2
             runner: windows-2022

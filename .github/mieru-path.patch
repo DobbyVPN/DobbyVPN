@@ -1,33 +1,3 @@
-diff --git a/client.go b/client.go
-index 2ffb04a..acec379 100644
---- a/client.go
-+++ b/client.go
-@@ -27,0 +28 @@ type Client struct {
-+	pathVersion uint64
-@@ -133 +134 @@ retry:
--		retire := u.closed || (!ok || f == 0) && len(u.sessions) == 0 && u.disabledAt.IsZero()
-+		retire := u.closed || (!ok || f == 0) && len(u.sessions) == 0 && (u.disabledAt.IsZero() || u.disableReason != "")
-@@ -196,0 +198 @@ retry:
-+		version := c.pathVersion
-@@ -202 +204,2 @@ retry:
--		rejected := e != nil || c.closed || c.draining
-+		stale := e == nil && u.udp && version != c.pathVersion
-+		rejected := e != nil || c.closed || c.draining || stale
-@@ -218,0 +222,3 @@ retry:
-+			if stale {
-+				goto retry
-+			}
-@@ -235,0 +242,7 @@ retry:
-+	// A concurrent write may have failed after the eligibility scan.
-+	if !u.disabledAt.IsZero() {
-+		u.mu.Unlock()
-+		c.r.sessions.Add(-1)
-+		c.mu.Unlock()
-+		goto retry
-+	}
-@@ -670 +683 @@ func (c *Client) retireIdle(interval time.Duration) {
--		retire := u.closed
-+		retire := u.closed || (u.disableReason != "" && len(u.sessions) == 0)
 diff --git a/opening_trace.go b/opening_trace.go
 new file mode 100644
 index 0000000..086fa0e
@@ -62,41 +32,6 @@ index 0000000..086fa0e
 +	}
 +	return at.Sub(t.first).Microseconds()
 +}
-diff --git a/path_change.go b/path_change.go
-new file mode 100644
-index 0000000..ba68799
---- /dev/null
-+++ b/path_change.go
-@@ -0,0 +1,29 @@
-+package mierudbby
-+
-+import "time"
-+
-+// InvalidateUDPPath prevents new admissions on existing UDP sockets. No
-+// session is moved, closed or replayed. A dial racing this call is reselected
-+// before it can carry a request. TCP underlays are unaffected.
-+func (c *Client) InvalidateUDPPath() int {
-+	c.mu.Lock()
-+	defer c.mu.Unlock()
-+	if c.closed || c.draining {
-+		return 0
-+	}
-+	c.pathVersion++
-+	count := 0
-+	for _, u := range c.underlays {
-+		if !u.udp {
-+			continue
-+		}
-+		u.mu.Lock()
-+		if !u.closed && u.disabledAt.IsZero() {
-+			u.disabledAt = time.Now()
-+			u.disableReason = "path_changed"
-+			count++
-+		}
-+		u.mu.Unlock()
-+	}
-+	return count
-+}
 diff --git a/session.go b/session.go
 index 727c5bf..fbe54af 100644
 --- a/session.go
@@ -120,19 +55,10 @@ index 727c5bf..fbe54af 100644
 +				}
 +			}
 diff --git a/underlay.go b/underlay.go
-index 8fd8a0a..946fc1c 100644
+index 78c4fb2..946fc1c 100644
 --- a/underlay.go
 +++ b/underlay.go
-@@ -16,0 +17 @@ import (
-+	"runtime"
-@@ -18,0 +20 @@ import (
-+	"syscall"
-@@ -126,0 +129 @@ type underlay struct {
-+	disableReason            string // empty preserves the normal idle retirement interval
-@@ -174,0 +178 @@ func (u *underlay) remove(s *session) {
-+	remaining, reason := len(u.sessions), u.disableReason
-@@ -175,0 +180,18 @@ func (u *underlay) remove(s *session) {
-+	if u.server == nil && u.udp {
+@@ -180,0 +181,10 @@ func (u *underlay) remove(s *session) {
 +		if observer, ok := u.pc.(interface {
 +			UDPOpenTiming(int64, int, int64, int64, int64, int64, int64, string)
 +		}); ok {
@@ -143,29 +69,5 @@ index 8fd8a0a..946fc1c 100644
 +				observer.UDPOpenTiming(t.first.UnixMicro(), t.sends, t.initialRTO.Microseconds(), t.retryRTO.Microseconds(), t.delay(t.retry), t.delay(t.reply), t.delay(t.ack), t.reason)
 +			}
 +		}
-+		if observer, ok := u.pc.(interface{ UDPPathSessionEnded(string, int, error) }); ok {
-+			s.mu.Lock()
-+			err := s.err
-+			s.mu.Unlock()
-+			observer.UDPPathSessionEnded(reason, remaining, err)
-+		}
-+	}
-@@ -345,0 +368 @@ func (u *underlay) sendRaw(s *session, peer net.Addr, key mc.Key, aead cipher.AE
+@@ -357,0 +368 @@ func (u *underlay) sendRaw(s *session, peer net.Addr, key mc.Key, aead cipher.AE
 +				s.opening.sent(sentAt, s.rto(1))
-@@ -349,0 +373,8 @@ func (u *underlay) sendRaw(s *session, peer net.Addr, key mc.Key, aead cipher.AE
-+		if e != nil && u.server == nil && lostUDPPath(e) {
-+			u.mu.Lock()
-+			if u.disabledAt.IsZero() {
-+				u.disabledAt = time.Now()
-+				u.disableReason = "network_unreachable"
-+			}
-+			u.mu.Unlock()
-+		}
-@@ -877,0 +909,7 @@ func (u *underlay) nextReadDeadline() time.Time {
-+
-+// On Windows a UDP write returns WSAENETUNREACH, not Go's synthetic errno.
-+// Peer errors, timeouts and congestion are not evidence of a lost network.
-+func lostUDPPath(err error) bool {
-+	const wsaNetUnreachable syscall.Errno = 10051
-+	return errors.Is(err, syscall.ENETUNREACH) || (runtime.GOOS == "windows" && errors.Is(err, wsaNetUnreachable))
-+}

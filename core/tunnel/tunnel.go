@@ -92,6 +92,7 @@ type DobbyProxy struct {
 	tcpDialAttempt atomic.Uint64
 	udpDialAttempt atomic.Uint64
 	dnsTraces      atomic.Uint64
+	tcpDNSTraces   atomic.Uint64
 	udpIdleTimeout atomic.Uint64
 	udpOrigins     atomic.Int32
 	udpRefused     atomic.Uint64
@@ -141,6 +142,7 @@ func (t *trafficCounter) observeWrite(n int, err error, identity flowIdentity) {
 }
 
 type trackedConn struct {
+	dns       *dnsTrace
 	tracePort uint16
 	net.Conn
 	route      string
@@ -254,6 +256,9 @@ func (c *trackedConn) identity() flowIdentity {
 
 func (c *trackedConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
+	if c.dns != nil && (n > 0 || err != nil) {
+		c.dns.read.Do(func() { c.dns.recordTCP("first_read", n, err) })
+	}
 	if n > 0 && runtime.GOOS == iosPlatform {
 		c.lastIO.Store(time.Since(flowClock).Nanoseconds())
 	}
@@ -264,6 +269,9 @@ func (c *trackedConn) Read(b []byte) (int, error) {
 
 func (c *trackedConn) Write(b []byte) (int, error) {
 	n, err := c.Conn.Write(b)
+	if c.dns != nil && (n > 0 || err != nil) {
+		c.dns.write.Do(func() { c.dns.recordTCP("first_write", n, err) })
+	}
 	if n > 0 && runtime.GOOS == iosPlatform {
 		c.lastIO.Store(time.Since(flowClock).Nanoseconds())
 	}
@@ -289,6 +297,9 @@ func (c *trackedConn) Close() error {
 		return c.closeErr
 	}
 	c.closed, c.closeErr = true, nil
+	if c.dns != nil {
+		c.dns.recordTCP("closed", 0, c.closeErr)
+	}
 	active := c.release()
 	if c.owner != nil {
 		c.owner.release(c, nil)
@@ -352,6 +363,15 @@ type dnsTrace struct {
 
 func (d *dnsTrace) record(stage string, n int, err error) {
 	log.Infof(Category, "[Router] UDP DNS generation=%d attempt=%d source_port=%d stage=%s elapsed_us=%d bytes=%d error=%t", d.generation, d.attempt, d.port, stage, time.Since(d.start).Microseconds(), n, err != nil)
+}
+
+// These are local proxy boundaries, not acknowledgements from a DNS server.
+func (d *dnsTrace) recordTCP(stage string, n int, err error) {
+	class := "ok"
+	if err != nil {
+		class = common.StreamErrorClass(err)
+	}
+	log.Infof(Category, "[Router] TCP DNS generation=%d attempt=%d source_port=%d stage=%s elapsed_us=%d bytes=%d class=%s", d.generation, d.attempt, d.port, stage, time.Since(d.start).Microseconds(), n, class)
 }
 
 type trackedPacketConn struct {
@@ -534,14 +554,22 @@ func (p *DobbyProxy) dialTCPRoute(ctx context.Context, metadata *M.Metadata, rou
 	active := p.activeTCP.Add(1)
 	release := func() int64 { return p.activeTCP.Add(-1) }
 	updatePeakInt64(&p.peakTCP, active)
+	var trace *dnsTrace
+	if route == routeVPN && metadata.DstPort == 53 && metadata.SrcPort != 0 && p.tcpDNSTraces.Add(1) <= 64 {
+		trace = &dnsTrace{generation: p.generation, attempt: attempt, port: metadata.SrcPort, start: start}
+		trace.recordTCP("dial_started", 0, nil)
+	}
 	conn, err := px.DialContext(ctx, metadata)
+	if trace != nil {
+		trace.recordTCP("dial_finished", 0, err)
+	}
 	if err != nil {
 		release()
 		p.recordDialError(ctx, err, flowIdentity{p.generation, attempt, flowProtocolTCP, logicalFamily(metadata), route, dest}, time.Since(start))
 		return nil, err
 	}
 	log.Debugf(Category, "[Router] TCP dial OK %s elapsed=%s local=%s remote=%s stats={%s}", flowIdentity{p.generation, attempt, flowProtocolTCP, logicalFamily(metadata), route, dest}, time.Since(start), conn.LocalAddr(), conn.RemoteAddr(), p.flowStats())
-	tracked := &trackedConn{Conn: conn, release: release, route: route, dest: dest, generation: p.generation, attempt: attempt, family: logicalFamily(metadata), started: time.Now(), owner: &p.flows, notice: p.notice}
+	tracked := &trackedConn{dns: trace, Conn: conn, release: release, route: route, dest: dest, generation: p.generation, attempt: attempt, family: logicalFamily(metadata), started: time.Now(), owner: &p.flows, notice: p.notice}
 	if route == routeVPN && metadata.DstPort == 443 && metadata.SrcPort != 0 && attempt <= 8 {
 		tracked.tracePort = metadata.SrcPort
 		log.Infof(Category, "[Router] TCP 443 generation=%d attempt=%d source_port=%d stage=connected dial_us=%d", p.generation, attempt, metadata.SrcPort, time.Since(start).Microseconds())
