@@ -331,6 +331,15 @@ jobs:
         run: |
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
+          if [ "$PLATFORM" = linux ]; then
+            python3 -I .github/scripts/linux_cli_progress.py 2>/dev/null &
+            observer=$!
+            stop_observer() {
+              kill "$observer" 2>/dev/null || true
+              wait "$observer" 2>/dev/null || true
+            }
+            trap stop_observer EXIT
+          fi
           shard=()
           if [ -n "$WINDOWS_SHARD" ]; then shard=(--windows-shard "$WINDOWS_SHARD"); fi
           "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label cli --timeout-seconds 2700 -- "$python" -m torturer_runner.ci_cli run "${shard[@]}" --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli" --profile "$RUNNER_TEMP/torturer-profile.toml"
