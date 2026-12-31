@@ -157,16 +157,25 @@ func ipAddressFamily(ip net.IP) string {
 // LogEndpointDial records one attempt to dial a numeric VPN endpoint peer.
 // Callers use it only for marked server-endpoint dials.
 func LogEndpointDial(ctx context.Context, host, address, network string, started time.Time, err error) {
+	LogEndpointSocket(ctx, host, address, network, started, nil, err)
+}
+
+// LogEndpointSocket enriches slow successful TCP dials without changing the
+// dial deadline or reading from the application stream.
+func LogEndpointSocket(ctx context.Context, host, address, network string, started time.Time, conn net.Conn, err error) {
+	elapsed := time.Since(started)
 	fields := map[string]any{
 		"endpoint_id":    endpointToken(host),
 		"address_id":     addressToken(address),
 		"address_family": addressFamily(address),
 		"network":        network,
 		"result":         "success",
-		"duration_ms":    time.Since(started).Milliseconds(),
+		"duration_ms":    elapsed.Milliseconds(),
 	}
 	if err != nil {
 		fields["result"] = "error"
+	} else if tcp, ok := conn.(*net.TCPConn); ok && tcp != nil && elapsed >= 500*time.Millisecond {
+		addSlowTCPInfo(tcp, fields)
 	}
 	addEndpointIdentity(ctx, fields)
 	log.Info(Category, "endpoint dial completed", fields)

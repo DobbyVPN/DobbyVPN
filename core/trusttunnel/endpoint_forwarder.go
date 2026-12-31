@@ -9,7 +9,10 @@ import (
 	"net/netip"
 	"runtime"
 	"sync"
+	"sync/atomic"
+	"syscall"
 
+	"core/common"
 	"core/dnscache"
 	"core/log"
 	"core/tunnel/protected_dialer"
@@ -19,17 +22,20 @@ import (
 // A local endpoint keeps both its bootstrap and subsequent transport sockets
 // inside this attempt's protected dialer. TLS still uses the original hostname.
 type endpointForwarder struct {
-	ctx         context.Context
-	cancel      context.CancelFunc
-	address     string
-	tcp         net.Listener
-	udp         net.PacketConn
-	cache       *dnscache.Cache
-	mu          sync.Mutex
-	closed      bool
-	connections map[*endpointConn]struct{}
-	peers       map[string]*endpointConn
-	workers     sync.WaitGroup
+	// These encrypted transport counts are independent of individual DNS flows.
+	udpSent, udpReceived, udpReturned, udpErrors atomic.Uint64
+	udpSummary                                   sync.Once
+	ctx                                          context.Context
+	cancel                                       context.CancelFunc
+	address                                      string
+	tcp                                          net.Listener
+	udp                                          net.PacketConn
+	cache                                        *dnscache.Cache
+	mu                                           sync.Mutex
+	closed                                       bool
+	connections                                  map[*endpointConn]struct{}
+	peers                                        map[string]*endpointConn
+	workers                                      sync.WaitGroup
 }
 
 type endpointConn struct {
@@ -290,6 +296,16 @@ func closeWrite(conn net.Conn) {
 	}
 }
 
+func (f *endpointForwarder) udpFailure(stage string, err error) {
+	count := f.udpErrors.Add(1)
+	if count > 16 {
+		return
+	}
+	var errno syscall.Errno
+	errors.As(err, &errno)
+	log.Warnf("trusttunnel", "endpoint UDP %s failed class=%s errno=%d", stage, common.StreamErrorClass(err), uint64(errno))
+}
+
 func (f *endpointForwarder) receiveUDP() {
 	defer f.workers.Done()
 	buffer := make([]byte, 65535)
@@ -306,7 +322,7 @@ func (f *endpointForwarder) receiveUDP() {
 			dialed, err := protected_dialer.DialUDPConnWithProtect(protected_dialer.WithServerEndpoint(f.ctx), f.cache, "udp", f.address)
 			if err != nil {
 				if f.ctx.Err() == nil {
-					log.Warnf("trusttunnel", "endpoint UDP dial failed destination=%s: %v", f.address, err)
+					f.udpFailure("dial", err)
 				}
 				continue
 			}
@@ -320,13 +336,15 @@ func (f *endpointForwarder) receiveUDP() {
 			f.workers.Add(1)
 			go f.returnUDP(key, peer, remote)
 		}
-		if _, err := remote.Write(buffer[:n]); err != nil && f.ctx.Err() == nil {
+		if _, err := remote.Write(buffer[:n]); err == nil {
+			f.udpSent.Add(1)
+		} else if f.ctx.Err() == nil {
 			if staleEndpointUDP(err) || errors.Is(err, net.ErrClosed) {
 				// Do not replay a datagram. The next QUIC packet must go
 				// through the protected dialer for the current network.
 				f.retireUDP(key, remote)
 			}
-			log.Warnf("trusttunnel", "endpoint UDP write failed destination=%s: %v", f.address, err)
+			f.udpFailure("write", err)
 		}
 	}
 }
@@ -348,11 +366,19 @@ func (f *endpointForwarder) returnUDP(key string, peer net.Addr, remote *endpoin
 	for {
 		n, err := remote.Read(buffer)
 		if err != nil {
+			if f.ctx.Err() == nil {
+				f.udpFailure("read", err)
+			}
 			return
 		}
+		f.udpReceived.Add(1)
 		if _, err = f.udp.WriteTo(buffer[:n], peer); err != nil {
+			if f.ctx.Err() == nil {
+				f.udpFailure("local return", err)
+			}
 			return
 		}
+		f.udpReturned.Add(1)
 	}
 }
 
@@ -380,6 +406,9 @@ func (f *endpointForwarder) Close() error {
 		return fmt.Errorf("close protected endpoint forwarder: %w", result)
 	}
 	f.workers.Wait()
+	f.udpSummary.Do(func() {
+		log.Infof("trusttunnel", "endpoint UDP totals sent=%d received=%d returned=%d errors=%d", f.udpSent.Load(), f.udpReceived.Load(), f.udpReturned.Load(), f.udpErrors.Load())
+	})
 	// A dial may hand back a socket after the first snapshot. Failed late
 	// closes remain tracked until cleanup can complete safely.
 	f.mu.Lock()
