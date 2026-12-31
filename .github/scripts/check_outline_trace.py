@@ -16,6 +16,8 @@ def preflight(workflow, tests):
             raise ValueError("Missing Outline instrumentation in " + step)
     for name, marker in (
         ("torturer_runner/outline_handshake.py", "def server_events("),
+        ("torturer_runner/outline_handshake.py", "tcp-fin|tcp-rst"),
+        ("torturer_runner/routing/observe_windows.py", "probe_tcp_events"),
         ("torturer_runner/routing/leak_observation.py", '"outline-handshake"'),
         ("torturer_runner/ci_cli.py", "outline-trace.key"),
         ("disposable_vpn_server/hetzner.py", "DOBBY_OUTLINE_REPORT"),
@@ -30,7 +32,11 @@ def verify(rows):
     ack = [r["flow"] for r in rows if r.get("flag") == "syn_ack"]
     paired = len(set(syn).intersection(ack))
     stats = rows[-1] if rows else {}
-    print("Outline server", json.dumps(dict(syn=len(syn), syn_ack=len(ack), paired=paired,
+    if not rows or rows[0].get("terminal_flags") is not True:
+        raise ValueError("Missing FIN/RST coverage in server report")
+    endings = {name: sum(row.get("flag") == name for row in rows)
+               for name in ("client_fin", "server_fin", "client_rst", "server_rst")}
+    print("Outline server", json.dumps(dict(endings=endings, syn=len(syn), syn_ack=len(ack), paired=paired,
           repeated_syn=len(syn)-len(set(syn)), dropped=stats.get("dropped"),
           unparsed=stats.get("unparsed"), exit_code=stats.get("exit_code"))))
     if not paired or not rows[0].get("started") or stats.get("exit_code") != 0 or stats.get("unparsed") != 0 or stats.get("dropped") != 0:

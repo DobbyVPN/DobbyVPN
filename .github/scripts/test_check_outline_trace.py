@@ -11,9 +11,9 @@ class TraceTest(unittest.TestCase):
         a = dict(flow='a', flag='syn')
         b = dict(flow='a', flag='syn_ack')
         stats = dict(exit_code=0, dropped=0, unparsed=0)
-        start = dict(started=True)
+        start = dict(started=True, terminal_flags=True)
         with contextlib.redirect_stdout(io.StringIO()): verify([start,a,a,b,stats])
-        for rows in ([], [start,a,stats], [start,b,stats], [start,a,b],
+        for rows in ([], [dict(started=True),a,b,stats], [start,a,stats], [start,b,stats], [start,a,b],
                      [start,a,dict(b,flow='b'),stats], [start,a,b,dict(stats,dropped=1)],
                      [start,a,b,dict(stats,unparsed=1)], [start,a,b,dict(stats,exit_code=1)]):
             with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(ValueError):

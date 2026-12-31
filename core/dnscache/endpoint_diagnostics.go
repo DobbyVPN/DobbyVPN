@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -187,9 +188,16 @@ func logSocket(ctx context.Context, host, address, network string, started time.
 	}
 	if err != nil {
 		fields["result"] = "error"
-	} else if tcp, ok := conn.(*net.TCPConn); ok && tcp != nil && elapsed >= 500*time.Millisecond {
-		addDialTiming(tcp.LocalAddr(), started, elapsed, fields)
-		addSlowTCPInfo(tcp, fields)
+	} else if tcp, ok := conn.(*net.TCPConn); ok && tcp != nil {
+		// TLS resets can follow a fast connect. Retain the timing on Windows
+		// without requesting extra socket statistics on the fast path.
+		slow := elapsed >= 500*time.Millisecond
+		if runtime.GOOS == "windows" || slow {
+			addDialTiming(tcp.LocalAddr(), started, elapsed, fields)
+		}
+		if slow {
+			addSlowTCPInfo(tcp, fields)
+		}
 	}
 	addEndpointIdentity(ctx, fields)
 	log.Info(Category, "endpoint dial completed", fields)
@@ -225,7 +233,7 @@ func logEndpointResolution(ctx context.Context, started time.Time, host, source,
 	log.Info(Category, "endpoint resolution completed", fields)
 }
 
-// Correlate slow endpoint sockets with the runner's pre-NAT handshake metadata.
+// Correlate endpoint sockets with the runner's pre-NAT handshake metadata.
 // The client DNS socket and the physical endpoint socket use different ports.
 func addDialTiming(local net.Addr, started time.Time, elapsed time.Duration, fields map[string]any) {
 	fields["dial_start_us"] = started.UnixMicro()
