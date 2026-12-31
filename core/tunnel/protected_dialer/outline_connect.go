@@ -47,7 +47,6 @@ func outlineConnect(ctx context.Context, spare chan struct{}, dial func(context.
 			}
 			select {
 			case spare <- struct{}{}:
-				defer func() { <-spare }()
 				started = true
 				pending++
 				go run(true)
@@ -72,6 +71,7 @@ func outlineConnect(ctx context.Context, spare chan struct{}, dial func(context.
 		}
 	}
 	if started {
+		<-spare
 		log.Infof(Category, "[Outline] delayed TCP connect extra_won=%t connected=%t", extraWon, winner != nil)
 	}
 	if err := ctx.Err(); err != nil {
