@@ -19,8 +19,11 @@ internal fun writeDiagnosticArchive(destination: OutputStream, paths: List<File>
     val inputs = mutableListOf<DiagnosticFiles.Input>()
     val errors = mutableListOf<String>()
     var original: Throwable? = null
-    fun collectionError(file: File, failure: Throwable): String =
-        "${DiagnosticRedaction.redact(file.path)}: ${DiagnosticRedaction.redactFailure(failure)}"
+    var collectionCause: Throwable? = null
+    fun collectionError(file: File, failure: Throwable): String {
+        if (requireComplete && collectionCause == null) collectionCause = failure
+        return "${DiagnosticRedaction.redact(file.path)}: ${DiagnosticRedaction.redactFailure(failure)}"
+    }
     try {
         for (file in paths) {
             checkCancellation()
@@ -54,7 +57,7 @@ internal fun writeDiagnosticArchive(destination: OutputStream, paths: List<File>
             }
             inputs.clear()
             val sanitized = errors.joinToString("\n")
-            if (requireComplete && errors.isNotEmpty()) throw IOException("Diagnostic collection failed: " + sanitized)
+            if (requireComplete && errors.isNotEmpty()) throw IOException("Diagnostic collection failed: " + sanitized, collectionCause)
             if (errors.isNotEmpty()) {
                 output.write("\nCollection errors\n$sanitized\n".toByteArray(Charsets.UTF_8))
             }

@@ -6,6 +6,7 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
+import java.util.concurrent.CancellationException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -13,7 +14,7 @@ import javax.net.ssl.HttpsURLConnection
 import org.json.JSONObject
 
 /** One user-owned transfer; no redirects, retries, or provider lookup after preparation. */
-internal data class LogUploadResult(val reference: String, val cleanupError: String = "")
+internal data class LogUploadResult(val reference: String, val cleanupIssue: UploadIssue? = null)
 
 internal class LogUploader(
     private val context: Context,
@@ -31,7 +32,7 @@ internal class LogUploader(
             dir.listFiles()?.forEach { file ->
                 val id = file.name.removeSuffix(".gz")
                 if (file.name.endsWith(".gz") && runCatching { UUID.fromString(id).toString() == id }.getOrDefault(false)) {
-                    if (!file.delete()) NativeVpnBridge.recordDiagnostic(context, "logs.upload_cleanup_failed", "Could not remove abandoned upload archive: ${file.absolutePath}", IOException("delete returned false"))
+                    removeUploadArchive(file) { issue -> NativeVpnBridge.recordUploadDiagnostic(context, "logs.upload_cleanup_failed", issue) }
                 }
             }
             startupCleaned = true
@@ -44,22 +45,24 @@ internal class LogUploader(
         val active = connection
         if (active != null) Thread({ active.disconnect() }, "dobby-log-upload-cancel").start()
     }
-    private fun checkCancelled() { if (cancelled.get()) throw IOException("Log upload cancelled") }
+    private fun checkCancelled() {
+        if (cancelled.get()) throw CancellationException()
+    }
 
     fun upload(sessionId: String, digest: String, beforePrepare: (() -> Unit)? = null): LogUploadResult {
-        checkCancelled()
-        val dir = File(context.cacheDir, "log-uploads").also { if (!it.exists() && !it.mkdirs()) throw IOException("Cannot create upload directory") }
-        // The local identity only protects abandoned-temp cleanup; the backend
-        // chooses the distinct remote reference after fencing the archive.
-        val archive = File(dir, "${UUID.randomUUID()}.gz")
-        var originalFailure: Throwable? = null
-        var ownsArchive = false
+        var ownedArchive: File? = null
+        var stage = UploadStage.ARCHIVE
+        val timedOut = AtomicBoolean(false)
         val confirmed: String
-        var cleanupError = ""
+        val cleanupIssue: UploadIssue?
         try {
             checkCancelled()
+            val dir = File(context.cacheDir, "log-uploads")
+            if (!dir.exists() && !dir.mkdirs()) throw IOException("Cannot create upload directory")
+            // The local name only identifies the archive for cleanup.
+            val archive = File(dir, "${UUID.randomUUID()}.gz")
             if (!archive.createNewFile()) throw IOException("Upload archive already exists")
-            ownsArchive = true
+            ownedArchive = archive
             // Preparation follows archive creation so the accepted size is the
             // exact bytes. A failed flush aborts before capture.
             val flushFailure = NativeGoSession.flushDiagnostics()
@@ -72,12 +75,16 @@ internal class LogUploader(
             val paths = NativeVpnBridge.diagnosticPaths(context).lineSequence().filter(String::isNotBlank).map(::File).toList()
             archive.outputStream().use { writeDiagnosticArchive(it, paths, header, ::checkCancelled, requireComplete = true) }
             checkCancelled()
+            stage = UploadStage.PREPARE
             if (beforePrepare != null) {
                 beforePrepare()
                 checkCancelled()
             }
             val response = JSONObject(NativeGoSession.prepareLogUpload(sessionId, digest, archive.length()))
-            if (!response.optBoolean("ok")) throw IOException(response.optJSONObject("error")?.optString("message") ?: "Upload unavailable")
+            if (!response.optBoolean("ok")) {
+                val error = response.optJSONObject("error")
+                throw UploadFailure(UploadIssue.refusal(error?.optString("code").orEmpty(), error?.optString("message").orEmpty()))
+            }
             val prepared = response.getJSONObject("result")
             val reference = prepared.getString("reference")
             val uuid = UUID.fromString(reference)
@@ -87,11 +94,15 @@ internal class LogUploader(
             val timeoutSeconds = prepared.getLong("timeout_seconds")
             if (timeoutSeconds <= 0) throw IOException("Upload preparation returned an invalid transfer duration")
             val transferMillis = transferTimeoutMillis ?: TimeUnit.SECONDS.toMillis(timeoutSeconds)
+            stage = UploadStage.TRANSFER
             transferStarted()
             val http = URL(destination).openConnection() as? HttpsURLConnection ?: throw IOException("Upload destination is not HTTPS")
             connection = http
             val timer = Executors.newSingleThreadScheduledExecutor()
-            val deadline = timer.schedule({ cancel() }, transferMillis, TimeUnit.MILLISECONDS)
+            val deadline = timer.schedule({
+                timedOut.set(true)
+                cancel()
+            }, transferMillis, TimeUnit.MILLISECONDS)
             try {
                 checkCancelled()
                 http.connectTimeout = transferMillis.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
@@ -110,22 +121,35 @@ internal class LogUploader(
                 checkCancelled()
                 val status = http.responseCode
                 responseObserved(status)
-                if (status != HttpURLConnection.HTTP_CREATED) throw IOException("Log upload returned HTTP $status")
+                if (status != HttpURLConnection.HTTP_CREATED) throw UploadFailure(UploadIssue.http(status))
                 confirmed = reference
             } finally { deadline.cancel(false); timer.shutdownNow(); connection = null; http.disconnect() }
-        } catch (failure: Throwable) {
-            originalFailure = failure
-            throw failure
+        } catch (failure: Exception) {
+            val issue = when {
+                failure is UploadFailure -> failure.issue
+                timedOut.get() -> UploadIssue.from(UploadStage.TRANSFER, failure, UploadReason.TIMEOUT)
+                cancelled.get() -> UploadIssue.from(stage, failure, UploadReason.CANCELED)
+                else -> UploadIssue.from(stage, failure)
+            }
+            throw UploadFailure(issue, failure)
         } finally {
-            try {
-                if (ownsArchive && archive.exists() && !archive.delete()) throw IOException("Could not remove upload archive: ${archive.absolutePath}")
-            } catch (cleanup: Throwable) {
-                NativeVpnBridge.recordDiagnostic(context, "logs.upload_cleanup_failed", "Upload archive cleanup failed", cleanup)
-                if (originalFailure != null) originalFailure.addSuppressed(cleanup)
-                else cleanupError = cleanup.message ?: cleanup.toString()
+            cleanupIssue = ownedArchive?.let { archive ->
+                removeUploadArchive(archive) { issue ->
+                    NativeVpnBridge.recordUploadDiagnostic(context, "logs.upload_cleanup_failed", issue)
+                }
             }
         }
         // A failed local cleanup cannot retract a confirmed 201.
-        return LogUploadResult(confirmed, cleanupError)
+        return LogUploadResult(confirmed, cleanupIssue)
     }
+}
+
+internal fun removeUploadArchive(archive: File, report: (UploadIssue) -> Unit): UploadIssue? {
+    val issue = try {
+        if (archive.exists() && !archive.delete()) UploadIssue(UploadStage.CLEANUP) else return null
+    } catch (failure: Exception) {
+        UploadIssue.from(UploadStage.CLEANUP, failure)
+    }
+    report(issue)
+    return issue
 }
