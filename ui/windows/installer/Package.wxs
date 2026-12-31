@@ -35,6 +35,10 @@
 		<CustomAction Id="ReleaseDobbyProtection" FileRef="DobbyBackendFile" ExeCommand="-mode=release-protection"
 			Execute="deferred" Impersonate="no" Return="check" />
 		<InstallExecuteSequence>
+			<!-- StopServices (1900) -> release with the registered SID -> journal registry
+			     removal -> DeleteServices (2000). SCM deletes the service key. On rollback
+			     recreate the service before MSI restores its Environment and starts it. -->
+			<RemoveRegistryValues Sequence="1950" />
 			<Custom Action="ReleaseDobbyProtection" After="StopServices" Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
 		</InstallExecuteSequence>
 
