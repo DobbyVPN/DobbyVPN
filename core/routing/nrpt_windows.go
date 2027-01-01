@@ -212,10 +212,34 @@ func lockedNRPT(ctx context.Context, path, action, owner string, servers []strin
 func (c nrptClient) effective() ([]nrptRule, error) {
 	return c.invoke("Get", map[string]any{"Effective": true})
 }
+
+// Effective policies may belong to another administrator. Report only
+// counts and comparisons, never names, server addresses or owner tags.
+func (j nrptJournal) verifyEffective(policy []nrptRule) error {
+	if len(policy) != 1 {
+		return fmt.Errorf("NRPT policy not effective: rules=%d", len(policy))
+	}
+	r := policy[0]
+	if j.matches(r) {
+		return nil
+	}
+	sameOrder := slices.Equal(r.servers, j.Servers)
+	sameSet := sameOrder
+	if !sameSet && len(r.servers) == len(j.Servers) {
+		actual, expected := slices.Clone(r.servers), slices.Clone(j.Servers)
+		slices.Sort(actual)
+		slices.Sort(expected)
+		sameSet = slices.Equal(actual, expected)
+	}
+	return fmt.Errorf("NRPT policy not effective: rules=1 namespaces=%d root=%t servers=%d expected=%d same_servers=%t same_order=%t",
+		len(r.names), len(r.names) == 1 && r.names[0] == ".", len(r.servers), len(j.Servers), sameSet, sameOrder)
+}
+
 func (c nrptClient) apply(path string, j nrptJournal) error {
 	if e := j.save(path); e != nil {
 		return e
 	}
+	started := time.Now()
 	added, e := c.invoke("Add", map[string]any{"NameServers": j.Servers, "Namespace": []string{"."}, "DisplayName": j.tag(), "Comment": j.tag(), "PassThru": true})
 	if e != nil {
 		return e
@@ -223,6 +247,7 @@ func (c nrptClient) apply(path string, j nrptJournal) error {
 	if len(added) != 1 || !j.owns(added[0]) {
 		return errConflict
 	}
+	addedAt := time.Now()
 	j.ID = added[0].id
 	if e = j.save(path); e != nil {
 		return e
@@ -234,14 +259,18 @@ func (c nrptClient) apply(path string, j nrptJournal) error {
 	if len(rows) != 1 || !j.owns(rows[0]) {
 		return errConflict
 	}
+	storedAt := time.Now()
 	policy, e := c.effective()
+	elapsed := time.Since(storedAt)
 	if e != nil {
-		return e
+		return fmt.Errorf("NRPT effective read after verified local rule: %w", e)
 	}
-	if len(policy) != 1 || !j.matches(policy[0]) {
-		return errors.New("NRPT policy not effective")
+	timing := fmt.Sprintf("add_ms=%d store_check_ms=%d effective_read_ms=%d",
+		addedAt.Sub(started).Milliseconds(), storedAt.Sub(addedAt).Milliseconds(), elapsed.Milliseconds())
+	if err := j.verifyEffective(policy); err != nil {
+		return fmt.Errorf("%w local_verified=true %s", err, timing)
 	}
-	log.Info(Category, "Windows NRPT tunnel policy verified effective", nil)
+	log.Infof(Category, "Windows NRPT tunnel policy verified effective %s", timing)
 	return nil
 }
 
