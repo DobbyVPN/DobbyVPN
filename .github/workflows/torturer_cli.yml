@@ -131,6 +131,7 @@ jobs:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
           HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
           FIXTURE_RUN_ID: ${{ github.run_id }}
+          FIXTURE_LOCATION_EXPERIMENT: ash
         run: |
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
@@ -163,10 +164,34 @@ jobs:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
           HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
           FIXTURE_RUN_ID: ${{ github.run_id }}
+          FIXTURE_LOCATION_EXPERIMENT: ash
         run: |
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
           "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-up -- "$python" -m disposable_vpn_server.hetzner up --run-id "$FIXTURE_RUN_ID" --ttl-minutes 120
+      - name: Report fixture placement without identifiers
+        run: |
+          python3 -I - <<'PYTHON'
+          import os, re
+          from pathlib import Path
+          pattern = rb"fixture location=(ash|hel1|fsn1|nbg1|unknown) created_by=(this_run|other_run|unknown)"
+          matches = []
+          for path in Path(os.environ["RUNNER_TEMP"]).glob("torturer-logs-hetzner-up-*/raw.log"):
+              if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
+                  continue
+              with path.open("rb") as stream:
+                  for line in stream.read(65536).splitlines():
+                      hit = re.fullmatch(pattern, line)
+                      if hit:
+                          matches.append(hit.groups())
+          if len(matches) == 1:
+              region, owner = matches[0]
+              print("fixture location=" + region.decode("ascii") + " created_by=" + owner.decode("ascii"))
+          else:
+              print("fixture placement unavailable")
+          if matches != [(b"ash", b"this_run")]:
+              raise SystemExit("Expected an isolated Ashburn fixture")
+          PYTHON
       - name: Remove private checkout and scratch
         if: always()
         run: |
@@ -284,6 +309,7 @@ jobs:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
           HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
           FIXTURE_RUN_ID: ${{ github.run_id }}
+          FIXTURE_LOCATION_EXPERIMENT: ash
         run: |
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
@@ -415,6 +441,7 @@ jobs:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
           HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
           FIXTURE_RUN_ID: ${{ github.run_id }}
+          FIXTURE_LOCATION_EXPERIMENT: ash
         run: |
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
