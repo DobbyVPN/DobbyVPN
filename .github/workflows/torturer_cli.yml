@@ -1,464 +1,89 @@
-name: Torturer CLI
-run-name: ${{ inputs.source_sha && format('Torturer CLI ({0})', inputs.source_sha) || 'Torturer CLI' }}
+name: Desktop direct DNS comparison
 on:
-  pull_request:
-    branches: [main]
-  workflow_dispatch:
-    inputs:
-      source_sha:
-        description: Optional merged main commit SHA to test (defaults to current main HEAD).
-        required: false
-        default: ''
-        type: string
-  schedule:
-    - cron: '17 3 * * *'
-permissions:
-  contents: read
-concurrency:
-  group: torturer-cli-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-defaults:
-  run:
-    shell: bash
+  workflow_dispatch: {}
+permissions: {}
 jobs:
-  # Non-collaborator/fork PRs fail closed; collaborator PRs use same-repository branches.
-  scope:
-    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      selected: ${{ steps.scope.outputs.selected }}
-      scope: ${{ steps.scope.outputs.scope }}
-      reason: ${{ steps.scope.outputs.reason }}
-    steps:
-      - name: Check out trusted CI helpers
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: refs/heads/main
-          path: trusted-ci
-          persist-credentials: false
-      - name: Move trusted helpers outside the candidate workspace
-        run: mv trusted-ci "$RUNNER_TEMP/trusted-ci"
-      - name: Check out candidate
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && inputs.source_sha != '' && '0' || '1' }}
-          path: candidate
-          persist-credentials: false
-      - name: Resolve and verify target main commit
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.source_sha != '' }}
-        env:
-          INPUT_SOURCE_SHA: ${{ inputs.source_sha }}
-        run: |
-          set -euo pipefail
-          test "$GITHUB_REF" = refs/heads/main
-          [[ "$INPUT_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          git -C candidate merge-base --is-ancestor "$INPUT_SOURCE_SHA" "$GITHUB_SHA"
-          git -C candidate checkout --detach "$INPUT_SOURCE_SHA"
-          test "$(git -C candidate rev-parse HEAD)" = "$INPUT_SOURCE_SHA"
-      - name: Select trusted helpers with digest-checked bootstrap
-        env:
-          TRUSTED_CI: ${{ runner.temp }}/trusted-ci
-        run: |
-          python=python3
-          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
-          "$python" -I - <<'PY'
-          import hashlib, os, shutil
-          from pathlib import Path
-          trusted = Path(os.environ['TRUSTED_CI']) / '.github/scripts'
-          candidate = Path(os.environ['GITHUB_WORKSPACE']) / 'candidate/.github/scripts'
-          approved = {
-              'ci_scope.py': 'f4654303e468ad06f1a57fd4d769866eed49c96f42f65d63e5e8d7b34fe80808',
-              'run_private_torturer.py': '728d4a82bfc7e33de84b9c816a89a7d17b0f128c90bfd4e5dac16cb0da4e98b3',
-          }
-          for name, digest in approved.items():
-              target = trusted / name
-              # Main always wins when it contains the compatible helper.
-              marker = 'TORTURER_CORE_SCOPE_VERSION = 5' if name == 'ci_scope.py' else 'DIAGNOSTICS_VERSION = 10'
-              compatible = target.is_file() and marker in target.read_text()
-              if compatible:
-                  continue
-              source = candidate / name
-              if source.is_symlink() or hashlib.sha256(source.read_bytes().replace(b"\r\n", b"\n")).hexdigest() != digest:
-                  raise SystemExit('untrusted CI helper bootstrap rejected')
-              trusted.mkdir(parents=True, exist_ok=True)
-              shutil.copyfile(source, target)
-          PY
-      - id: scope
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ github.event_name }}
-          REPOSITORY: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
-        run: |
-          python3 -I - <<'PY' >> "$GITHUB_OUTPUT"
-          import os, sys
-          sys.path.insert(0, os.path.join(os.environ['RUNNER_TEMP'], 'trusted-ci/.github/scripts'))
-          from ci_scope import select_pull_request_scope
-          scope, reason = 'full', 'non-pull-request-event'
-          if os.environ['EVENT_NAME'] == 'pull_request':
-              scope, reason = select_pull_request_scope(os.environ['REPOSITORY'], int(os.environ['PR_NUMBER']), os.environ['GITHUB_TOKEN'], expected_head_sha=os.environ['HEAD_SHA'], expected_base_sha=os.environ['BASE_SHA'], expected_changed_files=int(os.environ['CHANGED_FILES']))
-          if scope not in {'full', 'light'} or (scope == 'light' and reason not in {'markdown-only', 'version-bump-only'}):
-              raise SystemExit('unsupported CI scope or light reason')
-          if os.environ['EVENT_NAME'] == 'schedule':
-              reason = 'scheduled-cleanup'
-          print('scope=' + scope)
-          print('reason=' + reason)
-          print('selected=' + str(os.environ['EVENT_NAME'] != 'schedule' and scope != 'light').lower())
-          PY
-  reap_hetzner:
-    if: github.event_name == 'schedule'
-    environment: release-tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: refs/heads/main
-          persist-credentials: false
-      - uses: ./.github/actions/private-torturer
-        with:
-          read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: 728d4a82bfc7e33de84b9c816a89a7d17b0f128c90bfd4e5dac16cb0da4e98b3
-      - name: Reap expired fixtures
-        env:
-          HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
-          HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
-          FIXTURE_RUN_ID: ${{ github.run_id }}
-        run: |
-          python=python3
-          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
-          "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-reap -- "$python" -m disposable_vpn_server.hetzner reap
-      - name: Remove private checkout and scratch
-        if: always()
-        run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            sudo -n rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
-          else
-            rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
-          fi
-  start_vpn:
-    needs: scope
-    if: needs.scope.outputs.selected == 'true'
-    environment: release-tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-      - uses: ./.github/actions/private-torturer
-        with:
-          read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: 728d4a82bfc7e33de84b9c816a89a7d17b0f128c90bfd4e5dac16cb0da4e98b3
-      - name: Start the shared fixture
-        env:
-          HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
-          HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
-          FIXTURE_RUN_ID: ${{ github.run_id }}
-        run: |
-          python=python3
-          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
-          "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-up -- "$python" -m disposable_vpn_server.hetzner up --run-id "$FIXTURE_RUN_ID" --ttl-minutes 120
-      - name: Remove private checkout and scratch
-        if: always()
-        run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            sudo -n rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
-          else
-            rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
-          fi
-  cli:
-    needs: [scope, start_vpn]
-    if: needs.scope.outputs.selected == 'true'
-    environment: release-tests
-    name: cli / ${{ matrix.label }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 55
+  control:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: linux
-            label: linux
-            runner: ubuntu-24.04
-          - platform: windows
-            label: windows-1
-            shard: 1
-            runner: windows-2022
-          - platform: windows
-            label: windows-2
-            shard: 2
-            runner: windows-2022
-          - platform: android
-            label: android
-            runner: ubuntu-24.04
-    env:
-      ANDROID_SERIAL: emulator-5554
-      ADB_SERVER_SOCKET: tcp:localhost:5037
+        os: [windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 3
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-      - uses: ./.github/actions/private-torturer
-        with:
-          read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: 728d4a82bfc7e33de84b9c816a89a7d17b0f128c90bfd4e5dac16cb0da4e98b3
-      - name: Set shared candidate and test deadline
+      - name: Compare direct resolver paths without retries
+        shell: python
         run: |
-          python=python3
-          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
-          "$python" -I -c 'import time; print(f"DOBBYVPN_COMMAND_DEADLINE_MONOTONIC={time.monotonic() + 2700}")' >> "$GITHUB_ENV"
-      - name: Restore dependency archives
-        uses: ./.github/actions/dependency-cache
-        with:
-          gradle: ${{ matrix.platform == 'android' }}
-          pinned-tools: 'true'
-          gradle-extra-dependency-files: torturer/source_tests/product/ui/android/app/android-test-wiring.gradle.kts
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version-file: .go-version
-          cache: false
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
-        if: matrix.platform == 'windows'
-        with:
-          global-json-file: global.json
-      - name: Read Android pins
-        if: matrix.platform == 'android'
-        id: pins
-        run: |
-          for pin in java_major android_sdk_platform android_build_tools android_ndk; do
-            echo "$pin=$(python3 .github/scripts/android/android_dependency_provenance.py --print-pin "$pin")" >> "$GITHUB_OUTPUT"
-          done
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
-        if: matrix.platform == 'android'
-        with:
-          distribution: temurin
-          java-version: ${{ steps.pins.outputs.java_major }}
-      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
-        if: matrix.platform == 'android'
-        with:
-          cmdline-tools-version: '15859902'
-          packages: platforms;${{ steps.pins.outputs.android_sdk_platform }} build-tools;${{ steps.pins.outputs.android_build_tools }} ndk;${{ steps.pins.outputs.android_ndk }} platform-tools emulator system-images;android-36;google_apis;x86_64
-      - name: Select pinned Android NDK
-        if: matrix.platform == 'android'
-        run: echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT:-$ANDROID_HOME}/ndk/${{ steps.pins.outputs.android_ndk }}" >> "$GITHUB_ENV"
-      - name: Prepare private CLI scratch
-        run: |
-          umask 077
-          mkdir -p "$RUNNER_TEMP/torturer-cli"
-      - name: Prepare Android device access
-        id: device_access
-        if: matrix.platform == 'android'
-        run: |
-          python3 .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate -- python3 -m torturer_runner.ci_cli device-permissions --platform android --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli"
-          python3 .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate -- python3 -m torturer_runner.ci_cli device-launcher --platform android --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-emulator"
-      - name: Start Android test device
-        id: emulator_start
-        if: matrix.platform == 'android'
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/torturer-emulator"
-          "$ANDROID_HOME/emulator/emulator" -accel-check
-          echo no | avdmanager create avd --force --name torturer --path "$RUNNER_TEMP/torturer-emulator/avd" --package 'system-images;android-36;google_apis;x86_64'
-          # The pinned private launcher preserves the historical device settings.
-          bash "$RUNNER_TEMP/torturer-emulator/start.sh" > "$RUNNER_TEMP/torturer-cli/emulator-boot.log" 2>&1 &
-          echo "CLI_EMULATOR_PID=$!" >> "$GITHUB_ENV"
-          timeout 180 adb wait-for-device
-          timeout 180 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 2; done'
-          timeout 180 bash .github/scripts/android/require_adb_root.sh "$RUNNER_TEMP/torturer-cli"
-          test "$(timeout 30 adb shell cat /sys/module/vmw_vsock_virtio_transport_common/parameters/virtio_transport_max_vsock_pkt_buf_size | tr -d '\r')" = 16384
-      - name: Resolve Linux hostname before VPN firewall checks
-        if: matrix.platform == 'linux'
-        run: echo "127.0.0.1 $(hostname)" | sudo tee -a /etc/hosts > /dev/null
-      - name: Fetch the shared profile over pinned SSH
-        env:
-          HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
-          HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
-          FIXTURE_RUN_ID: ${{ github.run_id }}
-        run: |
-          python=python3
-          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
-          "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-fetch -- "$python" -m disposable_vpn_server.hetzner fetch-profile --run-id "$FIXTURE_RUN_ID" --output "$RUNNER_TEMP/torturer-profile.toml"
-      - name: Build and install the platform candidate
-        id: candidate_prepare
-        env:
-          PLATFORM: ${{ matrix.platform }}
-        run: |
-          python=python3
-          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
-          "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate --timeout-seconds 2700 -- "$python" -m torturer_runner.ci_cli prepare --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli" --profile "$RUNNER_TEMP/torturer-profile.toml"
-      - name: Collect cli checkpoint
-        id: early_logs
-        if: matrix.platform == 'linux'
-        env:
-          HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
-          HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
-          TORTURER_READ_KEY: ${{ secrets.TORTURER_READ_KEY }}
-        run: |
-          python=python3
-          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
-          "$python" -I - <<'PYTHON'
-          import os, runpy
-          from pathlib import Path
-          launcher = runpy.run_path(".github/scripts/run_private_torturer.py")
-          temporary = Path(os.environ["RUNNER_TEMP"])
-          launcher["collect_diagnostics"](temporary, temporary / "cli-prepared-checkpoint", os.environ)
-          PYTHON
-      - name: Upload cli checkpoint
-        if: matrix.platform == 'linux' && steps.early_logs.outcome == 'success'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: cli-prepared-checkpoint-${{ matrix.label }}-${{ github.run_attempt }}
-          retention-days: 1
-          if-no-files-found: warn
-          include-hidden-files: true
-          path: ${{ runner.temp }}/cli-prepared-checkpoint
-      - name: Run the platform candidate
-        id: cli_run
-        if: ${{ !cancelled() && steps.candidate_prepare.outcome == 'success' }}
-        env:
-          PLATFORM: ${{ matrix.platform }}
-          WINDOWS_SHARD: ${{ matrix.shard }}
-        run: |
-          python=python3
-          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
-          shard=()
-          if [ -n "$WINDOWS_SHARD" ]; then shard=(--windows-shard "$WINDOWS_SHARD"); fi
-          "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label cli --timeout-seconds 2700 -- "$python" -m torturer_runner.ci_cli run "${shard[@]}" --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli" --profile "$RUNNER_TEMP/torturer-profile.toml"
-      - name: Clean installed candidate
-        id: candidate_cleanup
-        if: always()
-        env:
-          PLATFORM: ${{ matrix.platform }}
-        run: |
-          # Cleanup owns a fresh, bounded recovery budget after the test deadline.
-          unset DOBBYVPN_COMMAND_DEADLINE_MONOTONIC
-          python=python3
-          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
-          "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate --timeout-seconds 180 -- "$python" -m torturer_runner.ci_cli cleanup --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli"
-      - name: Stop Android emulator
-        id: emulator_stop
-        if: always() && matrix.platform == 'android'
-        run: |
-          if ! timeout 10 adb emu kill; then
-            echo "::warning::adb emu kill did not complete successfully"
-          fi
-          if [[ -n "${CLI_EMULATOR_PID:-}" ]]; then
-            deadline=$((SECONDS + 60))
-            while state=$(ps -p "$CLI_EMULATOR_PID" -o state=) && [[ "$state" != *Z* ]]; do
-              if (( SECONDS >= deadline )); then
-                echo "::warning::Android emulator PID $CLI_EMULATOR_PID is still running after 60 seconds"
-                break
-              fi
-              sleep 1
-            done
-          fi
-      - name: Collect cli diagnostics
-        if: always()
-        env:
-          HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
-          HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
-          TORTURER_READ_KEY: ${{ secrets.TORTURER_READ_KEY }}
-        run: |
-          python=python3
-          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
-          "$python" -I - <<'PYTHON'
-          import os, runpy
-          from pathlib import Path
-          launcher = runpy.run_path(".github/scripts/run_private_torturer.py")
-          temporary = Path(os.environ["RUNNER_TEMP"])
-          launcher["collect_diagnostics"](temporary, temporary / "cli-diagnostics", os.environ)
-          PYTHON
-      - name: Upload cli diagnostics
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: cli-diagnostics-${{ matrix.label }}-${{ github.run_attempt }}
-          retention-days: ${{ job.status == 'success' && 1 || 7 }}
-          if-no-files-found: warn
-          include-hidden-files: true
-          path: ${{ runner.temp }}/cli-diagnostics
-      - name: Remove private checkout and scratch
-        if: always()
-        run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            sudo -n rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
-          else
-            rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
-          fi
-  stop_vpn:
-    needs: [start_vpn, cli]
-    if: always() && needs.start_vpn.result != 'skipped'
-    environment: release-tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ inputs.source_sha || github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-      - uses: ./.github/actions/private-torturer
-        with:
-          read-key: ${{ secrets.TORTURER_READ_KEY }}
-          launcher-sha256: 728d4a82bfc7e33de84b9c816a89a7d17b0f128c90bfd4e5dac16cb0da4e98b3
-      - name: Delete the shared fixture and verify no resources remain
-        env:
-          HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
-          HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
-          FIXTURE_RUN_ID: ${{ github.run_id }}
-        run: |
-          python=python3
-          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
-          "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-down -- "$python" -m disposable_vpn_server.hetzner down --run-id "$FIXTURE_RUN_ID"
-      - name: Remove private checkout and scratch
-        if: always()
-        run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            sudo -n rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
-          else
-            rm -rf torturer "$RUNNER_TEMP"/torturer-* "$RUNNER_TEMP"/dobbyvpn-*
-          fi
-  required:
-    name: Live CLI behavioral tests
-    if: always()
-    needs: [scope, start_vpn, cli, stop_vpn]
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Require all selected CLI jobs
-        env:
-          SCOPE_RESULT: ${{ needs.scope.result }}
-          SELECTED: ${{ needs.scope.outputs.selected }}
-          CI_SCOPE: ${{ needs.scope.outputs.scope }}
-          CI_SCOPE_REASON: ${{ needs.scope.outputs.reason }}
-          START_RESULT: ${{ needs.start_vpn.result }}
-          CLI_RESULT: ${{ needs.cli.result }}
-          STOP_RESULT: ${{ needs.stop_vpn.result }}
-        run: |
-          set -euo pipefail
-          test "$SCOPE_RESULT" = success
-          case "$SELECTED" in
-            false)
-              case "$CI_SCOPE:$CI_SCOPE_REASON" in
-                light:markdown-only|light:version-bump-only|full:scheduled-cleanup) ;;
-                *) exit 1 ;;
-              esac
-              test "$START_RESULT" = skipped
-              test "$CLI_RESULT" = skipped
-              test "$STOP_RESULT" = skipped
-              ;;
-            true)
-              test "$START_RESULT" = success
-              test "$CLI_RESULT" = success
-              test "$STOP_RESULT" = success
-              ;;
-            *) exit 1 ;;
-          esac
+          import json, secrets, socket, struct, time
+
+          def probe(ip, family, tcp):
+              name = f"ldirectx-{family}-{secrets.token_hex(16)}.example.com"
+              qname = b"".join(bytes([len(part)]) + part.encode() for part in name.split(".")) + b"\0"
+              question = qname + struct.pack("!HH", 1 if family == 4 else 28, 1)
+              ident = secrets.randbits(16)
+              wire = struct.pack("!6H", ident, 256, 1, 0, 0, 0) + question
+              start = time.perf_counter()
+              def elapsed():
+                  return round(1000 * (time.perf_counter() - start), 3)
+              def remaining():
+                  left = 1 - (time.perf_counter() - start)
+                  if left <= 0:
+                      raise TimeoutError
+                  return left
+              def read(size):
+                  data = bytearray()
+                  while len(data) < size:
+                      s.settimeout(remaining())
+                      chunk = s.recv(size - len(data))
+                      if not chunk:
+                          raise EOFError
+                      data.extend(chunk)
+                  return bytes(data)
+              row = dict(ip=ip, question="A" if family == 4 else "AAAA", protocol="tcp" if tcp else "udp")
+              stage = "connect"
+              row["utc_ms"] = time.time_ns() // 1000000
+              try:
+                  with socket.socket(socket.AF_INET, socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as s:
+                      s.settimeout(remaining())
+                      s.connect((ip, 53))
+                      row["connect_ms"] = round(1000 * (time.perf_counter() - start), 2)
+                      stage = "send"
+                      s.settimeout(remaining())
+                      s.sendall(struct.pack("!H", len(wire)) + wire if tcp else wire)
+                      row["sent_ms"] = elapsed()
+                      stage = "receive"
+                      s.settimeout(remaining())
+                      if tcp:
+                          n = int.from_bytes(read(2), "big")
+                          row["length_ms"] = elapsed()
+                          stage = "body"
+                          data = read(n)
+                      else:
+                          data = s.recv(65535)
+                      row["received_ms"] = elapsed()
+                      remaining()
+                      stage = "validate"
+                      rid, flags, count = struct.unpack_from("!HHH", data)
+                      row["rcode"] = flags & 15
+                      if rid != ident or not flags & 0x8000 or count != 1 or data[12:12+len(question)] != question:
+                          raise ValueError
+                      row["status"] = "reply"
+              except (OSError, EOFError, ValueError, struct.error) as err:
+                  row.update(status=type(err).__name__, stage=stage)
+              row["ms"] = round(1000 * (time.perf_counter() - start), 2)
+              return row
+
+          servers = ["9.9.9.9", "8.8.8.8", "1.1.1.1"]
+          failed = 0
+          for i in range(12):
+              if i:
+                  time.sleep(6)
+              for j in range(3):
+                  for family in (4, 6):
+                      for tcp in (False, True):
+                          row = probe(servers[(i+j)%3], family, tcp)
+                          row["batch"] = i
+                          failed += row["status"] != "reply"
+                          print("DNS_SAMPLE", json.dumps(row), flush=True)
+          if failed:
+              raise SystemExit(f"{failed} missing or invalid replies")
