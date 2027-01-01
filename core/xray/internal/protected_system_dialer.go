@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -26,6 +27,7 @@ type outboundSocketOptions func(network, address string, fd uintptr, config *int
 // and ignores controller errors, which can route the connection being
 // protected back into the VPN tunnel.
 type protectedSystemDialer struct {
+	spare        chan struct{}
 	owner        context.Context
 	resolver     *dnscache.Cache
 	protect      socketProtector
@@ -37,7 +39,11 @@ func newProtectedSystemDialer(
 	protect socketProtector,
 	applyOptions outboundSocketOptions,
 ) *protectedSystemDialer {
-	return &protectedSystemDialer{protect: protect, applyOptions: applyOptions, sockets: newTransportSockets()}
+	d := &protectedSystemDialer{protect: protect, applyOptions: applyOptions, sockets: newTransportSockets()}
+	if runtime.GOOS == "windows" {
+		d.spare = make(chan struct{}, 1)
+	}
+	return d
 }
 
 //nolint:revive // Required by Xray's internet.SystemDialer interface.
@@ -172,6 +178,21 @@ func (d *protectedSystemDialer) dialResolved(ctx context.Context, source xraynet
 	}
 }
 
+const streamConnectTimeout = 16 * time.Second
+
+func (d *protectedSystemDialer) connectStream(ctx context.Context, address string, dial func(context.Context) (net.Conn, error)) (net.Conn, error) {
+	outbounds := session.OutboundsFromContext(ctx)
+	host, _, err := net.SplitHostPort(address)
+	ip := net.ParseIP(host)
+	if d.spare == nil || len(outbounds) == 0 || outbounds[len(outbounds)-1].Name != "vless" || err != nil || ip == nil || !ip.IsGlobalUnicast() {
+		return dial(ctx)
+	}
+	// Both sockets share the original dial budget. Xray only sees the winner.
+	ctx, cancel := context.WithTimeout(ctx, streamConnectTimeout)
+	defer cancel()
+	return protected_dialer.ConnectWithSpare(ctx, d.spare, dial, "Xray")
+}
+
 func (d *protectedSystemDialer) dialStream(ctx context.Context, source xraynet.Address, destination xraynet.Destination, address string, sockopt *internet.SocketConfig) (net.Conn, error) {
 	keepAliveConfig := net.KeepAliveConfig{
 		Enable:   true,
@@ -196,17 +217,19 @@ func (d *protectedSystemDialer) dialStream(ctx context.Context, source xraynet.A
 		}
 	}
 
-	dialer := &net.Dialer{
-		Timeout:         16 * time.Second,
-		LocalAddr:       sourceAddr(destination.Network, source),
-		KeepAlive:       keepAlive,
-		KeepAliveConfig: keepAliveConfig,
-		Control:         d.control(ctx, destination, sockopt),
-	}
-	if sockopt != nil && sockopt.TcpMptcp {
-		dialer.SetMultipathTCP(true)
-	}
-	conn, err := dialer.DialContext(ctx, destination.Network.SystemString(), address)
+	conn, err := d.connectStream(ctx, address, func(attempt context.Context) (net.Conn, error) {
+		dialer := &net.Dialer{
+			Timeout:         streamConnectTimeout,
+			LocalAddr:       sourceAddr(destination.Network, source),
+			KeepAlive:       keepAlive,
+			KeepAliveConfig: keepAliveConfig,
+			Control:         d.control(attempt, destination, sockopt),
+		}
+		if sockopt != nil && sockopt.TcpMptcp {
+			dialer.SetMultipathTCP(true)
+		}
+		return dialer.DialContext(attempt, destination.Network.SystemString(), address)
+	})
 	if err != nil {
 		return nil, err
 	}
