@@ -625,7 +625,13 @@ func (p *DobbyProxy) dialTCPRoute(ctx context.Context, metadata *M.Metadata, rou
 	traceDNS := route == routeVPN && metadata.DstPort == 53 && attempt <= 128
 	conn, err := px.DialContext(ctx, metadata)
 	if traceHTTPS {
-		log.Infof(Category, "[Router] HTTPS generation=%d attempt=%d stage=dial start_ms=%d elapsed_us=%d error=%t", p.generation, attempt, start.UnixMilli(), time.Since(start).Microseconds(), err != nil)
+		localPort := 0
+		if err == nil && conn != nil {
+			if addr, ok := conn.LocalAddr().(*net.TCPAddr); ok && addr.IP.IsLoopback() {
+				localPort = addr.Port
+			}
+		}
+		log.Infof(Category, "[Router] HTTPS generation=%d attempt=%d stage=dial start_ms=%d elapsed_us=%d error=%t loopback_port=%d", p.generation, attempt, start.UnixMilli(), time.Since(start).Microseconds(), err != nil, localPort)
 	}
 	if traceDNS {
 		log.Infof(Category, "[Router] TCP DNS generation=%d attempt=%d stage=dial elapsed_us=%d error=%t", p.generation, attempt, time.Since(start).Microseconds(), err != nil)

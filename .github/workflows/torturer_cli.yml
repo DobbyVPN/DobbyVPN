@@ -187,10 +187,6 @@ jobs:
       matrix:
         include:
           - platform: windows
-            label: windows-1
-            shard: 1
-            runner: windows-2022
-          - platform: windows
             label: windows-2
             shard: 2
             runner: windows-2022
@@ -297,7 +293,22 @@ jobs:
         run: |
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
+          if [ "$RUNNER_OS" = Windows ] && [ "${{ matrix.label }}" = windows-2 ]; then
+            modfile=$("$python" .github/scripts/xray_timing.py "$RUNNER_TEMP/xray-timing" | tr -d '\r')
+            test -n "$modfile"
+            export GOFLAGS="${GOFLAGS:-} -modfile=$modfile"
+          fi
           "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate --timeout-seconds 2700 -- "$python" -m torturer_runner.ci_cli prepare --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli" --profile "$RUNNER_TEMP/torturer-profile.toml"
+          "$python" -I - <<'PYTHON'
+          import os
+          from pathlib import Path
+          binary = Path(os.environ["ProgramFiles"]) / "DobbyVPN/bin/dobbyvpn-backend.exe"
+          data = binary.read_bytes()
+          for marker in (b"ws_timing inbound_port=", b"got_conn_us=", b"tls_start_us=", b"tls_done_us=", b"dial_end_us=", b"loopback_port=", b"prefix=%s"):
+              if marker not in data:
+                  raise RuntimeError(f"Missing Xray diagnostic marker {marker!r}")
+          print("Installed Windows backend contains Xray and tunnel timing markers")
+          PYTHON
       - name: Collect cli checkpoint
         id: early_logs
         if: (matrix.platform == 'linux' || matrix.platform == 'windows')
