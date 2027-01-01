@@ -83,6 +83,7 @@ type DobbyProxy struct {
 	flows      flowOwner
 	generation uint64
 	udpRelay   *stackTunnel.Tunnel
+	pendingUDP sync.Map // udpFlowKey -> *trackedUDPOrigin, pending handoff only
 
 	activeTCP atomic.Int64
 	activeUDP atomic.Int64
@@ -599,6 +600,8 @@ func (p *DobbyProxy) DialUDP(metadata *M.Metadata) (net.PacketConn, error) {
 }
 
 func (p *DobbyProxy) dialUDPRoute(metadata *M.Metadata, route string, px proxy.Proxy, attempt uint64, dest string, start time.Time) (net.PacketConn, error) {
+	value, _ := p.pendingUDP.LoadAndDelete(udpFlowKey{metadata.SourceAddrPort(), metadata.DestinationAddrPort()})
+	origin, _ := value.(*trackedUDPOrigin)
 	if err := p.flows.beginDial(); err != nil {
 		log.Debugf(Category, "[Router] UDP dial error %s elapsed=%s err=%v", flowIdentity{p.generation, attempt, flowProtocolUDP, logicalFamily(metadata), route, dest}, time.Since(start), err)
 		return nil, err
@@ -624,6 +627,15 @@ func (p *DobbyProxy) dialUDPRoute(metadata *M.Metadata, route string, px proxy.P
 	tracked := &trackedPacketConn{dns: trace, PacketConn: conn, release: release, route: route, dest: dest, generation: p.generation, attempt: attempt, family: logicalFamily(metadata), started: time.Now()}
 	tracked.traffic.totals = p.session
 	owned := newIdlePacketConn(tracked, udpAssociationIdleTimeout, tracked.identity(), func() uint64 {
+		// Retire the input endpoint before the outbound socket. Otherwise the
+		// next packet on the same tuple can be consumed by a dead relay.
+		var closeErr error
+		if origin != nil {
+			closeErr = origin.Close()
+		}
+		if trace != nil {
+			log.Infof(Category, "[Router] UDP DNS generation=%d attempt=%d stage=idle_origin_close matched=%t error=%t", p.generation, attempt, origin != nil, closeErr != nil)
+		}
 		return p.udpIdleTimeout.Add(1)
 	}, &p.flows)
 	owned.mu.Lock()
