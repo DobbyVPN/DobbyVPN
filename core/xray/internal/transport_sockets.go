@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"core/log"
 	"core/xray/common"
@@ -133,7 +135,42 @@ func (s *transportSocket) Close() error {
 // APIs used by QUIC, including ancillary ECN and packet-info handling.
 type ownedTCPConn struct {
 	*net.TCPConn
+	trace  *streamTiming
 	socket *transportSocket
+}
+
+// Observe the first socket exchanges only. A TCP read can span multiple
+// TLS records, so these offsets are not protocol-phase boundaries.
+type streamTiming struct {
+	ready         time.Time
+	id            uint32
+	reads, writes atomic.Uint32
+}
+
+func (c *ownedTCPConn) Read(p []byte) (int, error) {
+	if c.trace == nil || len(p) == 0 || c.trace.reads.Load() >= 4 {
+		return c.TCPConn.Read(p)
+	}
+	return c.trace.measure("read", &c.trace.reads, c.TCPConn.Read, p)
+}
+
+func (c *ownedTCPConn) Write(p []byte) (int, error) {
+	if c.trace == nil || len(p) == 0 || c.trace.writes.Load() >= 4 {
+		return c.TCPConn.Write(p)
+	}
+	return c.trace.measure("write", &c.trace.writes, c.TCPConn.Write, p)
+}
+
+func (s *streamTiming) measure(direction string, count *atomic.Uint32, fn func([]byte) (int, error), p []byte) (int, error) {
+	seq := count.Add(1)
+	if seq > 4 {
+		return fn(p)
+	}
+	begin := time.Since(s.ready)
+	n, err := fn(p)
+	end := time.Since(s.ready)
+	log.Infof("Xray-Core", "socket_io stream_id=%d direction=%s seq=%d begin_ms=%d end_ms=%d bytes=%d error=%t", s.id, direction, seq, begin.Milliseconds(), end.Milliseconds(), n, err != nil)
+	return n, err
 }
 
 func (c *ownedTCPConn) Close() error { return c.socket.Close() }

@@ -14,12 +14,12 @@ import (
 const spareConnectDelay = 300 * time.Millisecond
 
 func outlineConnect(ctx context.Context, spare chan struct{}, dial func(context.Context) (net.Conn, error)) (net.Conn, error) {
-	return ConnectWithSpare(ctx, spare, dial, "Outline")
+	return ConnectWithSpare(ctx, spare, dial, "Outline", 0)
 }
 
 // ConnectWithSpare races at most one extra protected TCP connection per
 // provider. The caller must not send stream data until this returns.
-func ConnectWithSpare(ctx context.Context, spare chan struct{}, dial func(context.Context) (net.Conn, error), transport string) (net.Conn, error) {
+func ConnectWithSpare(ctx context.Context, spare chan struct{}, dial func(context.Context) (net.Conn, error), transport string, streamID uint32) (net.Conn, error) {
 	start := time.Now()
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -27,7 +27,13 @@ func ConnectWithSpare(ctx context.Context, spare chan struct{}, dial func(contex
 	if until, ok := ctx.Deadline(); ok && time.Until(until) <= spareConnectDelay {
 		return dial(ctx)
 	}
+	type timing struct {
+		begin, end int64
+		outcome    string
+	}
+	var primary, backup timing
 	type result struct {
+		timing
 		conn  net.Conn
 		err   error
 		extra bool
@@ -36,8 +42,19 @@ func ConnectWithSpare(ctx context.Context, spare chan struct{}, dial func(contex
 	defer cancel()
 	results := make(chan result, 2)
 	run := func(extra bool) {
+		begin := time.Since(start).Milliseconds()
 		c, err := dial(attempt)
-		results <- result{c, err, extra}
+		end := time.Since(start).Milliseconds()
+		outcome := "success"
+		switch {
+		case errors.Is(err, context.Canceled):
+			outcome = "cancelled"
+		case errors.Is(err, context.DeadlineExceeded):
+			outcome = "deadline"
+		case err != nil:
+			outcome = "error"
+		}
+		results <- result{timing{begin, end, outcome}, c, err, extra}
 	}
 	timer := time.NewTimer(spareConnectDelay)
 	defer timer.Stop()
@@ -61,6 +78,11 @@ func ConnectWithSpare(ctx context.Context, spare chan struct{}, dial func(contex
 			}
 		case r := <-results:
 			pending--
+			if r.extra {
+				backup = r.timing
+			} else {
+				primary = r.timing
+			}
 			if winner == nil && r.err == nil && ctx.Err() == nil {
 				winner = r.conn
 				extraWon = r.extra
@@ -79,7 +101,11 @@ func ConnectWithSpare(ctx context.Context, spare chan struct{}, dial func(contex
 	}
 	if started {
 		<-spare
-		log.Infof(Category, "[%s] delayed TCP connect extra_won=%t connected=%t elapsed_ms=%d", transport, extraWon, winner != nil, time.Since(start).Milliseconds())
+		log.Infof(Category, "[%s] delayed TCP connect extra_won=%t connected=%t elapsed_ms=%d stream_id=%d primary_start_ms=%d primary_end_ms=%d primary_result=%s extra_start_ms=%d extra_end_ms=%d extra_result=%s",
+			transport, extraWon, winner != nil, time.Since(start).Milliseconds(), streamID,
+			primary.begin, primary.end, primary.outcome, backup.begin, backup.end, backup.outcome)
+	} else if streamID != 0 {
+		log.Infof(Category, "[%s] TCP connect stream_id=%d primary_start_ms=%d primary_end_ms=%d primary_result=%s", transport, streamID, primary.begin, primary.end, primary.outcome)
 	}
 	if err := ctx.Err(); err != nil {
 		if winner != nil {

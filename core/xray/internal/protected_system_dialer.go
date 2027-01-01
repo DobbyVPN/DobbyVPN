@@ -13,6 +13,7 @@ import (
 	"core/dnscache"
 	"core/tunnel/protected_dialer"
 
+	xrayctx "github.com/xtls/xray-core/common/ctx"
 	xrayerrors "github.com/xtls/xray-core/common/errors"
 	xraynet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
@@ -190,7 +191,7 @@ func (d *protectedSystemDialer) connectStream(ctx context.Context, address strin
 	// Both sockets share the original dial budget. Xray only sees the winner.
 	ctx, cancel := context.WithTimeout(ctx, streamConnectTimeout)
 	defer cancel()
-	return protected_dialer.ConnectWithSpare(ctx, d.spare, dial, "Xray")
+	return protected_dialer.ConnectWithSpare(ctx, d.spare, dial, "Xray", uint32(xrayctx.IDFromContext(ctx)))
 }
 
 func (d *protectedSystemDialer) dialStream(ctx context.Context, source xraynet.Address, destination xraynet.Destination, address string, sockopt *internet.SocketConfig) (net.Conn, error) {
@@ -237,7 +238,12 @@ func (d *protectedSystemDialer) dialStream(ctx context.Context, source xraynet.A
 	if err != nil {
 		return nil, err
 	}
-	return &ownedTCPConn{TCPConn: conn.(*net.TCPConn), socket: socket}, nil
+	owned := &ownedTCPConn{TCPConn: conn.(*net.TCPConn), socket: socket}
+	outbounds := session.OutboundsFromContext(ctx)
+	if d.spare != nil && len(outbounds) > 0 && outbounds[len(outbounds)-1].Name == "vless" {
+		owned.trace = &streamTiming{ready: time.Now(), id: uint32(xrayctx.IDFromContext(ctx))}
+	}
+	return owned, nil
 }
 
 func (d *protectedSystemDialer) dialPacket(ctx context.Context, source xraynet.Address, destination xraynet.Destination, address string, sockopt *internet.SocketConfig) (net.Conn, error) {
