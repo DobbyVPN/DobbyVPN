@@ -3,6 +3,7 @@ package tunnel
 import (
 	"errors"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,6 +12,17 @@ import (
 
 	"github.com/xjasonlyu/tun2socks/v2/core/adapter"
 )
+
+// tun2socks passes only addresses to DialUDP. Hand off the exact origin
+// once, within its generation, before the relay starts copying packets.
+type udpFlowKey struct{ source, destination netip.AddrPort }
+
+func originKey(conn adapter.UDPConn) udpFlowKey {
+	id := conn.ID()
+	src, _ := netip.AddrFromSlice(id.RemoteAddress.AsSlice())
+	dst, _ := netip.AddrFromSlice(id.LocalAddress.AsSlice())
+	return udpFlowKey{netip.AddrPortFrom(src, id.RemotePort), netip.AddrPortFrom(dst, id.LocalPort)}
+}
 
 // The packet stack keeps UDP endpoints until both relay directions finish.
 // Closing only the outbound socket leaves its input endpoint alive, so a new
@@ -106,9 +118,15 @@ func (p *switchingProxy) HandleUDP(conn adapter.UDPConn) {
 		return
 	}
 	log.Debugf(Category, "[Router] UDP origin admitted generation=%d local=%s remote=%s", target.generation, conn.LocalAddr(), conn.RemoteAddr())
+	key := originKey(conn)
+	if _, loaded := target.pendingUDP.LoadOrStore(key, origin); loaded {
+		_ = origin.Close()
+		return
+	}
 	select {
 	case target.udpRelay.UDPIn() <- origin:
 	case <-target.flows.done():
+		target.pendingUDP.CompareAndDelete(key, origin)
 		_ = origin.Close()
 	}
 }
