@@ -1,0 +1,43 @@
+name: Compare fixture regions
+on:
+  push:
+    branches: [diag/910-compare-regions]
+permissions: {}
+jobs:
+  latency:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3]
+    steps:
+      - name: Time verified HTTPS requests to Hetzner test pages
+        shell: bash
+        run: |
+          python -I - <<'PY'
+          import json, ssl, socket, time, http.client
+          ctx = ssl.create_default_context()
+          regions = ['hel1','fsn1','nbg1','ash','hil']
+          for turn in range(5):
+              for region in regions[turn:]+regions[:turn]:
+                  host = region+'-speed.hetzner.com'
+                  row = dict(region=region, turn=turn)
+                  try:
+                      address = socket.getaddrinfo(host,443,socket.AF_INET,socket.SOCK_STREAM)[0][4]
+                      with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as raw:
+                          raw.settimeout(4)
+                          start = time.perf_counter()
+                          raw.connect(address)
+                          row['tcp_ms'] = round((time.perf_counter()-start)*1000,1)
+                          with ctx.wrap_socket(raw,server_hostname=host) as stream:
+                              row['tls_ms'] = round((time.perf_counter()-start)*1000,1)
+                              stream.sendall(('GET / HTTP/1.1\r\nHost: '+host+'\r\nConnection: close\r\n\r\n').encode('ascii'))
+                              with http.client.HTTPResponse(stream) as response:
+                                  response.begin()
+                                  row['headers_ms'] = round((time.perf_counter()-start)*1000,1)
+                                  row['status'] = response.status
+                  except (OSError,http.client.HTTPException) as exc:
+                      row['error'] = type(exc).__name__
+                  print('sample',json.dumps(row),flush=True)
+          PY
