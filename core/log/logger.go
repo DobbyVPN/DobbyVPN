@@ -188,12 +188,23 @@ var policyContext map[string]json.RawMessage
 
 const DesktopTunnelPolicyKey = "desktop_tunnel"
 
+// Publish a slow batch on a subsequent event, never through the logger
+// from its own writer. Only the latest unreported sample is retained.
+type batchTiming struct {
+	startedMS, durationUS int64
+	count                 int
+	failed                bool
+}
+
 type policyWriter struct {
-	writer  *diagnostics.Writer
-	batch   bool
-	pending []policyRecord
-	size    int
-	timer   *time.Timer
+	slow     atomic.Pointer[batchTiming]
+	writer   *diagnostics.Writer
+	batch    bool
+	pending  []policyRecord
+	size     int
+	timer    *time.Timer
+	inFlight <-chan error
+	writeErr error
 }
 
 type policyRecord struct {
@@ -233,44 +244,105 @@ func (w *policyWriter) Write(record []byte) (int, error) {
 	w.pending = append(w.pending, policyRecord{bytes.Clone(record), policyContext})
 	w.size += len(record)
 	if w.size >= batchBytes {
-		if err := w.flush(); err != nil {
-			return 0, err
-		}
-	} else if w.timer == nil {
-		w.timer = time.AfterFunc(batchDelay, func() {
-			initMu.Lock()
-			defer initMu.Unlock()
-			if lg.output == w {
-				_ = w.flush()
-			}
-		})
+		w.submit()
+	} else {
+		w.schedule()
 	}
 	return len(record), nil
 }
 
-func (w *policyWriter) flush() error {
+// initMu protects the queue, not the disk write. Keep one detached batch and
+// one accumulating batch. Only a full second batch applies backpressure.
+func (w *policyWriter) schedule() {
+	if w.timer != nil {
+		return
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(batchDelay, func() {
+		initMu.Lock()
+		defer initMu.Unlock()
+		if lg.output != w || w.timer != timer {
+			return
+		}
+		w.timer = nil
+		w.trySubmit()
+	})
+	w.timer = timer
+}
+
+// A warning requests prompt delivery but must not stall unrelated flows
+// behind a busy destination. The existing timer drains a partial batch.
+func (w *policyWriter) trySubmit() {
+	if len(w.pending) == 0 {
+		return
+	}
+	if w.inFlight != nil {
+		select {
+		case err := <-w.inFlight:
+			w.complete(err)
+		default:
+			w.schedule()
+			return
+		}
+	}
+	w.submit()
+}
+
+func (w *policyWriter) complete(err error) {
+	w.inFlight = nil
+	if w.writeErr == nil {
+		w.writeErr = err
+	}
+}
+
+func (w *policyWriter) wait() {
+	if w.inFlight != nil {
+		w.complete(<-w.inFlight)
+	}
+}
+
+func (w *policyWriter) submit() {
 	if w.timer != nil {
 		w.timer.Stop()
 		w.timer = nil
 	}
 	if len(w.pending) == 0 {
-		return nil
+		return
 	}
+	w.wait()
 	pending := w.pending
+	w.pending = nil
+	w.size = 0
+	done := make(chan error, 1)
+	w.inFlight = done
+	go func() { done <- w.writeBatch(pending) }()
+}
+
+// Exports, errors and shutdown still wait for all preceding records.
+func (w *policyWriter) flush() error {
+	w.submit()
+	w.wait()
+	err := w.writeErr
+	w.writeErr = nil
+	return err
+}
+
+func (w *policyWriter) writeBatch(pending []policyRecord) error {
 	records := make([]func(bool) ([]byte, error), 0, len(pending))
 	for _, record := range pending {
 		records = append(records, record.encode)
 	}
+	start := time.Now()
 	_, err := w.writer.WriteRecords(records)
+	if elapsed := time.Since(start); elapsed >= 10*time.Millisecond {
+		w.slow.Store(&batchTiming{start.UnixMilli(), elapsed.Microseconds(), len(records), err != nil})
+	}
 	if err != nil {
 		_, _ = fmt.Fprintf(diagnostics.Stderr, "write structured log batch failed: %v\n", err)
 		for _, record := range pending {
 			_, _ = diagnostics.Stderr.Write(record.record)
 		}
 	}
-	clear(w.pending)
-	w.pending = w.pending[:0]
-	w.size = 0
 	return err
 }
 
@@ -343,8 +415,27 @@ func writeEventAt(occurredAt time.Time, level slog.Level, event, category, messa
 	if occurredAt.IsZero() {
 		occurredAt = time.Now()
 	}
+	requested := time.Now()
 	initMu.Lock()
 	defer initMu.Unlock()
+	waited := time.Since(requested)
+	var slow *batchTiming
+	if lg.output != nil {
+		slow = lg.output.slow.Swap(nil)
+	}
+	if waited >= 10*time.Millisecond || slow != nil {
+		fields := make(map[string]any, len(arguments)+6)
+		maps.Copy(fields, arguments)
+		fields["log_mutex_wait_us"] = waited.Microseconds()
+		fields["log_mutex_request_ms"] = requested.UnixMilli()
+		if slow != nil {
+			fields["log_batch_start_ms"] = slow.startedMS
+			fields["log_batch_write_us"] = slow.durationUS
+			fields["log_batch_records"] = slow.count
+			fields["log_batch_failed"] = slow.failed
+		}
+		arguments = fields
+	}
 	writeEventLocked(occurredAt, level, event, category, message, arguments)
 }
 
@@ -422,7 +513,13 @@ func emitAt(logger *slog.Logger, occurredAt time.Time, level slog.Level, event, 
 		}
 	}
 	if level >= slog.LevelWarn && lg.output != nil {
-		_ = lg.output.flush()
+		// The packet relay logs warnings inline. Keep application warnings
+		// (notably blocked-stop and hang captures) and all errors synchronous.
+		if level == slog.LevelWarn && event == "library.log" && category == "TUN2SOCKS" {
+			lg.output.trySubmit()
+		} else {
+			_ = lg.output.flush()
+		}
 	}
 }
 

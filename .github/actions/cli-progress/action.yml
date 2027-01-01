@@ -1,0 +1,5 @@
+name: Run CLI with live progress
+description: Preserve the launcher exit code and checkpoint only allowlisted progress fields.
+runs:
+  using: node24
+  main: index.mjs

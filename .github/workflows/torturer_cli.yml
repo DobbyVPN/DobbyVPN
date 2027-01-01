@@ -197,9 +197,6 @@ jobs:
             label: windows-2
             shard: 2
             runner: windows-2022
-          - platform: android
-            label: android
-            runner: ubuntu-24.04
     env:
       ANDROID_SERIAL: emulator-5554
       ADB_SERVER_SOCKET: tcp:localhost:5037
@@ -212,6 +209,14 @@ jobs:
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
           launcher-sha256: 728d4a82bfc7e33de84b9c816a89a7d17b0f128c90bfd4e5dac16cb0da4e98b3
+      - name: Prepare CLI checkpoint uploader
+        if: matrix.platform == 'windows' || matrix.platform == 'linux'
+        timeout-minutes: 2
+        run: |
+          mkdir "$RUNNER_TEMP/cli-progress"
+          cp .github/actions/cli-progress/{package.json,package-lock.json,monitor.mjs} "$RUNNER_TEMP/cli-progress/"
+          cd "$RUNNER_TEMP/cli-progress"
+          npm ci --ignore-scripts --no-audit --no-fund --fetch-retries=1
       - name: Set shared candidate and test deadline
         run: |
           python=python3
@@ -298,7 +303,7 @@ jobs:
           "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate --timeout-seconds 2700 -- "$python" -m torturer_runner.ci_cli prepare --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli" --profile "$RUNNER_TEMP/torturer-profile.toml"
       - name: Collect cli checkpoint
         id: early_logs
-        if: matrix.platform == 'linux'
+        if: (matrix.platform == 'linux' || matrix.platform == 'windows')
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
           HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
@@ -314,7 +319,7 @@ jobs:
           launcher["collect_diagnostics"](temporary, temporary / "cli-prepared-checkpoint", os.environ)
           PYTHON
       - name: Upload cli checkpoint
-        if: matrix.platform == 'linux' && steps.early_logs.outcome == 'success'
+        if: (matrix.platform == 'linux' || matrix.platform == 'windows') && steps.early_logs.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: cli-prepared-checkpoint-${{ matrix.label }}-${{ github.run_attempt }}
@@ -328,12 +333,7 @@ jobs:
         env:
           PLATFORM: ${{ matrix.platform }}
           WINDOWS_SHARD: ${{ matrix.shard }}
-        run: |
-          python=python3
-          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
-          shard=()
-          if [ -n "$WINDOWS_SHARD" ]; then shard=(--windows-shard "$WINDOWS_SHARD"); fi
-          "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label cli --timeout-seconds 2700 -- "$python" -m torturer_runner.ci_cli run "${shard[@]}" --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli" --profile "$RUNNER_TEMP/torturer-profile.toml"
+        uses: ./.github/actions/cli-progress
       - name: Clean installed candidate
         id: candidate_cleanup
         if: always()

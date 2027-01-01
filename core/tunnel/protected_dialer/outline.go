@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"runtime"
 
 	"golang.getoutline.org/sdk/transport"
 	"golang.getoutline.org/sdk/x/configurl"
@@ -13,13 +14,14 @@ import (
 )
 
 type outlineStreamDialer struct {
+	spare    chan struct{}
 	owner    context.Context
 	dnsCache *dnscache.Cache
 	register func(context.Context, net.Conn) error
 }
 
 func (d outlineStreamDialer) DialStream(ctx context.Context, addr string) (transport.StreamConn, error) {
-	conn, err := DialContextWithProtect(WithServerEndpoint(withSocketScope(ctx, d.owner)), d.dnsCache, "tcp", addr)
+	conn, err := dialProtectedTCP(WithServerEndpoint(withSocketScope(ctx, d.owner)), d.dnsCache, "tcp", addr, d.spare)
 	if err != nil {
 		return nil, err
 	}
@@ -55,6 +57,9 @@ func NewOutlineProviders(owner context.Context, dnsCache *dnscache.Cache, regist
 	configurl.RegisterBase(registry, func(context.Context, configurl.Registry, *configurl.Config) (transport.StreamDialer, error) {
 		return streamDialer, nil
 	})
+	if runtime.GOOS == "windows" {
+		streamDialer.spare = make(chan struct{}, 1)
+	}
 	packetDialer := outlinePacketDialer{dnsCache, owner}
 	configurl.RegisterBase(registry, func(context.Context, configurl.Registry, *configurl.Config) (transport.PacketDialer, error) {
 		return packetDialer, nil

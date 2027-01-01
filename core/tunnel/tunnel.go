@@ -83,6 +83,7 @@ type DobbyProxy struct {
 	flows      flowOwner
 	generation uint64
 	udpRelay   *stackTunnel.Tunnel
+	pendingUDP sync.Map // udpFlowKey -> *trackedUDPOrigin, pending handoff only
 
 	activeTCP atomic.Int64
 	activeUDP atomic.Int64
@@ -140,7 +141,17 @@ func (t *trafficCounter) observeWrite(n int, err error, identity flowIdentity) {
 	}
 }
 
+type tcpDNSClock struct {
+	start       time.Time
+	read, write sync.Once
+}
+
+func (c *trackedConn) traceDNSIO(stage string, began time.Time, n int, err error) {
+	log.Infof(Category, "[Router] TCP DNS generation=%d attempt=%d stage=%s start_us=%d elapsed_us=%d bytes=%d error=%t", c.generation, c.attempt, stage, began.Sub(c.dnsClock.start).Microseconds(), time.Since(c.dnsClock.start).Microseconds(), n, err != nil)
+}
+
 type trackedConn struct {
+	dnsClock  *tcpDNSClock
 	tracePort uint16
 	net.Conn
 	route      string
@@ -253,7 +264,14 @@ func (c *trackedConn) identity() flowIdentity {
 }
 
 func (c *trackedConn) Read(b []byte) (int, error) {
+	var began time.Time
+	if c.dnsClock != nil {
+		began = time.Now()
+	}
 	n, err := c.Conn.Read(b)
+	if d := c.dnsClock; d != nil {
+		d.read.Do(func() { c.traceDNSIO("first_read", began, n, err) })
+	}
 	if n > 0 && runtime.GOOS == iosPlatform {
 		c.lastIO.Store(time.Since(flowClock).Nanoseconds())
 	}
@@ -263,7 +281,14 @@ func (c *trackedConn) Read(b []byte) (int, error) {
 }
 
 func (c *trackedConn) Write(b []byte) (int, error) {
+	var began time.Time
+	if c.dnsClock != nil {
+		began = time.Now()
+	}
 	n, err := c.Conn.Write(b)
+	if d := c.dnsClock; d != nil {
+		d.write.Do(func() { c.traceDNSIO("first_write", began, n, err) })
+	}
 	if n > 0 && runtime.GOOS == iosPlatform {
 		c.lastIO.Store(time.Since(flowClock).Nanoseconds())
 	}
@@ -344,6 +369,7 @@ func (c *trackedConn) CloseWrite() error {
 // Log only stage boundaries on a bounded number of VPN DNS associations.
 // Never record payloads, query names, server addresses or raw errors here.
 type dnsTrace struct {
+	dialLog             time.Duration
 	generation, attempt uint64
 	port                uint16
 	start               time.Time
@@ -384,9 +410,15 @@ func (c *trackedPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 }
 
 func (c *trackedPacketConn) WriteTo(b []byte, address net.Addr) (int, error) {
-	n, err := c.PacketConn.WriteTo(b, address)
+	var started time.Time
 	if c.dns != nil {
-		c.dns.write.Do(func() { c.dns.record("first_write", n, err) })
+		started = time.Now()
+	}
+	n, err := c.PacketConn.WriteTo(b, address)
+	if d := c.dns; d != nil {
+		d.write.Do(func() {
+			log.Infof(Category, "[Router] UDP DNS generation=%d attempt=%d source_port=%d stage=first_write elapsed_us=%d bytes=%d error=%t dial_log_us=%d write_start_us=%d write_duration_us=%d", d.generation, d.attempt, d.port, time.Since(d.start).Microseconds(), n, err != nil, d.dialLog.Microseconds(), started.Sub(d.start).Microseconds(), time.Since(started).Microseconds())
+		})
 	}
 	c.traffic.observeWrite(n, err, c.identity())
 	return n, err
@@ -534,7 +566,11 @@ func (p *DobbyProxy) dialTCPRoute(ctx context.Context, metadata *M.Metadata, rou
 	active := p.activeTCP.Add(1)
 	release := func() int64 { return p.activeTCP.Add(-1) }
 	updatePeakInt64(&p.peakTCP, active)
+	traceDNS := route == routeVPN && metadata.DstPort == 53 && attempt <= 128
 	conn, err := px.DialContext(ctx, metadata)
+	if traceDNS {
+		log.Infof(Category, "[Router] TCP DNS generation=%d attempt=%d stage=dial elapsed_us=%d error=%t", p.generation, attempt, time.Since(start).Microseconds(), err != nil)
+	}
 	if err != nil {
 		release()
 		p.recordDialError(ctx, err, flowIdentity{p.generation, attempt, flowProtocolTCP, logicalFamily(metadata), route, dest}, time.Since(start))
@@ -542,6 +578,9 @@ func (p *DobbyProxy) dialTCPRoute(ctx context.Context, metadata *M.Metadata, rou
 	}
 	log.Debugf(Category, "[Router] TCP dial OK %s elapsed=%s local=%s remote=%s stats={%s}", flowIdentity{p.generation, attempt, flowProtocolTCP, logicalFamily(metadata), route, dest}, time.Since(start), conn.LocalAddr(), conn.RemoteAddr(), p.flowStats())
 	tracked := &trackedConn{Conn: conn, release: release, route: route, dest: dest, generation: p.generation, attempt: attempt, family: logicalFamily(metadata), started: time.Now(), owner: &p.flows, notice: p.notice}
+	if traceDNS {
+		tracked.dnsClock = &tcpDNSClock{start: start}
+	}
 	if route == routeVPN && metadata.DstPort == 443 && metadata.SrcPort != 0 && attempt <= 8 {
 		tracked.tracePort = metadata.SrcPort
 		log.Infof(Category, "[Router] TCP 443 generation=%d attempt=%d source_port=%d stage=connected dial_us=%d", p.generation, attempt, metadata.SrcPort, time.Since(start).Microseconds())
@@ -599,6 +638,8 @@ func (p *DobbyProxy) DialUDP(metadata *M.Metadata) (net.PacketConn, error) {
 }
 
 func (p *DobbyProxy) dialUDPRoute(metadata *M.Metadata, route string, px proxy.Proxy, attempt uint64, dest string, start time.Time) (net.PacketConn, error) {
+	value, _ := p.pendingUDP.LoadAndDelete(udpFlowKey{metadata.SourceAddrPort(), metadata.DestinationAddrPort()})
+	origin, _ := value.(*trackedUDPOrigin)
 	if err := p.flows.beginDial(); err != nil {
 		log.Debugf(Category, "[Router] UDP dial error %s elapsed=%s err=%v", flowIdentity{p.generation, attempt, flowProtocolUDP, logicalFamily(metadata), route, dest}, time.Since(start), err)
 		return nil, err
@@ -613,7 +654,9 @@ func (p *DobbyProxy) dialUDPRoute(metadata *M.Metadata, route string, px proxy.P
 	}
 	conn, err := px.DialUDP(metadata)
 	if trace != nil {
+		beforeLog := time.Now()
 		trace.record("dial", 0, err)
+		trace.dialLog = time.Since(beforeLog)
 	}
 	if err != nil {
 		release()
@@ -624,6 +667,15 @@ func (p *DobbyProxy) dialUDPRoute(metadata *M.Metadata, route string, px proxy.P
 	tracked := &trackedPacketConn{dns: trace, PacketConn: conn, release: release, route: route, dest: dest, generation: p.generation, attempt: attempt, family: logicalFamily(metadata), started: time.Now()}
 	tracked.traffic.totals = p.session
 	owned := newIdlePacketConn(tracked, udpAssociationIdleTimeout, tracked.identity(), func() uint64 {
+		// Retire the input endpoint before the outbound socket. Otherwise the
+		// next packet on the same tuple can be consumed by a dead relay.
+		var closeErr error
+		if origin != nil {
+			closeErr = origin.Close()
+		}
+		if trace != nil {
+			log.Infof(Category, "[Router] UDP DNS generation=%d attempt=%d stage=idle_origin_close matched=%t error=%t", p.generation, attempt, origin != nil, closeErr != nil)
+		}
 		return p.udpIdleTimeout.Add(1)
 	}, &p.flows)
 	owned.mu.Lock()
