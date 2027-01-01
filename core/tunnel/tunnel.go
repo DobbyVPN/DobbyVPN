@@ -201,7 +201,7 @@ func terminalUpstreamCode(class string) uint32 {
 // noteTerminal records the first meaningful stream ending without allocating
 // on the error path. An engine seal attributes socket teardown errors to the
 // engine; a peer reset or timeout is never replaced by later close events.
-func (c *trackedConn) noteTerminal(err error) {
+func (c *trackedConn) noteTerminal(err error, operation string) {
 	if err == nil {
 		return
 	}
@@ -209,18 +209,20 @@ func (c *trackedConn) noteTerminal(err error) {
 	if class == common.StreamClassClosed {
 		return
 	}
-	c.noteUpstreamEnd(class)
+	if c.noteUpstreamEnd(class) && c.tracePort != 0 && runtime.GOOS == "windows" {
+		log.Infof(Category, "[Router] TCP 443 generation=%d attempt=%d source_port=%d stage=terminal operation=%s class=%s elapsed_us=%d %s", c.generation, c.attempt, c.tracePort, operation, class, time.Since(c.started).Microseconds(), c.traffic.summary())
+	}
 }
 
-func (c *trackedConn) noteUpstreamEnd(class string) {
+func (c *trackedConn) noteUpstreamEnd(class string) bool {
 	next := terminalUpstreamCode(class)
 	for {
 		current := c.terminal.Load()
 		if current >= terminalUpstream || (current == terminalAppFin && class == common.StreamClassFin) {
-			return
+			return false
 		}
 		if c.terminal.CompareAndSwap(current, next) {
-			return
+			return true
 		}
 	}
 }
@@ -259,7 +261,7 @@ func (c *trackedConn) Read(b []byte) (int, error) {
 		c.lastIO.Store(time.Since(flowClock).Nanoseconds())
 	}
 	c.traffic.observeRead(n, err, c.started, c.identity())
-	c.noteTerminal(err)
+	c.noteTerminal(err, "read")
 	return n, err
 }
 
@@ -269,7 +271,7 @@ func (c *trackedConn) Write(b []byte) (int, error) {
 		c.lastIO.Store(time.Since(flowClock).Nanoseconds())
 	}
 	c.traffic.observeWrite(n, err, c.identity())
-	c.noteTerminal(err)
+	c.noteTerminal(err, "write")
 	return n, err
 }
 

@@ -158,8 +158,8 @@ func (service *managerService) Execute(_ []string, requests <-chan svc.ChangeReq
 		return true, 1
 	}
 	stopControl, serveDone := serveDesktopControl(listener)
-	emit := newNetworkEvents()
-	if stopWatching, err := watchNetworkChanges(emit); err != nil {
+	events := newNetworkEventQueue()
+	if stopWatching, err := watchNetworkChanges(events); err != nil {
 		log.Errorf(desktopLogCategory, "network change watcher unavailable: %v", err)
 	} else {
 		defer stopWatching()
@@ -179,7 +179,7 @@ running:
 				changes <- request.CurrentStatus
 			}
 			if request.Cmd == svc.PowerEvent {
-				powerEvent(request.EventType, emit)
+				powerEvent(request.EventType, events.emit)
 			}
 		}
 	}

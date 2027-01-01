@@ -32,9 +32,13 @@ func powerEvent(eventType uint32, emit func(reason string)) {
 
 // watchNetworkChanges reports unicast address changes until stop is called.
 // The callback runs on a system thread and only queues the event.
-func watchNetworkChanges(emit func(reason string)) (stop func(), err error) {
-	callback := syscall.NewCallback(func(_, _ uintptr, _ uint32) uintptr {
-		emit(eventNetworkChanged)
+func watchNetworkChanges(events *networkEvents) (stop func(), err error) {
+	callback := syscall.NewCallback(func(_ uintptr, row *windows.MibUnicastIpAddressRow, kind uint32) uintptr {
+		notice := addressNotice{kind: kind}
+		if row != nil {
+			notice.index, notice.family = row.InterfaceIndex, row.Address.Family
+		}
+		events.enqueue(eventNetworkChanged, notice)
 		return 0
 	})
 	var handle windows.Handle
