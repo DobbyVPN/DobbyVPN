@@ -57,7 +57,7 @@ func NewOutlineProviders(owner context.Context, dnsCache *dnscache.Cache, regist
 	configurl.RegisterBase(registry, func(context.Context, configurl.Registry, *configurl.Config) (transport.StreamDialer, error) {
 		return streamDialer, nil
 	})
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
 		streamDialer.spare = make(chan struct{}, 1)
 	}
 	packetDialer := outlinePacketDialer{dnsCache, owner}

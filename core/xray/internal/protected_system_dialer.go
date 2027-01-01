@@ -6,12 +6,15 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"syscall"
 	"time"
 
 	"core/dnscache"
+	"core/log"
 	"core/tunnel/protected_dialer"
 
+	xrayctx "github.com/xtls/xray-core/common/ctx"
 	xrayerrors "github.com/xtls/xray-core/common/errors"
 	xraynet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
@@ -206,7 +209,15 @@ func (d *protectedSystemDialer) dialStream(ctx context.Context, source xraynet.A
 	if sockopt != nil && sockopt.TcpMptcp {
 		dialer.SetMultipathTCP(true)
 	}
+	outbounds := session.OutboundsFromContext(ctx)
+	trace := runtime.GOOS == "windows" && len(outbounds) > 0 && outbounds[len(outbounds)-1].Name == "vless"
+	started := time.Now()
 	conn, err := dialer.DialContext(ctx, destination.Network.SystemString(), address)
+	ready := time.Now()
+	id := uint32(xrayctx.IDFromContext(ctx))
+	if trace {
+		log.Infof("DIALER", "[Xray] TCP connect stream_id=%d primary_end_ms=%d error=%t", id, ready.Sub(started).Milliseconds(), err != nil)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -214,7 +225,11 @@ func (d *protectedSystemDialer) dialStream(ctx context.Context, source xraynet.A
 	if err != nil {
 		return nil, err
 	}
-	return &ownedTCPConn{TCPConn: conn.(*net.TCPConn), socket: socket}, nil
+	owned := &ownedTCPConn{TCPConn: conn.(*net.TCPConn), socket: socket}
+	if trace {
+		owned.trace = &streamTiming{ready: ready, id: id}
+	}
+	return owned, nil
 }
 
 func (d *protectedSystemDialer) dialPacket(ctx context.Context, source xraynet.Address, destination xraynet.Destination, address string, sockopt *internet.SocketConfig) (net.Conn, error) {
