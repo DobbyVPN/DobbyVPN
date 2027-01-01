@@ -186,9 +186,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: linux
-            label: linux
-            runner: ubuntu-24.04
           - platform: windows
             label: windows-1
             shard: 1

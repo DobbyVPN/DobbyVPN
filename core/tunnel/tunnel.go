@@ -150,7 +150,46 @@ func (c *trackedConn) traceDNSIO(stage string, began time.Time, n int, err error
 	log.Infof(Category, "[Router] TCP DNS generation=%d attempt=%d stage=%s start_us=%d elapsed_us=%d bytes=%d error=%t", c.generation, c.attempt, stage, began.Sub(c.dnsClock.start).Microseconds(), time.Since(c.dnsClock.start).Microseconds(), n, err != nil)
 }
 
+// Diagnostic-only, bounded to initial VPN flows. Never retain packet data.
+type httpsClock struct {
+	start                          time.Time
+	read, write, readEnd, writeEnd sync.Once
+}
+
+// Only classify the beginning of the first read. A short read is inconclusive.
+func responsePrefix(b []byte) string {
+	if len(b) < 5 {
+		return "short"
+	}
+	if string(b[:5]) == "HTTP/" {
+		return "http_prefix"
+	}
+	if b[1] != 3 || b[2] > 4 {
+		return "unknown"
+	}
+	switch b[0] {
+	case 20:
+		return "tls_ccs_prefix"
+	case 21:
+		return "tls_alert_prefix"
+	case 22:
+		return "tls_handshake_prefix"
+	case 23:
+		return "tls_data_prefix"
+	}
+	return "unknown"
+}
+
+func (c *trackedConn) traceHTTPS(stage string, began time.Time, n int, err error, prefix string) {
+	class := "ok"
+	if err != nil {
+		class = common.StreamErrorClass(err)
+	}
+	log.Infof(Category, "[Router] HTTPS generation=%d attempt=%d stage=%s start_us=%d elapsed_us=%d bytes=%d result=%s prefix=%s", c.generation, c.attempt, stage, began.Sub(c.https.start).Microseconds(), time.Since(c.https.start).Microseconds(), n, class, prefix)
+}
+
 type trackedConn struct {
+	https     *httpsClock
 	dnsClock  *tcpDNSClock
 	tracePort uint16
 	net.Conn
@@ -265,12 +304,20 @@ func (c *trackedConn) identity() flowIdentity {
 
 func (c *trackedConn) Read(b []byte) (int, error) {
 	var began time.Time
-	if c.dnsClock != nil {
+	if c.dnsClock != nil || c.https != nil {
 		began = time.Now()
 	}
 	n, err := c.Conn.Read(b)
 	if d := c.dnsClock; d != nil {
 		d.read.Do(func() { c.traceDNSIO("first_read", began, n, err) })
+	}
+	if h := c.https; h != nil {
+		if n > 0 {
+			h.read.Do(func() { c.traceHTTPS("first_read", began, n, err, responsePrefix(b[:n])) })
+		}
+		if err != nil {
+			h.readEnd.Do(func() { c.traceHTTPS("end_read", began, n, err, "none") })
+		}
 	}
 	if n > 0 && runtime.GOOS == iosPlatform {
 		c.lastIO.Store(time.Since(flowClock).Nanoseconds())
@@ -282,12 +329,20 @@ func (c *trackedConn) Read(b []byte) (int, error) {
 
 func (c *trackedConn) Write(b []byte) (int, error) {
 	var began time.Time
-	if c.dnsClock != nil {
+	if c.dnsClock != nil || c.https != nil {
 		began = time.Now()
 	}
 	n, err := c.Conn.Write(b)
 	if d := c.dnsClock; d != nil {
 		d.write.Do(func() { c.traceDNSIO("first_write", began, n, err) })
+	}
+	if h := c.https; h != nil {
+		if n > 0 {
+			h.write.Do(func() { c.traceHTTPS("first_write", began, n, err, "none") })
+		}
+		if err != nil {
+			h.writeEnd.Do(func() { c.traceHTTPS("end_write", began, n, err, "none") })
+		}
 	}
 	if n > 0 && runtime.GOOS == iosPlatform {
 		c.lastIO.Store(time.Since(flowClock).Nanoseconds())
@@ -566,8 +621,12 @@ func (p *DobbyProxy) dialTCPRoute(ctx context.Context, metadata *M.Metadata, rou
 	active := p.activeTCP.Add(1)
 	release := func() int64 { return p.activeTCP.Add(-1) }
 	updatePeakInt64(&p.peakTCP, active)
+	traceHTTPS := route == routeVPN && metadata.DstPort == 443 && attempt <= 128 && runtime.GOOS == "windows"
 	traceDNS := route == routeVPN && metadata.DstPort == 53 && attempt <= 128
 	conn, err := px.DialContext(ctx, metadata)
+	if traceHTTPS {
+		log.Infof(Category, "[Router] HTTPS generation=%d attempt=%d stage=dial start_ms=%d elapsed_us=%d error=%t", p.generation, attempt, start.UnixMilli(), time.Since(start).Microseconds(), err != nil)
+	}
 	if traceDNS {
 		log.Infof(Category, "[Router] TCP DNS generation=%d attempt=%d stage=dial elapsed_us=%d error=%t", p.generation, attempt, time.Since(start).Microseconds(), err != nil)
 	}
@@ -578,6 +637,9 @@ func (p *DobbyProxy) dialTCPRoute(ctx context.Context, metadata *M.Metadata, rou
 	}
 	log.Debugf(Category, "[Router] TCP dial OK %s elapsed=%s local=%s remote=%s stats={%s}", flowIdentity{p.generation, attempt, flowProtocolTCP, logicalFamily(metadata), route, dest}, time.Since(start), conn.LocalAddr(), conn.RemoteAddr(), p.flowStats())
 	tracked := &trackedConn{Conn: conn, release: release, route: route, dest: dest, generation: p.generation, attempt: attempt, family: logicalFamily(metadata), started: time.Now(), owner: &p.flows, notice: p.notice}
+	if traceHTTPS {
+		tracked.https = &httpsClock{start: start}
+	}
 	if traceDNS {
 		tracked.dnsClock = &tcpDNSClock{start: start}
 	}
