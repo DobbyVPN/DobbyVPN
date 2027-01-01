@@ -369,17 +369,24 @@ func (g *WindowsNetworkGuard) installBase() error {
 		if err := g.installGuardFilter("Permit retained VPN interface", layer, wfpActionPermit, 15, tun, wfpAttemptFilter); err != nil {
 			return err
 		}
-		// ALE_AUTH_CONNECT can reauthorize on an inbound reply after a policy
-		// change. IP_NEXTHOP_INTERFACE is then empty. Require the actual arrival
-		// LUID instead, only on the already authorized UDP DNS flow.
-		const isReauthorize = 0x4 // FWP_CONDITION_FLAG_IS_REAUTHORIZE
-		reply := &wfpConditions{}
-		reply.scalar(wfpConditionFlags, wfpUint32, isReauthorize)
-		reply.values[0].matchType = wfpMatchFlagsAllSet
-		reply.integer64(wfpConditionArrival, g.tunnelLUID)
-		reply.scalar(wfpConditionIPProtocol, wfpUint8, wfpProtocolUDP)
-		reply.scalar(wfpConditionRemotePort, wfpUint16, 53)
-		if err := g.installGuardFilter("Permit VPN UDP DNS reply reauthorization", layer, wfpActionPermit, 15, reply, wfpAttemptFilter); err != nil {
+		// A reply can trigger ALE_AUTH_CONNECT reauthorization without a
+		// next hop. Only accept it on this attempt's tunnel. Initial connects
+		// still require the normal next-hop rule. UDP remains DNS-only.
+		reply := func(protocol uintptr) *wfpConditions {
+			const isReauthorize = 0x4 // FWP_CONDITION_FLAG_IS_REAUTHORIZE
+			c := &wfpConditions{}
+			c.scalar(wfpConditionFlags, wfpUint32, isReauthorize)
+			c.values[0].matchType = wfpMatchFlagsAllSet
+			c.integer64(wfpConditionArrival, g.tunnelLUID)
+			c.scalar(wfpConditionIPProtocol, wfpUint8, protocol)
+			return c
+		}
+		dns := reply(wfpProtocolUDP)
+		dns.scalar(wfpConditionRemotePort, wfpUint16, wfpDNSPort)
+		if err := g.installGuardFilter("Permit VPN UDP DNS reply reauthorization", layer, wfpActionPermit, 15, dns, wfpAttemptFilter); err != nil {
+			return err
+		}
+		if err := g.installGuardFilter("Permit VPN TCP reply reauthorization", layer, wfpActionPermit, 15, reply(wfpProtocolTCP), wfpAttemptFilter); err != nil {
 			return err
 		}
 	}
