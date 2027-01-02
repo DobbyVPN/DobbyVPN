@@ -22,8 +22,8 @@ func outlineConnect(ctx context.Context, spare chan struct{}, dial func(context.
 		return dial(ctx)
 	}
 	type timing struct {
-		begin, end int64
-		outcome    string
+		begin, end, startedUs int64
+		outcome               string
 	}
 	var primary, backup timing
 	type result struct {
@@ -36,7 +36,8 @@ func outlineConnect(ctx context.Context, spare chan struct{}, dial func(context.
 	defer cancel()
 	results := make(chan result, 2)
 	run := func(extra bool) {
-		begin := time.Since(start).Milliseconds()
+		startedAt := time.Now()
+		begin := startedAt.Sub(start).Milliseconds()
 		c, err := dial(attempt)
 		end := time.Since(start).Milliseconds()
 		outcome := "success"
@@ -48,7 +49,7 @@ func outlineConnect(ctx context.Context, spare chan struct{}, dial func(context.
 		case err != nil:
 			outcome = "error"
 		}
-		results <- result{timing{begin, end, outcome}, c, err, extra}
+		results <- result{timing{begin, end, startedAt.UnixMicro(), outcome}, c, err, extra}
 	}
 	timer := time.NewTimer(outlineConnectDelay)
 	defer timer.Stop()
@@ -95,9 +96,9 @@ func outlineConnect(ctx context.Context, spare chan struct{}, dial func(context.
 	}
 	if started {
 		<-spare
-		log.Infof(Category, "[Outline] delayed TCP connect extra_won=%t connected=%t elapsed_ms=%d primary_start_ms=%d primary_end_ms=%d primary_result=%s extra_start_ms=%d extra_end_ms=%d extra_result=%s",
+		log.Infof(Category, "[Outline] delayed TCP connect extra_won=%t connected=%t elapsed_ms=%d primary_start_ms=%d primary_end_ms=%d primary_result=%s extra_start_ms=%d extra_end_ms=%d extra_result=%s primary_at_us=%d extra_at_us=%d",
 			extraWon, winner != nil, time.Since(start).Milliseconds(),
-			primary.begin, primary.end, primary.outcome, backup.begin, backup.end, backup.outcome)
+			primary.begin, primary.end, primary.outcome, backup.begin, backup.end, backup.outcome, primary.startedUs, backup.startedUs)
 	}
 	if err := ctx.Err(); err != nil {
 		if winner != nil {

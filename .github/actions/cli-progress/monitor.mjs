@@ -1,3 +1,4 @@
+import {Worker, isMainThread, parentPort, workerData} from 'node:worker_threads'
 import fs from 'node:fs'
 import {join, resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
@@ -142,6 +143,7 @@ export function backend(root) {
     const event = {seq_no:row.process_sequence}
     if (row.message.startsWith('[Xray-Core] socket_io ')) event.kind='io'
     else if (/^\[DIALER\] \[Xray\] (delayed )?TCP connect /.test(row.message)) event.kind='dial'
+    else if (row.message.startsWith('[DIALER] [Outline] delayed TCP connect ')) event.kind='outline'
     else if (row.message === '[DNSCache] endpoint dial completed' && row.network === 'tcp' &&
              Number.isSafeInteger(row.duration_ms) && row.duration_ms >= 0) {
       event.kind='endpoint'
@@ -151,6 +153,8 @@ export function backend(root) {
     for (const token of row.message.split(' ')) {
       const num=/^(stream_id|seq|begin_ms|end_ms|bytes|elapsed_ms|(?:primary|extra)_(?:start|end)_ms)=(\d{1,10})$/.exec(token)
       if (num) event[num[1]]=Number(num[2])
+      const at=/^((?:primary|extra)_at_us)=(\d{16})$/.exec(token)
+      if (event.kind==='outline' && at && Number.isSafeInteger(Number(at[2]))) event[at[1]]=Number(at[2])
       const label=/^(direction|error|primary_result|extra_result|extra_won|connected)=(read|write|true|false|success|error|deadline|cancelled)$/.exec(token)
       if (label) event[label[1]]=label[2]
     }
@@ -191,13 +195,61 @@ export async function publish(client, root, name, history) {
   }
 }
 
-if (fs.realpathSync(resolve(process.argv[1])) === fileURLToPath(import.meta.url)) {
+// Host-wide counters only. No addresses, interface names or process data.
+export function linuxCounters(root='/proc') {
+  const result = {}
+  const read = path => fs.readFileSync(join(root,path),'utf8')
+  try {
+    const match = read('meminfo').match(/^MemAvailable:\s+(\d+) kB$/m)
+    if (match) result.available_mib = Math.floor(Number(match[1])/1024)
+  } catch { /* optional on restricted runners */ }
+  try {
+    const lines = read('net/snmp').split('\n').filter(line => line.startsWith('Tcp:'))
+    const names = lines[0].trim().split(/\s+/)
+    const values = lines[1].trim().split(/\s+/)
+    if (names.length === values.length) {
+      for (const key of ['ActiveOpens','AttemptFails','EstabResets','RetransSegs','OutSegs']) {
+        const value = Number(values[names.indexOf(key)])
+        if (Number.isSafeInteger(value) && value >= 0) result[key] = value
+      }
+    }
+  } catch { /* no TCP counters */ }
+  return result
+}
+
+// Bound only the diagnostic upload. A stalled SDK request must not own
+// the upload slot forever or survive into a subsequent snapshot.
+export async function uploadSnapshot(args, budgetMs = 60000) {
+  const worker = new Worker(new URL(import.meta.url), {workerData:{args}})
+  let timer
+  try {
+    await new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('checkpoint deadline')), budgetMs)
+      worker.once('message', ok => ok === true ? resolve() : reject(new Error('checkpoint failed')))
+      worker.once('error', reject)
+      worker.once('exit', () => reject(new Error('checkpoint exited')))
+    })
+  } finally {
+    clearTimeout(timer)
+    await worker.terminate()
+  }
+}
+
+if (!isMainThread && workerData?.args) {
+  try {
+    const {DefaultArtifactClient} = await import('@actions/artifact')
+    await new DefaultArtifactClient().uploadArtifact(...workerData.args)
+    parentPort.postMessage(true)
+  } catch {
+    parentPort.postMessage(false)
+  }
+} else if (isMainThread && fs.realpathSync(resolve(process.argv[1])) === fileURLToPath(import.meta.url)) {
   const {RUNNER_TEMP: root, PLATFORM, WINDOWS_SHARD, GITHUB_RUN_ATTEMPT} = process.env
   const label = PLATFORM === 'windows' ? 'windows-' + WINDOWS_SHARD : 'linux'
-  const {DefaultArtifactClient} = await import('@actions/artifact')
-  const client = new DefaultArtifactClient()
+  const client = {uploadArtifact: (...args) => uploadSnapshot(args)}
   const state = {}, history = []
   const start = Date.now()
+  let uploadStatus = 'initial'
   let previous, changed = start, uploading = false, next = 0
   setInterval(async () => {
     const now = Date.now()
@@ -208,7 +260,8 @@ if (fs.realpathSync(resolve(process.argv[1])) === fileURLToPath(import.meta.url)
     try { outer = launcher(root) } catch { /* launcher still starting */ }
     const progress = bytes + '/' + outer.launcher_bytes
     if (progress !== previous) { previous = progress; changed = now }
-    const record = {seconds,bytes,unchanged_s:Math.floor((now-changed)/1000),...outer,...state}
+    const record = {seconds,bytes,uploadStatus,unchanged_s:Math.floor((now-changed)/1000),...outer,...state}
+    if (PLATFORM === 'linux') record.host = linuxCounters()
     let detail={}
     if (PLATFORM==='windows' && process.env.ProgramData) {
       try { detail=backend(process.env.ProgramData) } catch { detail={backend_available:false} }
@@ -218,10 +271,13 @@ if (fs.realpathSync(resolve(process.argv[1])) === fileURLToPath(import.meta.url)
     console.log('[cli-progress] ' + JSON.stringify(record))
     if (uploading || seconds < next) return
     uploading = true
+    uploadStatus = 'pending'
     try {
       await publish(client,root,`cli-live-${label}-${GITHUB_RUN_ATTEMPT}-${seconds}`,history)
+      uploadStatus = 'sent'
       next = seconds + 90
-    } catch {
+    } catch (error) {
+      uploadStatus = error?.message === 'checkpoint deadline' ? 'stalled' : 'failed'
       console.log('::warning::CLI checkpoint unavailable, retaining history for next upload')
       next = seconds + 30
     } finally { uploading = false }

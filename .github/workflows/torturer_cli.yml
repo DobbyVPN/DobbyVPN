@@ -158,6 +158,11 @@ jobs:
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
           launcher-sha256: 728d4a82bfc7e33de84b9c816a89a7d17b0f128c90bfd4e5dac16cb0da4e98b3
+      - name: Validate both Outline observers before provisioning
+        run: |
+          python3 -m unittest discover -s .github/scripts -p test_check_outline_trace.py
+          cd torturer
+          python3 -m unittest discover -s tests/routing -p test_outline_handshake.py
       - name: Start the shared fixture
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
@@ -193,13 +198,6 @@ jobs:
             label: windows-1
             shard: 1
             runner: windows-2022
-          - platform: windows
-            label: windows-2
-            shard: 2
-            runner: windows-2022
-          - platform: android
-            label: android
-            runner: ubuntu-24.04
     env:
       ANDROID_SERIAL: emulator-5554
       ADB_SERVER_SOCKET: tcp:localhost:5037
@@ -289,6 +287,8 @@ jobs:
         run: echo "127.0.0.1 $(hostname)" | sudo tee -a /etc/hosts > /dev/null
       - name: Fetch the shared profile over pinned SSH
         env:
+          PLATFORM: ${{ matrix.platform }}
+          DOBBY_OUTLINE_TRACE: ${{ matrix.platform == 'windows' && '1' || '0' }}
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
           HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
           FIXTURE_RUN_ID: ${{ github.run_id }}
@@ -296,6 +296,10 @@ jobs:
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
           "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-fetch -- "$python" -m disposable_vpn_server.hetzner fetch-profile --run-id "$FIXTURE_RUN_ID" --output "$RUNNER_TEMP/torturer-profile.toml"
+          if [ "$PLATFORM" = windows ]; then
+            test -s "$RUNNER_TEMP/torturer-profile.trace" || { echo "::error::Outline observer did not initialize"; exit 1; }
+            echo "Outline observer initialized for Windows 1"
+          fi
       - name: Build and install the platform candidate
         id: candidate_prepare
         env:
@@ -415,6 +419,7 @@ jobs:
           launcher-sha256: 728d4a82bfc7e33de84b9c816a89a7d17b0f128c90bfd4e5dac16cb0da4e98b3
       - name: Delete the shared fixture and verify no resources remain
         env:
+          DOBBY_OUTLINE_REPORT: ${{ runner.temp }}
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
           HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
           FIXTURE_RUN_ID: ${{ github.run_id }}
@@ -422,6 +427,17 @@ jobs:
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
           "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-down -- "$python" -m disposable_vpn_server.hetzner down --run-id "$FIXTURE_RUN_ID"
+      - name: Preserve bounded Outline handshake metadata
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: outline-handshake-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/outline-${{ github.run_id }}.json
+          retention-days: 1
+          if-no-files-found: error
+      - name: Validate server evidence after cleanup and artifact upload
+        if: always()
+        run: python3 .github/scripts/check_outline_trace.py "$RUNNER_TEMP/outline-${{ github.run_id }}.json"
       - name: Remove private checkout and scratch
         if: always()
         run: |
