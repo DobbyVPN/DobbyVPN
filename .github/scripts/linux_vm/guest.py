@@ -1,4 +1,5 @@
 """Run the original installed CLI suite. Transport progress independently of IP."""
+import json
 import os
 from pathlib import Path
 import runpy
@@ -34,6 +35,22 @@ def run_phase(action, deadline):
         return subprocess.run(args, cwd=ROOT, env=env).returncode
 
 
+def route_kind():
+    # Kernel route lookup only, no probe traffic and no exported interface identifiers.
+    try:
+        result = subprocess.run(['ip', '-j', '-4', 'route', 'get', '192.0.2.1'],
+                                capture_output=True, timeout=0.5)
+        if result.returncode:
+            return 'unreachable' if b'unreachable' in result.stderr.lower() else 'unknown'
+        device = json.loads(result.stdout)[0]['dev']
+        interface = Path('/sys/class/net') / device
+        if (interface / 'tun_flags').exists():
+            return 'tun'
+        return 'uplink' if (interface / 'device').exists() else 'other'
+    except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.TimeoutExpired):
+        return 'unknown'
+
+
 def heartbeat(port):
     counters = {}
     try:
@@ -53,6 +70,7 @@ def pump(stop):
         while True:
             done = stop.wait(2)
             heartbeat(health)
+            print("route", int(time.time()*1000), route_kind(), file=health, flush=True)
             if source.is_file():
                 with source.open('rb') as current:
                     current.seek(offset)

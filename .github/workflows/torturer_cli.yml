@@ -240,12 +240,7 @@ jobs:
         env:
           PLATFORM: linux
           DOBBY_GUEST: '1'
-        run: |
-          set -euo pipefail
-          node "$RUNNER_TEMP/cli-progress/monitor.mjs" &
-          monitor=$!
-          trap 'kill "$monitor" 2>/dev/null || true' EXIT
-          python3 .github/scripts/linux_vm/host.py
+        uses: ./.github/actions/cli-progress
       - name: Collect cli diagnostics
         if: always()
         env:

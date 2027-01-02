@@ -224,6 +224,10 @@ export function guestProgress(root) {
       readTail(root,['torturer-cli','logs','vm-'+name+'.log'], line => {
         if (name==='status' && /^(booted|provisioned|ready|passed|failed)$/.test(line)) guest.status=line
         if (name==='phase' && /^(prepare|run|cleanup)$/.test(line)) guest.phase=line
+        if (name==='health') {
+          const route = /^route (\d{13}) (tun|uplink|other|unreachable|unknown)$/.exec(line)
+          if (route) { guest.routeAtMs=Number(route[1]); guest.route=route[2] }
+        }
         if (name==='health' && /^\d{1,10}( (?:-1|\d{1,15})){5}$/.test(line)) {
           const keys=['uptime','ActiveOpens','AttemptFails','EstabResets','RetransSegs','OutSegs']
           line.split(' ').forEach((value,i)=>{guest[keys[i]]=Number(value)})

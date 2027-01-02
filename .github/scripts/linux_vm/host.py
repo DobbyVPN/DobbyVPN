@@ -1,4 +1,6 @@
 """One disposable KVM guest. No inbound ports, host credentials or writable shares."""
+import ipaddress
+import json
 import os
 from pathlib import Path
 import shutil
@@ -41,16 +43,34 @@ def collect(archive, target):
                 shutil.copyfileobj(src, out)
 
 
+def guest_network(routes):
+    # Only suppress the synthetic router advertisement on an IPv4-only host.
+    # An existing route always keeps the mandatory guest connectivity probe.
+    if not isinstance(routes, list):
+        raise ValueError('invalid host route inventory')
+    for route in routes:
+        destination = route['dst']
+        if destination == 'default':
+            return 'user,model=virtio-net-pci,ipv6=on'
+        address = ipaddress.IPv6Network(destination, strict=False).network_address
+        if not (address.is_link_local or address.is_loopback or address.is_multicast):
+            return 'user,model=virtio-net-pci,ipv6=on'
+    return 'user,model=virtio-net-pci,ipv6=off'
+
+
 def boot(folder, temp, deadline):
     logs = temp/'torturer-cli/logs'
     logs.mkdir(parents=True, exist_ok=True)
     progress = logs/'functional.stdout.log'
     status = logs/'vm-status.log'
     ports = {'health':logs/'vm-health.log', 'phase':logs/'vm-phase.log', 'progress':progress, 'status':status, 'evidence':folder/'guest.tar.gz'}
+    routes = json.loads(subprocess.check_output(['ip','-j','-6','route','show','table','all']))
+    network = guest_network(routes)
+    print('Host route inventory selected guest networking', network, flush=True)
     cmd = ['qemu-system-x86_64','-machine','q35,accel=kvm','-cpu','host',
            '-smp',str(min(4,os.cpu_count() or 2)),'-m','6144','-display','none','-no-reboot',
            '-monitor','none','-serial','none','-device','virtio-serial-pci',
-           '-nic','user,model=virtio-net-pci']
+           '-nic',network]
     for name in ('root','seed','input'):
         form = 'qcow2' if name == 'root' else 'raw,readonly=on'
         cmd.extend(['-drive',f'if=virtio,file={folder/name},format={form}'])

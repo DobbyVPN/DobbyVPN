@@ -1,6 +1,9 @@
 import {join} from 'node:path'
 
 export function command(env) {
+  if (env.PLATFORM === 'linux' && env.DOBBY_GUEST === '1') {
+    return ['python3', ['.github/scripts/linux_vm/host.py']]
+  }
   const python = env.RUNNER_OS === 'Windows' ? 'python' : 'python3'
   const shard = env.WINDOWS_SHARD ? ['--windows-shard', env.WINDOWS_SHARD] : []
   return [python, ['.github/scripts/run_private_torturer.py', '--torturer-root',
