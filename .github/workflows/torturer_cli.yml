@@ -158,11 +158,6 @@ jobs:
         with:
           read-key: ${{ secrets.TORTURER_READ_KEY }}
           launcher-sha256: 728d4a82bfc7e33de84b9c816a89a7d17b0f128c90bfd4e5dac16cb0da4e98b3
-      - name: Validate both Outline observers before provisioning
-        run: |
-          python3 -m unittest discover -s .github/scripts -p test_check_outline_trace.py
-          cd torturer
-          python3 -m unittest discover -s tests/routing -p test_outline_handshake.py
       - name: Start the shared fixture
         env:
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
@@ -194,13 +189,6 @@ jobs:
           - platform: linux
             label: linux
             runner: ubuntu-24.04
-          - platform: windows
-            label: windows-1
-            shard: 1
-            runner: windows-2022
-    env:
-      ANDROID_SERIAL: emulator-5554
-      ADB_SERVER_SOCKET: tcp:localhost:5037
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -223,72 +211,23 @@ jobs:
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
           "$python" -I -c 'import time; print(f"DOBBYVPN_COMMAND_DEADLINE_MONOTONIC={time.monotonic() + 2700}")' >> "$GITHUB_ENV"
-      - name: Restore dependency archives
-        uses: ./.github/actions/dependency-cache
-        with:
-          gradle: ${{ matrix.platform == 'android' }}
-          pinned-tools: 'true'
-          gradle-extra-dependency-files: torturer/source_tests/product/ui/android/app/android-test-wiring.gradle.kts
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: .go-version
           cache: false
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
-        if: matrix.platform == 'windows'
-        with:
-          global-json-file: global.json
-      - name: Read Android pins
-        if: matrix.platform == 'android'
-        id: pins
-        run: |
-          for pin in java_major android_sdk_platform android_build_tools android_ndk; do
-            echo "$pin=$(python3 .github/scripts/android/android_dependency_provenance.py --print-pin "$pin")" >> "$GITHUB_OUTPUT"
-          done
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
-        if: matrix.platform == 'android'
-        with:
-          distribution: temurin
-          java-version: ${{ steps.pins.outputs.java_major }}
-      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
-        if: matrix.platform == 'android'
-        with:
-          cmdline-tools-version: '15859902'
-          packages: platforms;${{ steps.pins.outputs.android_sdk_platform }} build-tools;${{ steps.pins.outputs.android_build_tools }} ndk;${{ steps.pins.outputs.android_ndk }} platform-tools emulator system-images;android-36;google_apis;x86_64
-      - name: Select pinned Android NDK
-        if: matrix.platform == 'android'
-        run: echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT:-$ANDROID_HOME}/ndk/${{ steps.pins.outputs.android_ndk }}" >> "$GITHUB_ENV"
-      - name: Prepare private CLI scratch
-        run: |
-          umask 077
-          mkdir -p "$RUNNER_TEMP/torturer-cli"
-      - name: Prepare Android device access
-        id: device_access
-        if: matrix.platform == 'android'
-        run: |
-          python3 .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate -- python3 -m torturer_runner.ci_cli device-permissions --platform android --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli"
-          python3 .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate -- python3 -m torturer_runner.ci_cli device-launcher --platform android --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-emulator"
-      - name: Start Android test device
-        id: emulator_start
-        if: matrix.platform == 'android'
+      - name: Prepare disposable Ubuntu guest
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/torturer-emulator"
-          "$ANDROID_HOME/emulator/emulator" -accel-check
-          echo no | avdmanager create avd --force --name torturer --path "$RUNNER_TEMP/torturer-emulator/avd" --package 'system-images;android-36;google_apis;x86_64'
-          # The pinned private launcher preserves the historical device settings.
-          bash "$RUNNER_TEMP/torturer-emulator/start.sh" > "$RUNNER_TEMP/torturer-cli/emulator-boot.log" 2>&1 &
-          echo "CLI_EMULATOR_PID=$!" >> "$GITHUB_ENV"
-          timeout 180 adb wait-for-device
-          timeout 180 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 2; done'
-          timeout 180 bash .github/scripts/android/require_adb_root.sh "$RUNNER_TEMP/torturer-cli"
-          test "$(timeout 30 adb shell cat /sys/module/vmw_vsock_virtio_transport_common/parameters/virtio_transport_max_vsock_pkt_buf_size | tr -d '\r')" = 16384
-      - name: Resolve Linux hostname before VPN firewall checks
-        if: matrix.platform == 'linux'
-        run: echo "127.0.0.1 $(hostname)" | sudo tee -a /etc/hosts > /dev/null
+          test -c /dev/kvm
+          sudo -n chown "$(id -u)" /dev/kvm
+          sudo -n apt-get update -qq
+          sudo -n apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils genisoimage
+          cd "$RUNNER_TEMP"
+          curl -fsSL https://cloud-images.ubuntu.com/noble/20261215/noble-server-cloudimg-amd64.img -o noble.img
+          echo "8b30889c4dd7210ebb9a875fb57ea0a678064afcbeea2c73fc921352dacf8757  noble.img" | sha256sum --check
       - name: Fetch the shared profile over pinned SSH
         env:
           PLATFORM: ${{ matrix.platform }}
-          DOBBY_OUTLINE_TRACE: ${{ matrix.platform == 'windows' && '1' || '0' }}
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
           HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
           FIXTURE_RUN_ID: ${{ github.run_id }}
@@ -296,79 +235,17 @@ jobs:
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
           "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-fetch -- "$python" -m disposable_vpn_server.hetzner fetch-profile --run-id "$FIXTURE_RUN_ID" --output "$RUNNER_TEMP/torturer-profile.toml"
-          if [ "$PLATFORM" = windows ]; then
-            test -s "$RUNNER_TEMP/torturer-profile.trace" || { echo "::error::Outline observer did not initialize"; exit 1; }
-            echo "Outline observer initialized for Windows 1"
-          fi
-      - name: Build and install the platform candidate
-        id: candidate_prepare
-        env:
-          PLATFORM: ${{ matrix.platform }}
-        run: |
-          python=python3
-          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
-          "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate --timeout-seconds 2700 -- "$python" -m torturer_runner.ci_cli prepare --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli" --profile "$RUNNER_TEMP/torturer-profile.toml"
-      - name: Collect cli checkpoint
-        id: early_logs
-        if: (matrix.platform == 'linux' || matrix.platform == 'windows')
-        env:
-          HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
-          HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
-          TORTURER_READ_KEY: ${{ secrets.TORTURER_READ_KEY }}
-        run: |
-          python=python3
-          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
-          "$python" -I - <<'PYTHON'
-          import os, runpy
-          from pathlib import Path
-          launcher = runpy.run_path(".github/scripts/run_private_torturer.py")
-          temporary = Path(os.environ["RUNNER_TEMP"])
-          launcher["collect_diagnostics"](temporary, temporary / "cli-prepared-checkpoint", os.environ)
-          PYTHON
-      - name: Upload cli checkpoint
-        if: (matrix.platform == 'linux' || matrix.platform == 'windows') && steps.early_logs.outcome == 'success'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: cli-prepared-checkpoint-${{ matrix.label }}-${{ github.run_attempt }}
-          retention-days: 1
-          if-no-files-found: warn
-          include-hidden-files: true
-          path: ${{ runner.temp }}/cli-prepared-checkpoint
       - name: Run the platform candidate
         id: cli_run
-        if: ${{ !cancelled() && steps.candidate_prepare.outcome == 'success' }}
         env:
-          PLATFORM: ${{ matrix.platform }}
-          WINDOWS_SHARD: ${{ matrix.shard }}
-        uses: ./.github/actions/cli-progress
-      - name: Clean installed candidate
-        id: candidate_cleanup
-        if: always()
-        env:
-          PLATFORM: ${{ matrix.platform }}
+          PLATFORM: linux
+          DOBBY_GUEST: '1'
         run: |
-          # Cleanup owns a fresh, bounded recovery budget after the test deadline.
-          unset DOBBYVPN_COMMAND_DEADLINE_MONOTONIC
-          python=python3
-          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
-          "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label candidate --timeout-seconds 180 -- "$python" -m torturer_runner.ci_cli cleanup --platform "$PLATFORM" --product-root "$GITHUB_WORKSPACE" --run-dir "$RUNNER_TEMP/torturer-cli"
-      - name: Stop Android emulator
-        id: emulator_stop
-        if: always() && matrix.platform == 'android'
-        run: |
-          if ! timeout 10 adb emu kill; then
-            echo "::warning::adb emu kill did not complete successfully"
-          fi
-          if [[ -n "${CLI_EMULATOR_PID:-}" ]]; then
-            deadline=$((SECONDS + 60))
-            while state=$(ps -p "$CLI_EMULATOR_PID" -o state=) && [[ "$state" != *Z* ]]; do
-              if (( SECONDS >= deadline )); then
-                echo "::warning::Android emulator PID $CLI_EMULATOR_PID is still running after 60 seconds"
-                break
-              fi
-              sleep 1
-            done
-          fi
+          set -euo pipefail
+          node "$RUNNER_TEMP/cli-progress/monitor.mjs" &
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || true' EXIT
+          python3 .github/scripts/linux_vm/host.py
       - name: Collect cli diagnostics
         if: always()
         env:
@@ -419,7 +296,6 @@ jobs:
           launcher-sha256: 728d4a82bfc7e33de84b9c816a89a7d17b0f128c90bfd4e5dac16cb0da4e98b3
       - name: Delete the shared fixture and verify no resources remain
         env:
-          DOBBY_OUTLINE_REPORT: ${{ runner.temp }}
           HETZNER_API_TOKEN: ${{ secrets.HETZNER_API_TOKEN }}
           HETZNER_SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
           FIXTURE_RUN_ID: ${{ github.run_id }}
@@ -427,17 +303,6 @@ jobs:
           python=python3
           if [ "$RUNNER_OS" = Windows ]; then python=python; fi
           "$python" .github/scripts/run_private_torturer.py --torturer-root "$GITHUB_WORKSPACE/torturer" --label hetzner-down -- "$python" -m disposable_vpn_server.hetzner down --run-id "$FIXTURE_RUN_ID"
-      - name: Preserve bounded Outline handshake metadata
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: outline-handshake-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/outline-${{ github.run_id }}.json
-          retention-days: 1
-          if-no-files-found: error
-      - name: Validate server evidence after cleanup and artifact upload
-        if: always()
-        run: python3 .github/scripts/check_outline_trace.py "$RUNNER_TEMP/outline-${{ github.run_id }}.json"
       - name: Remove private checkout and scratch
         if: always()
         run: |

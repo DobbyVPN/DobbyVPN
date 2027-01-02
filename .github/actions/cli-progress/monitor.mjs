@@ -217,6 +217,23 @@ export function linuxCounters(root='/proc') {
   return result
 }
 
+export function guestProgress(root) {
+  const guest = {}
+  for (const name of ['status','phase','health']) {
+    try {
+      readTail(root,['torturer-cli','logs','vm-'+name+'.log'], line => {
+        if (name==='status' && /^(booted|provisioned|ready|passed|failed)$/.test(line)) guest.status=line
+        if (name==='phase' && /^(prepare|run|cleanup)$/.test(line)) guest.phase=line
+        if (name==='health' && /^\d{1,10}( (?:-1|\d{1,15})){5}$/.test(line)) {
+          const keys=['uptime','ActiveOpens','AttemptFails','EstabResets','RetransSegs','OutSegs']
+          line.split(' ').forEach((value,i)=>{guest[keys[i]]=Number(value)})
+        }
+      })
+    } catch { /* guest hasn't opened this channel yet */ }
+  }
+  return guest
+}
+
 // Bound only the diagnostic upload. A stalled SDK request must not own
 // the upload slot forever or survive into a subsequent snapshot.
 export async function uploadSnapshot(args, budgetMs = 60000) {
@@ -262,6 +279,7 @@ if (!isMainThread && workerData?.args) {
     if (progress !== previous) { previous = progress; changed = now }
     const record = {seconds,bytes,uploadStatus,unchanged_s:Math.floor((now-changed)/1000),...outer,...state}
     if (PLATFORM === 'linux') record.host = linuxCounters()
+    if (process.env.DOBBY_GUEST==='1') record.guest = guestProgress(root)
     let detail={}
     if (PLATFORM==='windows' && process.env.ProgramData) {
       try { detail=backend(process.env.ProgramData) } catch { detail={backend_available:false} }

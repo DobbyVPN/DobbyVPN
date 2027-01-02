@@ -1,0 +1,34 @@
+#!/bin/bash
+set -euo pipefail
+finish() {
+  result=$?
+  if [ "$result" -ne 0 ] && [ -c /dev/virtio-ports/status ]; then
+    echo failed > /dev/virtio-ports/status
+  fi
+  poweroff
+}
+trap finish EXIT
+mkdir -p /mnt/input
+mount -o ro /dev/disk/by-label/DOBBYINPUT /mnt/input
+for port in status progress evidence phase health; do
+  test -c "/dev/virtio-ports/$port"
+  chown ubuntu "/dev/virtio-ports/$port"
+done
+exec 3>/dev/virtio-ports/status
+echo booted >&3
+echo "127.0.0.1 $(hostname)" >> /etc/hosts
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y --no-install-recommends git ca-certificates build-essential pkg-config curl zip unzip iproute2 iputils-ping python3-venv python3-dpkt python3-yaml tcpdump nftables iptables jq dnsutils openssl netcat-openbsd
+echo provisioned >&3
+mkdir -p /opt/go
+tar -xf /mnt/input/go.tar -C /opt/go
+install -d -o ubuntu -g ubuntu /home/ubuntu/tmp
+install -m 600 -o ubuntu -g ubuntu /mnt/input/profile /home/ubuntu/tmp/torturer-profile.toml
+runuser -u ubuntu -- tar -xf /mnt/input/source.tar -C /home/ubuntu
+echo ready >&3
+if runuser -u ubuntu -- env PATH="/opt/go/bin:$PATH" python3 /mnt/input/guest.py; then
+  echo passed >&3
+else
+  echo failed >&3
+fi
