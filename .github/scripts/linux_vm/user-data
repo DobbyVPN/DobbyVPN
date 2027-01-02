@@ -19,7 +19,12 @@ echo booted >&3
 echo "127.0.0.1 $(hostname)" >> /etc/hosts
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y --no-install-recommends git ca-certificates build-essential pkg-config curl zip unzip iproute2 iputils-ping python3-venv python3-dpkt python3-yaml tcpdump nftables iptables jq dnsutils openssl netcat-openbsd
+apt-get install -y --no-install-recommends git ca-certificates build-essential pkg-config curl zip unzip iproute2 iputils-ping python3-venv python3-pip python3-dpkt python3-yaml tcpdump nftables iptables jq dnsutils openssl netcat-openbsd
+runuser -u ubuntu -- python3 -m pip --version
+runuser -u ubuntu -- python3 -c 'import dpkt, yaml'
+for tool in /usr/sbin/ip /usr/bin/getent sudo nft tcpdump ps curl openssl; do
+  command -v "$tool" >/dev/null
+done
 echo provisioned >&3
 mkdir -p /opt/go
 tar -xf /mnt/input/go.tar -C /opt/go
